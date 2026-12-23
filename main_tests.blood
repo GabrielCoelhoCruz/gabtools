@@ -1,0 +1,60 @@
+namespace agentstat
+
+const CALL: str = r#"{"type":"assistant","timestamp":"2026-12-22T10:00:00Z","cwd":"/p","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"a","name":"Bash","input":{}}]}}"#
+const FAILED: str = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true}]}}"#
+const SKILL: str = r#"{"type":"assistant","timestamp":"2026-12-23T10:00:00Z","cwd":"/q","message":{"content":[{"type":"tool_use","id":"b","name":"Skill","input":{"skill":"blood"}}]}}"#
+
+priv fn read(lines: Vec<str>) -> Report {
+    let r = Report.new()
+    count_text(mut r, std.bytes.of_str(std.text.join(lines, "\n")))
+    r
+}
+
+priv fn count_of(table: Map<str, Count>, name: str) -> (u64, u64) {
+    let c = table.lookup_str(name) ?? Count { calls: 0, errors: 0 }
+    (c.calls, c.errors)
+}
+
+test "a failed call counts for its tool, project and day" {
+    let r = read([CALL, FAILED])
+    assert count_of(r.tools, "Bash") == (1, 1)
+    assert count_of(r.projects, "/p") == (1, 1)
+    assert count_of(r.days, "2026-12-22") == (1, 1)
+}
+
+test "a call copied into a resumed session counts once" {
+    let r = read([CALL, FAILED, CALL, FAILED])
+    assert count_of(r.tools, "Bash") == (1, 1)
+}
+
+test "skills are named" {
+    let r = read([SKILL])
+    assert count_of(r.skills, "blood") == (1, 0)
+}
+
+test "broken lines are reported and do not stop the count" {
+    let r = read(["{\"type\":\"assist", "", "{\"type\":\"user\",\"message\":{\"content\":\"text\"}}", CALL])
+    assert r.bad_lines == 1
+    assert count_of(r.tools, "Bash") == (1, 0)
+}
+
+test "folders are searched for jsonl files only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/sub")?
+        std.sys.write_text("/t/sub/a.jsonl", CALL)?
+        std.sys.write_text("/t/notes.txt", SKILL)?
+        let r = Report.new()
+        count_path(mut r, "/t")?
+        assert r.files == 1
+        assert count_of(r.tools, "Bash") == (1, 0)
+        assert count_of(r.tools, "Skill") == (0, 0)
+    }
+}
+
+test "only history folders that exist are read by default" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.claude-t3/projects")?
+        let found = default_paths("/h")?
+        assert found.len() == 1 && found[0] == "/h/.claude-t3/projects"
+    }
+}

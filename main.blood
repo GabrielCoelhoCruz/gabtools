@@ -1,0 +1,208 @@
+/// `agentstat`: counts tool calls, tool errors and skills in Claude Code transcripts (`*.jsonl`),
+/// grouped by tool, project folder and day. It only reads files.
+namespace agentstat
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "n", help: "Rows per table (0 = all)", default: "10")
+    top: u64,
+    @cli.Command(positional: true, help: "Transcript files or folders (default: your Claude Code history)")
+    paths: Vec<str>,
+}
+
+/// Calls and failed calls under one name.
+@derive(Copy)
+pub struct Count {
+    calls: u64
+    errors: u64
+}
+
+/// Where a call was counted, so a later failed result finds its rows.
+@derive(Copy)
+pub struct Place {
+    tool: u64
+    project: u64
+    day: u64
+    failed: bool
+}
+
+pub struct Report {
+    files: u64
+    bad_lines: u64
+    tools: Map<str, Count>
+    projects: Map<str, Count>
+    days: Map<str, Count>
+    skills: Map<str, Count>
+    seen: Map<str, Place>
+}
+
+pub fn Report.new() -> Report {
+    Report {
+        files: 0, bad_lines: 0, tools: Map.new(), projects: Map.new(), days: Map.new(),
+        skills: Map.new(), seen: Map.new(),
+    }
+}
+
+/// Adds one call to `name` and returns its row.
+priv fn add_call(mut table: Map<str, Count>, name: str) -> u64 {
+    let row = table.ensure_str(name, Count { calls: 0, errors: 0 })
+    table.with_value_mut(row) { mut c => c.calls += 1 }
+    row
+}
+
+priv fn add_error(mut table: Map<str, Count>, row: u64) {
+    table.with_value_mut(row) { mut c => c.errors += 1 }
+}
+
+/// Counts a `tool_use` block. A resumed session copies old calls, so each id counts once.
+priv fn count_call(mut r: Report, line: std.json.Cursor, block: std.json.Cursor) fails { std.json.Bad } {
+    let id = block.field("id")?.as_str()?
+    if r.seen.contains_str(id) { return }
+    let name = block.field("name")?.as_str()?
+    let stamp = line.str_or("timestamp", "")?
+    let day = if stamp.len() >= 10 && stamp.is_char_boundary(10) { stamp[0..10].clone() } else { "unknown" }
+    let project = line.str_or("cwd", "unknown")?
+    if name == "Skill" {
+        if block.opt_field("input")? is .Some(input) {
+            let skill = input.str_or("skill", "unknown")?
+            add_call(mut r.skills, skill)
+        }
+    }
+    let place = Place {
+        tool: add_call(mut r.tools, name),
+        project: add_call(mut r.projects, project),
+        day: add_call(mut r.days, day),
+        failed: false,
+    }
+    r.seen.insert(move id, place)
+}
+
+/// Counts a failed `tool_result` against the call it answers.
+priv fn count_result(mut r: Report, block: std.json.Cursor) fails { std.json.Bad } {
+    if !(block.opt_bool("is_error")? ?? false) { return }
+    let id = block.field("tool_use_id")?.as_str()?
+    let .Some(place) = r.seen.lookup_str(id) else { return }
+    if place.failed { return }
+    add_error(mut r.tools, place.tool)
+    add_error(mut r.projects, place.project)
+    add_error(mut r.days, place.day)
+    r.seen.insert(move id, Place { tool: place.tool, project: place.project, day: place.day, failed: true })
+}
+
+/// Reads one transcript record.
+pub fn count_line(mut r: Report, text: [u8]) fails { std.json.Bad } {
+    let line = std.json.Cursor.new(text)
+    let kind = line.str_or("type", "")?
+    if kind != "assistant" && kind != "user" { return }
+    let .Some(message) = line.opt_field("message")? else { return }
+    let .Some(content) = message.opt_field("content")? else { return }
+    if !(content.kind()? is .Array) { return }
+    let blocks = content
+    while blocks.next_elem()? is .Some(block) {
+        if !(block.kind()? is .Object) { continue }
+        let what = block.str_or("type", "")?
+        if kind == "assistant" && what == "tool_use" { count_call(mut r, line, block)? }
+        if kind == "user" && what == "tool_result" { count_result(mut r, block)? }
+    }
+}
+
+/// Reads every line of one file. A line that is not valid JSON is counted and skipped.
+pub fn count_text(mut r: Report, text: [u8]) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if end > at {
+            try { count_line(mut r, text[at..end])? } catch { std.json.Bad { .. } => r.bad_lines += 1 }
+        }
+        at = end + 1
+    }
+}
+
+/// Counts a file, or every `*.jsonl` below a folder. Symlinks inside a folder are not followed.
+pub fn count_path(mut r: Report, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) {
+        let bytes = std.sys.Fs.read(path)?
+        count_text(mut r, bytes)
+        r.files += 1
+        return
+    }
+    let entries = std.sys.Fs.list(path)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.kind is .Dir || (e.kind is .File && e.name.ends_with(".jsonl")) {
+            count_path(mut r, std.path.join(path, e.name))?
+        }
+    }
+}
+
+struct Row {
+    name: str
+    count: Count
+}
+
+/// Appends one table, most calls first, then by name.
+priv fn push_table(mut out: str, title: str, table: Map<str, Count>, top: u64) {
+    let rows: Vec<Row> = []
+    table.for_each { name, count => rows.push(Row { name: name.clone(), count: count }) }
+    rows.sort_by { a, b =>
+        let order = b.count.calls.cmp(a.count.calls)
+        if order is .Equal { a.name.cmp(b.name) } else { order }
+    }
+    let shown = if top == 0 { rows.len() } else { std.num.min(top, rows.len()) }
+    out.push("\n${title} (${shown} of ${rows.len()})\n     calls    errors\n")
+    for i in 0..shown {
+        push_right(mut out, rows[i].count.calls)
+        push_right(mut out, rows[i].count.errors)
+        out.push("  ${rows[i].name}\n")
+    }
+}
+
+/// Appends `n` right-aligned in 10 columns.
+priv fn push_right(mut out: str, n: u64) {
+    let digits = "$n"
+    for _i in digits.len()..10 { out.push(" ") }
+    out.push(digits)
+}
+
+pub fn render(r: Report, top: u64) -> str {
+    let calls: u64 = 0
+    let errors: u64 = 0
+    for c in r.tools.values_view() {
+        calls += c.calls
+        errors += c.errors
+    }
+    let out = "${r.files} files, ${calls} tool calls, ${errors} errors, ${r.bad_lines} unreadable lines\n"
+    push_table(mut out, "TOOLS", r.tools, top)
+    push_table(mut out, "SKILLS", r.skills, top)
+    push_table(mut out, "PROJECTS", r.projects, top)
+    push_table(mut out, "DAYS", r.days, top)
+    out
+}
+
+/// The Claude Code history folders that exist: the standard one and the one T3 Code uses.
+pub fn default_paths(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<str> = []
+    for dir in [".claude/projects", ".claude-t3/projects"] {
+        let path = std.path.join(home, dir)
+        if std.sys.Fs.exists(path)? { found.push(move path) }
+    }
+    found
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("agentstat", "agentstat 0.1.0", std.os.args())?
+        let paths = args.paths.clone()
+        if paths.is_empty() { paths = default_paths(std.sys.Env.var("HOME") ?? ".")? }
+        let r = Report.new()
+        for p in paths { count_path(mut r, p)? }
+        std.sys.Stdio.write_out(render(r, args.top))?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("agentstat: cannot read or write ${path}")
+            1
+        }
+        u => cli.report(u),
+    }
+}
