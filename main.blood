@@ -23,6 +23,7 @@ pub struct Place {
     tool: u64
     project: u64
     day: u64
+    skill: Option<u64>
     failed: bool
 }
 
@@ -62,16 +63,18 @@ priv fn count_call(mut r: Report, line: std.json.Cursor, block: std.json.Cursor)
     let stamp = line.str_or("timestamp", "")?
     let day = if stamp.len() >= 10 && stamp.is_char_boundary(10) { stamp[0..10].clone() } else { "unknown" }
     let project = line.str_or("cwd", "unknown")?
+    let skill_row: Option<u64> = .None
     if name == "Skill" {
         if block.opt_field("input")? is .Some(input) {
             let skill = input.str_or("skill", "unknown")?
-            add_call(mut r.skills, skill)
+            skill_row = .Some(add_call(mut r.skills, skill))
         }
     }
     let place = Place {
         tool: add_call(mut r.tools, name),
         project: add_call(mut r.projects, project),
         day: add_call(mut r.days, day),
+        skill: skill_row,
         failed: false,
     }
     r.seen.insert(move id, place)
@@ -86,7 +89,8 @@ priv fn count_result(mut r: Report, block: std.json.Cursor) fails { std.json.Bad
     add_error(mut r.tools, place.tool)
     add_error(mut r.projects, place.project)
     add_error(mut r.days, place.day)
-    r.seen.insert(move id, Place { tool: place.tool, project: place.project, day: place.day, failed: true })
+    if place.skill is .Some(row) { add_error(mut r.skills, row) }
+    r.seen.insert(move id, Place { tool: place.tool, project: place.project, day: place.day, skill: place.skill, failed: true })
 }
 
 /// Reads one transcript record.

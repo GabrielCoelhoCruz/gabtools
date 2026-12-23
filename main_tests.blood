@@ -58,3 +58,9 @@ test "only history folders that exist are read by default" {
         assert found.len() == 1 && found[0] == "/h/.claude-t3/projects"
     }
 }
+
+test "a failed skill call counts as a skill error" {
+    let failed = FAILED.replace("\"a\"", "\"b\"")
+    let r = read([SKILL, failed])
+    assert count_of(r.skills, "blood") == (1, 1)
+}
