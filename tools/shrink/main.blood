@@ -23,27 +23,93 @@ pub fn target(path: str, unpack: bool) -> str fails { Refusal } {
     path[0..path.len() - 3].clone()
 }
 
+/// How much goes into one member of the gzip file. Members are packed and unpacked side by side.
+const PIECE: u64 = 1_048_576
+
+/// Packs a text, large ones in several members, which every gunzip joins. Each notes its own length in its header, so
+/// that `unpack` finds the next without unpacking.
+pub fn pack(d: [u8], level: u8) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    if d.len() <= PIECE { return [std.compress.gzip.compress_level(d, level)] }
+    let starts: Vec<u64> = [i * PIECE for i in 0..(d.len() + PIECE - 1) / PIECE]
+    std.tasks.par_map_dynamic(starts, 1) { at =>
+        let plain = std.compress.gzip.compress_level(d[at..std.num.min(at + PIECE, d.len())], level)
+        let size = plain.len() + NOTE
+        let out = Vec.with_capacity<u8>(size)
+        out.push_bytes(plain[..10])
+        // The header says that it has a field for others: ours is named GT and holds four bytes.
+        out[3] = 4
+        out.push_bytes([8, 0, 'G', 'T', 4, 0])
+        out.push_u32_le(size.to_u32())
+        out.push_bytes(plain[10..])
+        out
+    }
+}
+
+/// How much longer the note makes a member.
+priv const NOTE: u64 = 10
+
+/// Where the members of a file start and end, if all of it is from `pack`.
+priv fn members(d: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < d.len() {
+        if d.len() - at < 38 || !std.bytes.eq(d[at..at + 4], [0x1f, 0x8b, 8, 4]) || !std.bytes.eq(d[at + 10..at + 16], [8, 0, 'G', 'T', 4, 0]) { return [] }
+        let size = std.bytes.load_u32_le(d, at + 16).to_u64()
+        if size < 38 || size > d.len() - at { return [] }
+        out.push((at, at + size))
+        at += size
+    }
+    out
+}
+
+/// Unpacks a gzip file. None if it is damaged.
+pub fn unpack(d: [u8]) -> Option<Vec<Vec<u8>>> needs { std.tasks.Tasks } {
+    let found = members(d)
+    if found.len() < 2 {
+        let all: Option<Vec<u8>> = try std.compress.gzip.decompress(d, MOST)
+        return if all is .Some(x) { .Some([x]) } else { .None }
+    }
+    let parts = std.tasks.par_map_dynamic(found, 1) { m =>
+        let one: Option<Vec<u8>> = try std.compress.gzip.decompress(d[m.0..m.1], PIECE)
+        one
+    }
+    let out: Vec<Vec<u8>> = []
+    for p in move parts { if p is .Some(x) { out.push(x) } else { return .None } }
+    .Some(out)
+}
+
 /// Packs or unpacks one file and says what that did to its size.
-pub fn convert(path: str, unpack: bool, level: u64) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
-    let to = target(path, unpack)?
+pub fn convert(path: str, unpacks: bool, level: u64) -> str needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
+    let to = target(path, unpacks)?
     if std.sys.Fs.exists(to)? { fail Refusal.There { path: to } }
-    let from = std.sys.Fs.read(path)?
-    let made: Vec<u8> = if unpack {
-        try { std.compress.gzip.decompress(from, MOST)? } catch { _ => fail Refusal.Broken { path: path.clone() } }
-    } else { std.compress.gzip.compress_level(from, std.num.clamp<u64>(level, 1, 9).to_u8()) }
-    let after = made.len()
-    std.sys.Fs.write(to, made)?
+    let from = lines.open(path)?
+    defer lines.close(move from)
+    let made: Vec<Vec<u8>> = if unpacks { unpack(from.view_of()) ?? { fail Refusal.Broken { path: path.clone() } } } else { pack(from.view_of(), std.num.clamp<u64>(level, 1, 9).to_u8()) }
+    let after: u64 = 0
+    // It fails if the file has come into being since.
+    let fd = std.sys.Fs.open(to, .CreateNew)?
+    let failed: Option<std.sys.IoError> = .None
+    for m in made {
+        after += m.len()
+        let wrote = try std.sys.Fs.write_all(fd, m)
+        if wrote is .Err(e) { failed = .Some(e); break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed is .Some(e) {
+        std.sys.Fs.remove(to) ?? ()
+        fail e
+    }
     "${to}  ${from.len()} -> ${after} bytes\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("shrink", "shrink 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("shrink", "shrink 0.2.0", std.os.args())?
         if args.paths.is_empty() {
             std.sys.Stdio.eprintln("shrink: name a file. See shrink --help")
             return 2
         }
-        for p in args.paths { std.sys.Stdio.write_out(convert(p, args.unpack, args.level)?)? }
+        for p in args.paths { std.sys.Stdio.write_out(provide { std.os.Libc, std.tasks.PoolTasks } { convert(p, args.unpack, args.level)? })? }
         0
     } catch {
         Refusal.NotGz { path } => complain("${path} doesn't end in .gz")

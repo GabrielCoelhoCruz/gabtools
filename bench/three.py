@@ -5,7 +5,7 @@ Runs on Linux, where all of them build: three.py [--runs N] [--only WORD] [--jso
 Output goes to a file in memory: through a pipe, the reader would be the slowest part. The answers of the first round are
 compared, and that round isn't counted. In every other one, status and size must stay the same. Sides take turns.
 """
-import argparse, collections, hashlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
+import argparse, collections, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
 a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); A = a.parse_args()
 M, S, R = (os.environ.get(k, d) for k, d in (('MINE', '/w/mine'), ('SITE', '/w/site'), ('MARIA', '/w/maria')))
 D = os.environ.get('DATA', '/w/data'); os.makedirs(D, exist_ok=True); os.chdir(D); os.environ.update(LC_ALL='C', GIT_PAGER='cat', PATH=os.environ['PATH'])
@@ -20,6 +20,19 @@ if not os.path.exists('done'):
     open('two', 'w').write('one two\n'*20_000)
     subprocess.run('git clone -q --depth 200 https://github.com/cli/cli gitrepo && cd gitrepo && for f in $(ls *.md); do echo x >> $f; done; cd .. && cp -r /w/blood repo && rm -rf repo/.git && git -C repo init -q', shell=True, check=False)
     open('done', 'w').close()
+if not os.path.exists('pic.png'):
+    # A picture with soft shapes and some noise.
+    W, H = 4000, 3000; q = random.Random(1); noise = bytes(q.randrange(12) for _ in range(65536)); rows = []
+    sx = [int(60*math.sin(x/170)) for x in range(W)]; cx = [int(50*math.cos(x/90)) for x in range(W)]
+    for y in range(H):
+        a, b, o = int(60*math.sin(y/130)), int(50*math.cos(y/210)), y*7919 % 60000; row = bytearray(1+W*3); n = (noise[o:]+noise)[:W]
+        row[1::3] = bytes(128+sx[x]+a//2+n[x] & 255 for x in range(W)); row[2::3] = bytes(120+cx[x]+b+n[x] & 255 for x in range(W)); row[3::3] = bytes(110+sx[x]+b//2 & 255 for x in range(W)); rows.append(bytes(row))
+    chunk = lambda t, d: struct.pack('>I', len(d))+t+d+struct.pack('>I', zlib.crc32(t+d))
+    open('pic.png', 'wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))+chunk(b'IDAT', zlib.compress(b''.join(rows), 6))+chunk(b'IEND', b''))
+# What packs and unpacks works in memory.
+Z = '/dev/shm/three'; shutil.rmtree(Z, ignore_errors=True); os.makedirs(Z+'/in'); shutil.copy('log', Z)
+subprocess.run([M+'/shrink', Z+'/log'], stdout=subprocess.DEVNULL); shutil.move(Z+'/log.gz', Z+'/in/log.gz')
+def made(name, look): return look(open(f'{Z}/{name}', 'rb').read())
 squash = lambda o: re.sub(rb'[ \t]+', b' ', re.sub(rb'^ +', b'', o, flags=re.M))
 bag = lambda o: b'\n'.join(sorted(squash(o).split(b'\n')))
 def first_numbers(n): return lambda o: re.findall(rb'\d+', o)[:n]
@@ -53,11 +66,15 @@ J = {
  'sha256': ({'usual': ['sha256sum', 'log'], 'site': [S+'/bhash', '-a', 'sha256', 'log'], 'maria': [R+'/bin/bcore', 'sha256sum', 'log'], 'mine': [M+'/core', 'sha256', 'log']}, lambda o: re.search(rb'[0-9a-f]{64}', o)[0]),
  'git summary': ({'usual': ['sh', '-c', 'cd gitrepo; git status --short; git diff --stat HEAD; git log -5'], 'maria': ['sh', '-c', f'cd gitrepo; {R}/bit/dist/git status --short; {R}/bit/dist/git diff --stat HEAD; {R}/bit/dist/git log -5'], 'mine': [M+'/gitlook', 'gitrepo']}, lambda o: None),
  'folder sizes': ({'usual': ['sh', '-c', 'du -ab repo | sort -rn | head -40'], 'site': [S+'/bdu', '--json', 'repo'], 'mine': [M+'/weigh', 'repo']}, lambda o: None),
+ 'pack a 36 MB log': ({'usual': ['sh', '-c', f'rm -f {Z}/log.gz; pigz -k -6 {Z}/log'], 'mine': ['sh', '-c', f'rm -f {Z}/log.gz; {M}/shrink {Z}/log']}, lambda o: made('log.gz', lambda b: hashlib.md5(gzip.decompress(b)).hexdigest())),
+ 'unpack it': ({'usual': ['sh', '-c', f'pigz -dc {Z}/in/log.gz > {Z}/out'], 'mine': ['sh', '-c', f'rm -f {Z}/in/log; {M}/shrink -d {Z}/in/log.gz && mv {Z}/in/log {Z}/out']}, lambda o: made('out', lambda b: hashlib.md5(b).hexdigest())),
+ '4000x3000 PNG to a small JPEG': ({'usual': ['vipsthumbnail', 'pic.png', '-s', '1200', '-o', Z+'/small.jpg'], 'mine': ['sh', '-c', f'rm -f {Z}/small.jpg; {M}/img pic.png -o {Z}/small.jpg -m 1200']}, lambda o: made('small.jpg', lambda b: re.search(rb'\xff\xc0..\x08(.{4})', b, re.S)[1])),
  'shell: start': (sh('echo hi'), None), 'shell: count to 300,000': (sh('i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; echo $i'), None), 'shell: read 20,000 lines': (sh('n=0; while read a b; do n=$((n+1)); done < two; echo $n $b'), None),
  'shell: start 300 programs': (sh('for i in $(seq 300); do /bin/true; done; echo $?'), None), 'shell: 300 pipes': (sh('for i in $(seq 300); do echo $i | cat; done'), None), 'shell: 3,000 $(echo)': (sh('for i in $(seq 3000); do x=$(echo $i); done; echo $x'), None),
 }
 OUT = '/dev/shm/three.out'
 class Ran: pass
+FILES = ('pack a 36 MB log', 'unpack it', '4000x3000 PNG to a small JPEG')  # they write files and print little or nothing
 def go(c):
     with open(OUT, 'wb') as f, open(OUT+'.err', 'wb') as e:
         u = resource.getrusage(resource.RUSAGE_CHILDREN); t = time.perf_counter(); code = subprocess.run(c, stdout=f, stderr=e, stdin=subprocess.DEVNULL).returncode; w = time.perf_counter()-t; v = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -74,7 +91,7 @@ for name, (sides, view) in J.items():
         for k in order[i % len(order):]+order[:i % len(order)]:
             w, c, p = go(sides[k])
             if i == 0:
-                p.stdout = open(OUT, 'rb').read(); p.stderr = open(OUT+'.err', 'rb').read(); firsts[k] = (p.returncode, p.size); answers[k] = (p.returncode if not name.startswith('diff,') else p.returncode == 1, (view or (lambda o: hashlib.md5(o).hexdigest()))(p.stdout) if p.stdout else 'EMPTY '+p.stderr.decode()[:150], len(p.stdout), found(p.stdout) if name.startswith('search') else '')
+                p.stdout = open(OUT, 'rb').read(); p.stderr = open(OUT+'.err', 'rb').read(); firsts[k] = (p.returncode, p.size); answers[k] = (p.returncode if not name.startswith('diff,') else p.returncode == 1, (view or (lambda o: hashlib.md5(o).hexdigest()))(p.stdout) if p.stdout or name in FILES else 'EMPTY '+p.stderr.decode()[:150], len(p.stdout), found(p.stdout) if name.startswith('search') else '')
             else:
                 X[k].append((w, c))
                 if (p.returncode, p.size) != firsts[k] and 'summary' not in name: changed.append((k, firsts[k], (p.returncode, p.size)))

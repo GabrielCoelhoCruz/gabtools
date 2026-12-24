@@ -1,5 +1,7 @@
 Package {
     name: "shrink"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "shrink.main"
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "lines", caps: [.Fs] }]
 }

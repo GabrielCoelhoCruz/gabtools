@@ -1,7 +1,7 @@
 namespace shrink
 
 test "a file comes back as it was" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc, std.tasks.Tasks.Deterministic } {
         std.sys.write_text("/a", "hello ".repeat(1000))?
         let _ = convert("/a", false, 6)?
         assert std.sys.Fs.read("/a.gz")?.len() < 200
@@ -12,7 +12,7 @@ test "a file comes back as it was" {
 }
 
 test "a file that is there is kept" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc, std.tasks.Tasks.Deterministic } {
         std.sys.write_text("/a", "new")?
         std.sys.write_text("/a.gz", "old")?
         let done: Option<str> = try convert("/a", false, 6)
@@ -22,10 +22,27 @@ test "a file that is there is kept" {
 }
 
 test "damage is refused and leaves nothing behind" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.os.Libc, std.tasks.Tasks.Deterministic } {
         std.sys.write_text("/a.gz", "not gzip")?
         let done: Option<str> = try convert("/a.gz", true, 6)
         assert done is .None
         assert !std.sys.Fs.exists("/a")?
+    }
+}
+
+test "a large text goes in pieces, comes back whole, and damage in any of them shows" {
+    provide { std.tasks.PoolTasks } {
+        let text = std.bytes.Bytes.new()
+        for i in 0..400_000 { text.push_str("${i * 7919 % 10_007}\n") }
+        let parts = pack(text.view_of(), 6)
+        assert parts.len() == 2
+        let all: Vec<u8> = []
+        for p in parts { all.push_bytes(p) }
+        assert unpack(all) is .Some(back) && back.len() == 2 && back[0].len() + back[1].len() == text.len() && std.bytes.eq(back[1], text.view_range(PIECE, text.len()))
+        // Another gunzip sees ordinary members one after the other.
+        assert std.compress.gzip.decompress(all, MOST)?.len() == text.len()
+        assert unpack(all[..all.len() - 1]) is .None
+        all[parts[0].len() + 200] ^= 1
+        assert unpack(all) is .None
     }
 }
