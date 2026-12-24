@@ -1,0 +1,7 @@
+Package {
+    name: "gabcsv"
+    version: "0.1.0"
+    entry: "gabcsv.main"
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "lines", caps: [.Fs] }]
+}

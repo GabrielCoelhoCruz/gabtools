@@ -1,0 +1,339 @@
+/// `gabcsv`: counts, picks, filters, sorts and sums up CSV files, and converts them to and from JSON and TSV.
+///
+/// It reads what RFC 4180 describes. A file with a quote in the wrong place, or rows of different lengths, is refused
+/// before anything is printed. Fields go out as they are written.
+namespace gabcsv
+
+const COMMANDS: str = "Commands:
+  count                  how many rows there are below the header
+  headers                the columns with their numbers
+  select A,B             only these columns, by name or number, in this order
+  filter COL OP VALUE    rows where it holds: ==, !=, contains, or for numbers <, <=, >, >=
+  sort COL               rows by a column (-g as numbers, -r backwards)
+  stats COL              count, sum, range, mean and middle of the numbers in a column
+  to-json                an array with an object for each row (-l one per line, -g numbers as numbers)
+  from-json              a table from objects, in an array or one after the other
+  to-tsv, from-tsv       with tabs between the fields, or from that"
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "d", help: "What separates fields", default: ",")
+    delimiter: str,
+    @cli.Command(short: "t", help: "Tabs separate fields")
+    tabs: bool,
+    @cli.Command(short: "H", help: "There is no header. Columns go by number")
+    no_header: bool,
+    @cli.Command(short: "g", help: "sort: compare numbers. to-json: write numbers as numbers")
+    numbers: bool,
+    @cli.Command(short: "r", help: "sort: the last first")
+    reverse: bool,
+    @cli.Command(short: "l", help: "to-json: one object per line")
+    lines: bool,
+    @cli.Command(positional: true, help: "COMMAND, what it needs, and a file. Without one, standard input")
+    words: Vec<str>,
+}
+
+pub struct Complaint { what: str }
+
+/// A table: its text, where the rows start, and what the header says.
+pub struct Table {
+    text: [u8]
+    sep: u8
+    /// Where the rows behind the header start.
+    rows: u64
+    /// The end of the header, without its line end. 0 if there is none.
+    head: Vec<Span>
+    names: Vec<str>
+    wide: u64
+}
+
+pub fn Table.open(text: [u8], sep: u8, header: bool) -> Table fails { Bad } {
+    let (first, next) = first_row(text, sep)?
+    let names: Vec<str> = []
+    if header { for f in first { names.push(std.text.from_utf8_lossy(value(text, f))) } }
+    Table { text, sep, rows: if header { next } else { 0 }, wide: first.len(), head: if header { first } else { [] }, names }
+}
+
+/// The place of a column, counted from 0. A name goes before a number.
+pub fn Table.column(t: Table, name: str) -> u64 fails { Complaint } {
+    let place: Option<u64> = .None
+    for i in 0..t.names.len() {
+        if t.names[i] != name { continue }
+        if place is .Some(_) { fail Complaint { what: "two columns are called ${name}. Use the number" } }
+        place = .Some(i)
+    }
+    if place is .Some(i) { return i }
+    let n = std.num.parse_u64(name) ?? 0
+    if n == 0 || n > t.wide { fail Complaint { what: "there is no column ${name}" } }
+    n - 1
+}
+
+/// What a worker made of its rows.
+pub struct Part { out: std.bytes.Bytes, bad: Option<Bad> }
+
+/// The parts one after the other, if all rows are right.
+priv fn joined(move parts: Vec<Part>) -> Vec<std.bytes.Bytes> fails { Bad } {
+    let out: Vec<std.bytes.Bytes> = []
+    for p in move parts {
+        if p.bad is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
+        out.push(move p.out)
+    }
+    out
+}
+
+/// Some fields of a row, as they are written.
+priv fn push_row(mut out: std.bytes.Bytes, d: [u8], fields: [Span], columns: [u64], sep: u8) {
+    for i in 0..columns.len() {
+        if i > 0 { out.push_byte(sep) }
+        let f = fields[columns[i]]
+        // A line with nothing on it would be no row.
+        if columns.len() == 1 && f.from == f.to { out.push_str("\"\"") } else { out.push_bytes(d[f.from..f.to]) }
+    }
+    out.push_byte('\n')
+}
+
+pub fn select(t: Table, columns: Vec<u64>) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad } {
+    let d = t.text
+    let first = std.bytes.Bytes.new()
+    if !t.head.is_empty() { push_row(mut first, d, t.head, columns, t.sep) }
+    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
+        let out = std.bytes.Bytes.with_capacity((p.1 - p.0) / 2)
+        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+        while rows.next(d) { push_row(mut out, d, rows.fields, columns, t.sep) }
+        Part { out, bad: move rows.bad }
+    }
+    let all: Vec<std.bytes.Bytes> = [first]
+    all.append_move(joined(move parts)?)
+    all
+}
+
+@derive(Copy, Eq)
+pub enum Rule { Same, Differs, Contains, Less, AtMost, More, AtLeast }
+
+pub fn rule_of(op: str) -> Option<Rule> {
+    match op {
+        "==" | "=" => .Some(.Same), "!=" => .Some(.Differs), "contains" => .Some(.Contains)
+        "<" => .Some(.Less), "<=" => .Some(.AtMost), ">" => .Some(.More), ">=" => .Some(.AtLeast)
+        _ => .None
+    }
+}
+
+/// The number that a field is, if it is one.
+pub fn number(d: [u8]) -> Option<f64> {
+    if d.len() == 0 || d.len() > 400 { return .None }
+    let digits: u64 = 0
+    let i: u64 = if d[0] == '-' { 1 } else { 0 }
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' && i < 16 {
+        digits = digits * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i == d.len() && i < 16 && d[i - 1] != '-' { return .Some(if d[0] == '-' { -digits.to_f64() } else { digits.to_f64() }) }
+    // Only what is written like a number: no `inf`, no `0x10`.
+    for c in d { if !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { return .None } }
+    let x: Option<f64> = try std.num.parse_f64_bytes(d)
+    let .Some(y) = x else { return .None }
+    if y - y == 0.0 { .Some(y) } else { .None }
+}
+
+priv fn holds(v: [u8], rule: Rule, want: [u8], limit: f64) -> bool {
+    if rule is .Same { return std.bytes.eq(v, want) }
+    if rule is .Differs { return !std.bytes.eq(v, want) }
+    if rule is .Contains { return std.text.from_utf8_lossy(v).contains(std.text.from_utf8_lossy(want)) }
+    let .Some(x) = number(v) else { return false }
+    match rule { .Less => x < limit, .AtMost => x <= limit, .More => x > limit, _ => x >= limit }
+}
+
+/// The rows for which a test of one column holds. A field that is no number is neither more nor less than one.
+pub fn filter(t: Table, column: u64, rule: Rule, want: str) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad, Complaint } {
+    let d = t.text
+    let limit: f64 = 0.0
+    if !(rule is .Same | .Differs | .Contains) {
+        let .Some(x) = number(want) else { fail Complaint { what: "${want} is not a number" } }
+        limit = x
+    }
+    let first = std.bytes.Bytes.new()
+    if !t.head.is_empty() { push_whole(mut first, d, t.head) }
+    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
+        let out = std.bytes.Bytes.new()
+        let scratch = std.bytes.Bytes.new()
+        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+        while rows.next(d) {
+            let f = rows.fields[column]
+            let yes = if is_plain(d, f) { holds(d[f.from..f.to], rule, want, limit) } else {
+                scratch.clear()
+                push_value(mut scratch, d, f)
+                holds(scratch, rule, want, limit)
+            }
+            if yes { push_whole(mut out, d, rows.fields) }
+        }
+        Part { out, bad: move rows.bad }
+    }
+    let all: Vec<std.bytes.Bytes> = [first]
+    all.append_move(joined(move parts)?)
+    all
+}
+
+priv fn push_whole(mut out: std.bytes.Bytes, d: [u8], fields: [Span]) {
+    out.push_bytes(d[fields[0].from..fields[fields.len() - 1].to])
+    out.push_byte('\n')
+}
+
+/// The number of a column in every row, and how many fields were empty or something else.
+struct Found { values: Vec<f64>, empty: u64, other: u64, bad: Option<Bad> }
+
+pub fn stats(t: Table, column: u64) -> str needs { std.tasks.Tasks } fails { Bad } {
+    let d = t.text
+    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
+        let r = Found { values: [], empty: 0, other: 0, bad: .None }
+        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+        while rows.next(d) {
+            let f = rows.fields[column]
+            let x = if is_plain(d, f) { number(d[f.from..f.to]) } else { number(value(d, f)) }
+            if x is .Some(y) { r.values.push(y) } else if f.from == f.to || (f.to - f.from == 2 && d[f.from] == '"') { r.empty += 1 } else { r.other += 1 }
+        }
+        r.bad = move rows.bad
+        r
+    }
+    let v: Vec<f64> = []
+    let (empty, other): (u64, u64) = (0, 0)
+    for p in parts {
+        if p.bad is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
+        v.append_copy(p.values)
+        empty += p.empty
+        other += p.other
+    }
+    report(move v, empty, other)
+}
+
+/// The numbers summed up.
+pub fn report(move v: Vec<f64>, empty: u64, other: u64) -> str {
+    let out = ""
+    if !v.is_empty() {
+        // Neumaier's sum keeps what a plain one rounds away.
+        let sum: f64 = 0.0
+        let lost: f64 = 0.0
+        for x in v {
+            let y = sum + x
+            lost += if sum.abs() >= x.abs() { (sum - y) + x } else { (x - y) + sum }
+            sum = y
+        }
+        sum += lost
+        let n = v.len().to_f64()
+        let mean = sum / n
+        let spread: f64 = 0.0
+        for x in v { spread += (x - mean) * (x - mean) }
+        std.slice.sort_f64_stable(mut v)
+        let half = v.len() / 2
+        let middle = if v.len() % 2 == 1 { v[half] } else { (v[half - 1] + v[half]) / 2.0 }
+        out.push("count   ${v.len()}\n")
+        for (name, x) in [("sum", sum), ("min", v[0]), ("max", v[v.len() - 1]), ("mean", mean), ("median", middle), ("stddev", (spread / n).sqrt())] {
+            out.push(name)
+            for _i in name.len()..8 { out.push(" ") }
+            std.text.push_f64_shortest_compact(mut out, x)
+            out.push("\n")
+        }
+    } else { out.push("count   0\n") }
+    if empty > 0 { out.push("empty   ${empty}\n") }
+    if other > 0 { out.push("other   ${other}\n") }
+    out
+}
+
+priv fn columns_of(t: Table, list: str) -> Vec<u64> fails { Complaint, Bad } {
+    let out: Vec<u64> = []
+    // The list is itself a row of CSV, so a name may hold a comma.
+    let (names, _next) = first_row(list, ',')?
+    for f in names { out.push(t.column(std.text.from_utf8_lossy(value(list, f)))?) }
+    out
+}
+
+priv fn print_all(parts: Vec<std.bytes.Bytes>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for p in parts { if p.len() > 0 { if !std.sys.Stdio.write_out_or_broken_pipe(p.view_of())? { return } } }
+}
+
+/// How many words a command needs, itself included. A file may follow.
+priv fn words_of(command: str) -> u64 {
+    match command {
+        "count" | "headers" | "to-json" | "from-json" | "to-tsv" | "from-tsv" => 1
+        "select" | "sort" | "stats" => 2
+        "filter" => 4
+        _ => 0
+    }
+}
+
+priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Bad, Complaint } {
+    let w: [str] = args.words
+    let need = words_of(w[0])
+    if need == 0 { fail Complaint { what: "there is no command ${w[0]}. See gabcsv --help" } }
+    if w.len() < need || w.len() > need + 1 { fail Complaint { what: "${w[0]} takes ${need - 1} words and a file. See gabcsv --help" } }
+    if !args.tabs && args.delimiter.len() != 1 { fail Complaint { what: "a delimiter is one byte" } }
+    let sep = if args.tabs || w[0] == "from-tsv" { '\t' } else { args.delimiter.byte(0) }
+    if sep == '"' || sep == '\n' || sep == '\r' { fail Complaint { what: "a quote or line end can't separate fields" } }
+    let map = if w.len() > need && w[need] != "-" { lines.open(w[need])? } else {
+        let all = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut all)? > 0 {}
+        std.ReadMap.from_bytes(move all)
+    }
+    defer lines.close(move map)
+    let d = map.view_of()
+    if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { d = d[3..] }
+    if w[0] == "from-json" { print_all(from_json(d, sep)?)?; return }
+    let t = Table.open(d, sep, !args.no_header)?
+    match w[0] {
+        "count" => std.sys.Stdio.write_out("${count_rows(d, t.rows, sep)?}\n")?
+        "headers" => {
+            let out = ""
+            for i in 0..t.wide { out.push("${i + 1}\t${if i < t.names.len() { t.names[i].clone() } else { "" }}\n") }
+            std.sys.Stdio.write_out(out)?
+        }
+        "select" => print_all(select(t, columns_of(t, w[1])?)?)?
+        "filter" => {
+            let .Some(rule) = rule_of(w[2]) else { fail Complaint { what: "there is no comparison ${w[2]}. See gabcsv --help" } }
+            print_all(filter(t, t.column(w[1])?, rule, w[3])?)?
+        }
+        "sort" => print_all(sort(t, t.column(w[1])?, args.numbers, args.reverse)?)?
+        "stats" => std.sys.Stdio.write_out(stats(t, t.column(w[1])?)?)?
+        "to-json" => print_all(to_json(t, args.numbers, args.lines)?)?
+        "to-tsv" => print_all(convert(t, '\t')?)?
+        _ => print_all(convert(t, ',')?)?
+    }
+}
+
+/// The options first, then `--` and the words, so that a value like `-1` is not taken for an option.
+priv fn sorted_out(all: Vec<str>) -> Vec<str> {
+    let options: Vec<str> = []
+    let words: Vec<str> = ["--"]
+    let i: u64 = 0
+    while i < all.len() {
+        let a = all[i]
+        i += 1
+        if a == "--" {
+            while i < all.len() { words.push(all[i].clone()); i += 1 }
+        } else if a.len() < 2 || a.byte(0) != '-' || number(a) is .Some(_) { words.push(a.clone()) } else {
+            options.push(a.clone())
+            // The delimiter is the word behind it.
+            if (a == "--delimiter" || (a.byte(1) != '-' && a.ends_with("d"))) && i < all.len() { options.push(all[i].clone()); i += 1 }
+        }
+    }
+    options.append_move(move words)
+    options
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("gabcsv"), "gabcsv 0.1.0"), COMMANDS)
+        let args = cli.Command.decode<Args>(cli.matches(move spec, sorted_out(std.os.args()))?, cli.ROOT_CMD)?
+        if args.words.is_empty() { fail Complaint { what: "which command? See gabcsv --help" } }
+        provide { std.os.Libc, std.tasks.PoolTasks } { run(args)? }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read or write ${path}")
+        Bad { what, at } => complain("${what}, at byte ${at}")
+        Complaint { what } => complain(what)
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gabcsv: ${what}")
+    2
+}

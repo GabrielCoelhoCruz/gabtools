@@ -1,0 +1,256 @@
+/// Reading CSV as RFC 4180 has it, on all processors.
+namespace gabcsv
+
+/// Where a field lies, with its quotes.
+@derive(Copy)
+pub struct Span { from: u64, to: u64 }
+
+/// What is wrong with a text, and where.
+pub struct Bad { what: str, at: u64 }
+
+/// Goes through the separators and line ends outside of quotes, 64 bytes at a time.
+@derive(Copy)
+pub struct Scan {
+    sep: u8
+    to: u64
+    /// The 64 bytes at hand end here. `hits` are those of them that end a field.
+    next: u64
+    hits: u64
+    /// All ones while a quote is open.
+    inside: u64
+    /// The last byte before: 1 for the end of a field, 2 for a closing quote, 4 for a carriage return.
+    last: u64
+    /// The first place where a quote or a carriage return stands wrong.
+    bad: u64
+}
+
+/// A scan of `from..to`, which starts a row.
+pub fn Scan.new(from: u64, to: u64, sep: u8) -> Scan { Scan { sep, to, next: from, hits: 0, inside: 0, last: 1, bad: std.u64.MAX } }
+
+@inline
+priv fn mask(a: simd<u8, 32>, b: simd<u8, 32>, c: u8) -> u64 {
+    let x = std.simd.u8x32.splat(c)
+    (a == x).bitmask().to_u64() | (b == x).bitmask().to_u64() << 32
+}
+
+@inline
+priv fn load(d: [u8], at: u64, to: u64) -> (simd<u8, 32>, simd<u8, 32>) {
+    if at + 64 <= to { return (std.simd.u8x32.load(d, at), std.simd.u8x32.load(d, at + 32)) }
+    let e = d[..to]
+    (std.simd.u8x32.load_tail(e, at, 0), std.simd.u8x32.load_tail(e, std.num.min<u64>(at + 32, to), 0))
+}
+
+/// Bit `i` says whether an odd number of the bits up to `i` are set.
+@inline
+@overflow(wrap)
+priv fn odd_so_far(q: u64) -> u64 {
+    let x = q ^ (q << 1)
+    x = x ^ (x << 2)
+    x = x ^ (x << 4)
+    x = x ^ (x << 8)
+    x = x ^ (x << 16)
+    x ^ (x << 32)
+}
+
+@overflow(wrap)
+@inline
+priv fn fill(mut s: Scan, d: [u8]) -> u64 {
+    let (a, b) = load(d, s.next, s.to)
+    let quotes = mask(a, b, '"')
+    let ends = mask(a, b, '\n')
+    let returns = mask(a, b, '\r')
+    let stops = ends | mask(a, b, s.sep)
+    if quotes == 0 && s.inside == 0 && returns == 0 && s.last < 2 {
+        s.hits = stops
+        s.last = stops >> 63
+        s.next += 64
+        return ends
+    }
+    let inside = odd_so_far(quotes) ^ s.inside
+    stops = stops & ~inside
+    let closing = quotes & ~inside
+    let loose = returns & ~inside
+    let after_stop = stops << 1 | (s.last & 1)
+    let after_close = closing << 1 | (s.last >> 1 & 1)
+    let after_return = loose << 1 | s.last >> 2
+    let wrong = (quotes & inside & ~after_stop & ~after_close) | (after_close & ~quotes & ~stops & ~returns) | (after_return & ~ends)
+    // Behind the end of the text nothing is wrong.
+    if s.to - s.next < 64 { wrong = wrong & ((1u64 << (s.to - s.next)) - 1) }
+    if wrong != 0 && s.bad == std.u64.MAX { s.bad = s.next + wrong.trailing_zeros() }
+    s.inside = if inside >> 63 == 1 { std.u64.MAX } else { 0 }
+    s.last = stops >> 63 | closing >> 63 << 1 | loose >> 63 << 2
+    s.hits = stops
+    s.next += 64
+    ends & ~inside
+}
+
+/// The next separator or line end outside of quotes, or the end of the text.
+@inline
+pub fn Scan.stop(mut s: Scan, d: [u8]) -> u64 {
+    while s.hits == 0 {
+        if s.next >= s.to { return s.to }
+        let _ = fill(mut s, d)
+    }
+    let at = s.next - 64 + s.hits.trailing_zeros()
+    s.hits &= s.hits - 1
+    at
+}
+
+/// What is wrong in all that was scanned, once it is.
+pub fn Scan.fault(s: Scan) -> Option<Bad> {
+    if s.bad != std.u64.MAX { return .Some(Bad { what: "a quote or carriage return in the wrong place", at: s.bad }) }
+    if s.inside != 0 { return .Some(Bad { what: "a quote that is never closed", at: s.to }) }
+    .None
+}
+
+/// Cuts `from..d.len()` after row ends. Whether a cut is inside of quotes depends on all quotes before it, which are
+/// counted first.
+pub fn cut(d: [u8], from: u64, sep: u8) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let count = lines.share(d.len() - from)
+    if count < 2 { return if from < d.len() { [(from, d.len())] } else { [] } }
+    let size = (d.len() - from) / count + 1
+    let rough: Vec<(u64, u64)> = []
+    for i in 0..count { rough.push((std.num.min<u64>(from + i * size, d.len()), std.num.min<u64>(from + (i + 1) * size, d.len()))) }
+    let quotes = std.tasks.par_map_dynamic(rough, 1) { r => std.bytes.count_byte(d[r.0..r.1], '"') }
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    let odd: u64 = 0
+    for i in 0..count {
+        odd = (odd + quotes[i]) & 1
+        let s = Scan.new(rough[i].1, d.len(), sep)
+        if odd == 1 { s.inside = std.u64.MAX }
+        if rough[i].1 < start { continue }
+        let end = s.stop(d)
+        while end < d.len() && d[end] != '\n' { end = s.stop(d) }
+        end = std.num.min<u64>(end + 1, d.len())
+        if end > start { out.push((start, end)) }
+        start = end
+    }
+    out
+}
+
+/// Goes through the rows of a text. Empty lines are no rows.
+pub struct Rows {
+    scan: Scan
+    /// The fields of the row at hand, and where it ends.
+    fields: Vec<Span>
+    end: u64
+    priv start: u64
+    /// How many fields a row must have.
+    priv wide: u64
+    bad: Option<Bad>
+}
+
+pub fn Rows.new(from: u64, to: u64, sep: u8, wide: u64) -> Rows { Rows { scan: Scan.new(from, to, sep), fields: [], end: from, start: from, wide, bad: .None } }
+
+/// Goes to the next row. After the last, `bad` says what was wrong, if anything.
+@inline
+pub fn Rows.next(mut r: Rows, d: [u8]) -> bool {
+    r.fields.clear()
+    let row = r.start
+    let to = r.scan.to
+    while r.start < to || !r.fields.is_empty() {
+        let end = r.scan.stop(d)
+        let ends_row = end >= to || d[end] == '\n'
+        let last = if ends_row && end > r.start && d[end - 1] == '\r' { end - 1 } else { end }
+        r.fields.push(Span { from: r.start, to: last })
+        r.start = end + 1
+        if !ends_row { continue }
+        if r.fields.len() > 1 || last > row {
+            r.end = last
+            if r.fields.len() == r.wide { return true }
+            // A wrong quote before it is the better reason.
+            r.bad = if r.scan.bad < r.start { r.scan.fault() } else { .Some(Bad { what: "a row with ${r.fields.len()} fields where the first has ${r.wide}", at: row }) }
+            return false
+        }
+        r.fields.clear()
+        row = r.start
+    }
+    r.bad = r.scan.fault()
+    false
+}
+
+/// Whether a field needs no work: it is as it is written.
+@inline
+pub fn is_plain(d: [u8], f: Span) -> bool { f.to == f.from || d[f.from] != '"' }
+
+/// What a field says, without quotes, at the end of `out`.
+pub fn push_value(mut out: std.bytes.Bytes, d: [u8], f: Span) {
+    if is_plain(d, f) { out.push_bytes(d[f.from..f.to]); return }
+    let at = f.from + 1
+    let end = f.to - 1
+    while at < end {
+        let q = std.bytes.find_byte(d, at, end, '"')
+        out.push_bytes(d[at..q])
+        if q < end { out.push_byte('"') }
+        at = q + 2
+    }
+}
+
+pub fn value(d: [u8], f: Span) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, d, f)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes a value as a field for this separator.
+pub fn push_field(mut out: std.bytes.Bytes, v: [u8], sep: u8) {
+    let care = for c in v { if c == sep || c == '"' || c == '\n' || c == '\r' { break true } } else { false }
+    if !care { out.push_bytes(v); return }
+    out.push_byte('"')
+    for c in v {
+        if c == '"' { out.push_byte('"') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+}
+
+/// The first row, and where the next one starts.
+pub fn first_row(d: [u8], sep: u8) -> (Vec<Span>, u64) fails { Bad } {
+    let s = Scan.new(0, d.len(), sep)
+    let start: u64 = 0
+    let row: u64 = 0
+    let fields: Vec<Span> = []
+    while start <= d.len() {
+        let end = s.stop(d)
+        let ends_row = end >= d.len() || d[end] == '\n'
+        let last = if ends_row && end > start && d[end - 1] == '\r' { end - 1 } else { end }
+        fields.push(Span { from: start, to: last })
+        start = end + 1
+        if !ends_row { continue }
+        if s.bad < start { fail Bad { what: "a quote or carriage return in the wrong place", at: s.bad } }
+        if end >= d.len() { if s.fault() is .Some(b) { fail b } }
+        if fields.len() > 1 || last > row { return (move fields, std.num.min<u64>(start, d.len())) }
+        fields.clear()
+        row = start
+    }
+    (move fields, d.len())
+}
+
+/// How many rows there are. Only quotes and line ends matter for it.
+pub fn count_rows(d: [u8], from: u64, sep: u8) -> u64 needs { std.tasks.Tasks } fails { Bad } {
+    let parts = std.tasks.par_map_dynamic(cut(d, from, sep), 1) { p =>
+        let s = Scan.new(p.0, p.1, sep)
+        let rows: u64 = 0
+        while s.next < s.to {
+            let at = s.next
+            let ends = fill(mut s, d)
+            rows += ends.popcount()
+            // An empty line has its end right behind another, perhaps with a carriage return between.
+            let left = ends
+            while left != 0 {
+                let i = at + left.trailing_zeros()
+                left &= left - 1
+                if i == p.0 || d[i - 1] == '\n' || (d[i - 1] == '\r' && (i - 1 == p.0 || d[i - 2] == '\n')) { rows -= 1 }
+            }
+        }
+        if d[p.1 - 1] != '\n' { rows += 1 }
+        (rows, s.fault())
+    }
+    let rows: u64 = 0
+    for p in parts {
+        if p.1 is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
+        rows += p.0
+    }
+    rows
+}
