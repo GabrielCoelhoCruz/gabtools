@@ -27,9 +27,15 @@ priv const START: u8 = 3
 /// The rules of a language, ready for use.
 pub struct Lexer {
     priv class: Vec<u8>
-    /// `END` and `START` bytes by their low and high four bits. Each has a bit of its own, which both tables hold.
-    priv low: simd<u8, 16>
-    priv high: simd<u8, 16>
+    /// `START` bytes by their low and high four bits, twice. Each has a bit of its own, which both tables hold.
+    priv low: simd<u8, 32>
+    priv high: simd<u8, 32>
+    /// A text in double quotes where a backslash hides, and nothing longer starts with such a quote.
+    priv quotes: bool
+    priv quotes_run_on: bool
+    /// The two bytes of a line comment like `//`, if nothing but it and `open` starts with the first. Else zeros.
+    priv first: u8
+    priv second: u8
     priv lines: Vec<str>
     priv open: str
     priv close: str
@@ -52,7 +58,7 @@ pub struct Lexer {
 }
 
 pub fn Lexer.new(l: Language) -> Lexer {
-    let x = Lexer { class: [], low: std.simd.u8x16.splat(0), high: std.simd.u8x16.splat(0), lines: [], open: l.open.clone(), close: l.close.clone(), nests: l.nests, texts: [], chars: false, rust_raw: false, swift_raw: false, cpp_raw: false, zig_lines: false, escapes: false, word: false, yaml: false }
+    let x = Lexer { class: [], low: std.simd.u8x32.splat(0), high: std.simd.u8x32.splat(0), quotes: false, quotes_run_on: false, first: 0, second: 0, lines: [], open: l.open.clone(), close: l.close.clone(), nests: l.nests, texts: [], chars: false, rust_raw: false, swift_raw: false, cpp_raw: false, zig_lines: false, escapes: false, word: false, yaml: false }
     for _i in 0..256 { x.class.push(CODE) }
     // Tab, the two feeds, return and space.
     for b in [9u64, 11, 12, 13, 32] { x.class[b] = BLANK }
@@ -90,17 +96,28 @@ pub fn Lexer.new(l: Language) -> Lexer {
     }
     for i in 0..first.len() { x.class[first.byte(i).to_u64()] = START }
     for t in x.texts { x.class[t.open.byte(0).to_u64()] = START }
-    let low: [u8; 16] = [0; 16]
-    let high: [u8; 16] = [0; 16]
+    x.quotes = !x.yaml && !x.cpp_raw && (x.texts.count { t => t.open.byte(0) == '"' }) == 1 && (x.texts.any { t => t.open == "\"" && t.hides })
+    x.quotes_run_on = x.texts.any { t => t.open == "\"" && t.runs_on }
+    if !x.word && x.lines.len() == 1 && x.lines[0].len() == 2 && !x.open.starts_with(x.lines[0]) {
+        let c = x.lines[0].byte(0)
+        if x.lines[0].byte(1) != '\n' && !(x.texts.any { t => t.open.byte(0) == c }) && !(first.contains(x.lines[0][0..1])) {
+            x.first = c
+            x.second = x.lines[0].byte(1)
+        }
+    }
+    let low: [u8; 32] = [0; 32]
+    let high: [u8; 32] = [0; 32]
     // No language has more than eight.
     let own: u8 = 1
-    for c in 0u64..256 { if x.class[c] >= END {
-        low[c & 15] |= own
-        high[c >> 4] |= own
+    for c in 0u64..256 { if x.class[c] == START {
+        for half in [0u64, 16] {
+            low[half + (c & 15)] |= own
+            high[half + (c >> 4)] |= own
+        }
         own = if own == 128 { 0 } else { own * 2 }
     } }
-    x.low = std.simd.u8x16.from_array(low)
-    x.high = std.simd.u8x16.from_array(high)
+    x.low = std.simd.u8x32.from_array(low)
+    x.high = std.simd.u8x32.from_array(high)
     x
 }
 
@@ -171,6 +188,24 @@ priv fn text_end(d: [u8], from: u64, x: Text) -> u64 {
     d.len()
 }
 
+/// Goes over the rest of a text in double quotes, on a line that has code. Gives the place behind it.
+priv fn quoted(mut t: Tally, d: [u8], from: u64, x: Lexer) -> u64 {
+    let at = from
+    while at + 32 <= d.len() {
+        let v = std.simd.u8x32.load(d, at)
+        let stops = ((v == std.simd.u8x32.splat('"')) | (v == std.simd.u8x32.splat('\\')) | (v == std.simd.u8x32.splat('\n'))).bitmask()
+        if stops == 0 { at += 32; continue }
+        at += stops.trailing_zeros().to_u64()
+        if d[at] == '"' { return at + 1 }
+        if d[at] == '\n' || at + 1 >= d.len() || d[at + 1] == '\n' { break }
+        at += 2
+    }
+    // Several lines, or the end is near.
+    let end = std.num.min<u64>(text_end(d, at, Text { open: "\"", close: "\"", hides: true, runs_on: x.quotes_run_on }), d.len())
+    pass(mut t, d, at, end, x, true)
+    end
+}
+
 /// The end of a raw text whose first quote is at `at`, if it is one. What makes it raw stands before the quote, but not
 /// before `floor`.
 priv fn raw_end(d: [u8], at: u64, floor: u64, x: Lexer) -> Option<u64> {
@@ -217,35 +252,78 @@ pub fn count(all: [u8], x: Lexer) -> Counts {
     let class: [u8] = x.class
     let i: u64 = 0
     let floor: u64 = 0
-    // 32 bytes at a time, stopping only at the ends of lines and at what may start a comment or text.
-    while i + 32 <= d.len() {
+    let (low, high) = (x.low, x.high)
+    // 64 bytes at a time, stopping only at what may start a comment or text.
+    while i + 64 <= d.len() {
         let base = i
-        let v = std.simd.u8x32.load(d, base)
-        let ends = (v == std.simd.u8x32.splat('\n')).bitmask()
-        let ink = ((v == std.simd.u8x32.splat(' ')) | (std.simd.u8x32.wrapping_sub(v, std.simd.u8x32.splat(9)) < std.simd.u8x32.splat(5))).bitmask() ^ 0xffff_ffff
-        let stops = marks(d, base, x) | marks(d, base + 16, x) << 16 | ends
-        let left: u32 = 0xffff_ffff
-        i = base + 32
-        while stops != 0 {
-            let k = stops.trailing_zeros()
-            if ink & left & ((1u32 << k) - 1) != 0 { t.code = true }
-            if ends >> k & 1 == 1 {
-                end_line(mut t)
-                left = 0xffff_fffe << k
-                stops &= stops - 1
-            } else {
-                let next = special(mut t, d, base + k.to_u64(), floor, x)
-                floor = next
-                if next >= base + 32 {
-                    i = next
-                    left = 0
+        let (v, w) = (std.simd.u8x32.load(d, base), std.simd.u8x32.load(d, base + 32))
+        let ends = is_byte(v, w, '\n')
+        let ink = ~(is_byte(v, w, ' ') | both((std.simd.u8x32.wrapping_sub(v, std.simd.u8x32.splat(9)) < std.simd.u8x32.splat(5)).bitmask(), (std.simd.u8x32.wrapping_sub(w, std.simd.u8x32.splat(9)) < std.simd.u8x32.splat(5)).bitmask()))
+        let stops = both(marks(v, low, high), marks(w, low, high))
+        let from: u64 = 0
+        i = base + 64
+        let (quotes, hides): (u64, u64) = if stops != 0 && x.quotes { (is_byte(v, w, '"'), is_byte(v, w, '\\')) } else { (0, 0) }
+        loop {
+            let to = stops.trailing_zeros()
+            plain(mut t, ends, ink, from, to)
+            if to == 64 { break }
+            // Most of what starts here ends among the same 64 bytes, and then the bits tell where.
+            let c = d[base + to]
+            let behind = from_bit(to + 1)
+            let done: u64 = 0
+            if quotes >> to & 1 == 1 && !((x.rust_raw || x.swift_raw) && base + to > 0 && (d[base + to - 1] == '#' || d[base + to - 1] == 'r')) {
+                t.code = true
+                let end = (quotes & behind).trailing_zeros()
+                if end < ((hides | ends) & behind).trailing_zeros() { done = end + 1 } else {
+                    let now = t
+                    let next = quoted(mut now, d, base + to + 1, x)
+                    t = now
+                    if next >= base + 64 {
+                        i = next
+                        floor = next
+                        break
+                    }
+                    done = next - base
+                }
+            } else if c == '\'' && x.chars {
+                t.code = true
+                done = char_end(d, base + to) - base
+                if done >= 64 {
+                    i = base + done
+                    floor = i
                     break
                 }
-                left = 0xffff_ffff << (next - base).to_u32()
-                stops &= left
+            } else if c == x.first && base + to + 1 < d.len() {
+                let next = d[base + to + 1]
+                if next == x.second {
+                    t.comment = true
+                    done = (ends & behind).trailing_zeros()
+                    if done == 64 {
+                        i = std.bytes.find_byte(d, base + 64, d.len(), '\n')
+                        floor = i
+                        break
+                    }
+                } else if x.open == "" || x.open.byte(0) != c || (x.open.len() > 1 && next != x.open.byte(1)) {
+                    t.code = true
+                    done = to + 1
+                }
             }
+            if done == 0 {
+                // A copy, so that the counts can stay in registers.
+                let now = t
+                let next = special(mut now, d, base + to, floor, x)
+                t = now
+                if next >= base + 64 {
+                    i = next
+                    floor = next
+                    break
+                }
+                done = next - base
+            }
+            from = done
+            floor = base + from
+            stops &= from_bit(from)
         }
-        if ink & left != 0 { t.code = true }
     }
     while i < d.len() {
         let c = class[d[i].to_u64()]
@@ -264,11 +342,42 @@ pub fn count(all: [u8], x: Lexer) -> Counts {
     t.c
 }
 
-/// Which of the 16 bytes from `at` on end a line or may start something, one bit each.
 @inline
-priv fn marks(d: [u8], at: u64, x: Lexer) -> u32 {
-    let v = std.simd.u8x16.load(d, at)
-    ((std.simd.u8x16.swizzle(x.low, v & std.simd.u8x16.splat(15)) & std.simd.u8x16.swizzle(x.high, v >> 4)) != std.simd.u8x16.splat(0)).bitmask()
+priv fn both(low: u32, high: u32) -> u64 { low.to_u64() | high.to_u64() << 32 }
+
+/// Which of 64 bytes are `c`, one bit each.
+@inline
+priv fn is_byte(v: simd<u8, 32>, w: simd<u8, 32>, c: u8) -> u64 { both((v == std.simd.u8x32.splat(c)).bitmask(), (w == std.simd.u8x32.splat(c)).bitmask()) }
+
+/// Which bytes may start something.
+@inline
+priv fn marks(v: simd<u8, 32>, low: simd<u8, 32>, high: simd<u8, 32>) -> u32 { ((std.simd.u8x32.swizzle(low, v & std.simd.u8x32.splat(15)) & std.simd.u8x32.swizzle(high, v >> 4)) != std.simd.u8x32.splat(0)).bitmask() }
+
+/// All bits from `n` on, of which there are none at 64.
+@inline
+priv fn from_bit(n: u64) -> u64 { if n >= 64 { 0 } else { std.u64.MAX << n } }
+
+/// Counts the lines that end in the bits `from..to`, where nothing starts a comment or text. `ends` are line ends and
+/// `ink` is what isn't blank.
+///
+/// All but the line ends are set in a number, and the ink is added to it. Where a line has ink, that carries over into
+/// the bit of its end.
+@inline
+@overflow(wrap)
+priv fn plain(mut t: Tally, ends: u64, ink: u64, from: u64, to: u64) {
+    let part = from_bit(from) & ~from_bit(to)
+    let e = ends & part
+    let some = ink & part
+    if e == 0 {
+        t.code = t.code || some != 0
+        return
+    }
+    let code = ((part ^ e) + some + (if t.code { 1u64 << from } else { 0 })) & e
+    t.c.lines += e.popcount()
+    t.c.code += code.popcount()
+    if t.comment && code & (e & (0 - e)) == 0 { t.c.comments += 1 }
+    t.comment = false
+    t.code = some > e
 }
 
 /// Goes over what starts at `i`: a comment, a text, or only one byte of code. Gives the place behind it.
