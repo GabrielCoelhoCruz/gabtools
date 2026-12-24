@@ -118,8 +118,11 @@ priv fn assignment(parts: Vec<Part>, which: Vec<u64>, value: str) -> std.bytes.B
     out
 }
 
+/// A document after a change. `sure` says that it needs no other look: only a value was put in the place of another.
+pub struct Changed { text: std.bytes.Bytes, sure: bool }
+
 /// The document with one change made, or nothing if there is nothing to delete.
-pub fn changed(d: [u8], c: Change, rules: Rules) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad, Complaint } {
+pub fn changed(d: [u8], c: Change, rules: Rules) -> Option<Changed> needs { std.tasks.Tasks } fails { Bad, Complaint } {
     let value = c.text.trim()
     if !(c.how is .Delete) {
         let r = Reader.new(rules, 0, value.len())
@@ -154,7 +157,7 @@ pub fn changed(d: [u8], c: Change, rules: Rules) -> Option<std.bytes.Bytes> need
         let .Some(f) = t.find(pieces, n, parts[i].key, parts[i].name()) else {
             if c.how is .Delete { return .None }
             let rest: Vec<u64> = [k for k in i..parts.len()]
-            return .Some(added(d, pieces, t, n, c, value, named, base, listed, rest, rules)?)
+            return .Some(Changed { text: added(d, pieces, t, n, c, value, named, base, listed, rest, rules)?, sure: false })
         }
         named.push(i)
         let e = t.entries[f.entry]
@@ -165,14 +168,17 @@ pub fn changed(d: [u8], c: Change, rules: Rules) -> Option<std.bytes.Bytes> need
         }
         let p = pieces[e.piece]
         let at = if f.key == NONE { p.items[e.item].at.to_u64() } else { p.from + p.keys[f.key].at.to_u64() }
-        if i + 1 == parts.len() && c.how is .Delete { return .Some(without_all(d, [at], rules)?) }
-        return in_value(d, member_at(d, at, rules)?, c, value, i + 1, rules)?
+        if i + 1 == parts.len() && c.how is .Delete { return .Some(Changed { text: without_all(d, [at], rules)?, sure: false }) }
+        let m = member_at(d, at, rules)?
+        if i + 1 == parts.len() { return .Some(Changed { text: replaced(d, m.from, m.to, value), sure: true }) }
+        let .Some(text) = in_value(d, m, c, value, i + 1, rules)? else { return .None }
+        return .Some(Changed { text, sure: false })
     }
     if !(c.how is .Delete) { fail Complaint { what: if t.nodes[n].state is .List { "${c.name} is an array of tables" } else { "${c.name} is a table" } } }
     let all: Vec<u64> = []
     t.places(pieces, n, mut all)
     all.sort()
-    .Some(without_all(d, all, rules)?)
+    .Some(Changed { text: without_all(d, all, rules)?, sure: false })
 }
 
 /// Where the statements and headers are that make a table and all it holds.

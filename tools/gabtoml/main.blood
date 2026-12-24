@@ -17,9 +17,11 @@ Prints a TOML file as JSON on one line. Without a file, or with -, it reads stan
   -h, --help         this text
   --version          the version
 
-Changes can be given several times and are made in order. A table that only what was deleted made exist goes too. They keep comments, order and every line they don't concern.
+Changes can be given several times and are made in order. They keep comments, order and
+every line they don't concern. A table that exists only through what is deleted goes with it.
 
-JSON has no dates and no inf or nan: they become text, dates as they are written. Other numbers keep all digits. A line end in text is \\n.
+JSON has no dates and no inf or nan: they become text, dates as they are written. Other numbers keep
+all digits. A line end in text is \\n.
 Numbers beyond 64 bits, more than 500 levels and files from 4 GB on are refused.
 
 Exit status: 0 fine, 1 nothing at that path or fmt --check found something, 2 not valid or not possible."
@@ -165,6 +167,7 @@ priv fn work(a: Args, name: str, d: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdi
     }
     if !a.changes.is_empty() {
         let text = std.bytes.Bytes.new()
+        let sure = true
         for i in 0..a.changes.len() {
             let c = a.changes[i]
             let next = if i == 0 { changed(d, c, a.rules)? } else { changed(text, c, a.rules)? }
@@ -172,8 +175,11 @@ priv fn work(a: Args, name: str, d: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdi
                 std.sys.Stdio.eprintln("gabtoml: there is no ${c.name}")
                 return 1
             }
-            text = new
+            text = new.text
+            sure = sure && new.sure
         }
+        // Nothing goes out that can't be read again.
+        if !sure { let _ = trees_of(read(text, Rules { forget: true, ..a.rules })) catch { Bad { what, .. } => { fail Complaint { what: "the change would leave a file that isn't valid: ${what}" } } } }
         put_out(a, name, d, text)?
         return 0
     }

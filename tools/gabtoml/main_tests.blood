@@ -25,7 +25,7 @@ priv fn edited(text: str, words: Vec<str>) -> str needs { std.tasks.Tasks } {
         for c in a.changes {
             let next = changed(now, c, a.rules)?
             let .Some(new) = next else { return "nothing" }
-            now = std.text.from_utf8_lossy(new)
+            now = std.text.from_utf8_lossy(new.text)
         }
         now
     } catch {
