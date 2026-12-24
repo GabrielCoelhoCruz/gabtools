@@ -1,0 +1,382 @@
+/// Tables, their columns and indexes, as the `CREATE` statements in the file describe them.
+namespace gabsql
+
+pub struct Column { name: str, aff: Aff, coll: Coll, wide: u64, other: Val, made: bool }
+
+@derive(Copy)
+pub struct Part { column: u32, down: bool, coll: Coll }
+
+pub struct Index { name: str, root: u64, parts: Vec<Part>, unique: bool, wide: u64 }
+
+pub struct Table {
+    name: str
+    root: u64
+    columns: Vec<Column>
+    /// The column that is the rowid under another name.
+    id: u32
+    /// The columns of the primary key of a table without rowids.
+    key: Vec<Part>
+    rowid: bool
+    indexes: Vec<Index>
+}
+
+/// One line of the schema.
+pub struct Entry { kind: str, name: str, table: str, root: u64, sql: str }
+
+/// A list of columns that has to be unique, in the order SQLite makes indexes for them.
+struct Unique { parts: Vec<Part>, primary: bool }
+
+/// Reads the schema. It is a table that starts on page 1.
+pub fn read_schema(f: File) -> Vec<Entry> fails { Stop } {
+    let out: Vec<Entry> = []
+    if f.pages == 0 { return out }
+    let leaves: Vec<u64> = []
+    let seen: u64 = 0
+    leaves_of(f, 1, 0, mut seen, mut leaves)?
+    let regs = Vec.filled<Val>(5, NULL)
+    let wants: Vec<Want> = [Want { field: i, reg: i.to_u32(), real: false, other: NULL } for i in 0u64..5]
+    let heap = std.bytes.Bytes.new()
+    for n in leaves {
+        let p = f.page(n)?
+        for i in 0..p.cells {
+            heap.clear()
+            let x = f.table_cell(p, f.bytes(p.place), i)?
+            if x.local < x.size { x = f.join(x, mut heap)? }
+            let d: [u8] = if x.place is .Heap { heap.view_of() } else { f.bytes(x.place) }
+            let _ = read_fields(d, x, wants, mut regs)?
+            let words: Vec<str> = []
+            for k in [0u64, 1, 2, 4] { words.push(if regs[k].kind is .Text { std.text.from_utf8_lossy(d[regs[k].bits..regs[k].bits + regs[k].len.to_u64()]) } else { "" }) }
+            out.push(Entry { kind: words[0].clone(), name: words[1].clone(), table: words[2].clone(), root: if regs[3].kind is .Int && regs[3].i() > 0 { regs[3].bits } else { 0 }, sql: words[3].clone() })
+        }
+    }
+    out
+}
+
+/// The pages at the end of a table's tree, in their order.
+priv fn leaves_of(f: File, n: u64, deep: u64, mut seen: u64, mut out: Vec<u64>) fails { Stop } {
+    seen += 1
+    if deep > DEEPEST || seen > f.pages { fail broken("a tree goes round in circles") }
+    let p = f.page(n)?
+    if p.kind == LEAF_TABLE { out.push(n); return }
+    if p.kind != INNER_TABLE { fail broken("the schema is no table") }
+    for i in 0..p.cells + 1 { leaves_of(f, p.child(f.bytes(p.place), i)?, deep + 1, mut seen, mut out)? }
+}
+
+fn Table.find(t: Table, name: str) -> u32 {
+    for i in 0..t.columns.len() { if same_word(t.columns[i].name, name) { return i.to_u32() } }
+    NONE
+}
+
+/// Reads a table's definition and those of its indexes.
+pub fn read_table(f: File, mut q: Query, schema: Vec<Entry>, e: Entry) -> Table fails { Stop } {
+    let t = Table { name: e.name.clone(), root: e.root, columns: [], id: NONE, key: [], rowid: true, indexes: [] }
+    let uniques: Vec<Unique> = []
+    if e.name == "sqlite_schema" {
+        for name in ["type", "name", "tbl_name", "rootpage", "sql"] { t.columns.push(Column { name: name.clone(), aff: if name == "rootpage" { .Integer } else { .Text }, coll: .Binary, wide: 5, other: NULL, made: false }) }
+        return t
+    }
+    let from = q.src.len()
+    q.src.push_str(e.sql)
+    let p = Parser.new(q, from)?
+    p.need(q, "create")?
+    if p.takes(q, "virtual") { fail stop("${e.name} is a virtual table, which isn't supported") }
+    if p.takes(q, "temp") || p.takes(q, "temporary") {}
+    p.need(q, "table")?
+    if p.sees(q, "if") { p.at += 3 }
+    let _ = p.any_name(q)?
+    if p.takes_sign('.') { let _ = p.any_name(q)? }
+    p.need_sign(q, '(')?
+    p.columns(mut q, mut t, mut uniques)?
+    while !(p.peek().sort is .End) {
+        if p.takes(q, "without") { p.need(q, "rowid")?; t.rowid = false } else { p.at += 1 }
+    }
+    if t.root == 0 { fail broken("table ${t.name} has no root page") }
+    add_indexes(f, mut q, schema, mut t, uniques)?
+    t
+}
+
+/// Any word is a name here, as SQLite wrote it down itself.
+priv fn Parser.any_name(mut p: Parser, q: Query) -> str fails { Stop } {
+    let t = p.peek()
+    if t.sort is .Text { p.at += 1; return std.text.from_utf8_lossy(unquoted(q.src.view_range(t.from, t.to))) }
+    if t.sort is .Word { let s = p.text(q); p.at += 1; return s }
+    p.name_text(q)?
+}
+
+priv fn Parser.skip_group(mut p: Parser, q: Query) fails { Stop } {
+    p.need_sign(q, '(')?
+    let deep: u64 = 1
+    while deep > 0 {
+        if p.peek().sort is .End { fail p.odd(q) }
+        if p.sign() == '(' { deep += 1 } else if p.sign() == ')' { deep -= 1 }
+        p.at += 1
+    }
+}
+
+priv fn Parser.columns(mut p: Parser, mut q: Query, mut t: Table, mut uniques: Vec<Unique>) fails { Stop } {
+    loop {
+        let own = p.sees(q, "constraint") || ((p.sees(q, "primary") && p.sees_at(q, 1, "key")) || p.sees(q, "check") || (p.sees(q, "foreign") && p.sees_at(q, 1, "key")) || (p.sees(q, "unique") && p.at + 1 < p.tokens.len() && p.tokens[p.at + 1].sign == '('))
+        if own { p.rule(mut q, mut t, mut uniques)? } else { p.column(mut q, mut t, mut uniques)? }
+        if p.takes_sign(',') { continue }
+        // Rules may follow each other without a comma.
+        if p.takes_sign(')') { return }
+        if t.columns.is_empty() { fail p.odd(q) }
+        if !(p.sees(q, "constraint") || p.sees(q, "primary") || p.sees(q, "check") || p.sees(q, "foreign") || p.sees(q, "unique")) { fail p.odd(q) }
+    }
+}
+
+/// What the tables of SQLite's planner take a value's size to be, in units of four bytes.
+priv fn width_of_kind(kind: str, aff: Aff) -> u64 {
+    if !(aff is .Text | .Blob) || kind == "" { return 1 }
+    let n: u64 = 16
+    let at = std.bytes.find_byte(kind, 0, kind.len(), '(')
+    if at < kind.len() {
+        n = 0
+        while at < kind.len() && !is_digit(kind.byte(at)) { at += 1 }
+        while at < kind.len() && is_digit(kind.byte(at)) && n < 100_000 { n = n * 10 + (kind.byte(at) - '0').to_u64(); at += 1 }
+    }
+    std.num.min<u64>(n / 4 + 1, 255)
+}
+
+priv fn Parser.column(mut p: Parser, mut q: Query, mut t: Table, mut uniques: Vec<Unique>) fails { Stop } {
+    let name = p.any_name(q)?
+    let kind = p.kind(q)
+    let c = Column { name, aff: aff_of(kind), coll: .Binary, wide: 1, other: NULL, made: false }
+    c.wide = width_of_kind(kind, c.aff)
+    let me = t.columns.len().to_u32()
+    let plain = same_word(kind, "integer")
+    let mine: Vec<bool> = []
+    loop {
+        if p.takes(q, "constraint") { let _ = p.any_name(q)? } else if p.takes(q, "primary") {
+            p.need(q, "key")?
+            let down = p.takes(q, "desc")
+            let _ = p.takes(q, "asc")
+            p.conflict(q)
+            let _ = p.takes(q, "autoincrement")
+            if plain && !down { t.id = me } else { mine.push(true) }
+        } else if p.takes(q, "unique") { p.conflict(q); mine.push(false) } else if p.takes(q, "not") { p.need(q, "null")?; p.conflict(q) } else if p.takes(q, "null") { p.conflict(q) } else if p.takes(q, "check") { p.skip_group(q)? } else if p.takes(q, "collate") {
+            let word = p.any_name(q)?
+            let .Some(coll) = coll_of(word) else { fail stop("${t.name} uses the collation ${word}, which isn't supported") }
+            c.coll = coll
+        } else if p.takes(q, "default") { c.other = p.default_value(mut q, c.aff)? } else if p.takes(q, "references") {
+            let _ = p.any_name(q)?
+            if p.sign() == '(' { p.skip_group(q)? }
+            p.skip_actions(q)
+        } else if p.sees(q, "deferrable") || p.sees(q, "not") { p.skip_actions(q) } else if p.takes(q, "generated") {
+            p.need(q, "always")?
+            p.need(q, "as")?
+            c.made = true
+            p.skip_group(q)?
+        } else if p.takes(q, "as") { c.made = true; p.skip_group(q)? } else if p.takes(q, "stored") || p.takes(q, "virtual") {} else { break }
+    }
+    for primary in mine { uniques.push(Unique { parts: [Part { column: me, down: false, coll: c.coll }], primary }) }
+    t.columns.push(move c)
+}
+
+priv fn Parser.conflict(mut p: Parser, q: Query) { if p.sees(q, "on") && p.sees_at(q, 1, "conflict") { p.at += 3 } }
+
+/// `ON DELETE CASCADE`, `MATCH FULL`, `NOT DEFERRABLE INITIALLY DEFERRED` and so on.
+priv fn Parser.skip_actions(mut p: Parser, q: Query) {
+    loop {
+        if p.takes(q, "on") { p.at += 1; if p.takes(q, "set") || p.takes(q, "no") {}; p.at += 1 } else if p.takes(q, "match") { p.at += 1 } else if p.sees(q, "not") && p.sees_at(q, 1, "deferrable") { p.at += 2 } else if p.takes(q, "deferrable") {} else if p.takes(q, "initially") { p.at += 1 } else { return }
+        if p.at >= p.tokens.len() { p.at = p.tokens.len() - 1; return }
+    }
+}
+
+/// A plain value. SQLite lets no other default get into records that lack the column.
+priv fn Parser.default_value(mut p: Parser, mut q: Query, aff: Aff) -> Val fails { Stop } {
+    if p.sign() == '(' {
+        let from = p.at + 1
+        p.skip_group(q)?
+        let to = p.at - 1
+        if to != from + 1 { return NULL }
+        p.at = from
+        let v = p.default_value(mut q, aff)?
+        p.at = to + 1
+        return v
+    }
+    let minus = p.takes_sign('-')
+    if !minus { let _ = p.takes_sign('+') }
+    let t = p.peek()
+    p.at += 1
+    let d = q.src.view_range(t.from, t.to).to_vec()
+    let v = match t.sort {
+        .Number => number_literal(d)?
+        .Text | .Quoted => q.keep(unquoted(d), .Text)
+        .Blob => blob_literal(mut q, d)?
+        _ => if std.bytes.eq(d, "null") || std.bytes.eq(d, "NULL") { NULL } else if same_word(std.text.from_utf8_lossy(d), "true") { int(1) } else if same_word(std.text.from_utf8_lossy(d), "false") { int(0) } else if t.sort is .Word { q.keep(d, .Text) } else { NULL }
+    }
+    if minus && v.kind is .Int { v = int(0i64.wrapping_sub(v.i())) } else if minus && v.kind is .Real { v = real(-v.f()) }
+    if aff is .Text && v.is_number() {
+        let s = std.bytes.Bytes.new()
+        push_number(mut s, v, 17)
+        return q.keep(s, .Text)
+    }
+    if aff.is_numeric() && v.kind is .Text {
+        let n = to_number(v, q.text.view_range(v.bits, v.bits + v.len.to_u64()))
+        return if n.kind is .Real { whole_real(n.f()) } else { n }
+    }
+    v
+}
+
+/// A rule about the whole table.
+priv fn Parser.rule(mut p: Parser, mut q: Query, mut t: Table, mut uniques: Vec<Unique>) fails { Stop } {
+    if p.takes(q, "constraint") { let _ = p.any_name(q)? }
+    if p.takes(q, "check") { p.skip_group(q)?; p.conflict(q); return }
+    if p.takes(q, "foreign") {
+        p.need(q, "key")?
+        p.skip_group(q)?
+        p.need(q, "references")?
+        let _ = p.any_name(q)?
+        if p.sign() == '(' { p.skip_group(q)? }
+        p.skip_actions(q)
+        return
+    }
+    let primary = p.takes(q, "primary")
+    if primary { p.need(q, "key")? } else { p.need(q, "unique")? }
+    p.need_sign(q, '(')?
+    let .Some(parts) = p.parts(q, t)? else { fail stop("can't read the definition of ${t.name}") }
+    let _ = p.takes(q, "autoincrement")
+    p.conflict(q)
+    if primary && parts.len() == 1 && t.columns[parts[0].column].aff is .Integer && t.columns[parts[0].column].wide == 1 && p.is_integer(q, t, parts[0].column) { t.id = parts[0].column } else { uniques.push(Unique { parts, primary }) }
+}
+
+/// Whether a column was declared as INTEGER and nothing else. Its tokens are still there.
+priv fn Parser.is_integer(p: Parser, q: Query, t: Table, column: u32) -> bool {
+    let deep: u64 = 0
+    let n: u32 = 0
+    let first = true
+    for i in 0..p.at {
+        let x = p.tokens[i]
+        if x.sign == '(' {
+            deep += 1
+            if deep == 1 { continue }
+        }
+        if x.sign == ')' { deep -= 1 }
+        if deep == 1 && x.sign == ',' { n += 1; first = true; continue }
+        if deep == 1 && first {
+            first = false
+            if n == column {
+                let y = p.tokens[i + 1]
+                let z = p.tokens[i + 2]
+                if !same_word(std.text.from_utf8_lossy(q.src.view_range(y.from, y.to)), "integer") { return false }
+                if z.sort is .Sign { return z.sign != '(' }
+                let word = std.text.from_utf8_lossy(q.src.view_range(z.from, z.to))
+                for w in ["constraint", "primary", "not", "null", "unique", "check", "default", "collate", "references", "generated", "as"] { if same_word(word, w) { return true } }
+                return false
+            }
+        }
+    }
+    false
+}
+
+/// The columns of an index, up to the closing parenthesis. None if one is an expression.
+priv fn Parser.parts(mut p: Parser, q: Query, t: Table) -> Option<Vec<Part>> fails { Stop } {
+    let out: Vec<Part> = []
+    let plain = true
+    loop {
+        let t0 = p.peek()
+        let next = p.tokens[p.at + 1]
+        let ends = next.sort is .Word || next.sign == ',' || next.sign == ')'
+        let column = if t0.sort is .Word | .Quoted | .Text && ends { t.find(p.any_name(q)?) } else { NONE }
+        if column == NONE {
+            plain = false
+            // Goes on to the comma or parenthesis behind it.
+            while p.sign() != ',' && p.sign() != ')' { if p.sign() == '(' { p.skip_group(q)? } else if p.peek().sort is .End { fail p.odd(q) } else { p.at += 1 } }
+        } else {
+            let x = Part { column, down: false, coll: t.columns[column].coll }
+            if p.takes(q, "collate") {
+                let word = p.any_name(q)?
+                let .Some(coll) = coll_of(word) else { fail stop("${t.name} uses the collation ${word}, which isn't supported") }
+                x.coll = coll
+            }
+            x.down = p.takes(q, "desc")
+            let _ = p.takes(q, "asc")
+            out.push(x)
+        }
+        if !p.takes_sign(',') { break }
+    }
+    p.need_sign(q, ')')?
+    if plain { .Some(out) } else { .None }
+}
+
+priv fn same_parts(a: Vec<Part>, b: Vec<Part>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].column != b[i].column || a[i].coll != b[i].coll { return false } }
+    true
+}
+
+/// Which indexes there are. Only those that are sure to hold every row and nothing but columns count.
+priv fn add_indexes(f: File, mut q: Query, schema: Vec<Entry>, mut t: Table, uniques: Vec<Unique>) fails { Stop } {
+    let made: Vec<Unique> = []
+    for u in uniques {
+        if u.primary && !t.rowid {
+            for x in u.parts { if t.key.find_index({ y => y.column == x.column && y.coll == x.coll }) is .None { t.key.push(x) } }
+        }
+        if made.find_index({ m => same_parts(m.parts, u.parts) }) is .None { made.push(Unique { parts: u.parts.clone(), primary: u.primary }) }
+    }
+    if !t.rowid && t.id != NONE {
+        // INTEGER PRIMARY KEY is nothing special there.
+        t.key = [Part { column: t.id, down: false, coll: t.columns[t.id].coll }]
+        t.id = NONE
+        made = []
+    }
+    if !t.rowid && t.key.is_empty() { fail broken("table ${t.name} has no primary key") }
+    for e in schema {
+        if e.kind != "index" || !same_word(e.table, t.name) || e.root == 0 { continue }
+        let x = Index { name: e.name.clone(), root: e.root, parts: [], unique: true, wide: 0 }
+        if e.sql == "" {
+            let n = std.num.parse_u64(if e.name.len() > 18 + t.name.len() { e.name[18 + t.name.len()..] } else { "" }) ?? 0
+            if n == 0 || n > made.len() { continue }
+            x.parts = made[n - 1].parts.clone()
+        } else {
+            let from = q.src.len()
+            q.src.push_str(e.sql)
+            let p = Parser.new(q, from)?
+            p.need(q, "create")?
+            x.unique = p.takes(q, "unique")
+            p.need(q, "index")?
+            if p.sees(q, "if") { p.at += 3 }
+            let _ = p.any_name(q)?
+            if p.takes_sign('.') { let _ = p.any_name(q)? }
+            p.need(q, "on")?
+            let _ = p.any_name(q)?
+            p.need_sign(q, '(')?
+            let .Some(parts) = p.parts(q, t)? else { continue }
+            if p.sees(q, "where") { continue }
+            x.parts = parts
+        }
+        // Without rowids, an entry ends with the key instead. Those indexes aren't used to look up rows.
+        if !t.rowid { continue }
+        x.wide = 1
+        for c in x.parts { x.wide += t.columns[c.column].wide }
+        if fits(f, x)? { t.indexes.push(move x) }
+    }
+}
+
+/// Whether the first entry of an index looks as its definition says.
+priv fn fits(f: File, x: Index) -> bool fails { Stop } {
+    let p = f.page(x.root)?
+    if p.kind != LEAF_INDEX && p.kind != INNER_INDEX { fail broken("index ${x.name} is no index") }
+    if p.cells == 0 { return true }
+    let c = f.index_cell(p, f.bytes(p.place), 0)?
+    c.local < c.size || count_fields(f.bytes(c.place), c)? == x.parts.len() + 1
+}
+
+/// What the planner of SQLite takes the size of a row to be.
+fn Table.wide(t: Table) -> u64 {
+    let n: u64 = if t.id == NONE { 1 } else { 0 }
+    for c in t.columns { n += c.wide }
+    n
+}
+
+/// Where a column stands in a record. Without rowids the key comes first.
+fn Table.field(t: Table, column: u32) -> u64 {
+    if t.rowid { return column.to_u64() }
+    let before: u64 = 0
+    for i in 0..t.key.len() {
+        if t.key[i].column == column { return i }
+        if t.key[i].column < column { before += 1 }
+    }
+    t.key.len() + column.to_u64() - before
+}

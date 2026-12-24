@@ -1,0 +1,207 @@
+/// Writes rows the way the sqlite3 program does.
+namespace gabsql
+
+@derive(Copy, Eq)
+pub enum Format { List, Csv, Json }
+
+@inline
+fn begin_row(mut out: std.bytes.Bytes, f: Format) { if f is .Json { out.push_str(",\n") } }
+
+@inline
+fn end_row(mut out: std.bytes.Bytes, f: Format) { match f { .List => out.push_byte('\n'), .Csv => out.push_str("\r\n"), .Json => out.push_byte('}') } }
+
+@inline
+fn push_value(c: Ctx, w: Worker, mut out: std.bytes.Bytes, i: u64, v: Val) {
+    if c.format is .Json {
+        out.push_bytes(c.keys[i])
+        push_json(c, w, mut out, v)
+        return
+    }
+    if i > 0 { out.push_byte(if c.format is .Csv { ',' } else { '|' }) }
+    match v.kind {
+        .Null => {}
+        .Int => push_int(mut out, v.i())
+        .Real => push_real(mut out, v.f(), c.digits)
+        _ => if c.format is .Csv { push_csv(mut out, text(c, w, v)) } else { out.push_bytes(text(c, w, v)) }
+    }
+}
+
+@inline
+priv fn push_int(mut out: std.bytes.Bytes, x: i64) { if x >= 0 && x < 10 { out.push_byte('0' + x.to_u8()) } else { out.push_i64(x) } }
+
+/// In quotes if it has blanks, quotes, commas or anything but plain ASCII, and if it is empty, to tell it from NULL.
+fn push_csv(mut out: std.bytes.Bytes, d: [u8]) {
+    let plain = d.len() > 0
+    for b in d { if b <= ' ' || b == '"' || b == '\'' || b == ',' || b >= 127 { plain = false; break } }
+    if plain { out.push_bytes(d); return }
+    out.push_byte('"')
+    for b in d {
+        if b == '"' { out.push_byte('"') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json(c: Ctx, w: Worker, mut out: std.bytes.Bytes, v: Val) {
+    match v.kind {
+        .Null => out.push_str("null")
+        .Int => push_int(mut out, v.i())
+        .Real => if v.f().is_finite() { push_real(mut out, v.f(), c.digits) } else { out.push_str(if v.f() < 0.0 { "-9.0e+999" } else { "9.0e+999" }) }
+        .Text => push_quoted(mut out, text(c, w, v))
+        .Blob => {
+            // JSON knows no blobs. Each byte becomes a character with its number.
+            out.push_byte('"')
+            for b in text(c, w, v) {
+                out.push_str("\\u00")
+                out.push_byte(hex_letter(b >> 4))
+                out.push_byte(hex_letter(b & 15))
+            }
+            out.push_byte('"')
+        }
+    }
+}
+
+priv fn hex_letter(x: u8) -> u8 { if x < 10 { '0' + x } else { 'a' + x - 10 } }
+
+fn push_quoted(mut out: std.bytes.Bytes, d: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let b = d[i]
+        if b >= ' ' && b != '"' && b != '\\' { continue }
+        out.push_bytes(d[from..i])
+        from = i + 1
+        out.push_byte('\\')
+        match b {
+            '"' => out.push_byte('"')
+            '\\' => out.push_byte('\\')
+            '\n' => out.push_byte('n')
+            '\r' => out.push_byte('r')
+            '\t' => out.push_byte('t')
+            8 => out.push_byte('b')
+            12 => out.push_byte('f')
+            _ => {
+                out.push_str("u00")
+                out.push_byte(hex_letter(b >> 4))
+                out.push_byte(hex_letter(b & 15))
+            }
+        }
+    }
+    out.push_bytes(d[from..])
+    out.push_byte('"')
+}
+
+/// What the rows to print come from.
+enum Job { Scan { id: u32, cuts: Cuts }, Done { rows: Rows } }
+
+const EACH: u64 = 4096
+
+fn Job.count(j: Job) -> u64 { match j { .Scan { cuts, .. } => cuts.count, .Done { rows } => (rows.picked.len() + EACH - 1) / EACH } }
+
+/// Writes one piece of the rows in place of what `out` held.
+priv fn Job.piece(j: Job, c: Ctx, mut w: Worker, k: u64, mut out: std.bytes.Bytes) fails { Stop } {
+    out.clear()
+    match j {
+        .Scan { id, cuts } => {
+            let s = Sink { goal: .Print, out: std.mem.take(mut out), hits: Vec.filled<bool>(c.plans[id].ways.len(), false) }
+            let done = try run_piece(c, mut w, mut s, id, cuts, k)
+            out = std.mem.take(mut s.out)
+            if done is .Err(e) { fail Stop { why: e.why.clone() } }
+        }
+        .Done { rows } => for i in k * EACH..std.num.min<u64>((k + 1) * EACH, rows.picked.len()) {
+            begin_row(mut out, c.format)
+            for x in 0..rows.shown { push_value(c, w, mut out, x, rows.value(rows.picked[i], x)) }
+            end_row(mut out, c.format)
+        }
+    }
+}
+
+
+@derive(Copy)
+struct Writer { first: bool, open: bool }
+
+/// Writes one piece. Nothing goes out that could mix what the file held at different times.
+priv fn Writer.write(mut p: Writer, c: Ctx, fd: std.os.Fd, stamp: Stamp, out: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let now = stamp_of(fd) catch { std.sys.IoError { .. } => { fail stop("cannot read the database any more") } }
+    if now != stamp { fail stop("the database changed while it was read. Try again") }
+    if out.len() == 0 || !p.open { return }
+    let from: u64 = 0
+    if c.format is .Json && p.first {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe("[") catch { std.sys.IoError { .. } => { fail stop("cannot write the result") } }
+        from = 2
+    }
+    p.first = false
+    p.open = std.sys.Stdio.write_out_or_broken_pipe(out[from..]) catch { std.sys.IoError { .. } => { fail stop("cannot write the result") } }
+}
+
+/// Prints the pieces of a job in their order while others are still being made.
+fn print_job(c: Ctx, fd: std.os.Fd, stamp: Stamp, j: Job, move head: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let count = j.count()
+    let p = Writer { first: true, open: true }
+    if count < 2 {
+        let out = std.bytes.Bytes.new()
+        let w = Worker.new(c)
+        if count == 1 { j.piece(c, mut w, 0, mut out)? }
+        // Without rows, sqlite3 prints no names either.
+        if head.len() > 0 && out.len() > 0 {
+            head.push_bytes(out)
+            p.write(c, fd, stamp, head)?
+        } else { p.write(c, fd, stamp, out)? }
+    } else {
+        let done: std.sync.Channel<(u64, std.bytes.Bytes, str)> = std.sync.Channel.unbounded()
+        // Buffers go round, so that nobody runs far ahead of what is printed.
+        let room: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.unbounded()
+        let workers = std.num.min<u64>(std.tasks.Tasks.width(), count)
+        for _i in 0..workers * 3 { let _ = room.send(std.bytes.Bytes.new()) }
+        let taken = std.sync.Atomic.new<u64>(0)
+        let first = p.first
+        let names = head.view_of()
+        let ended = std.tasks.run_workers(workers + 1) { me =>
+            if me == 0 {
+                let q = Writer { first, open: true }
+                let r = try print_in_order(mut q, c, fd, stamp, names, done, room, count)
+                room.close()
+                (if r is .Err(e) { e.why.clone() } else { "" }, q.first)
+            } else {
+                let w = Worker.new(c)
+                while (try room.recv()) is .Ok(empty) {
+                    let k = taken.fetch_add(1, .Relaxed)
+                    if k >= count { break }
+                    let out = empty
+                    let r = try j.piece(c, mut w, k, mut out)
+                    w.heap.clear()
+                    w.kept.clear()
+                    let _ = done.send((k, out, if r is .Err(e) { e.why.clone() } else { "" }))
+                }
+                ("", true)
+            }
+        }
+        std.sync.Channel.release(move done)
+        std.sync.Channel.release(move room)
+        for (why, x) in ended {
+            if why != "" { fail Stop { why: why.clone() } }
+            if !x { p.first = false }
+        }
+    }
+    if c.format is .Json && !p.first && p.open { let _ = std.sys.Stdio.write_out_or_broken_pipe("]\n") catch { std.sys.IoError { .. } => { fail stop("cannot write the result") } } }
+}
+
+priv fn print_in_order(mut p: Writer, c: Ctx, fd: std.os.Fd, stamp: Stamp, names: [u8], texts: std.sync.Channel<(u64, std.bytes.Bytes, str)>, room: std.sync.Channel<std.bytes.Bytes>, count: u64) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let waiting: Vec<Option<(std.bytes.Bytes, str)>> = [.None for _i in 0..count]
+    let next: u64 = 0
+    while next < count {
+        let got: Option<(u64, std.bytes.Bytes, str)> = try texts.recv()
+        let .Some((k, text, why)) = got else { return }
+        waiting[k] = .Some((text, why))
+        while next < count && waiting[next] is .Some(_) {
+            let had = std.mem.replace(mut waiting[next], .None)
+            let .Some((ready, wrong)) = had else { return }
+            if wrong != "" { fail Stop { why: wrong.clone() } }
+            if p.first && names.len() > 0 && ready.len() > 0 { p.write(c, fd, stamp, names)? }
+            p.write(c, fd, stamp, ready)?
+            if !p.open { return }
+            let _ = room.send(ready)
+            next += 1
+        }
+    }
+}

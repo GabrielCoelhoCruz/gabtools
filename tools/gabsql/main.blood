@@ -1,0 +1,124 @@
+/// `gabsql`: asks SQLite databases, without ever writing to them.
+///
+/// It reads the file itself, on all processors where that helps. What it doesn't support, it refuses before it prints.
+namespace gabsql
+
+const NOTES: str = """
+It takes one SELECT, from the words behind DB or from standard input: expressions, WHERE, JOIN and LEFT JOIN, GROUP BY,
+HAVING, ORDER BY, LIMIT, DISTINCT, UNION, EXCEPT, INTERSECT, WITH, and selects in FROM, IN, EXISTS and as a value.
+Anything else is refused, and nothing ever writes to the database, its log or its index.
+
+It holds the lock of a reader, so other programs can't change the file underneath. If the file changes all the same,
+it stops with an error instead of printing a mix.
+"""
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(help: "The names of the columns first")
+    header: bool,
+    @cli.Command(help: "As CSV")
+    csv: bool,
+    @cli.Command(help: "As a JSON array with an object for each row")
+    json: bool,
+    @cli.Command(help: "Only list the tables and views")
+    tables: bool,
+    @cli.Command(help: "Only print the CREATE statements")
+    schema: bool,
+    @cli.Command(help: "How many digits a REAL is printed with: 17 as sqlite3 does since 3.52, or 15 as before", default: "17")
+    digits: str,
+    @cli.Command(positional: true, help: "DB and the query. Without one, it comes from standard input")
+    words: Vec<str>,
+}
+
+/// The query, or what stands for one.
+priv fn query_of(args: Args) -> std.bytes.Bytes needs { std.sys.Stdio } fails { Stop } {
+    let out = std.bytes.Bytes.new()
+    if args.tables { out.push_str("select name from sqlite_schema where type in ('table', 'view') and name not like 'sqlite\\_%' escape '\\' order by 1"); return out }
+    if args.schema { out.push_str("select sql || ';' from sqlite_schema where sql is not null"); return out }
+    if args.words.len() == 2 { out.push_str(args.words[1]); return out }
+    try { while std.sys.Stdio.read_in(mut out)? > 0 {} } catch { std.sys.IoError { .. } => { fail stop("cannot read standard input") } }
+    out
+}
+
+/// Answers a query about an open file.
+priv fn answer(fd: std.os.Fd, log: std.bytes.Bytes, args: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    let stamp = stamp_of(fd) catch { std.sys.IoError { .. } => { fail stop("cannot read the database") } }
+    let map = if stamp.size >= 262_144 { std.sys.Fs.mmap_ro_fd(fd) catch { std.sys.IoError { .. } => { fail stop("cannot read the database") } } } else {
+        let all = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, stamp.size, mut all) catch { std.sys.IoError { .. } => { fail stop("cannot read the database") } }
+        std.ReadMap.from_bytes(move all)
+    }
+    defer close_map(move map)
+    let query = query_of(args)?
+    let file = File.open(map.view_of(), log)?
+    let schema = read_schema(file)?
+    let b = Binder { file, schema, q: Query.new(), tables: [], around: [], ready: [], views: 0, now: false }
+    let top = parse(mut b.q, query)?
+    b.select(top)?
+    let c = Ctx { file: File.open(map.view_of(), log)?, q: std.mem.replace(mut b.q, Query.new()), tables: std.mem.take(mut b.tables), plans: [], texts: [], stores: [], digits: if args.digits == "15" { 15 } else { 17 }, now: std.sys.Clock.wall().ns / 1_000_000 + EPOCH, format: if args.json { .Json } else if args.csv { .Csv } else { .List }, keys: [] }
+    c.texts.push(std.mem.take(mut c.q.text))
+    let head = std.bytes.Bytes.new()
+    let outs: [Out] = c.q.selects[top].outs
+    for i in 0..outs.len() {
+        if args.json {
+            let key = std.bytes.Bytes.new()
+            key.push_byte(if i == 0 { '{' } else { ',' })
+            push_quoted(mut key, outs[i].name)
+            key.push_byte(':')
+            c.keys.push(move key)
+        } else if args.header {
+            if i > 0 { head.push_byte(if args.csv { ',' } else { '|' }) }
+            if args.csv { push_csv(mut head, outs[i].name) } else { head.push_str(outs[i].name) }
+        }
+    }
+    if args.header && !args.json { head.push_str(if args.csv { "\r\n" } else { "\n" }) }
+    prepare(mut c, b.ready, top)?
+    let x = c.q.selects[top]
+    let w = Worker.new(c)
+    if x.arms.is_empty() && !x.grouped && !x.distinct && x.limit == NONE && c.plans[top].natural {
+        let start = true
+        for n in c.plans[top].first { if start && !holds(c, mut w, n)? { start = false } }
+        if start {
+            let cuts = cuts_of(mut c, mut w, top, std.tasks.Tasks.width(), true)?
+            print_job(c, fd, stamp, .Scan { id: top, cuts }, move head)?
+            return
+        }
+    }
+    let rows = gather(mut c, top, std.u64.MAX)?
+    print_job(c, fd, stamp, .Done { rows }, move head)?
+}
+
+/// Lets go of the file's text. Nothing was written, so nothing can be lost.
+priv fn close_map(move m: std.ReadMap) needs { std.os.Libc } { std.ReadMap.close(move m) ?? () }
+
+priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    if args.words.is_empty() || args.words.len() > 2 { fail stop("which database, and which query? See gabsql --help") }
+    if (args.tables || args.schema) && args.words.len() > 1 { fail stop("--tables and --schema take no query") }
+    if (args.csv && args.json) || (args.tables && args.schema) { fail stop("only one of --csv and --json, and of --tables and --schema") }
+    if args.digits != "15" && args.digits != "17" { fail stop("--digits is 15 or 17") }
+    let path = args.words[0]
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { fail stop("cannot read ${path}") } }
+    defer std.sys.Fs.close_quiet(move fd)
+    lock(fd)?
+    check_journal(fd, path)?
+    if !(uses_log(fd) catch { std.sys.IoError { .. } => { fail stop("cannot read ${path}") } }) { answer(fd, std.bytes.Bytes.new(), args)?; return }
+    let index = std.sys.Fs.open("${path}-shm", .Read) catch { std.sys.IoError { .. } => { answer(fd, read_log("${path}-wal")?, args)?; return } }
+    defer std.sys.Fs.close_quiet(move index)
+    lock_log(index)?
+    answer(fd, read_log("${path}-wal")?, args)?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("gabsql"), "gabsql 0.1.0"), NOTES)
+        let args = cli.Command.decode<Args>(cli.matches(move spec, std.os.args())?, cli.ROOT_CMD)?
+        provide { std.os.Libc, std.tasks.PoolTasks } { run(args)? }
+        0
+    } catch {
+        Stop { why } => {
+            std.sys.Stdio.eprintln("gabsql: ${why}")
+            2
+        }
+        u => cli.report(u),
+    }
+}

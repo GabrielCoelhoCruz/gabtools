@@ -1,0 +1,327 @@
+/// Groups of rows and the sums over them.
+namespace gabsql
+
+/// What a sum over rows has come to in one group.
+@derive(Copy)
+pub struct Acc {
+    n: u64
+    /// The lowest and the highest that the sum of integers was, to see whether it would have had room behind other rows.
+    low: i64
+    high: i64
+    /// The sum of real numbers and what rounding took from it, as Kahan, Babuska and Neumaier keep them.
+    sum: f64
+    lost: f64
+    real: bool
+    over: bool
+    /// The least or most value, the sum of integers, or the number of a text.
+    best: Val
+}
+
+@inline
+priv fn Acc.int(a: Acc) -> i64 { a.best.i() }
+
+const NOTHING: Acc = Acc { n: 0, low: 0, high: 0, sum: 0.0, lost: 0.0, real: false, over: false, best: Val { kind: .Null, place: .Main, part: 0, len: 0, bits: 0 } }
+
+priv fn Acc.add_real(mut a: Acc, x: f64) {
+    let s = a.sum
+    let t = s + x
+    a.lost += if s.abs() > x.abs() { (s - t) + x } else { (x - t) + s }
+    a.sum = t
+}
+
+const EXACT: i64 = 4_503_599_627_370_496
+
+priv fn Acc.add_int(mut a: Acc, x: i64) {
+    if x <= -EXACT || x >= EXACT {
+        let small = x % 16_384
+        a.add_real((x - small).to_f64())
+        a.add_real(small.to_f64())
+    } else { a.add_real(x.to_f64()) }
+}
+
+priv fn Acc.to_real(mut a: Acc) {
+    a.real = true
+    a.sum = a.int().to_f64()
+    a.lost = 0.0
+    if a.int() <= -EXACT || a.int() >= EXACT {
+        a.lost = (a.int() % 16_384).to_f64()
+        a.sum = (a.int() - a.int() % 16_384).to_f64()
+    }
+}
+
+/// Adds one number the way SQLite does, which needs them in their order.
+priv fn Acc.add(mut a: Acc, v: Val) {
+    if !a.real {
+        if v.kind is .Int {
+            let r: Option<i64> = try a.int().checked_add(v.i())
+            if r is .Some(x) { a.best.bits = x.to_u64(); return }
+            a.to_real()
+            a.over = true
+            a.add_int(v.i())
+            return
+        }
+        a.to_real()
+        a.add_real(v.f())
+    } else if v.kind is .Int { a.add_int(v.i()) } else {
+        a.over = false
+        a.add_real(v.f())
+    }
+}
+
+/// Values that have to be added in the order of the rows, once the workers' groups are put together.
+struct Late { who: Vec<u32>, vals: Vec<Val> }
+
+/// When numbers are added up: at once, because all rows come in their order, or real ones later, or all of them.
+@derive(Copy, Eq)
+pub enum Pace { Exact, RealLater, AllLater }
+
+pub struct Groups {
+    wide: u64
+    totals: u64
+    finder: Finder
+    keys: Vec<Val>
+    /// The registers of the row that stands for each group.
+    bare: Vec<Val>
+    accs: Vec<Acc>
+    count: u64
+    /// For each total, what is to be added later, and for DISTINCT, which values were there.
+    late: Vec<Late>
+    seen: Vec<Finder>
+    had: Vec<Late>
+    texts: Vec<std.bytes.Bytes>
+    pace: Pace
+    /// Integers went before real numbers, or beyond 64 bits. It has to be done again with `all_late`.
+    again: bool
+}
+
+fn Groups.new(c: Ctx, id: u32, pace: Pace) -> Groups {
+    let x = c.q.selects[c.plans[id].select]
+    let n = x.totals.len()
+    Groups { wide: x.groups.len(), totals: n, finder: Finder.new(), keys: [], bare: [], accs: [], count: 0, late: [Late { who: [], vals: [] } for _i in 0..n], seen: [Finder.new() for _i in 0..n], had: [Late { who: [], vals: [] } for _i in 0..n], texts: [], pace, again: false }
+}
+
+fn Groups.none() -> Groups { Groups { wide: 0, totals: 0, finder: Finder.new(), keys: [], bare: [], accs: [], count: 0, late: [], seen: [], had: [], texts: [], pace: .Exact, again: false } }
+
+/// Counts rows that nobody looks at.
+fn Groups.count_rows(mut g: Groups, n: u64) {
+    if n == 0 { return }
+    if g.count == 0 { let _ = g.add(0) }
+    for a in mut g.accs { a.n += n }
+}
+
+/// The group with these keys. A new one gets the row at hand to stand for it.
+priv fn Groups.find(mut g: Groups, c: Ctx, w: Worker, keys: [Val], by: [Coll], h: u64) -> Option<u64> {
+    let at = g.finder.start(h)
+    loop {
+        let k = g.finder.next(h, mut at)
+        if k == 0 { return .None }
+        let i = (k - 1).to_u64()
+        let same = for j in 0..g.wide { if !(compare(c, w, keys[j], g.keys[i * g.wide + j], by[j]) is .Equal) { break false } } else { true }
+        if same { return .Some(i) }
+    }
+}
+
+fn Groups.add(mut g: Groups, h: u64) -> u64 {
+    g.finder.add(h)
+    for _i in 0..g.totals { g.accs.push(NOTHING) }
+    g.count += 1
+    g.count - 1
+}
+
+/// Takes in the row at hand.
+fn Groups.take(mut g: Groups, c: Ctx, mut w: Worker, id: u32, mut keys: Vec<Val>, by: Vec<Coll>) fails { Stop } {
+    let x = c.q.selects[c.plans[id].select]
+    keys.clear()
+    let h: u64 = 0
+    for i in 0..g.wide {
+        let v = eval(c, mut w, x.groups[i])?
+        h = hash_val(c, w, h, v, by[i])
+        keys.push(v)
+    }
+    let found = if g.wide == 0 && g.count == 1 { Option<u64>.Some(0) } else { g.find(c, w, keys, by, h) }
+    let me: u64 = 0
+    if found is .Some(k) { me = k } else {
+        me = g.add(h)
+        for v in keys { g.keys.push(w.keep(v)) }
+        for r in x.bare { g.bare.push(w.keep(w.regs[r])) }
+    }
+    for i in 0..g.totals {
+        let t = x.totals[i]
+        if t.filter != NONE { if !holds(c, mut w, t.filter)? { continue } }
+        if t.fun is .CountAll { g.accs[me * g.totals + i].n += 1; continue }
+        let v = eval(c, mut w, t.arg)?
+        if t.distinct {
+            if v.is_null() || !g.is_new(c, mut w, i, me, v, t.coll) { continue }
+            if !(g.pace is .Exact) { continue }
+        }
+        if t.fun is .Count { if !v.is_null() { g.accs[me * g.totals + i].n += 1 } } else { g.step(c, mut w, i, t, me, v, x.bare) }
+    }
+}
+
+/// Whether a group sees a value for the first time.
+priv fn Groups.is_new(mut g: Groups, c: Ctx, mut w: Worker, i: u64, me: u64, v: Val, by: Coll) -> bool {
+    let h = hash_val(c, w, me + 1, v, by)
+    let at = g.seen[i].start(h)
+    loop {
+        let k = g.seen[i].next(h, mut at)
+        if k == 0 { break }
+        let j = (k - 1).to_u64()
+        if g.had[i].who[j].to_u64() == me && compare(c, w, v, g.had[i].vals[j], by) is .Equal { return false }
+    }
+    g.seen[i].add(h)
+    g.had[i].who.push(me.to_u32())
+    g.had[i].vals.push(w.keep(v))
+    true
+}
+
+/// Adds a value to one total of a group.
+priv fn Groups.step(mut g: Groups, c: Ctx, mut w: Worker, i: u64, t: Total, me: u64, v: Val, bare: [u32]) {
+    let at = me * g.totals + i
+    match t.fun {
+        .Count => if !v.is_null() { g.accs[at].n += 1 }
+        .Sum | .SumReal | .Avg => {
+            if v.is_null() { return }
+            g.accs[at].n += 1
+            let x = v
+            if !v.is_number() {
+                // A text that is no whole number counts as a real one.
+                x = to_number(v, text(c, w, v))
+                if !(x.kind is .Int) || v.kind is .Blob { x = real(said(text(c, w, v)).num) }
+            }
+            if g.pace is .Exact { g.accs[at].add(x); return }
+            if x.kind is .Int && g.pace is .RealLater && !g.accs[at].real {
+                let r: Option<i64> = try g.accs[at].int().checked_add(x.i())
+                let .Some(y) = r else { g.again = true; return }
+                g.accs[at].best.bits = y.to_u64()
+                g.accs[at].low = std.num.min<i64>(g.accs[at].low, y)
+                g.accs[at].high = std.num.max<i64>(g.accs[at].high, y)
+                return
+            }
+            g.accs[at].real = true
+            g.late[i].who.push(me.to_u32())
+            g.late[i].vals.push(x)
+        }
+        .Least | .Most => {
+            let best = g.accs[at].best
+            let better = if best.is_null() { true } else if v.is_null() { false } else {
+                let o = compare(c, w, v, best, t.coll)
+                if t.fun is .Least { o is .Less } else { o is .Greater }
+            }
+            if !better { return }
+            g.accs[at].best = w.keep(v)
+            // The row with the least or most stands for the group.
+            if t.picks { for j in 0..bare.len() { g.bare[me * bare.len() + j] = w.keep(w.regs[bare[j]]) } }
+        }
+        _ => {
+            if v.is_null() { return }
+            if !(g.pace is .Exact) {
+                g.late[i].who.push(me.to_u32())
+                g.late[i].vals.push(w.keep(as_text(c, mut w, v)))
+                return
+            }
+            g.join_text(c, mut w, at, t, v)
+        }
+    }
+}
+
+priv fn Groups.join_text(mut g: Groups, c: Ctx, mut w: Worker, at: u64, t: Total, v: Val) {
+    let x = as_text(c, mut w, v)
+    if g.accs[at].n == 0 {
+        g.texts.push(std.bytes.Bytes.new())
+        g.accs[at].best.bits = g.texts.len() - 1
+    } else { g.texts[g.accs[at].int().to_u64()].push_bytes(text(c, w, t.sep)) }
+    g.texts[g.accs[at].int().to_u64()].push_bytes(text(c, w, x))
+    g.accs[at].n += 1
+}
+
+/// Takes in the groups that a worker made of the rows behind those taken in so far. With `shares`, only those whose
+/// hash falls into one of them.
+fn Groups.merge(mut g: Groups, c: Ctx, mut w: Worker, id: u32, o: Groups, by: Vec<Coll>, share: u64, shares: u64) {
+    let x = c.q.selects[c.plans[id].select]
+    let bare = x.bare.len()
+    let mine: Vec<u32> = Vec.filled<u32>(o.count, NONE)
+    for k in 0..o.count {
+        let h = o.finder.hashes[k]
+        if shares > 1 && (h >> 40) % shares != share { continue }
+        let keys = o.keys.view_of()[k * o.wide..(k + 1) * o.wide]
+        let found = if g.wide == 0 && g.count == 1 { Option<u64>.Some(0) } else { g.find(c, w, keys, by, h) }
+        let me: u64 = 0
+        if found is .Some(j) { me = j } else {
+            me = g.add(h)
+            for v in keys { g.keys.push(v) }
+            for j in 0..bare { g.bare.push(o.bare[k * bare + j]) }
+        }
+        mine[k] = me.to_u32()
+        for i in 0..g.totals {
+            let t = x.totals[i]
+            let a = o.accs[k * g.totals + i]
+            let at = me * g.totals + i
+            if t.distinct { continue }
+            match t.fun {
+                .Count | .CountAll => g.accs[at].n += a.n
+                .Sum | .SumReal | .Avg => {
+                    g.accs[at].n += a.n
+                    if a.low == 0 && a.high == 0 { continue }
+                    let b = g.accs[at]
+                    let low: Option<i64> = try b.int().checked_add(a.low)
+                    let high: Option<i64> = try b.int().checked_add(a.high)
+                    if b.real || low is .None || high is .None { g.again = true; continue }
+                    g.accs[at].best.bits = (b.int() + a.int()).to_u64()
+                }
+                .Least | .Most => {
+                    let b = g.accs[at].best
+                    let better = if b.is_null() { found is .Some(_) } else if a.best.is_null() { false } else {
+                        let r = compare(c, w, a.best, b, t.coll)
+                        if t.fun is .Least { r is .Less } else { r is .Greater }
+                    }
+                    if b.is_null() { g.accs[at].best = a.best }
+                    if !better { continue }
+                    g.accs[at].best = a.best
+                    if t.picks { for j in 0..bare { g.bare[me * bare + j] = o.bare[k * bare + j] } }
+                }
+                _ => {}
+            }
+        }
+    }
+    for i in 0..g.totals {
+        let t = x.totals[i]
+        for j in 0..o.late[i].who.len() {
+            let me = mine[o.late[i].who[j]]
+            if me == NONE { continue }
+            let at = me.to_u64() * g.totals + i
+            if t.fun is .Group { g.join_text(c, mut w, at, t, o.late[i].vals[j]) } else { g.accs[at].add(o.late[i].vals[j]) }
+        }
+        if t.distinct { for j in 0..o.had[i].who.len() {
+            let me = mine[o.had[i].who[j]]
+            if me == NONE { continue }
+            let v = o.had[i].vals[j]
+            let mark = w.heap.len()
+            if g.is_new(c, mut w, i, me.to_u64(), v, t.coll) { g.step(c, mut w, i, t, me.to_u64(), v, []) }
+            w.heap.truncate(mark)
+        } }
+    }
+}
+
+/// What a total has come to.
+fn Groups.total(g: Groups, mut w: Worker, t: Total, at: u64) -> Val fails { Stop } {
+    let a = g.accs[at]
+    let sum = if !a.real { a.int().to_f64() } else if a.lost.is_nan() { a.sum } else { a.sum + a.lost }
+    match t.fun {
+        .Count | .CountAll => int(a.n.to_i64())
+        .Sum => {
+            if a.n == 0 { return NULL }
+            if !a.real { return int(a.int()) }
+            if a.over { fail stop("integer overflow") }
+            real(sum)
+        }
+        .SumReal => real(sum)
+        .Avg => if a.n == 0 { NULL } else { real(sum / a.n.to_f64()) }
+        .Least | .Most => a.best
+        _ => {
+            if a.n == 0 { return NULL }
+            let from = w.heap.len()
+            w.heap.push_bytes(g.texts[a.int().to_u64()])
+            Val { kind: .Text, place: .Heap, part: 0, len: (w.heap.len() - from).to_u32(), bits: from }
+        }
+    }
+}

@@ -1,0 +1,329 @@
+/// Goes through the rows of tables, indexes and joins.
+namespace gabsql
+
+fn table_steps(f: File, n: u64, lo: i64, hi: i64, deep: u64, mut seen: u64, mut out: Vec<Step>) fails { Stop } {
+    if f.pages == 0 { return }
+    seen += 1
+    if deep > DEEPEST || seen > f.pages { fail broken("a tree goes round in circles") }
+    let p = f.page(n)?
+    if p.kind == LEAF_TABLE { out.push(Step { page: n.to_u32(), cell: NONE }); return }
+    if p.kind != INNER_TABLE { fail broken("page ${n} belongs to no table") }
+    let d = f.bytes(p.place)
+    let from = if lo == std.i64.MIN { 0 } else { row_place(p, d, lo)? }
+    let to = if hi == std.i64.MAX { p.cells } else { row_place(p, d, hi)? }
+    for i in from..to + 1 { table_steps(f, p.child(d, i)?, if i == from { lo } else { std.i64.MIN }, if i == to { hi } else { std.i64.MAX }, deep + 1, mut seen, mut out)? }
+}
+
+/// All pages of an index, and the entries between them.
+fn all_steps(f: File, n: u64, deep: u64, mut seen: u64, mut out: Vec<Step>) fails { Stop } {
+    if f.pages == 0 { return }
+    seen += 1
+    if deep > DEEPEST || seen > f.pages { fail broken("a tree goes round in circles") }
+    let p = f.page(n)?
+    if p.kind == LEAF_INDEX { out.push(Step { page: n.to_u32(), cell: NONE }); return }
+    if p.kind != INNER_INDEX { fail broken("page ${n} belongs to no index") }
+    for i in 0..p.cells + 1 {
+        all_steps(f, p.child(f.bytes(p.place), i)?, deep + 1, mut seen, mut out)?
+        if i < p.cells { out.push(Step { page: n.to_u32(), cell: i.to_u32() }) }
+    }
+}
+
+/// The rowid of a cell.
+@inline
+priv fn row_of(p: Page, d: [u8], i: u64) -> i64 fails { Stop } {
+    let at = p.cell(d, i)?
+    varint(d, if p.kind == INNER_TABLE { at + 4 } else { varint(d, at, p.end)?.1 }, p.end)?.0.to_i64()
+}
+
+/// The first cell whose rowid is this one or a higher one.
+fn row_place(p: Page, d: [u8], id: i64) -> u64 fails { Stop } {
+    let (from, to) = (0u64, p.cells)
+    while from < to {
+        let m = (from + to) / 2
+        if row_of(p, d, m)? < id { from = m + 1 } else { to = m }
+    }
+    from
+}
+
+/// The record with this rowid.
+fn File.by_row(f: File, root: u64, id: i64) -> Option<Cell> fails { Stop } {
+    let n = root
+    for _i in 0..DEEPEST {
+        let p = f.page(n)?
+        let d = f.bytes(p.place)
+        let k = row_place(p, d, id)?
+        if p.kind == LEAF_TABLE {
+            if k == p.cells { return .None }
+            let x = f.table_cell(p, d, k)?
+            return if x.row == id { .Some(x) } else { .None }
+        }
+        if p.kind != INNER_TABLE { fail broken("page ${n} belongs to no table") }
+        n = p.child(d, k)?
+    }
+    fail broken("a tree goes round in circles")
+}
+
+/// A place between the entries of an index: before the first that starts with the `n` values from `base` on, or
+/// after the last such one.
+@derive(Copy)
+struct Bound { base: u32, n: u32, after: bool, open: bool }
+
+@derive(Copy)
+struct Range { a: Bound, b: Bound, lo: i64, hi: i64, empty: bool }
+
+const OPEN: Bound = Bound { base: 0, n: 0, after: false, open: true }
+const EVERYTHING: Range = Range { a: OPEN, b: OPEN, lo: std.i64.MIN, hi: std.i64.MAX, empty: false }
+
+/// How an entry of an index compares with `n` values. None if that lies on another page.
+priv fn compare_entry(c: Ctx, w: Worker, d: [u8], x: Cell, parts: [Part], base: u32, n: u32) -> Option<Ordering> fails { Stop } {
+    let end = x.at + x.local
+    let whole = x.local == x.size
+    let (size, at) = varint(d, x.at, end)?
+    let kinds = x.at + size
+    if kinds > end { if whole { fail broken("an entry's head is too long") }; return .None }
+    let body = kinds
+    for i in 0..n.to_u64() {
+        if at >= kinds { fail broken("an entry of an index is too short") }
+        let (kind, next) = varint(d, at, kinds)?
+        at = next
+        let wide = size_of_kind(kind)
+        if wide > end || body + wide > end { if whole { fail broken("an entry is shorter than its head says") }; return .None }
+        let v = value_at(d, x.place, kind, body)
+        body += wide
+        let y = w.probe[base.to_u64() + i]
+        let o = if v.is_number() && y.is_number() { compare_numbers(v, y) } else if rank(v.kind) != rank(y.kind) { rank(v.kind).cmp(rank(y.kind)) } else if v.is_null() { Ordering.Equal } else { compare_text(d[v.bits..v.bits + v.len.to_u64()], text(c, w, y), if v.kind is .Text { parts[i].coll } else { .Binary }) }
+        if !(o is .Equal) { return .Some(if parts[i].down { o.reverse() } else { o }) }
+    }
+    .Some(.Equal)
+}
+
+/// The first cell that isn't before a bound.
+priv fn entry_place(c: Ctx, mut w: Worker, p: Page, parts: [Part], b: Bound) -> u64 fails { Stop } {
+    let d = c.file.bytes(p.place)
+    let (from, to) = (0u64, p.cells)
+    while from < to {
+        let m = (from + to) / 2
+        let x = c.file.index_cell(p, d, m)?
+        let o = compare_entry(c, w, d, x, parts, b.base, b.n)?
+        if o is .None {
+            w.spare.clear()
+            let y = c.file.join(x, mut w.spare)?
+            o = compare_entry(c, w, w.spare, y, parts, b.base, b.n)?
+        }
+        if o is .Some(.Less) || (o is .Some(.Equal) && b.after) { from = m + 1 } else { to = m }
+    }
+    from
+}
+
+fn index_steps(c: Ctx, mut w: Worker, n: u64, parts: [Part], a: Bound, b: Bound, deep: u64, mut seen: u64, mut out: Vec<Step>) fails { Stop } {
+    seen += 1
+    if deep > DEEPEST || seen > c.file.pages { fail broken("a tree goes round in circles") }
+    let p = c.file.page(n)?
+    if p.kind == LEAF_INDEX { out.push(Step { page: n.to_u32(), cell: NONE }); return }
+    if p.kind != INNER_INDEX { fail broken("page ${n} belongs to no index") }
+    let from = if a.open { 0 } else { entry_place(c, mut w, p, parts, a)? }
+    let to = if b.open { p.cells } else { entry_place(c, mut w, p, parts, b)? }
+    if from > to { return }
+    for i in from..to + 1 {
+        index_steps(c, mut w, p.child(c.file.bytes(p.place), i)?, parts, if i == from { a } else { OPEN }, if i == to { b } else { OPEN }, deep + 1, mut seen, mut out)?
+        if i < to { out.push(Step { page: n.to_u32(), cell: i.to_u32() }) }
+    }
+}
+
+/// Works out the values that lead into a tree. They stay in `probe`.
+fn range_of(c: Ctx, mut w: Worker, way: Way) -> Range fails { Stop } {
+    let r = EVERYTHING
+    if way.kind is .Row {
+        if way.same.len() > 0 {
+            let v = eval_as(c, mut w, way.same[0], .Numeric)?
+            if v.kind is .Real { v = whole_real(v.f()) }
+            if v.kind is .Int { r.lo = v.i(); r.hi = r.lo } else { r.empty = true }
+            return r
+        }
+        // The conditions are checked again for each row, so it is enough to leave nothing out.
+        if way.least != NONE {
+            let v = eval_as(c, mut w, way.least, .Numeric)?
+            if v.is_number() { r.lo = if v.kind is .Int { v.i() } else { v.f().floor().to_i64() } }
+        }
+        if way.most != NONE {
+            let v = eval_as(c, mut w, way.most, .Numeric)?
+            if v.is_number() { r.hi = if v.kind is .Int { v.i() } else { v.f().ceil().to_i64() } }
+        }
+        r.empty = r.lo > r.hi
+        return r
+    }
+    if !(way.kind is .Index) || (way.same.is_empty() && way.least == NONE && way.most == NONE) { return r }
+    let base = w.probe.len().to_u32()
+    let n = way.same.len().to_u32()
+    let front: Vec<Val> = []
+    for i in 0..n {
+        let v = eval_as(c, mut w, way.same[i], way.turns[i])?
+        if v.is_null() { r.empty = true }
+        front.push(v)
+    }
+    w.probe.append_copy(front)
+    r.a = Bound { base, n, after: false, open: false }
+    r.b = Bound { base, n, after: true, open: false }
+    if way.least == NONE && way.most == NONE { return r }
+    let down = way.parts[n].down
+    // NULL lies before all values and is in no range.
+    let low = NULL
+    if way.least != NONE { low = eval_as(c, mut w, way.least, way.least_turn)?; if low.is_null() { r.empty = true } }
+    w.probe.push(low)
+    let first = Bound { base, n: n + 1, after: (way.least == NONE || way.least_open) != down, open: false }
+    let last = r.b
+    if way.most != NONE {
+        let high = eval_as(c, mut w, way.most, way.most_turn)?
+        if high.is_null() { r.empty = true }
+        let at = w.probe.len().to_u32()
+        w.probe.append_copy(front)
+        w.probe.push(high)
+        last = Bound { base: at, n: n + 1, after: way.most_open == down, open: false }
+    } else if down { last = r.a }
+    r.a = if down { last } else { first }
+    r.b = if down { first } else { last }
+    r
+}
+
+/// Reads the fields of a record into the registers.
+@inline
+priv fn load(c: Ctx, mut w: Worker, x: Cell, wants: [Want]) fails { Stop } {
+    if read_fields(c.file.bytes(x.place), x, wants, mut w.regs)? { return }
+    let y = c.file.join(x, mut w.heap)?
+    let heap = std.mem.take(mut w.heap)
+    let done = try read_fields(heap, y, wants, mut w.regs)
+    w.heap = heap
+    if done is .Err(e) { fail Stop { why: e.why.clone() } }
+}
+
+/// Goes through one page, or one entry between pages.
+fn visit(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64, step: Step, r: Range) fails { Stop } {
+    let way = c.plans[id].ways[k]
+    let p = c.file.page(step.page.to_u64())?
+    let d = c.file.bytes(p.place)
+    let mark = w.heap.len()
+    let back = c.plans[id].back && k == 0
+    if way.kind is .Table | .Row {
+        let from = if r.lo == std.i64.MIN { 0 } else { row_place(p, d, r.lo)? }
+        let to = if r.hi == std.i64.MAX { p.cells } else { row_place(p, d, r.hi + 1)? }
+        if s.counts && c.plans[id].checks[k].is_empty() && !way.left && k + 1 == c.plans[id].order.len() { s.groups.count_rows(if to > from { to - from } else { 0 }); return }
+        for j in from..std.num.max<u64>(from, to) {
+            let x = c.file.table_cell(p, d, if back { from + to - 1 - j } else { j })?
+            if way.row != NONE { w.regs[way.row] = int(x.row) }
+            load(c, mut w, x, way.wants)?
+            got(c, mut w, mut s, id, k)?
+            w.heap.truncate(mark)
+            if s.full { return }
+        }
+        return
+    }
+    let (from, to) = (0u64, p.cells)
+    if step.cell != NONE { from = step.cell.to_u64(); to = from + 1; if to > p.cells { return } } else {
+        if !r.a.open { from = entry_place(c, mut w, p, way.parts, r.a)? }
+        if !r.b.open { to = entry_place(c, mut w, p, way.parts, r.b)? }
+    }
+    if s.counts && c.plans[id].checks[k].is_empty() && !way.left && k + 1 == c.plans[id].order.len() { s.groups.count_rows(if to > from { to - from } else { 0 }); return }
+    for j in from..std.num.max<u64>(from, to) {
+        let x = c.file.index_cell(p, d, if back { from + to - 1 - j } else { j })?
+        load(c, mut w, x, way.index_wants)?
+        if !way.covers {
+            let row = w.regs[way.row]
+            if !(row.kind is .Int) { fail broken("an entry of an index has no rowid") }
+            let found = c.file.by_row(c.tables[c.q.selects[c.plans[id].select].sources[c.plans[id].order[k]].table].root, row.i())?
+            let .Some(y) = found else { fail broken("an index has an entry without a row") }
+            load(c, mut w, y, way.wants)?
+        }
+        got(c, mut w, mut s, id, k)?
+        w.heap.truncate(mark)
+        if s.full { return }
+    }
+}
+
+/// Goes through some rows that were made before.
+fn visit_rows(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64, from: u64, to: u64) fails { Stop } {
+    let way = c.plans[id].ways[k]
+    let store = c.stores[way.store]
+    let mark = w.heap.len()
+    for i in from..to {
+        for (column, reg) in way.copies { w.regs[reg] = store.vals[i * store.wide + column] }
+        got(c, mut w, mut s, id, k)?
+        w.heap.truncate(mark)
+        if s.full { return }
+    }
+}
+
+/// All rows of the sources from `k` on that go with the ones before.
+fn join(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64) fails { Stop } {
+    if k == c.plans[id].order.len() { row(c, mut w, mut s, id)?; return }
+    let way = c.plans[id].ways[k]
+    if way.left { s.hits[k] = false }
+    match way.kind {
+        .Rows => visit_rows(c, mut w, mut s, id, k, 0, c.stores[way.store].count)?
+        .Hash => {
+            let v = eval_as(c, mut w, way.same[0], way.turns[0])?
+            if !v.is_null() {
+                let mark = w.heap.len()
+                let store = c.stores[way.store]
+                let at = store.first(hash_of(0, v, if v.is_number() { "" } else { text(c, w, v) }, way.by))
+                while at != 0 && !s.full {
+                    let i = (at - 1).to_u64()
+                    for (column, reg) in way.copies { w.regs[reg] = store.vals[i * store.wide + column] }
+                    got(c, mut w, mut s, id, k)?
+                    w.heap.truncate(mark)
+                    at = store.next[i]
+                }
+            }
+        }
+        .Table | .Cover => for step in c.plans[id].steps[k] { visit(c, mut w, mut s, id, k, step, EVERYTHING)?; if s.full { break } }
+        .Row | .Index => {
+            let had = (w.probe.len(), w.heap.len())
+            let r = range_of(c, mut w, way)?
+            if !r.empty { if way.kind is .Row && r.lo == r.hi {
+                if c.file.by_row(way.root, r.lo)? is .Some(x) {
+                    if way.row != NONE { w.regs[way.row] = int(x.row) }
+                    load(c, mut w, x, way.wants)?
+                    got(c, mut w, mut s, id, k)?
+                }
+            } else {
+                let base = w.steps.len()
+                add_steps(c, mut w, way, r)?
+                let n = w.steps.len() - base
+                for j in 0..n {
+                    let step = w.steps[if k == 0 && c.plans[id].back { base + n - 1 - j } else { base + j }]
+                    visit(c, mut w, mut s, id, k, step, r)?
+                    if s.full { break }
+                }
+                w.steps.truncate(base)
+            } }
+            w.probe.truncate(had.0)
+            w.heap.truncate(had.1)
+        }
+    }
+    if way.left && !s.hits[k] && !s.full {
+        for x in way.regs { w.regs[x] = NULL }
+        passed(c, mut w, mut s, id, k)?
+    }
+}
+
+fn add_steps(c: Ctx, mut w: Worker, way: Way, r: Range) fails { Stop } {
+    let steps = std.mem.take(mut w.steps)
+    let seen: u64 = 0
+    if way.kind is .Row { table_steps(c.file, way.root, r.lo, r.hi, 0, mut seen, mut steps)? } else { index_steps(c, mut w, way.root, way.parts, r.a, r.b, 0, mut seen, mut steps)? }
+    w.steps = steps
+}
+
+/// A row of source `k` is in the registers.
+@inline
+priv fn got(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64) fails { Stop } {
+    if c.plans[id].ways[k].left {
+        for n in c.plans[id].ons[k] { if !holds(c, mut w, n)? { return } }
+        s.hits[k] = true
+    }
+    passed(c, mut w, mut s, id, k)?
+}
+
+@inline
+priv fn passed(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64) fails { Stop } {
+    for n in c.plans[id].checks[k] { if !holds(c, mut w, n)? { return } }
+    if k + 1 == c.plans[id].order.len() { row(c, mut w, mut s, id)? } else { join(c, mut w, mut s, id, k + 1)? }
+}

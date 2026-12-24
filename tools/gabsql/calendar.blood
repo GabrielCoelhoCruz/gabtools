@@ -1,0 +1,410 @@
+/// Dates and times, reckoned as SQLite does: in milliseconds since noon of 24 November 4714 BC.
+namespace gabsql
+
+const DAY: i64 = 86_400_000
+const LAST_MOMENT: i64 = 464_269_060_799_999
+const EPOCH: i64 = 210_866_760_000_000
+
+/// A moment as one number, as a date and as a time of day, as far as each of them is known.
+struct Moment {
+    ms: i64 = 0
+    has_ms: bool = false
+    year: i64 = 2000
+    month: i64 = 1
+    day: i64 = 1
+    has_date: bool = false
+    hour: i64 = 0
+    minute: i64 = 0
+    second: f64 = 0.0
+    has_time: bool = false
+    /// Minutes that the text's zone is ahead.
+    zone: i64 = 0
+    /// A plain number, which `unixepoch` may still explain.
+    raw: f64 = 0.0
+    has_raw: bool = false
+}
+
+@derive(Copy, Eq)
+enum Unit { Second, Minute, Hour, Day, Month, Year }
+
+struct Stretch { word: str, unit: Unit, limit: f64, seconds: f64 }
+
+const UNITS: [Stretch; 6] = [
+    Stretch { word: "second", unit: .Second, limit: 4.6427e14, seconds: 1.0 }
+    Stretch { word: "minute", unit: .Minute, limit: 7.7379e12, seconds: 60.0 }
+    Stretch { word: "hour", unit: .Hour, limit: 1.2897e11, seconds: 3600.0 }
+    Stretch { word: "day", unit: .Day, limit: 5_373_485.0, seconds: 86_400.0 }
+    Stretch { word: "month", unit: .Month, limit: 176_546.0, seconds: 0.0 }
+    Stretch { word: "year", unit: .Year, limit: 14_713.0, seconds: 0.0 }
+]
+
+/// A number of exactly `n` digits up to `most`.
+priv fn some_digits(d: [u8], at: u64, n: u64, most: i64) -> Option<i64> {
+    if at + n > d.len() { return .None }
+    let x: i64 = 0
+    for i in 0..n {
+        if !is_digit(d[at + i]) { return .None }
+        x = x * 10 + (d[at + i] - '0').to_i64()
+    }
+    if x <= most { .Some(x) } else { .None }
+}
+
+/// `HH:MM`, `HH:MM:SS` or `HH:MM:SS.SSS`, and a zone.
+priv fn Moment.read_time(mut m: Moment, d: [u8], from: u64) -> bool {
+    let at = from
+    let .Some(hour) = some_digits(d, at, 2, 24) else { return false }
+    if at + 2 >= d.len() || d[at + 2] != ':' { return false }
+    let .Some(minute) = some_digits(d, at + 3, 2, 59) else { return false }
+    at += 5
+    let second = 0.0
+    if at < d.len() && d[at] == ':' {
+        let .Some(s) = some_digits(d, at + 1, 2, 59) else { return false }
+        second = s.to_f64()
+        at += 3
+        if at + 1 < d.len() && d[at] == '.' && is_digit(d[at + 1]) {
+            let part: f64 = 0.0
+            let scale: f64 = 1.0
+            at += 1
+            while at < d.len() && is_digit(d[at]) {
+                part = part * 10.0 + (d[at] - '0').to_u64().to_f64()
+                scale *= 10.0
+                at += 1
+            }
+            second += part / scale
+        }
+    }
+    let zone: i64 = 0
+    while at < d.len() && is_blank(d[at]) { at += 1 }
+    if at < d.len() && (d[at] == '+' || d[at] == '-') {
+        let .Some(h) = some_digits(d, at + 1, 2, 14) else { return false }
+        if at + 3 >= d.len() || d[at + 3] != ':' { return false }
+        let .Some(n) = some_digits(d, at + 4, 2, 59) else { return false }
+        zone = (h * 60 + n) * (if d[at] == '-' { -1 } else { 1 })
+        at += 6
+    } else if at < d.len() && low(d[at]) == 'z' { at += 1 }
+    while at < d.len() && is_blank(d[at]) { at += 1 }
+    if at < d.len() { return false }
+    m.hour = hour
+    m.minute = minute
+    m.second = second
+    m.zone = zone
+    m.has_time = true
+    m.has_ms = false
+    true
+}
+
+priv fn Moment.read(mut m: Moment, d: [u8], now: i64) -> bool {
+    let minus = d.len() > 0 && d[0] == '-'
+    let at: u64 = if minus { 1 } else { 0 }
+    if some_digits(d, at, 4, 9999) is .Some(year) {
+        if at + 10 <= d.len() && d[at + 4] == '-' && d[at + 7] == '-' {
+            if some_digits(d, at + 5, 2, 12) is .Some(month) { if some_digits(d, at + 8, 2, 31) is .Some(day) { if month > 0 && day > 0 {
+                let k = at + 10
+                while k < d.len() && (is_blank(d[k]) || d[k] == 'T') { k += 1 }
+                if k == d.len() || m.read_time(d, k) {
+                    m.year = if minus { -year } else { year }
+                    m.month = month
+                    m.day = day
+                    m.has_date = true
+                    m.has_ms = false
+                    return true
+                }
+            } } }
+        }
+    }
+    if m.read_time(d, 0) { return true }
+    if same_word(std.text.from_utf8_lossy(d), "now") {
+        m.ms = now
+        m.has_ms = true
+        return true
+    }
+    let s = said(d)
+    if s.whole { m.set_raw(s.num) }
+    s.whole
+}
+
+priv fn Moment.set_raw(mut m: Moment, x: f64) {
+    m.raw = x
+    m.has_raw = true
+    if x >= 0.0 && x < 5_373_484.5 {
+        m.ms = (x * 86_400_000.0 + 0.5).to_i64()
+        m.has_ms = true
+    }
+}
+
+/// Works out the one number from date and time.
+priv fn Moment.reckon(mut m: Moment) -> bool {
+    if m.has_ms { return true }
+    let (y, n, d): (i64, i64, i64) = if m.has_date { (m.year, m.month, m.day) } else { (2000, 1, 1) }
+    if y < -4713 || y > 9999 || m.has_raw { return false }
+    if n <= 2 {
+        y -= 1
+        n += 12
+    }
+    let a = (y + 4800) / 100
+    let b = 38 - a + a / 4
+    let days = 36_525 * (y + 4716) / 100 + 306_001 * (n + 1) / 10_000 + d + b
+    m.ms = ((days.to_f64() - 1524.5) * 86_400_000.0).to_i64()
+    m.has_ms = true
+    if m.has_time {
+        m.ms += m.hour * 3_600_000 + m.minute * 60_000 + (m.second * 1000.0 + 0.5).to_i64()
+        if m.zone != 0 {
+            m.ms -= m.zone * 60_000
+            m.has_date = false
+            m.has_time = false
+            m.zone = 0
+        }
+    }
+    true
+}
+
+priv fn Moment.is_valid(m: Moment) -> bool { m.ms >= 0 && m.ms <= LAST_MOMENT }
+
+/// Works out date and time from the one number.
+priv fn Moment.split(mut m: Moment) -> bool {
+    if !m.has_date {
+        if m.has_ms {
+            if !m.is_valid() { return false }
+            let z = (m.ms + DAY / 2) / DAY
+            let alpha = ((z.to_f64() + 32_044.75) / 36_524.25).to_i64() - 52
+            let b = z + 1 + alpha - (alpha + 100) / 4 + 25 + 1524
+            let c = ((b.to_f64() - 122.1) / 365.25).to_i64()
+            let d = 36_525 * (c & 32_767) / 100
+            let e = ((b - d).to_f64() / 30.6001).to_i64()
+            m.day = b - d - (30.6001 * e.to_f64()).to_i64()
+            m.month = if e < 14 { e - 1 } else { e - 13 }
+            m.year = if m.month > 2 { c - 4716 } else { c - 4715 }
+        } else { m.year = 2000; m.month = 1; m.day = 1 }
+        m.has_date = true
+    }
+    if !m.has_time {
+        if !m.reckon() { return false }
+        let x = (m.ms + DAY / 2) % DAY
+        m.second = (x % 60_000).to_f64() / 1000.0
+        m.minute = x / 60_000 % 60
+        m.hour = x / 3_600_000
+        m.has_time = true
+    }
+    true
+}
+
+priv fn Moment.moved(mut m: Moment) {
+    m.has_date = false
+    m.has_time = false
+    m.zone = 0
+}
+
+/// Changes a moment as a text like `+1 month` says. False if that leads nowhere.
+priv fn Moment.change(mut m: Moment, text: str, first: bool) -> bool {
+    let d: [u8] = text
+    if same_word(text, "unixepoch") {
+        if !first || !m.has_raw { return false }
+        let r = m.raw * 1000.0 + 210_866_760_000_000.0
+        if r < 0.0 || r >= 464_269_060_800_000.0 { return false }
+        m.moved()
+        m.ms = (r + 0.5).to_i64()
+        m.has_ms = true
+        m.has_raw = false
+        return true
+    }
+    if starts(text, "weekday ") {
+        let n = said(d[8..]).int
+        if !m.split() || !m.reckon_again() { return false }
+        let z = (m.ms + 129_600_000) / DAY % 7
+        if z > n { z -= 7 }
+        m.ms += (n - z) * DAY
+        m.moved()
+        return true
+    }
+    if starts(text, "start of ") {
+        if !m.has_ms && !m.has_date && !m.has_time { return false }
+        if !m.split() { return false }
+        m.hour = 0
+        m.minute = 0
+        m.second = 0.0
+        m.has_time = true
+        m.has_raw = false
+        m.zone = 0
+        m.has_ms = false
+        if !same_word(text, "start of day") { m.day = 1 }
+        if same_word(text, "start of year") { m.month = 1 }
+        return true
+    }
+    let n: u64 = 1
+    while n < d.len() && d[n] != ':' && !is_blank(d[n]) { n += 1 }
+    let sign: i64 = if d[0] == '-' { -1 } else { 1 }
+    if n < d.len() && d[n] == ':' {
+        let t = Moment {}
+        if !t.read_time(d, if is_digit(d[0]) { 0 } else { 1 }) || !m.reckon() { return false }
+        m.ms += sign * (t.hour * 3_600_000 + t.minute * 60_000 + (t.second * 1000.0 + 0.5).to_i64())
+        m.moved()
+        return true
+    }
+    let r = said(d[..n]).num
+    let .Some(k) = unit_of(d, n) else { return false }
+    let u = UNITS[k]
+    if !m.reckon() || r <= -u.limit || r >= u.limit { return false }
+    m.has_raw = false
+    let half = if r < 0.0 { -0.5 } else { 0.5 }
+    let days = u.seconds
+    if u.unit is .Month | .Year {
+        if !m.split() { return false }
+        let whole = r.to_i64()
+        if u.unit is .Month {
+            m.month += whole
+            let x = if m.month > 0 { (m.month - 1) / 12 } else { (m.month - 12) / 12 }
+            m.year += x
+            m.month -= x * 12
+            days = 2_592_000.0
+        } else {
+            m.year += whole
+            days = 31_536_000.0
+        }
+        m.has_ms = false
+        r -= whole.to_f64()
+    }
+    if !m.reckon() { return false }
+    m.ms += (r * 1000.0 * days + half).to_i64()
+    m.moved()
+    true
+}
+
+priv fn Moment.reckon_again(mut m: Moment) -> bool {
+    m.has_ms = false
+    m.has_raw = false
+    m.reckon()
+}
+
+priv fn starts(text: str, word: str) -> bool {
+    if text.len() < word.len() { return false }
+    for i in 0..word.len() { if low(text.byte(i)) != word.byte(i) { return false } }
+    true
+}
+
+priv fn unit_of(d: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < d.len() && is_blank(d[at]) { at += 1 }
+    let end = d.len()
+    if end > at && low(d[end - 1]) == 's' { end -= 1 }
+    let word = std.text.from_utf8_lossy(d[at..end])
+    for i in 0..UNITS.len() { if same_word(UNITS[i].word, word) { return .Some(i) } }
+    .None
+}
+
+/// Refuses what `Moment.change` and `push_time` don't know.
+fn check_calendar(f: Fun, words: Vec<str>) fails { Stop } {
+    let first: u64 = if f is .StrfTime { 2 } else { 1 }
+    for i in first..std.num.max<u64>(words.len(), first) {
+        let w = words[i]
+        let d: [u8] = w
+        if same_word(w, "unixepoch") || same_word(w, "start of day") || same_word(w, "start of month") || same_word(w, "start of year") { continue }
+        if starts(w, "weekday ") && w.len() == 9 && w.byte(8) >= '0' && w.byte(8) <= '6' { continue }
+        if d.len() > 1 && (is_digit(d[0]) || d[0] == '+' || d[0] == '-') {
+            let n: u64 = 1
+            while n < d.len() && d[n] != ':' && !is_blank(d[n]) { n += 1 }
+            if n < d.len() && d[n] == ':' { let t = Moment {}; if t.read_time(d, if is_digit(d[0]) { 0 } else { 1 }) { continue } } else if said(d[..n]).whole && unit_of(d, n) is .Some(_) { continue }
+        }
+        fail stop("the calendar functions don't know \"${w}\" here")
+    }
+    if !(f is .StrfTime) { return }
+    if words.is_empty() || words[0] == "" { fail stop("strftime takes only a format that is a text as it is") }
+    let at: u64 = 0
+    let d: [u8] = words[0]
+    while at < d.len() {
+        if d[at] == '%' {
+            at += 1
+            if at == d.len() || std.bytes.find_byte("deFfHIjmMpPRsSTuwY%", 0, 19, d[at]) == 19 { fail stop("strftime doesn't know this format here: ${words[0]}") }
+        }
+        at += 1
+    }
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, x: i64, wide: u64) {
+    let n = x.abs().to_u64()
+    if x < 0 { out.push_byte('-') }
+    for _i in std.num.min<u64>(width_of(n), wide)..wide { out.push_byte('0') }
+    out.push_u64(n)
+}
+
+priv fn Moment.push_date(m: Moment, mut out: std.bytes.Bytes) {
+    push_padded(mut out, m.year, 4)
+    out.push_byte('-')
+    push_padded(mut out, m.month, 2)
+    out.push_byte('-')
+    push_padded(mut out, m.day, 2)
+}
+
+priv fn Moment.push_clock(m: Moment, mut out: std.bytes.Bytes) {
+    push_padded(mut out, m.hour, 2)
+    out.push_byte(':')
+    push_padded(mut out, m.minute, 2)
+    out.push_byte(':')
+    push_padded(mut out, m.second.to_i64(), 2)
+}
+
+priv fn Moment.push_format(m: Moment, mut out: std.bytes.Bytes, d: [u8]) {
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] != '%' {
+            out.push_byte(d[at])
+            at += 1
+            continue
+        }
+        let weekday = (m.ms + 129_600_000) / DAY % 7
+        match d[at + 1] {
+            'd' => push_padded(mut out, m.day, 2)
+            'e' => { if m.day < 10 { out.push_byte(' ') }; out.push_i64(m.day) }
+            'F' => m.push_date(mut out)
+            'f' => {
+                let s = std.num.min<f64>(m.second, 59.999)
+                if s < 10.0 { out.push_byte('0') }
+                out.push_str(std.text.fmt_f64_fixed(s, 3))
+            }
+            'H' => push_padded(mut out, m.hour, 2)
+            'I' => push_padded(mut out, if m.hour % 12 == 0 { 12 } else { m.hour % 12 }, 2)
+            'j' => {
+                let y = Moment { year: m.year, month: 1, day: 1, has_date: true }
+                let _ = y.reckon()
+                push_padded(mut out, (m.ms + DAY / 2) / DAY - (y.ms + DAY / 2) / DAY + 1, 3)
+            }
+            'm' => push_padded(mut out, m.month, 2)
+            'M' => push_padded(mut out, m.minute, 2)
+            'p' => out.push_str(if m.hour >= 12 { "PM" } else { "AM" })
+            'P' => out.push_str(if m.hour >= 12 { "pm" } else { "am" })
+            'R' => { push_padded(mut out, m.hour, 2); out.push_byte(':'); push_padded(mut out, m.minute, 2) }
+            's' => out.push_i64(m.ms / 1000 - EPOCH / 1000)
+            'S' => push_padded(mut out, m.second.to_i64(), 2)
+            'T' => m.push_clock(mut out)
+            'u' => out.push_i64(if weekday == 0 { 7 } else { weekday })
+            'w' => out.push_i64(weekday)
+            'Y' => push_padded(mut out, m.year, 4)
+            _ => out.push_byte('%')
+        }
+        at += 2
+    }
+}
+
+/// One of the calendar functions. Its text goes to `out`; what comes back says of what kind the result is.
+/// `value` is the time it is about, `format` belongs to strftime.
+fn tell_time(f: Fun, value: Val, d: [u8], changes: [str], format: [u8], now: i64, mut out: std.bytes.Bytes) -> Val {
+    let m = Moment {}
+    match value.kind {
+        .Null => return NULL
+        .Int | .Real => m.set_raw(value.size())
+        _ => if !m.read(d, now) { return NULL }
+    }
+    for i in 0..changes.len() { if !m.change(changes[i], i == 0) { return NULL } }
+    if !m.reckon() || !m.is_valid() { return NULL }
+    // 31 February is a day in March.
+    if changes.len() == 0 && m.has_date && m.day > 28 { m.has_date = false }
+    if f is .JulianDay { return real(m.ms.to_f64() / 86_400_000.0) }
+    if f is .UnixEpoch { return int(m.ms / 1000 - EPOCH / 1000) }
+    if !m.split() { return NULL }
+    match f {
+        .Date => m.push_date(mut out)
+        .Time => m.push_clock(mut out)
+        .DateTime => { m.push_date(mut out); out.push_byte(' '); m.push_clock(mut out) }
+        _ => m.push_format(mut out, format)
+    }
+    Val { kind: .Text, place: .Heap, part: 0, len: out.len().to_u32(), bits: 0 }
+}

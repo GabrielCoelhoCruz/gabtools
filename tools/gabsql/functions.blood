@@ -1,0 +1,125 @@
+/// Which functions there are, and how values turn into each other.
+namespace gabsql
+
+@derive(Copy, Eq)
+pub enum Fun {
+    None
+    Count, CountAll, Sum, SumReal, Avg, Least, Most, Group
+    Abs, Length, OctetLength, Lower, Upper, Substr, Trim, LTrim, RTrim, Replace, Instr, Round, Coalesce, NullIf, Iif, TypeOf, Min, Max
+    Hex, Char, Unicode, Concat, ConcatWs, Sign, Ceil, Floor, Trunc, Sqrt, Date, Time, DateTime, JulianDay, UnixEpoch, StrfTime
+}
+
+struct Function { name: str, fun: Fun, least: u64, most: u64 }
+
+const MANY: u64 = 127
+
+const FUNCTIONS: [Function; 46] = [
+    Function { name: "count", fun: .Count, least: 1, most: 1 }
+    Function { name: "sum", fun: .Sum, least: 1, most: 1 }
+    Function { name: "total", fun: .SumReal, least: 1, most: 1 }
+    Function { name: "avg", fun: .Avg, least: 1, most: 1 }
+    Function { name: "min", fun: .Least, least: 1, most: 1 }
+    Function { name: "max", fun: .Most, least: 1, most: 1 }
+    Function { name: "group_concat", fun: .Group, least: 1, most: 2 }
+    Function { name: "string_agg", fun: .Group, least: 2, most: 2 }
+    Function { name: "min", fun: .Min, least: 2, most: MANY }
+    Function { name: "max", fun: .Max, least: 2, most: MANY }
+    Function { name: "abs", fun: .Abs, least: 1, most: 1 }
+    Function { name: "length", fun: .Length, least: 1, most: 1 }
+    Function { name: "octet_length", fun: .OctetLength, least: 1, most: 1 }
+    Function { name: "lower", fun: .Lower, least: 1, most: 1 }
+    Function { name: "upper", fun: .Upper, least: 1, most: 1 }
+    Function { name: "substr", fun: .Substr, least: 2, most: 3 }
+    Function { name: "substring", fun: .Substr, least: 2, most: 3 }
+    Function { name: "trim", fun: .Trim, least: 1, most: 2 }
+    Function { name: "ltrim", fun: .LTrim, least: 1, most: 2 }
+    Function { name: "rtrim", fun: .RTrim, least: 1, most: 2 }
+    Function { name: "replace", fun: .Replace, least: 3, most: 3 }
+    Function { name: "instr", fun: .Instr, least: 2, most: 2 }
+    Function { name: "round", fun: .Round, least: 1, most: 2 }
+    Function { name: "coalesce", fun: .Coalesce, least: 2, most: MANY }
+    Function { name: "ifnull", fun: .Coalesce, least: 2, most: 2 }
+    Function { name: "nullif", fun: .NullIf, least: 2, most: 2 }
+    Function { name: "iif", fun: .Iif, least: 2, most: 3 }
+    Function { name: "if", fun: .Iif, least: 2, most: 3 }
+    Function { name: "typeof", fun: .TypeOf, least: 1, most: 1 }
+    Function { name: "hex", fun: .Hex, least: 1, most: 1 }
+    Function { name: "char", fun: .Char, least: 0, most: MANY }
+    Function { name: "unicode", fun: .Unicode, least: 1, most: 1 }
+    Function { name: "concat", fun: .Concat, least: 1, most: MANY }
+    Function { name: "concat_ws", fun: .ConcatWs, least: 2, most: MANY }
+    Function { name: "sign", fun: .Sign, least: 1, most: 1 }
+    Function { name: "ceil", fun: .Ceil, least: 1, most: 1 }
+    Function { name: "ceiling", fun: .Ceil, least: 1, most: 1 }
+    Function { name: "floor", fun: .Floor, least: 1, most: 1 }
+    Function { name: "trunc", fun: .Trunc, least: 1, most: 1 }
+    Function { name: "sqrt", fun: .Sqrt, least: 1, most: 1 }
+    Function { name: "date", fun: .Date, least: 0, most: MANY }
+    Function { name: "time", fun: .Time, least: 0, most: MANY }
+    Function { name: "datetime", fun: .DateTime, least: 0, most: MANY }
+    Function { name: "julianday", fun: .JulianDay, least: 0, most: MANY }
+    Function { name: "unixepoch", fun: .UnixEpoch, least: 0, most: MANY }
+    Function { name: "strftime", fun: .StrfTime, least: 1, most: MANY }
+]
+
+/// Whether it makes one value of many rows.
+fn Fun.is_total(f: Fun) -> bool { f is .Count | .CountAll | .Sum | .SumReal | .Avg | .Least | .Most | .Group }
+
+fn Fun.is_date(f: Fun) -> bool { f is .Date | .Time | .DateTime | .JulianDay | .UnixEpoch | .StrfTime }
+
+fn function_of(name: str, count: u64, star: bool) -> Fun fails { Stop } {
+    if star || (count == 0 && same_word(name, "count")) { if same_word(name, "count") { return .CountAll } else { fail stop("${name}(*) isn't possible") } }
+    let known = false
+    for f in FUNCTIONS {
+        if !same_word(f.name, name) { continue }
+        known = true
+        if count >= f.least && count <= f.most { return f.fun }
+    }
+    if known { fail stop("${name} doesn't take ${count} values") }
+    fail stop("the function ${name} isn't supported")
+}
+
+/// A number as text.
+@inline
+fn push_number(mut out: std.bytes.Bytes, v: Val, digits: u64) { if v.kind is .Int { out.push_i64(v.i()) } else { push_real(mut out, v.f(), digits) } }
+
+/// A text that is a number, as that number. Any other stays as it is.
+fn to_number(v: Val, d: [u8]) -> Val {
+    let s = said(d)
+    if !s.whole { return v }
+    if !s.real && !s.large { int(s.int) } else { real(s.num) }
+}
+
+/// A real number as an integer, if it is one and has room.
+fn whole_real(x: f64) -> Val {
+    let i = x.to_i64()
+    if i.to_f64() == x && i > std.i64.MIN && i < std.i64.MAX { int(i) } else { real(x) }
+}
+
+/// What arithmetic makes of a value.
+fn number_in(v: Val, d: [u8]) -> Val {
+    if v.kind is .Null | .Int | .Real { return v }
+    let s = said(d)
+    // Arithmetic takes 5 with a zero byte behind it for a real number.
+    if !s.real && !s.large && !s.cut { int(s.int) } else { real(s.num) }
+}
+
+fn cast(v: Val, d: [u8], to: Aff) -> Val {
+    if v.is_null() { return v }
+    match to {
+        .Integer => {
+            if v.kind is .Real { return int(v.f().to_i64()) }
+            if v.kind is .Int { return v }
+            int(said(d).int)
+        }
+        .Real => if v.is_number() { real(v.size()) } else { real(said(d).num) }
+        .Numeric => {
+            if v.is_number() { return v }
+            let s = said(d)
+            if !s.real && !s.large { return int(s.int) }
+            // Here SQLite makes integers only of real numbers below 2 to the 51.
+            if s.num >= -2_251_799_813_685_248.0 && s.num < 2_251_799_813_685_248.0 { whole_real(s.num) } else { real(s.num) }
+        }
+        _ => v
+    }
+}

@@ -1,0 +1,193 @@
+/// The trees that tables and indexes are, and the records in them. Nothing read from the file is trusted.
+namespace gabsql
+
+const INNER_INDEX: u8 = 2
+const INNER_TABLE: u8 = 5
+const LEAF_INDEX: u8 = 10
+const LEAF_TABLE: u8 = 13
+
+/// How many levels a tree may have. Even with two entries to a page, 40 are more than any file holds.
+const DEEPEST: u64 = 40
+
+@derive(Copy)
+pub struct Page { place: Place, start: u64, end: u64, first: u64, cells: u64, right: u64, kind: u8 }
+
+pub fn File.page(f: File, n: u64) -> Page fails { Stop } {
+    let (place, start) = f.find(n)?
+    let d = f.bytes(place)
+    let head = if n == 1 { start + 100 } else { start }
+    let kind = d[head]
+    let inner = kind == INNER_INDEX || kind == INNER_TABLE
+    if !inner && kind != LEAF_INDEX && kind != LEAF_TABLE { fail broken("page ${n} belongs to no tree") }
+    let p = Page { place, start, end: start + f.usable, first: head + (if inner { 12 } else { 8 }), cells: std.bytes.load_u16_be(d, head + 3).to_u64(), right: if inner { std.bytes.load_u32_be(d, head + 8).to_u64() } else { 0 }, kind }
+    if p.first + p.cells * 2 > p.end { fail broken("page ${n} holds too many cells") }
+    p
+}
+
+@inline
+pub fn Page.is_inner(p: Page) -> bool { p.kind == INNER_INDEX || p.kind == INNER_TABLE }
+
+/// Where a cell starts.
+@inline
+fn Page.cell(p: Page, d: [u8], i: u64) -> u64 fails { Stop } {
+    let at = p.start + std.bytes.load_u16_be(d, p.first + i * 2).to_u64()
+    if at < p.first || at + 4 > p.end { fail broken("a cell lies outside of its page") }
+    at
+}
+
+/// The page left of a cell.
+@inline
+fn Page.child(p: Page, d: [u8], i: u64) -> u64 fails { Stop } { if i >= p.cells { p.right } else { std.bytes.load_u32_be(d, p.cell(d, i)?).to_u64() } }
+
+/// A number of one to nine bytes, and where it ends.
+@inline
+fn varint(d: [u8], at: u64, end: u64) -> (u64, u64) fails { Stop } {
+    if at < end { if d[at] < 0x80 { return (d[at].to_u64(), at + 1) } }
+    long_varint(d, at, end)?
+}
+
+@inline(never)
+priv fn long_varint(d: [u8], from: u64, end: u64) -> (u64, u64) fails { Stop } {
+    let x: u64 = 0
+    for i in 0u64..9 {
+        if from + i >= end { fail broken("a number goes beyond its page") }
+        let b = d[from + i].to_u64()
+        if i == 8 { return (x << 8 | b, from + 9) }
+        x = x << 7 | b & 0x7f
+        if b < 0x80 { return (x, from + i + 1) }
+    }
+    (x, end)
+}
+
+/// A record: `local` bytes at `at`, and the rest on pages of its own from `next` on.
+@derive(Copy)
+pub struct Cell { place: Place, at: u64, local: u64, size: u64, next: u64, row: i64 }
+
+@inline
+pub fn File.table_cell(f: File, p: Page, d: [u8], i: u64) -> Cell fails { Stop } {
+    let (size, a) = varint(d, p.cell(d, i)?, p.end)?
+    let (row, at) = varint(d, a, p.end)?
+    f.payload(p, d, at, size, f.usable - 35, row.to_i64())?
+}
+
+pub fn File.index_cell(f: File, p: Page, d: [u8], i: u64) -> Cell fails { Stop } {
+    let (size, at) = varint(d, p.cell(d, i)? + (if p.is_inner() { 4 } else { 0 }), p.end)?
+    f.payload(p, d, at, size, (f.usable - 12) * 64 / 255 - 23, 0)?
+}
+
+@inline
+priv fn File.payload(f: File, p: Page, d: [u8], at: u64, size: u64, most: u64, row: i64) -> Cell fails { Stop } {
+    if size <= most {
+        if at + size > p.end { fail broken("a record goes beyond its page") }
+        return Cell { place: p.place, at, local: size, size, next: 0, row }
+    }
+    let least = (f.usable - 12) * 32 / 255 - 23
+    let local = least + (size - least) % (f.usable - 4)
+    if local > most { local = least }
+    if at + local + 4 > p.end || size > f.pages * f.size { fail broken("a record goes beyond its page") }
+    Cell { place: p.place, at, local, size, next: std.bytes.load_u32_be(d, at + local).to_u64(), row }
+}
+
+/// Puts a record that lies on several pages together at the end of `into`.
+pub fn File.join(f: File, x: Cell, mut into: std.bytes.Bytes) -> Cell fails { Stop } {
+    let at = into.len()
+    into.push_bytes(f.bytes(x.place)[x.at..x.at + x.local])
+    let (left, n) = (x.size - x.local, x.next)
+    while left > 0 {
+        let (place, start) = f.find(n)?
+        let d = f.bytes(place)
+        let some = std.num.min<u64>(left, f.usable - 4)
+        into.push_bytes(d[start + 4..start + 4 + some])
+        n = std.bytes.load_u32_be(d, start).to_u64()
+        left -= some
+    }
+    Cell { place: .Heap, at, local: x.size, size: x.size, next: 0, row: x.row }
+}
+
+/// A field of a record that is asked for, and the register it goes to.
+@derive(Copy)
+pub struct Want {
+    field: u64
+    reg: u32
+    /// A whole number in this column counts as a real one.
+    real: bool
+    /// What it holds where the record is older than the column.
+    other: Val
+}
+
+const SIZES: [u8; 10] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0]
+
+@inline
+fn size_of_kind(k: u64) -> u64 { if k >= 12 { (k - 12) >> 1 } else if k < 10 { SIZES[k].to_u64() } else { 0 } }
+
+/// A value of a record. Its bytes must be there.
+@inline
+fn value_at(d: [u8], place: Place, k: u64, at: u64) -> Val {
+    if k >= 12 { return Val { kind: if k & 1 == 1 { .Text } else { .Blob }, place, part: 0, len: ((k - 12) >> 1).to_u32(), bits: at } }
+    match k {
+        1 => int(d[at].to_i8().to_i64())
+        2 => int(std.bytes.load_i16_be(d, at).to_i64())
+        3 => int(std.bytes.load_i24_be(d, at).to_i64())
+        4 => int(std.bytes.load_i32_be(d, at).to_i64())
+        5 => int(std.bytes.load_i16_be(d, at).to_i64() << 32 | std.bytes.load_u32_be(d, at + 2).to_i64())
+        6 => int(std.bytes.load_i64_be(d, at))
+        7 => real(std.f64.from_bits(std.bytes.load_u64_be(d, at)))
+        8 => int(0)
+        9 => int(1)
+        _ => NULL
+    }
+}
+
+/// Reads the fields asked for. False if some lie on other pages: then the record has to be joined first.
+@inline
+pub fn read_fields(d: [u8], x: Cell, wants: [Want], mut regs: Vec<Val>) -> bool fails { Stop } {
+    if wants.len() == 0 { return true }
+    let end = x.at + x.local
+    let whole = x.local == x.size
+    let (size, at) = varint(d, x.at, end)?
+    let kinds = x.at + size
+    let body = kinds
+    if kinds > end || size < at - x.at {
+        if !whole { return false }
+        fail broken("a record's head is too long")
+    }
+    let field: u64 = 0
+    let k: u64 = 0
+    while at < kinds {
+        let (kind, next) = varint(d, at, kinds)?
+        at = next
+        let wide = size_of_kind(kind)
+        if field == wants[k].field {
+            if body + wide > end || wide > end {
+                if !whole { return false }
+                fail broken("a record is shorter than its head says")
+            }
+            let v = value_at(d, x.place, kind, body)
+            regs[wants[k].reg] = if wants[k].real && v.kind is .Int { real(v.i().to_f64()) } else { v }
+            k += 1
+            if k == wants.len() { return true }
+        }
+        body += wide
+        // Sizes come from the file. They must not add up beyond 64 bits.
+        if body > 1u64 << 60 { fail broken("a record is larger than the file") }
+        field += 1
+    }
+    while k < wants.len() {
+        regs[wants[k].reg] = wants[k].other
+        k += 1
+    }
+    true
+}
+
+/// How many fields a record has.
+pub fn count_fields(d: [u8], x: Cell) -> u64 fails { Stop } {
+    let end = x.at + x.local
+    let (size, at) = varint(d, x.at, end)?
+    let kinds = std.num.min<u64>(x.at + size, end)
+    let n: u64 = 0
+    while at < kinds {
+        at = varint(d, at, kinds)?.1
+        n += 1
+    }
+    n
+}
