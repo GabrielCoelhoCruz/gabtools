@@ -2,7 +2,8 @@
 """Races gabtools (mine), the tools from the Blood repository (site), Maria's tools (maria) and the usual ones.
 
 Runs on Linux, where all of them build: three.py [--runs N] [--only WORD] [--json FILE]. Binaries: $MINE, $SITE, $MARIA.
-Every run's status and answer is checked. Sides take turns, and the first round isn't counted.
+Output goes to a file in memory: through a pipe, the reader would be the slowest part. The answers of the first round are
+compared, and that round isn't counted. In every other one, status and size must stay the same. Sides take turns.
 """
 import argparse, collections, hashlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
 a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); A = a.parse_args()
@@ -55,8 +56,12 @@ J = {
  'shell: start': (sh('echo hi'), None), 'shell: count to 300,000': (sh('i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; echo $i'), None), 'shell: read 20,000 lines': (sh('n=0; while read a b; do n=$((n+1)); done < two; echo $n $b'), None),
  'shell: start 300 programs': (sh('for i in $(seq 300); do /bin/true; done; echo $?'), None), 'shell: 300 pipes': (sh('for i in $(seq 300); do echo $i | cat; done'), None), 'shell: 3,000 $(echo)': (sh('for i in $(seq 3000); do x=$(echo $i); done; echo $x'), None),
 }
+OUT = '/dev/shm/three.out'
+class Ran: pass
 def go(c):
-    u = resource.getrusage(resource.RUSAGE_CHILDREN); t = time.perf_counter(); p = subprocess.run(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL); w = time.perf_counter()-t; v = resource.getrusage(resource.RUSAGE_CHILDREN)
+    with open(OUT, 'wb') as f, open(OUT+'.err', 'wb') as e:
+        u = resource.getrusage(resource.RUSAGE_CHILDREN); t = time.perf_counter(); code = subprocess.run(c, stdout=f, stderr=e, stdin=subprocess.DEVNULL).returncode; w = time.perf_counter()-t; v = resource.getrusage(resource.RUSAGE_CHILDREN)
+    p = Ran(); p.returncode = code; p.size = os.path.getsize(OUT)
     return w*1e3, (v.ru_utime+v.ru_stime-u.ru_utime-u.ru_stime)*1e3, p
 out = {}; bad = 0; print('load', os.getloadavg(), 'cores', os.cpu_count(), 'runs', A.runs)
 print(f'{"job":31}'+''.join(f'{s:>17}' for s in ('usual', 'site', 'maria', 'mine'))+'   mine against the best other')
@@ -64,16 +69,19 @@ for name, (sides, view) in J.items():
     if A.only not in name: continue
     sides = {k: v for k, v in sides.items() if not A.sides or k in A.sides.split(',')}
     if name.startswith('search a folder'): view = lambda o: found(o) > 0
-    X = {k: [] for k in sides}; answers = {}; order = list(sides)
+    X = {k: [] for k in sides}; answers = {}; firsts = {}; changed = []; order = list(sides)
     for i in range(A.runs+1):
         for k in order[i % len(order):]+order[:i % len(order)]:
             w, c, p = go(sides[k])
-            if i == 0: answers[k] = (p.returncode if not name.startswith('diff,') else p.returncode == 1, (view or (lambda o: hashlib.md5(o).hexdigest()))(p.stdout) if p.stdout else 'EMPTY '+p.stderr.decode()[:150], len(p.stdout), found(p.stdout) if name.startswith('search') else '')
-            else: X[k].append((w, c))
+            if i == 0:
+                p.stdout = open(OUT, 'rb').read(); p.stderr = open(OUT+'.err', 'rb').read(); firsts[k] = (p.returncode, p.size); answers[k] = (p.returncode if not name.startswith('diff,') else p.returncode == 1, (view or (lambda o: hashlib.md5(o).hexdigest()))(p.stdout) if p.stdout else 'EMPTY '+p.stderr.decode()[:150], len(p.stdout), found(p.stdout) if name.startswith('search') else '')
+            else:
+                X[k].append((w, c))
+                if (p.returncode, p.size) != firsts[k] and 'summary' not in name: changed.append((k, firsts[k], (p.returncode, p.size)))
     m = {k: (st.median(x[0] for x in v), min(x[0] for x in v), max(x[0] for x in v), st.median(x[1] for x in v)) for k, v in X.items()}
-    ref = answers.get('usual') or answers.get('bash') or next(iter(answers.values())); wrong = [k for k, x in answers.items() if x[:2] != ref[:2]]; bad += bool(wrong or 'EMPTY' in str(ref[1]) or not ref[0] in (0, True)); out[name] = {k: dict(zip(('median', 'min', 'max', 'cpu'), map(lambda x: round(x, 2), v))) for k, v in m.items()}
+    ref = answers.get('usual') or answers.get('bash') or next(iter(answers.values())); wrong = [k for k, x in answers.items() if x[:2] != ref[:2]]; bad += bool(wrong or changed or 'EMPTY' in str(ref[1]) or not ref[0] in (0, True)); out[name] = {k: dict(zip(('median', 'min', 'max', 'cpu'), map(lambda x: round(x, 2), v))) for k, v in m.items()}
     best = min((m[k][0], k) for k in m if k != 'mine') if 'mine' in m and len(m) > 1 else None
     cell = lambda k: f'{m[k][0]:9.1f}/{m[k][3]:<7.1f}' if k in m else ' '*13+'-   '
-    print(f'{name:31}'+cell('usual' if 'usual' in m else 'bash')+cell('site' if 'site' in m else 'dash')+cell('maria')+cell('mine')+(f'  {best[0]/m["mine"][0]:5.2f}x {best[1]}' if best else '')+('' if not wrong else f'  DIFFERENT {wrong}: {[(k, x[0], str(x[1])[:160]) for k, x in answers.items() if k in wrong or x is ref]}')+(f'  hits {[x[3] for x in answers.values()]}' if 'folder' in name and 'search' in name else ''), flush=True)
+    print(f'{name:31}'+cell('usual' if 'usual' in m else 'bash')+cell('site' if 'site' in m else 'dash')+cell('maria')+cell('mine')+(f'  {best[0]/m["mine"][0]:5.2f}x {best[1]}' if best else '')+(f'  CHANGED {changed[:3]}' if changed else '')+('' if not wrong else f'  DIFFERENT {wrong}: {[(k, x[0], str(x[1])[:160]) for k, x in answers.items() if k in wrong or x is ref]}')+(f'  hits {[x[3] for x in answers.values()]}' if 'folder' in name and 'search' in name else ''), flush=True)
 print(f'{len(out)} jobs, {bad} with different answers. Wall/processor time in ms, medians. In shell jobs the second column is dash.')
 if A.json: json.dump(out, open(A.json, 'w'), indent=1)

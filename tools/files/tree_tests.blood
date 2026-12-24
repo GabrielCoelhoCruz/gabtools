@@ -1,0 +1,55 @@
+// The tests of `lib/tree` are here because a library can't make system calls in its own.
+namespace files
+
+priv fn listed(root: str, all: bool) -> str needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for f in tree.files([root.clone()], all) { out.push(f.rel()) }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+test "ignore files hold where they are and below, and a later one can take a file back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("tree") { r =>
+        for d in ["${r}/.git/info", "${r}/a/b/c", "${r}/out/x", "${r}/a/build"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("${r}/.gitignore", "*.log\n/out\nbuild/\n")?
+        std.sys.write_text("${r}/a/.gitignore", "!keep.log\n/b/only-here\n")?
+        std.sys.write_text("${r}/a/b/.ignore", "secret\n")?
+        for p in ["${r}/1.log", "${r}/2.ts", "${r}/a/keep.log", "${r}/a/b/only-here", "${r}/a/b/c/only-here", "${r}/a/b/c/secret", "${r}/a/b/c/keep.log", "${r}/out/x/3", "${r}/a/build/4", "${r}/.hidden", "${r}/.git/HEAD"] { std.sys.write_text(p, "")? }
+        assert listed(r, false) == "2.ts a/b/c/keep.log a/b/c/only-here a/keep.log"
+        assert listed(r, true).contains(".git/HEAD") && listed(r, true).contains("out/x/3") && listed(r, true).contains("a/b/c/secret")
+        }?
+    }
+}
+
+test "outside a checkout .gitignore says nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("tree") { r =>
+        std.sys.Fs.make_dir_all("${r}/a")?
+        for p in ["${r}/.gitignore", "${r}/a/.gitignore"] { std.sys.write_text(p, "*.log\n")? }
+        std.sys.write_text("${r}/a/x.log", "")?
+        assert listed(r, false) == "a/x.log"
+        }?
+    }
+}
+
+test "a folder with many files goes out in parts, and every one once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("tree") { r =>
+            for i in 0..90 { std.sys.write_text("${r}/${i}", "x")? }
+            let w = tree.Walk.new([r.clone()], tree.Options { all: true, sizes: true, batch: 8 })
+            let parts = std.tasks.run_workers(4) { _i =>
+                let me = tree.Worker.new()
+                let mine: Vec<str> = []
+                while w.next(mut me) { for f in me.files { if f.size == 1 && me.number == 1 { mine.push(me.path_of(f)) } } }
+                mine
+            }
+            w.close()
+            let seen: Vec<str> = []
+            for p in parts { for x in p { seen.push(x.clone()) } }
+            seen.sort()
+            seen.dedup()
+            assert seen.len() == 90
+        }?
+    }
+}

@@ -1,5 +1,10 @@
 namespace core
 
+priv fn sorted(d: [u8], reverse: bool, numeric: bool, once: bool) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let order: lines.Order = if !numeric { .Bytes } else if once { .NumberOnly } else { .Number }
+    lines.sorted(d, lines.split(d), order, lines.Look { reverse, once })
+}
+
 priv fn text(parts: Vec<std.bytes.Bytes>) -> str {
     let out = ""
     for b in parts { out.push(std.text.from_utf8_lossy(b.view_of())) }

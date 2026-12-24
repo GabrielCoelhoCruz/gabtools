@@ -14,15 +14,6 @@ pub struct Item {
     size: u64
 }
 
-/// What one folder holds itself, without the folders in it.
-pub struct Listed {
-    folders: Vec<str>
-    files: Vec<Item>
-    size: u64
-    count: u64
-    unreadable: bool
-}
-
 pub struct Total {
     folders: Vec<Item>
     files: Vec<Item>
@@ -37,84 +28,67 @@ priv fn trim(mut items: Vec<Item>, keep: u64) {
     items.truncate(keep)
 }
 
-/// Reads one folder. macOS tells the sizes along with the names. Elsewhere each file is asked for its own.
-priv fn list(folder: str, keep: u64) -> Listed needs { std.os.Libc, walk.DarwinBulkSys } {
-    let l = Listed { folders: [], files: [], size: 0, count: 0, unreadable: false }
-    let names = std.bytes.Bytes.new()
-    try {
-        let dir = std.os.DirFd.open_dir(folder)?
-        defer std.os.DirFd.close_quiet(move dir)
-        let items: Vec<walk.RawDirItem> = []
-        let buffer = std.bytes.Bytes.new()
-        let _ = walk.list_dir_raw(dir, walk.RawListConfig { scan_ignore_dots: false, sort_entries: false, files_and_dirs_only: true, want_meta: true }, { _name => true }, mut buffer, mut names, mut items)?
-        let least: u64 = 0
-        for x in items {
-            let from = x.off.to_u64()
-            let name = names.view_range(from, from + x.len.to_u64())
-            if x.kind is .Dir {
-                l.folders.push(std.path.join(folder, std.text.from_utf8_lossy(name)))
-                continue
-            }
-            let size = if x.meta.present { x.meta.size } else {
-                // 0x100 on Linux and 0x20 on macOS: don't follow links.
-                let got: Option<std.sys.CStat> = try dir.fstatat_bytes(name, if std.os.linux() { 0x100 } else { 0x20 })
-                let .Some(st) = got else {
-                    l.unreadable = true
-                    continue
-                }
-                std.sys.stat_meta(st).len
-            }
-            l.size += size
-            l.count += 1
-            if size <= least { continue }
-            l.files.push(Item { path: std.path.join(folder, std.text.from_utf8_lossy(name)), size })
-            if l.files.len() >= keep * 2 + 16 {
-                trim(mut l.files, keep)
-                least = if keep > 0 { l.files[l.files.len() - 1].size } else { std.u64.MAX }
-            }
-        }
-    } catch { std.os.Errno { .. } => l.unreadable = true }
-    l
-}
+/// What one worker found. A folder has its number, that of the one it is in, and what it holds itself.
+priv struct Share { folders: Vec<Folder>, files: Vec<Item>, count: u64, unreadable: u64 }
+priv struct Folder { number: u64, up: u64, path: str, size: u64 }
 
-/// Reads a tree level by level, each on all processors, and adds every file to all folders above it. Of the files,
-/// it keeps the `keep` largest.
-pub fn measure(root: str, keep: u64) -> Total needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+/// Reads a tree and adds every file to all folders above it. Of the files, it keeps the `keep` largest.
+pub fn measure(root: str, keep: u64) -> Total needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new([root.clone()], tree.Options { all: true, sizes: true })
+    let shares = std.tasks.run_workers(tree.workers()) { _i => weigh_some(w, keep) }
+    w.close()
     let t = Total { folders: [], files: [], size: 0, count: 0, unreadable: 0 }
-    let parents: Vec<u64> = []
-    let level: Vec<str> = [root.clone()]
-    let above: Vec<u64> = [0]
-    while !level.is_empty() {
-        let lists = std.tasks.par_map_dynamic(level, if level.len() > 256 { 4 } else { 1 }) { path => list(path, keep) }
-        let next: Vec<str> = []
-        let next_above: Vec<u64> = []
-        for i in 0..lists.len() {
-            let own = t.folders.len()
-            t.count += lists[i].count
-            if lists[i].unreadable { t.unreadable += 1 }
-            for f in lists[i].files { t.files.push(Item { path: f.path.clone(), size: f.size }) }
-            if t.files.len() > 100_000 { trim(mut t.files, keep) }
-            t.folders.push(Item { path: level[i].clone(), size: lists[i].size })
-            parents.push(above[i])
-            for d in lists[i].folders {
-                next.push(d.clone())
-                next_above.push(own)
+    let above: Vec<u64> = []
+    for s in move shares {
+        let Share { folders, files, count, unreadable } = move s
+        t.count += count
+        t.unreadable += unreadable
+        t.files.append_move(move files)
+        for f in move folders {
+            let Folder { number, up, path, size } = move f
+            while t.folders.len() < number {
+                t.folders.push(Item { path: "", size: 0 })
+                above.push(0)
             }
+            t.folders[number - 1] = Item { path: if path == "" { "." } else { path }, size }
+            above[number - 1] = up
         }
-        level = move next
-        above = move next_above
     }
-    // Folders come after the one they are in, so from the end each is complete when it is added on.
+    if t.folders.is_empty() { t.unreadable = 1 }
+    // A folder is read before those in it, so its number is lower. From the end, each is complete when it is added on.
     let i = t.folders.len()
     while i > 1 {
         i -= 1
         let size = t.folders[i].size
-        t.folders[parents[i]].size += size
+        t.folders[above[i] - 1].size += size
     }
-    t.size = t.folders[0].size
+    if i == 1 { t.size = t.folders[0].size }
     t.folders.sort_by { a, b => b.size.cmp(a.size) }
     trim(mut t.files, keep)
     t
+}
+
+priv fn weigh_some(w: tree.Walk, keep: u64) -> Share needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    let s = Share { folders: [], files: [], count: 0, unreadable: 0 }
+    let me = tree.Worker.new()
+    // No file up to this size can be among the largest.
+    let least: u64 = if keep > 0 { 0 } else { std.u64.MAX }
+    while w.next(mut me) {
+        let size: u64 = 0
+        for f in me.files {
+            size += f.size
+            if f.size <= least { continue }
+            s.files.push(Item { path: me.path_of(f), size: f.size })
+            if s.files.len() >= keep * 2 + 16 {
+                trim(mut s.files, keep)
+                least = s.files[s.files.len() - 1].size
+            }
+        }
+        s.count += me.files.len()
+        if me.unreadable { s.unreadable += 1 }
+        s.folders.push(Folder { number: me.number, up: me.up, path: me.path.clone(), size })
+    }
+    s
 }
 
 pub fn human(n: u64) -> str {

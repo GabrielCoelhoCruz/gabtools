@@ -60,15 +60,22 @@ test "the rest is counted when the output is full" {
     assert render(found, 1) == "a\n  1: t\n  (2 more)\n6 matching lines in 2 files, 1 shown\nnot shown: b 3\n"
 }
 
-test "ignored, hidden and binary files are left out" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
-        std.sys.Fs.make_dir_all("/r/.git")?
-        std.sys.write_text("/r/.gitignore", "out.txt\n")?
-        for f in ["in.txt", "out.txt", ".hidden"] { std.sys.write_text("/r/$f", "needle\n")? }
-        assert list_files(["/r"], false) == ["/r/in.txt"]
-        std.sys.write_text("/r/m", "\u{feff}needle\n")?
-        assert search_file("/r/m", matcher("^needle", false, false)?, 5, 80).total == 1
-        std.sys.write_text("/r/b", "needle\0")?
-        assert search_file("/r/b", matcher("needle", false, false)?, 5, 80).total == 0
+test "ignored, hidden and binary files are left out, and long ones read to the end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("look") { r =>
+            std.sys.Fs.make_dir_all("${r}/.git")?
+            std.sys.write_text("${r}/.gitignore", "out.txt\n")?
+            for f in ["in.txt", "out.txt", ".hidden"] { std.sys.write_text("${r}/$f", "needle\n")? }
+            std.sys.write_text("${r}/marked", "\u{feff}needle\n")?
+            std.sys.write_text("${r}/binary", "needle\0")?
+            let long = std.bytes.Bytes.new()
+            for _i in 0..70_000 { long.push_str("0123456789") }
+            long.push_str("\nneedle")
+            std.sys.Fs.write_atomic("${r}/long", long.view_of())?
+            let found = search_all([r.clone()], false, matcher("^needle", false, false)?, 5, 80)
+            found.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+            assert [f.path[r.len() + 1..f.path.len()].clone() for f in found] == ["in.txt", "long", "marked"]
+            assert found[1].hits[0].line == 2
+        }?
     }
 }

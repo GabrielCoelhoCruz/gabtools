@@ -2,6 +2,7 @@ Package {
     name: "files"
     version: "0.1.0"
     entry: "files.main"
+    ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "tree", caps: [.Env, .Fs] }
         Dep { name: "walk", source: .Blood, caps: [.Fs, .Env], allow_ffi: true }

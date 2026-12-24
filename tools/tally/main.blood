@@ -92,7 +92,7 @@ pub fn render(d: [u8], counted: Vec<Vec<Entry>>, top: u64) -> Vec<std.bytes.Byte
     let by_count: Map<u64, Vec<lines.Row>> = Map.new()
     for part in counted { for e in part {
         let i = by_count.ensure(e.count, [])
-        by_count.with_value_mut(i) { mut rows => rows.push(lines.Row { head: 0, from: e.from, to: e.to }) }
+        by_count.with_value_mut(i) { mut rows => rows.push(lines.Row.new(0, e.from, e.to)) }
     } }
     let counts: Vec<u64> = by_count.keys_view().to_vec()
     counts.sort_by { a, b => b.cmp(a) }
@@ -105,18 +105,7 @@ pub fn render(d: [u8], counted: Vec<Vec<Entry>>, top: u64) -> Vec<std.bytes.Byte
         start.push("${n} ")
         let rows: Vec<lines.Row> = by_count.get(n) ?? []
         let total = rows.len()
-        let parts = lines.sort(d, chunks(rows), .Bytes)
-        parts.reverse()
-        let texts = std.tasks.par_map_dynamic(parts, 1) { sorted =>
-            let text = std.bytes.Bytes.new()
-            for k in 0..sorted.len() {
-                let r = sorted[sorted.len() - 1 - k]
-                text.push_str(start)
-                text.push_bytes(d[r.from..r.to])
-                text.push_byte('\n')
-            }
-            text
-        }
+        let texts = lines.sorted(d, chunks(rows), .Bytes, lines.Look { front: start, reverse: true })
         if total <= left {
             out.append_move(move texts)
             left -= total

@@ -37,9 +37,25 @@ pub fn pieces(d: [u8], count: u64) -> Vec<(u64, u64)> {
 /// How many pieces to cut a text into: one if it is small, else some for every processor.
 pub fn share(size: u64) -> u64 needs { std.tasks.Tasks } { if size < LARGE { 1 } else { std.num.min<u64>(std.tasks.Tasks.width() * 4, size / 65_536) } }
 
-/// One line. `head` settles most comparisons.
+/// One line. `head` settles most comparisons. `place` holds where it starts and, in the low 24 bits, how long it is.
 @derive(Copy)
-pub struct Row { head: u64, from: u64, to: u64 }
+pub struct Row { head: u64, place: u64 }
+
+/// A line as long as this or longer. Its end has to be looked up.
+priv const LONG: u64 = 0xff_ffff
+
+@inline
+pub fn Row.new(head: u64, from: u64, to: u64) -> Row { Row { head, place: from << 24 | std.num.min<u64>(to - from, LONG) } }
+
+@inline
+pub fn Row.from(r: Row) -> u64 { r.place >> 24 }
+
+@inline
+pub fn Row.to(r: Row, d: [u8]) -> u64 {
+    let n = r.place & LONG
+    let from = r.place >> 24
+    if n < LONG { from + n } else { std.bytes.find_byte(d, from + n, d.len(), '\n') }
+}
 
 pub enum Order {
     Bytes,
@@ -48,6 +64,10 @@ pub enum Order {
     /// By the number alone. Lines with equal ones stay as they are.
     NumberOnly,
 }
+
+/// How sorted lines are written: what stands in front of each, from the last to the first, and of equal ones only the
+/// first.
+pub struct Look { front: str = "", reverse: bool = false, once: bool = false }
 
 /// Lines to sort: all of a piece of text, or some that were picked.
 pub enum Part { Piece { from: u64, to: u64 }, Rows { rows: Vec<Row> } }
@@ -59,106 +79,245 @@ pub fn split(d: [u8]) -> Vec<Part> needs { std.tasks.Tasks } {
     out
 }
 
-/// Calls `f` with where each line starts and ends, without its line end, until it says false.
-priv fn each(d: [u8], p: Part, f: |u64, u64| -> bool) {
-    match p {
-        .Piece { from, to } => {
-            let at = from
-            while at < to {
-                let end = std.bytes.find_byte(d, at, to, '\n')
-                if !f(at, end) { return }
-                at = end + 1
-            }
-        }
-        .Rows { rows } => for r in rows { if !f(r.from, r.to) { return } }
+/// Goes through the lines of a piece of text, 32 bytes at a time.
+@derive(Copy)
+pub struct Cursor {
+    at: u64
+    to: u64
+    /// The line ends among the 32 bytes before `next`, one bit each.
+    priv ends: u32
+    priv next: u64
+}
+
+pub fn Cursor.new(from: u64, to: u64) -> Cursor { Cursor { at: from, to, ends: 0, next: from } }
+
+/// Where the line that starts at `at` ends. The next one starts behind that. Ask only while `at < to`.
+@inline
+pub fn Cursor.line_end(mut c: Cursor, d: [u8]) -> u64 {
+    while c.ends == 0 && c.next + 32 <= c.to {
+        c.ends = (std.simd.u8x32.load(d, c.next) == std.simd.u8x32.splat('\n')).bitmask()
+        c.next += 32
     }
+    let end: u64 = 0
+    if c.ends != 0 {
+        end = c.next - 32 + c.ends.trailing_zeros().to_u64()
+        c.ends &= c.ends - 1
+    } else { end = std.bytes.find_byte(d, std.num.max(c.at, c.next), c.to, '\n') }
+    c.at = end + 1
+    end
 }
 
 /// Eight bytes from `at` as a number that orders as they do. Past the line's end they count as zeros.
 @inline
 pub fn eight(d: [u8], at: u64, to: u64) -> u64 {
     if at + 8 <= to { return std.bytes.load_u64_be(d, at) }
+    if at >= to { return 0 }
+    if at + 8 <= d.len() { return std.bytes.load_u64_be(d, at) & (std.u64.MAX << (64 - (to - at) * 8)) }
     let head: u64 = 0
     for i in 0..8 { head = (head << 8) | (if at + i < to { d[at + i].to_u64() } else { 0 }) }
     head
 }
 
-/// Sorts lines. The result comes in parts, each sorted and all of it before the next.
-pub fn sort(d: [u8], parts: Vec<Part>, order: Order) -> Vec<Vec<Row>> needs { std.tasks.Tasks } {
-    if parts.is_empty() { return [] }
-    let bytes = order is .Bytes
+/// Lines dealt out to buckets, each of which can be sorted by itself: `spread[part][bucket]`.
+///
+/// Every worker takes some of the text. A sample of the lines sets the limits between the buckets.
+priv struct Dealt { spread: Vec<Vec<Vec<Row>>>, count: u64, skip: u64 }
+
+priv fn deal_all(d: [u8], parts: Vec<Part>, bytes: bool) -> Dealt needs { std.tasks.Tasks } {
     // What all lines start with decides nothing.
     let skip = if bytes { common(d, parts) } else { 0 }
-    let limits = if parts.len() < 2 || std.tasks.Tasks.width() < 2 { [] } else { limits_of(d, parts, skip, bytes) }
-    let spread = std.tasks.par_map_dynamic(parts, 1) { p =>
-        let buckets: Vec<Vec<Row>> = []
-        for _i in 0..limits.len() + 1 { buckets.push([]) }
-        each(d, p) { from, to =>
-            let head = if bytes { eight(d, from + skip, to) } else { number_head(d, from, to) }
-            let low: u64 = 0
-            let high = limits.len()
-            while low < high {
-                let middle = (low + high) / 2
-                if limits[middle] <= head { low = middle + 1 } else { high = middle }
-            }
-            buckets[low].push(Row { head, from, to })
-            true
-        }
-        buckets
-    }
-    let numbers: Vec<u64> = [i for i in 0..limits.len() + 1]
-    std.tasks.par_map_dynamic(numbers, 1) { b =>
-        let n: u64 = 0
-        for s in spread { n += s[b].len() }
-        let rows = Vec.with_capacity<Row>(n)
-        for s in spread { rows.append_copy(s[b]) }
-        by_head(mut rows)
-        let only = order is .NumberOnly
-        let i: u64 = 0
-        while i < rows.len() {
-            let j = i + 1
-            while j < rows.len() && rows[j].head == rows[i].head { j += 1 }
-            if j - i > 1 { if bytes { settle_bytes(d, mut rows, i, j, skip) } else {
-                let same: Vec<Row> = rows[i..j].to_vec()
-                same.sort_by { x, y =>
-                    let k = compare_numbers(d, number_at(d, x.from, x.to), number_at(d, y.from, y.to))
-                    if !(k is .Equal) { k } else if only { x.from.cmp(y.from) } else { std.bytes.cmp(d[x.from..x.to], d[y.from..y.to]) }
-                }
-                for k in 0..same.len() { rows[i + k] = same[k] }
-            } }
-            i = j
-        }
-        rows
-    }
+    let limits = if parts.len() < 2 || std.tasks.Tasks.width() < 2 { Limits { heads: [], base: 0, shift: 0, first: [0] } } else { limits_of(d, parts, skip, bytes) }
+    let spread = std.tasks.par_map_dynamic(parts, 1) { p => deal(d, p, limits, skip, bytes) }
+    Dealt { spread, count: limits.heads.len() + 1, skip }
 }
 
-/// Sorts by the heads alone. The heads of one bucket lie close together, so a head without what they share and a
-/// row's place fit in one number, and numbers sort without a single comparison.
-priv fn by_head(mut rows: Vec<Row>) {
-    let n = rows.len()
-    if n < 2 { return }
-    let (least, most) = (rows[0].head, rows[0].head)
-    for r in rows {
-        least = std.num.min(least, r.head)
-        most = std.num.max(most, r.head)
+/// Sorts one bucket and writes it while it is still in the processor's cache.
+priv fn bucket_text(d: [u8], t: Dealt, b: u64, order: Order, look: Look) -> std.bytes.Bytes {
+    let n: u64 = 0
+    for s in t.spread { n += s[b].len() }
+    let rows = Vec.with_capacity<Row>(n)
+    for s in t.spread { rows.append_copy(s[b]) }
+    let spare = rows.clone()
+    by_head(mut rows, mut spare, 0, n)
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n && rows[j].head == rows[i].head { j += 1 }
+        if j - i > 1 { if order is .Bytes { settle_bytes(d, mut rows, mut spare, i, j, t.skip) } else { settle_numbers(d, mut rows, i, j, order is .NumberOnly) } }
+        i = j
     }
-    if least == most { return }
-    let place_bits = 64 - (n - 1).leading_zeros()
-    let head_bits = 64 - (most - least).leading_zeros()
-    if n < 64 || place_bits + head_bits > 64 {
-        rows.sort_by { a, b => a.head.cmp(b.head) }
+    write(d, rows, order, look)
+}
+
+/// Sorts lines and writes them. The text comes in parts, one after the other.
+pub fn sorted(d: [u8], parts: Vec<Part>, order: Order, look: Look) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let dealt = deal_all(d, parts, order is .Bytes)
+    let numbers: Vec<u64> = [i for i in 0..dealt.count]
+    let out = std.tasks.par_map_dynamic(numbers, 1) { b => bucket_text(d, dealt, b, order, look) }
+    if look.reverse { out.reverse() }
+    out
+}
+
+/// Sorts lines and prints them. What is in order goes out while the rest is still being sorted.
+pub fn print_sorted(d: [u8], parts: Vec<Part>, order: Order, look: Look) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let dealt = deal_all(d, parts, order is .Bytes)
+    let count = dealt.count
+    if count == 1 {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(bucket_text(d, dealt, 0, order, look).view_of())?
         return
     }
-    let keys = Vec.with_capacity<u64>(n)
-    for i in 0..n { keys.push((rows[i].head - least) << place_bits | i) }
-    std.slice.sort_u64_stable(mut keys)
-    let old = rows.clone()
-    let mask = (1u64 << place_bits) - 1
-    for i in 0..n { rows[i] = old[keys[i] & mask] }
+    let done: std.sync.Channel<(u64, std.bytes.Bytes)> = std.sync.Channel.unbounded()
+    let taken = std.sync.Atomic.new<u64>(0)
+    let ended = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), count) + 1) { w =>
+        if w == 0 { print_in_order(done, count) } else {
+            loop {
+                let k = taken.fetch_add(1, .Relaxed)
+                if k >= count { break }
+                let _ = done.send((k, bucket_text(d, dealt, if look.reverse { count - 1 - k } else { k }, order, look)))
+            }
+            Option<std.sys.IoError>.None
+        }
+    }
+    std.sync.Channel.release(move done)
+    for e in move ended { if e is .Some(x) { fail x } }
 }
 
-/// Heads that cut the lines into parts of about the same size, judged by a sample.
-priv fn limits_of(d: [u8], parts: Vec<Part>, skip: u64, bytes: bool) -> Vec<u64> needs { std.tasks.Tasks } {
+/// Prints `count` texts by their numbers, in whatever order they come.
+priv fn print_in_order(texts: std.sync.Channel<(u64, std.bytes.Bytes)>, count: u64) -> Option<std.sys.IoError> needs { std.sys.Stdio } {
+    let waiting: Vec<Option<std.bytes.Bytes>> = []
+    for _i in 0..count { waiting.push(.None) }
+    let next: u64 = 0
+    let failed: Option<std.sys.IoError> = .None
+    let open = true
+    while next < count {
+        let got: Option<(u64, std.bytes.Bytes)> = try texts.recv()
+        let .Some((k, text)) = got else { break }
+        waiting[k] = .Some(text)
+        while next < count && waiting[next] is .Some(ready) {
+            if open {
+                let wrote = try std.sys.Stdio.write_out_or_broken_pipe(ready.view_of())
+                open = wrote is .Ok(true)
+                if wrote is .Err(e) { failed = .Some(e) }
+            }
+            waiting[next] = .None
+            next += 1
+        }
+    }
+    failed
+}
+
+/// Deals the lines of one part out to buckets.
+priv fn deal(d: [u8], p: Part, limits: Limits, skip: u64, bytes: bool) -> Vec<Vec<Row>> {
+    let buckets: Vec<Vec<Row>> = []
+    let some = lines_in(d, p) / (limits.heads.len() + 1) * 5 / 4 + 8
+    for _i in 0..limits.heads.len() + 1 { buckets.push(Vec.with_capacity<Row>(some)) }
+    match p {
+        .Piece { from, to } => {
+            let c = Cursor.new(from, to)
+            while c.at < to {
+                let start = c.at
+                let end = c.line_end(d)
+                let head = if bytes { eight(d, start + skip, end) } else { number_head(d, start, end) }
+                buckets[limits.bucket(head)].push(Row.new(head, start, end))
+            }
+        }
+        .Rows { rows } => for r in rows {
+            let head = if bytes { eight(d, r.from() + skip, r.to(d)) } else { number_head(d, r.from(), r.to(d)) }
+            buckets[limits.bucket(head)].push(Row { head, place: r.place })
+        }
+    }
+    buckets
+}
+
+priv fn write(d: [u8], rows: Vec<Row>, order: Order, look: Look) -> std.bytes.Bytes {
+    let size = rows.len() * (look.front.len() + 1)
+    for r in rows { size += if r.place & LONG < LONG { r.place & LONG } else { r.to(d) - r.from() } }
+    let text = std.bytes.Bytes.with_capacity(size)
+    for k in 0..rows.len() {
+        let i = if look.reverse { rows.len() - 1 - k } else { k }
+        let r = rows[i]
+        if look.once && i > 0 && (if order is .Bytes { std.bytes.eq(d[rows[i - 1].from()..rows[i - 1].to(d)], d[r.from()..r.to(d)]) } else { same_number(d, rows[i - 1], r) }) { continue }
+        if look.front.len() > 0 { text.push_str(look.front) }
+        let from = r.from()
+        let to = r.to(d)
+        // With its line end, where the text has one behind the line. Only the last line may lack it.
+        if to < d.len() { text.push_bytes(d[from..to + 1]) } else {
+            text.push_bytes(d[from..to])
+            text.push_byte('\n')
+        }
+    }
+    text
+}
+
+/// About how many lines a part has, judged by its start.
+priv fn lines_in(d: [u8], p: Part) -> u64 {
+    match p {
+        .Piece { from, to } => {
+            let some = std.num.min<u64>(to - from, 8192)
+            if some == 0 { 0 } else { (std.bytes.count_byte(d[from..from + some], '\n') + 1) * ((to - from) / some + 1) }
+        }
+        .Rows { rows } => rows.len()
+    }
+}
+
+/// Sorts `rows[from..to]` by the heads alone and keeps the order of equal ones: deals them out by the highest bits in
+/// which they differ, and so on in each pile until it is small.
+priv fn by_head(mut rows: Vec<Row>, mut spare: Vec<Row>, from: u64, to: u64) {
+    let n = to - from
+    if n <= 20 {
+        for i in from + 1..std.num.max(to, from + 1) {
+            let r = rows[i]
+            let k = i
+            while k > from && rows[k - 1].head > r.head {
+                rows[k] = rows[k - 1]
+                k -= 1
+            }
+            rows[k] = r
+        }
+        return
+    }
+    let (least, most) = (rows[from].head, rows[from].head)
+    for i in from..to {
+        least = std.num.min(least, rows[i].head)
+        most = std.num.max(most, rows[i].head)
+    }
+    if least == most { return }
+    let bits = 64 - (most - least).leading_zeros()
+    let width = std.num.min<u64>(64 - n.leading_zeros(), 11)
+    let shift = if bits > width { bits - width } else { 0 }
+    let ends = [0u32; 2049]
+    for i in from..to { ends[((rows[i].head - least) >> shift) + 1] += 1 }
+    for k in 1..(1u64 << width) + 1 { ends[k] += ends[k - 1] }
+    for i in from..to {
+        let pile = (rows[i].head - least) >> shift
+        spare[from + ends[pile].to_u64()] = rows[i]
+        ends[pile] += 1
+    }
+    for i in from..to { rows[i] = spare[i] }
+    if shift == 0 { return }
+    // Now each entry holds where its pile ends.
+    let start: u64 = 0
+    for k in 0..1u64 << width {
+        let end = ends[k].to_u64()
+        if end - start > 1 { by_head(mut rows, mut spare, from + start, from + end) }
+        start = end
+    }
+}
+
+/// Heads that cut the lines into buckets of about the same size. `first` says for the high bits of a head which bucket
+/// to start looking from.
+priv struct Limits { heads: Vec<u64>, base: u64, shift: u64, first: Vec<u32> }
+
+@inline
+priv fn Limits.bucket(l: Limits, head: u64) -> u64 {
+    if l.heads.is_empty() { return 0 }
+    let k = if head <= l.base { 0 } else { std.num.min<u64>((head - l.base) >> l.shift, l.first.len() - 1) }
+    let b = l.first[k].to_u64()
+    while b < l.heads.len() && l.heads[b] <= head { b += 1 }
+    b
+}
+
+priv fn limits_of(d: [u8], parts: Vec<Part>, skip: u64, bytes: bool) -> Limits needs { std.tasks.Tasks } {
     let wanted = std.num.min<u64>(std.tasks.Tasks.width() * 8, 256)
     let each_part = wanted * 24 / parts.len() + 1
     let sample: Vec<u64> = []
@@ -174,67 +333,107 @@ priv fn limits_of(d: [u8], parts: Vec<Part>, skip: u64, bytes: bool) -> Vec<u64>
                 .Rows { rows } => {
                     if rows.is_empty() { continue }
                     let r = rows[rows.len() * k / each_part]
-                    (r.from, r.to)
+                    (r.from(), r.to(d))
                 }
             }
             sample.push(if bytes { eight(d, at + skip, to) } else { number_head(d, at, to) })
         }
     }
-    let out: Vec<u64> = []
-    if sample.is_empty() { return out }
+    let heads: Vec<u64> = []
     std.slice.sort_u64_stable(mut sample)
-    for k in 1..wanted {
+    if !sample.is_empty() { for k in 1..wanted {
         let x = sample[k * sample.len() / wanted]
-        if out.is_empty() || out[out.len() - 1] != x { out.push(x) }
+        if heads.is_empty() || heads[heads.len() - 1] != x { heads.push(x) }
+    } }
+    if heads.is_empty() { return Limits { heads, base: 0, shift: 0, first: [0] } }
+    let base = heads[0]
+    let span = heads[heads.len() - 1] - base
+    let bits = if span == 0 { 0 } else { 64 - span.leading_zeros() }
+    let shift = if bits > 11 { bits - 11 } else { 0 }
+    let first = Vec.with_capacity<u32>((span >> shift) + 1)
+    let b: u64 = 0
+    for k in 0..(span >> shift) + 1 {
+        while b < heads.len() && heads[b] - base < k << shift { b += 1 }
+        first.push(b.to_u32())
     }
-    out
+    Limits { heads, base, shift, first }
 }
 
 /// How many bytes all lines start with alike.
 priv fn common(d: [u8], parts: Vec<Part>) -> u64 needs { std.tasks.Tasks } {
-    let first: (u64, u64) = (0, 0)
+    let first: Option<(u64, u64)> = .None
     for p in parts {
-        let any = false
-        each(d, p) { from, to =>
-            first = (from, to)
-            any = true
-            false
+        match p {
+            .Piece { from, to } => if from < to { first = .Some((from, std.bytes.find_byte(d, from, to, '\n'))) }
+            .Rows { rows } => if !rows.is_empty() { first = .Some((rows[0].from(), rows[0].to(d))) }
         }
-        if any { break }
+        if first is .Some(_) { break }
     }
-    let each_part = std.tasks.par_map_dynamic(parts, 1) { p =>
-        let n = first.1 - first.0
-        each(d, p) { from, to =>
-            n = std.num.min<u64>(n, to - from)
-            let k: u64 = 0
-            while k < n && d[first.0 + k] == d[from + k] { k += 1 }
-            n = k
-            n > 0
-        }
-        n
-    }
-    let n = first.1 - first.0
-    for x in each_part { n = std.num.min<u64>(n, x) }
+    let .Some(line) = first else { return 0 }
+    let n = line.1 - line.0
+    let found = std.tasks.par_map_dynamic(parts, 1) { p => alike(d, p, line.0, line.1 - line.0) }
+    for x in found { n = std.num.min<u64>(n, x) }
     n
 }
 
-/// Orders `rows[i..j]`, which are alike up to `depth` and in the eight bytes there, by what follows.
-priv fn settle_bytes(d: [u8], mut rows: Vec<Row>, i: u64, j: u64, depth: u64) {
-    let same: Vec<Row> = rows[i..j].to_vec()
-    let more = false
-    for r in same { if r.to - r.from > depth + 8 { more = true; break } }
-    if !more || same.len() <= 8 {
-        same.sort_by { a, b => std.bytes.cmp(d[a.from + depth..a.to], d[b.from + depth..b.to]) }
-    } else {
-        for r in mut same { r.head = eight(d, r.from + depth + 8, r.to) }
-        by_head(mut same)
-        let a: u64 = 0
-        while a < same.len() {
-            let b = a + 1
-            while b < same.len() && same[b].head == same[a].head { b += 1 }
-            if b - a > 1 { settle_bytes(d, mut same, a, b, depth + 8) }
-            a = b
+/// With how many of the `n` bytes from `first` all lines of a part start.
+priv fn alike(d: [u8], p: Part, first: u64, n: u64) -> u64 {
+    let same = n
+    match p {
+        .Piece { from, to } => {
+            let c = Cursor.new(from, to)
+            while c.at < to && same > 0 {
+                let start = c.at
+                same = shared(d, first, start, std.num.min<u64>(same, c.line_end(d) - start))
+            }
         }
+        .Rows { rows } => for r in rows { same = shared(d, first, r.from(), std.num.min<u64>(same, r.to(d) - r.from())) }
+    }
+    same
+}
+
+@inline
+priv fn shared(d: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let k: u64 = 0
+    while k + 8 <= most && std.bytes.load_u64_be(d, a + k) == std.bytes.load_u64_be(d, b + k) { k += 8 }
+    while k < most && d[a + k] == d[b + k] { k += 1 }
+    k
+}
+
+/// Orders `rows[i..j]`, which are alike up to `depth` and in the eight bytes there, by what follows.
+priv fn settle_bytes(d: [u8], mut rows: Vec<Row>, mut spare: Vec<Row>, i: u64, j: u64, depth: u64) {
+    let more = false
+    for k in i..j { if rows[k].to(d) - rows[k].from() > depth + 8 { more = true; break } }
+    if !more || j - i <= 8 {
+        for k in i + 1..j {
+            let r = rows[k]
+            let at = k
+            // Without more to compare, equal heads leave only the length: zeros at the end count.
+            while at > i && (if more { std.bytes.cmp(d[r.from()..r.to(d)], d[rows[at - 1].from()..rows[at - 1].to(d)]) is .Less } else { r.to(d) - r.from() < rows[at - 1].to(d) - rows[at - 1].from() }) {
+                rows[at] = rows[at - 1]
+                at -= 1
+            }
+            rows[at] = r
+        }
+        return
+    }
+    for k in i..j { rows[k].head = eight(d, rows[k].from() + depth + 8, rows[k].to(d)) }
+    by_head(mut rows, mut spare, i, j)
+    let a = i
+    while a < j {
+        let b = a + 1
+        while b < j && rows[b].head == rows[a].head { b += 1 }
+        if b - a > 1 { settle_bytes(d, mut rows, mut spare, a, b, depth + 8) }
+        a = b
+    }
+}
+
+/// Orders `rows[i..j]`, whose numbers are alike in what a head holds.
+priv fn settle_numbers(d: [u8], mut rows: Vec<Row>, i: u64, j: u64, only: bool) {
+    let same: Vec<Row> = rows[i..j].to_vec()
+    same.sort_by { x, y =>
+        let k = compare_numbers(d, number_at(d, x.from(), x.to(d)), number_at(d, y.from(), y.to(d)))
+        if !(k is .Equal) { k } else if only { x.from().cmp(y.from()) } else { std.bytes.cmp(d[x.from()..x.to(d)], d[y.from()..y.to(d)]) }
     }
     for k in 0..same.len() { rows[i + k] = same[k] }
 }
@@ -302,4 +501,4 @@ priv fn compare_numbers(d: [u8], a: Number, b: Number) -> Ordering {
 }
 
 /// Whether two lines start with the same number.
-pub fn same_number(d: [u8], a: Row, b: Row) -> bool { compare_numbers(d, number_at(d, a.from, a.to), number_at(d, b.from, b.to)) is .Equal }
+priv fn same_number(d: [u8], a: Row, b: Row) -> bool { compare_numbers(d, number_at(d, a.from(), a.to(d)), number_at(d, b.from(), b.to(d))) is .Equal }

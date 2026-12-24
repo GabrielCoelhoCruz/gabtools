@@ -1,9 +1,9 @@
 namespace lines
 
-priv fn sorted(d: [u8], order: Order) -> str needs { std.tasks.Tasks } {
-    let out: Vec<str> = []
-    for part in sort(d, split(d), order) { for r in part { out.push(std.text.from_utf8_lossy(d[r.from..r.to])) } }
-    std.text.join(out, "\n")
+priv fn in_order(d: [u8], order: Order) -> str needs { std.tasks.Tasks } {
+    let out = ""
+    for part in sorted(d, split(d), order, Look {}) { out.push(std.text.from_utf8_lossy(part.view_of())) }
+    if out.ends_with("\n") { out[0..out.len() - 1].clone() } else { out }
 }
 
 test "pieces hold whole lines and all of them" {
@@ -21,9 +21,11 @@ test "pieces hold whole lines and all of them" {
 
 test "lines that share long beginnings, end early or hold zero bytes" {
     provide { std.tasks.Tasks.Deterministic } {
-        assert sorted("2026-12-24 abcdefgh b\n2026-12-24 abcdefgh a\n2026-12-24\n2026-12-24 abcdefgh", .Bytes) == "2026-12-24\n2026-12-24 abcdefgh\n2026-12-24 abcdefgh a\n2026-12-24 abcdefgh b"
-        assert sorted("a\0\0b\na\0\na\na\0\0a\n", .Bytes) == "a\na\0\na\0\0a\na\0\0b"
-        assert sorted("", .Bytes) == "" && sorted("\n\n", .Bytes) == "\n"
+        assert in_order("2026-12-24 abcdefgh b\n2026-12-24 abcdefgh a\n2026-12-24\n2026-12-24 abcdefgh", .Bytes) == "2026-12-24\n2026-12-24 abcdefgh\n2026-12-24 abcdefgh a\n2026-12-24 abcdefgh b"
+        assert in_order("a\0\0b\na\0\na\na\0\0a\n", .Bytes) == "a\na\0\na\0\0a\na\0\0b"
+        // Short ones beside a longer one that goes on after more zero bytes than a head holds.
+        assert in_order("a\0\0\0\0\0\0\0\0\0\0\0b\na\0\na\n", .Bytes) == "a\na\0\na\0\0\0\0\0\0\0\0\0\0\0b"
+        assert in_order("", .Bytes) == "" && in_order("\n\n", .Bytes) == "\n"
     }
 }
 
@@ -40,14 +42,22 @@ test "many lines sort as one comparison after the other would" {
             plain.push(line)
         }
         plain.sort_by { a, b => std.bytes.cmp(a, b) }
-        assert sorted(text.view_of(), .Bytes) == std.text.join(plain, "\n")
+        assert in_order(text.view_of(), .Bytes) == std.text.join(plain, "\n")
     }
 }
 
 test "numbers" {
     provide { std.tasks.Tasks.Deterministic } {
-        assert sorted("10\n9\n-3\nx\n1.5\n1.50\n -20\n0.0001\n", .Number) == " -20\n-3\nx\n0.0001\n1.5\n1.50\n9\n10"
-        assert sorted("2 b\n2 a\n1\n", .NumberOnly) == "1\n2 b\n2 a"
-        assert sorted("123456789012345678901\n123456789012345678900\n", .Number) == "123456789012345678900\n123456789012345678901"
+        assert in_order("10\n9\n-3\nx\n1.5\n1.50\n -20\n0.0001\n", .Number) == " -20\n-3\nx\n0.0001\n1.5\n1.50\n9\n10"
+        assert in_order("2 b\n2 a\n1\n", .NumberOnly) == "1\n2 b\n2 a"
+        assert in_order("123456789012345678901\n123456789012345678900\n", .Number) == "123456789012345678900\n123456789012345678901"
+    }
+}
+
+test "written from the end, once each and with something in front" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let out = ""
+        for part in sorted("b\na\nb\nc\n", split("b\na\nb\nc\n"), .Bytes, Look { front: "- ", reverse: true, once: true }) { out.push(std.text.from_utf8_lossy(part.view_of())) }
+        assert out == "- c\n- b\n- a\n"
     }
 }

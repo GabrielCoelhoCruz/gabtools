@@ -8,25 +8,29 @@ test "a glob meets the name, a word any part of the path" {
 }
 
 test "the largest comes first and the rest is counted" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
-        std.sys.Fs.make_dir_all("/r")?
-        std.sys.write_text("/r/small", "1")?
-        std.sys.write_text("/r/large", "12345")?
-        std.sys.write_text("/r/.hidden", "123")?
-        let found = list(["/r"], "", false, .Size)
-        assert render(found, .Size, 0) == "5\t/r/large\n1\t/r/small\n"
-        assert render(found, .Size, 1) == "5\t/r/large\n(1 of 2 files; -n 0 shows all)\n"
-        assert list(["/r"], "", true, .Name).len() == 3
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("files") { r =>
+        std.sys.Fs.make_dir_all(r)?
+        std.sys.write_text("${r}/small", "1")?
+        std.sys.write_text("${r}/large", "12345")?
+        std.sys.write_text("${r}/.hidden", "123")?
+        let found = list([r.clone()], "", false, .Size)
+        assert render(found, .Size, 0) == "5\t${r}/large\n1\t${r}/small\n"
+        assert render(found, .Size, 1) == "5\t${r}/large\n(1 of 2 files; -n 0 shows all)\n"
+        assert list([r.clone()], "", true, .Name).len() == 3
+        }?
     }
 }
 
 test "deep folders keep their place in the pattern and the ignore files above them" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
-        std.sys.Fs.make_dir_all("/r/a/b/c/d")?
-        std.sys.Fs.make_dir_all("/r/.git")?
-        std.sys.write_text("/r/.gitignore", "*.log\n")?
-        for p in ["/r/a/1.ts", "/r/a/b/2.ts", "/r/a/b/c/3.ts", "/r/a/b/c/d/4.ts", "/r/a/b/c/d/x.log"] { std.sys.write_text(p, "")? }
-        assert render(list(["/r"], "", false, .Name), .Name, 0) == "/r/a/1.ts\n/r/a/b/2.ts\n/r/a/b/c/3.ts\n/r/a/b/c/d/4.ts\n"
-        assert render(list(["/r"], "a/b/c/**", false, .Name), .Name, 0) == "/r/a/b/c/3.ts\n/r/a/b/c/d/4.ts\n"
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("files") { r =>
+        std.sys.Fs.make_dir_all("${r}/a/b/c/d")?
+        std.sys.Fs.make_dir_all("${r}/.git")?
+        std.sys.write_text("${r}/.gitignore", "*.log\n")?
+        for p in ["${r}/a/1.ts", "${r}/a/b/2.ts", "${r}/a/b/c/3.ts", "${r}/a/b/c/d/4.ts", "${r}/a/b/c/d/x.log"] { std.sys.write_text(p, "")? }
+        assert render(list([r.clone()], "", false, .Name), .Name, 0) == "${r}/a/1.ts\n${r}/a/b/2.ts\n${r}/a/b/c/3.ts\n${r}/a/b/c/d/4.ts\n"
+        assert render(list([r.clone()], "a/b/c/**", false, .Name), .Name, 0) == "${r}/a/b/c/3.ts\n${r}/a/b/c/d/4.ts\n"
+        }?
     }
 }

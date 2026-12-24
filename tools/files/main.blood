@@ -30,25 +30,31 @@ pub fn wanted(rel: str, name: str, pattern: str) -> bool {
     walk.glob_at(pattern, 0, if pattern.contains("/") { rel } else { name }, 0, .Sensitive)
 }
 
-priv fn name_of(path: str) -> str { path[(if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 })..path.len()].clone() }
+/// Whether the worker's file is meant. Most patterns need only its name, and then no path is put together.
+priv fn wants(me: tree.Worker, f: tree.Item, pattern: str) -> bool {
+    if pattern == "" { return true }
+    if !pattern.contains("/") && (pattern.contains("*") || pattern.contains("?")) { return walk.glob_at_bytes(pattern, me.name(f), .Sensitive) }
+    let path = me.path_of(f)
+    wanted(path[me.below..path.len()], std.text.from_utf8_lossy(me.name(f)), pattern)
+}
 
 /// Every wanted file below `roots`.
-pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File> needs { std.sys.Fs, std.tasks.Tasks } {
-    let paths = tree.files(roots, all)
-    paths.retain { f => wanted(f.rel(), name_of(f.path), pattern) }
-    if order is .Name {
-        paths.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
-        return [File { path: f.path.clone(), size: 0, changed: 0 } for f in paths]
+pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new(roots, tree.Options { all, sizes: !(order is .Name) })
+    let parts = std.tasks.run_workers(tree.workers()) { _i =>
+        let me = tree.Worker.new()
+        let mine: Vec<File> = []
+        while w.next(mut me) { for f in me.files { if wants(me, f, pattern) { mine.push(File { path: me.path_of(f), size: f.size, changed: f.changed }) } } }
+        mine
     }
-    let found = std.tasks.par_map_dynamic(paths, 32) { f =>
-        let out = File { path: f.path.clone(), size: 0, changed: 0 }
-        if (try std.sys.Fs.stat(f.path)) is .Ok(s) {
-            out.size = s.len
-            out.changed = s.modified.ns
-        }
-        out
+    w.close()
+    let found: Vec<File> = []
+    for p in move parts { found.append_move(move p) }
+    // The walk finds files in no order, so equal ones go by name.
+    found.sort_by { a, b =>
+        let k = match order { .Name => Ordering.Equal, .Size => b.size.cmp(a.size), .Time => b.changed.cmp(a.changed) }
+        if k is .Equal { std.bytes.cmp(a.path, b.path) } else { k }
     }
-    if order is .Size { found.sort_by { a, b => b.size.cmp(a.size) } } else { found.sort_by { a, b => b.changed.cmp(a.changed) } }
     found
 }
 
@@ -76,7 +82,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let roots: Vec<str> = if only_folder { args.words.clone() } else if args.words.len() > 1 { args.words[1..].to_vec() } else { ["."] }
         for r in roots { let _ = std.sys.Fs.stat(r)? }
         let order: Order = if args.big { .Size } else if args.recent { .Time } else { .Name }
-        let found = provide { std.tasks.PoolTasks } { list(roots, pattern, args.all, order) }
+        let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { list(roots, pattern, args.all, order) }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(render(found, order, args.lines))?
         if found.is_empty() { 1 } else { 0 }
     } catch {

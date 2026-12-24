@@ -144,27 +144,6 @@ pub fn count_words(d: [u8], inside: bool) -> (u64, bool) {
     (n, before == 1)
 }
 
-pub fn sorted(d: [u8], reverse: bool, numeric: bool, once: bool) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
-    let order: lines.Order = if !numeric { .Bytes } else if once { .NumberOnly } else { .Number }
-    let parts = lines.sort(d, lines.split(d), order)
-    let out = std.tasks.par_map_dynamic(parts, 1) { rows =>
-        let size: u64 = 0
-        for r in rows { size += r.to - r.from + 1 }
-        let text = std.bytes.Bytes.with_capacity(size)
-        for k in 0..rows.len() {
-            let i = if reverse { rows.len() - 1 - k } else { k }
-            let r = rows[i]
-            // Of equal lines, only the first.
-            if once && i > 0 && (if numeric { lines.same_number(d, rows[i - 1], r) } else { std.bytes.eq(d[rows[i - 1].from..rows[i - 1].to], d[r.from..r.to]) }) { continue }
-            text.push_bytes(d[r.from..r.to])
-            text.push_byte('\n')
-        }
-        text
-    }
-    if reverse { out.reverse() }
-    out
-}
-
 /// Equal lines that follow each other: one of them, and how many.
 @derive(Copy)
 struct Run { from: u64, to: u64, count: u64 }
@@ -504,7 +483,9 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio, std.os.L
             let o = read_options(words, "rnu", "")?
             let text = input(o.files)?
             defer lines.close(move text)
-            say_all(sorted(text.view_of(), o.flags.contains("r"), o.flags.contains("n"), o.flags.contains("u")))?
+            let once = o.flags.contains("u")
+            let order: lines.Order = if !o.flags.contains("n") { .Bytes } else if once { .NumberOnly } else { .Number }
+            lines.print_sorted(text.view_of(), lines.split(text.view_of()), order, lines.Look { reverse: o.flags.contains("r"), once })?
         }
         "uniq" => {
             let o = read_options(words, "cdu", "")?
