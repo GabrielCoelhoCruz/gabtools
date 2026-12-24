@@ -1,0 +1,389 @@
+/// Changes to the text of a document that leave every byte alone that they don't concern.
+namespace gabtoml
+
+/// A key with its value in the source: the parts of the key, and where the value is.
+struct Member { out: std.bytes.Bytes, names: Vec<Key>, from: u64, to: u64 }
+
+/// Parts of the text to take out, in order, and what comes in place of the first.
+struct Cut { from: u64, to: u64 }
+
+/// The member whose key starts at `at`: a statement, or one of an inline table.
+priv fn member_at(d: [u8], at: u64, rules: Rules) -> Member fails { Bad } {
+    let r = Reader.new(rules, 0, 64)
+    let key = Key { hash: 0, from: 0, size: 0, at: 0 }
+    let next = skip_blank(d, r.part(d, at, mut key)?)
+    r.names.push(key)
+    let from = skip_blank(d, r.rest(d, next)? + 1)
+    let to = r.value(d, from)?
+    Member { out: move r.out, names: move r.names, from, to }
+}
+
+/// The members of the inline table at `open`, and where its } is.
+priv fn members(d: [u8], open: u64, rules: Rules) -> (Vec<Member>, u64) fails { Bad } {
+    let all: Vec<Member> = []
+    let at = skip_all(d, open + 1)?
+    while d[at] != '}' {
+        let m = member_at(d, at, rules)?
+        at = skip_all(d, m.to)?
+        all.push(m)
+        if d[at] == ',' { at = skip_all(d, at + 1)? }
+    }
+    (all, at)
+}
+
+/// Where the elements of the list at `open` are, and its ].
+priv fn elements(d: [u8], open: u64, rules: Rules) -> (Vec<(u64, u64)>, u64) fails { Bad } {
+    let all: Vec<(u64, u64)> = []
+    let r = Reader.new(rules, 0, 64)
+    let at = skip_all(d, open + 1)?
+    while d[at] != ']' {
+        let to = r.value(d, at)?
+        all.push((at, to))
+        at = skip_all(d, to)?
+        if d[at] == ',' { at = skip_all(d, at + 1)? }
+    }
+    (all, at)
+}
+
+/// The text without some parts, and with `new` at a place that is not inside of one.
+priv fn spliced(d: [u8], cuts: Vec<Cut>, at: u64, new: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len() + new.len())
+    let from: u64 = 0
+    let put = false
+    for c in cuts {
+        if !put && at <= c.from {
+            out.push_bytes(d[from..at])
+            out.push_bytes(new)
+            from = at
+            put = true
+        }
+        out.push_bytes(d[from..c.from])
+        from = c.to
+    }
+    if !put {
+        out.push_bytes(d[from..at])
+        out.push_bytes(new)
+        from = at
+    }
+    out.push_bytes(d[from..])
+    out
+}
+
+priv fn replaced(d: [u8], from: u64, to: u64, new: [u8]) -> std.bytes.Bytes { spliced(d, [Cut { from, to }], from, new) }
+
+/// Without element `k` of a list or inline table, and without a comma too many.
+priv fn without(d: [u8], all: Vec<(u64, u64)>, k: u64) -> std.bytes.Bytes fails { Bad } {
+    let (from, to) = all[k]
+    let comma = skip_all(d, to)?
+    let last = k + 1 == all.len()
+    if last && k > 0 {
+        let before = all[k - 1].1
+        // A comment behind the element before stays where it is.
+        if std.bytes.find_byte(d, before, from, '#') == from { return spliced(d, [Cut { from: before, to }], before, "") }
+    }
+    if d[comma] != ',' { return spliced(d, [Cut { from, to }], from, "") }
+    if std.bytes.find_byte(d, to, comma, '#') < comma { return spliced(d, [Cut { from, to }, Cut { from: comma, to: comma + 1 }], from, "") }
+    let end = skip_blank(d, comma + 1)
+    let start = line_start(d, from)
+    // An element with lines of its own takes them along.
+    if line_end(d, end) > 0 && skip_blank(d, start) == from { return spliced(d, [Cut { from: start, to: end + line_end(d, end) }], start, "") }
+    spliced(d, [Cut { from, to: if byte_at(d, end) == '#' { comma + 1 } else { end } }], from, "")
+}
+
+priv fn line_start(d: [u8], at: u64) -> u64 {
+    let n = (std.bytes.rfind_byte(d[..at], '\n') ?? std.u64.MAX).wrapping_add(1)
+    if n == 0 && std.bytes.starts_with(d, "\u{feff}") { 3 } else { n }
+}
+
+/// The parts of a path as a dotted key.
+priv fn push_keys(mut out: std.bytes.Bytes, parts: Vec<Part>, which: Vec<u64>) {
+    for i in 0..which.len() {
+        if i > 0 { out.push_byte('.') }
+        let k = parts[which[i]].key.view_of()
+        let bare = k.len() > 0
+        for c in k { bare = bare && is_bare(c) }
+        if !bare { out.push_byte('"') }
+        for c in k { if c == 127 { out.push_str("\\u007f") } else { out.push_byte(c) } }
+        if !bare { out.push_byte('"') }
+    }
+}
+
+/// `keys = value`
+priv fn assignment(parts: Vec<Part>, which: Vec<u64>, value: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_keys(mut out, parts, which)
+    out.push_str(" = ")
+    out.push_str(value)
+    out
+}
+
+/// The document with one change made, or nothing if there is nothing to delete.
+pub fn changed(d: [u8], c: Change, rules: Rules) -> Option<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad, Complaint } {
+    let value = c.text.trim()
+    if !(c.how is .Delete) {
+        let r = Reader.new(rules, 0, value.len())
+        let end = r.value(value, 0) catch { Bad { what, .. } => { fail Complaint { what: "the value for ${c.name}: ${what}" } } }
+        if end != value.len() { fail Complaint { what: "the value for ${c.name}: something follows it" } }
+    }
+    let read_rules = Rules { keep: true, ..rules }
+    let pieces = read(d, read_rules)
+    let t = Tree.of(pieces)?
+    let parts = c.path
+    let n: u64 = 0
+    // The parts so far that are keys, how many of them lead to the last table with a header, and whether a list came.
+    let named: Vec<u64> = []
+    let base: u64 = 0
+    let listed = false
+    for i in 0..parts.len() {
+        let node = t.nodes[n]
+        if node.state is .List {
+            let k = parts[i].place ?? std.u64.MAX
+            let at = node.first
+            for _k in 0..std.num.min<u64>(k, node.count.to_u64()) { at = t.entries[at].next }
+            if at == NONE {
+                if c.how is .Delete { return .None }
+                fail Complaint { what: "${c.name}: the list has ${node.count} tables" }
+            }
+            n = t.entries[at].node.to_u64()
+            listed = true
+            base = named.len()
+            continue
+        }
+        let .Some(f) = t.find(pieces, n, parts[i].key, parts[i].name()) else {
+            if c.how is .Delete { return .None }
+            let rest: Vec<u64> = [k for k in i..parts.len()]
+            return .Some(added(d, pieces, t, n, c, value, named, base, listed, rest, rules)?)
+        }
+        named.push(i)
+        let e = t.entries[f.entry]
+        if e.node != NONE {
+            n = e.node.to_u64()
+            if t.nodes[n].state is .Header { base = named.len() }
+            continue
+        }
+        let p = pieces[e.piece]
+        let at = if f.key == NONE { p.items[e.item].at } else { p.from + p.keys[f.key].at.to_u64() }
+        if i + 1 == parts.len() && c.how is .Delete { return .Some(without_all(d, [at], rules)?) }
+        return in_value(d, member_at(d, at, rules)?, c, value, i + 1, rules)?
+    }
+    if !(c.how is .Delete) { fail Complaint { what: if t.nodes[n].state is .List { "${c.name} is an array of tables" } else { "${c.name} is a table" } } }
+    let all: Vec<u64> = []
+    t.places(pieces, n, mut all)
+    all.sort()
+    .Some(without_all(d, all, rules)?)
+}
+
+/// Where the statements and headers are that make a table and all it holds.
+priv fn Tree.places(t: Tree, pieces: Vec<Piece>, n: u64, mut all: Vec<u64>) {
+    let node = t.nodes[n]
+    if node.state is .Header { all.push(pieces[node.piece].items[node.item].at) }
+    let at = node.first
+    while at != NONE {
+        let e = t.entries[at]
+        let p = pieces[e.piece]
+        let item = p.items[e.item]
+        if e.node != NONE { t.places(pieces, e.node.to_u64(), mut all) } else if item.kind is .Plain { for k in item.from..item.to { all.push(p.from + p.keys[k].at.to_u64()) } } else { all.push(item.at) }
+        at = e.next
+    }
+}
+
+/// Without the statements at some places. Between two that follow each other, everything goes.
+priv fn without_all(d: [u8], all: Vec<u64>, rules: Rules) -> std.bytes.Bytes fails { Bad } {
+    let cuts: Vec<Cut> = []
+    let r = Reader.new(rules, 0, 64)
+    for at in all {
+        r.out.clear()
+        r.items.clear()
+        r.keys.clear()
+        let to = r.statement(d, at, at)?
+        let last = cuts.len()
+        if last > 0 && skip_all(d, cuts[last - 1].to)? == at { cuts[last - 1].to = to } else { cuts.push(Cut { from: line_start(d, at), to }) }
+    }
+    for i in 0..cuts.len() {
+        let c = cuts[i]
+        if d[skip_blank(d, c.from)] != '[' { continue }
+        // Without a table, the empty lines around it become one.
+        let before = c.from
+        while before > 0 && line_end(d, skip_blank(d, line_start(d, before - 1))) > 0 { before = line_start(d, before - 1) }
+        if c.to >= d.len() { cuts[i].from = before } else if before < c.from || c.from == line_start(d, 0) {
+            let to = c.to
+            while line_end(d, skip_blank(d, to)) > 0 { to = skip_blank(d, to) + line_end(d, skip_blank(d, to)) }
+            cuts[i].to = to
+        }
+    }
+    spliced(d, cuts, cuts[0].from, "")
+}
+
+/// Changes something inside of a value, where the parts from `from` on lead.
+priv fn in_value(d: [u8], m: Member, c: Change, value: str, from: u64, rules: Rules) -> Option<std.bytes.Bytes> fails { Bad, Complaint } {
+    let parts = c.path
+    let gone = c.how is .Delete
+    let (at, to) = (m.from, m.to)
+    let i = from
+    while i < parts.len() {
+        if d[at] == '[' {
+            let (all, _close) = elements(d, at, rules)?
+            let k = parts[i].place ?? std.u64.MAX
+            i += 1
+            if k < all.len() {
+                if gone && i == parts.len() { return .Some(without(d, all, k)?) }
+                at = all[k].0
+                to = all[k].1
+                continue
+            }
+            if gone { return .None }
+            if k > all.len() || i < parts.len() { fail Complaint { what: "${c.name}: the list has ${all.len()} values" } }
+            if all.is_empty() { return .Some(replaced(d, at + 1, at + 1, value)) }
+            return .Some(replaced(d, all[k - 1].1, all[k - 1].1, ", ${value}"))
+        }
+        if d[at] != '{' {
+            if gone { return .None }
+            fail Complaint { what: "${c.name}: there is a value on the way, not a table" }
+        }
+        let (all, close) = members(d, at, rules)?
+        let spans = [(y.names[0].at.to_u64(), y.to) for y in all]
+        let next: Option<u64> = .None
+        for k in 0..all.len() {
+            let x = all[k]
+            let same: u64 = 0
+            while same < x.names.len() && i + same < parts.len() && std.bytes.eq(key_text(x.out, x.names[same]), parts[i + same].key) { same += 1 }
+            let done = i + same == parts.len()
+            if !done && same < x.names.len() || same == 0 { continue }
+            if same == x.names.len() && !(done && gone) {
+                next = .Some(k)
+                break
+            }
+            if !gone { fail Complaint { what: "${c.name} is a table" } }
+            let new = without(d, spans, k)?
+            if same == x.names.len() { return .Some(new) }
+            // Other keys may start with the same parts.
+            let again = in_value(new, member_at(new, m.names[0].at.to_u64(), rules)?, c, value, from, rules)?
+            return if again is .Some(_) { again } else { .Some(new) }
+        }
+        if next is .Some(k) {
+            i += all[k].names.len()
+            at = all[k].from
+            to = all[k].to
+            continue
+        }
+        if gone { return .None }
+        let new = assignment(parts, [k for k in i..parts.len()], value)
+        if !all.is_empty() {
+            let end = all[all.len() - 1].to
+            return .Some(replaced(d, end, end, ", ${std.text.from_utf8_lossy(new)}"))
+        }
+        if std.bytes.find_byte(d, at, close, '#') < close { return .Some(replaced(d, at + 1, at + 1, new)) }
+        return .Some(replaced(d, at, close + 1, "{ ${std.text.from_utf8_lossy(new)} }"))
+    }
+    .Some(replaced(d, at, to, value))
+}
+
+/// Adds a value to table `n`, which has nothing under the first of the parts `rest`.
+priv fn added(d: [u8], pieces: Vec<Piece>, t: Tree, n: u64, c: Change, value: str, named: Vec<u64>, base: u64, listed: bool, rest: Vec<u64>, rules: Rules) -> std.bytes.Bytes fails { Bad } {
+    let node = t.nodes[n]
+    let parts = c.path
+    let first = std.bytes.find_byte(d, 0, d.len(), '\n')
+    let end = if first > 0 && first < d.len() && d[first - 1] == '\r' { "\r\n" } else { "\n" }
+    let new = std.bytes.Bytes.new()
+    if node.state is .Dotted {
+        // Behind the last statement that adds to it, with the same start.
+        let at = t.last_dotted(pieces, n)
+        let m = member_at(d, at, rules)?
+        new.push_bytes(d[line_start(d, at)..m.names[named.len() - base].at.to_u64()])
+        new.push_bytes(assignment(parts, rest, value))
+        let r = Reader.new(rules, 0, 64)
+        return with_line(d, r.statement(d, at, at)?, new, end)
+    }
+    let all = named.clone()
+    all.append_copy(rest)
+    let last: Vec<u64> = [all[all.len() - 1]]
+    all.truncate(all.len() - 1)
+    if rest.len() > 1 && !listed {
+        // A new table at the end.
+        if d.len() > 0 && d[d.len() - 1] != '\n' { new.push_str(end) }
+        if skip_blank(d, line_start(d, 0)) < d.len() { new.push_str(end) }
+        push_table(mut new, parts, all, last, value, end)
+        return replaced(d, d.len(), d.len(), new)
+    }
+    if node.state is .Implied {
+        // It has no header yet. The one that mentions it first stays below the new one.
+        let item = pieces[node.piece].items[node.item]
+        push_table(mut new, parts, all, last, value, end)
+        new.push_str(end)
+        let at = above(d, item.at)
+        return replaced(d, at, at, new)
+    }
+    let (at, next) = section_end(pieces, n, node)
+    if n == 0 && pieces[0].items.is_empty() { at = d.len() }
+    if n == 0 && next is .Some(header) && pieces[0].items[0].at == header {
+        // No table comes before the first header yet.
+        new.push_bytes(assignment(parts, rest, value))
+        new.push_str(end)
+        new.push_str(end)
+        at = above(d, header)
+        return replaced(d, at, at, new)
+    }
+    if node.first != NONE && t.entries[node.first].node == NONE {
+        let e = t.entries[node.first]
+        let from = pieces[e.piece].items[e.item].at
+        new.push_bytes(d[line_start(d, from)..from])
+    }
+    new.push_bytes(assignment(parts, rest, value))
+    with_line(d, at, new, end)
+}
+
+priv fn push_table(mut out: std.bytes.Bytes, parts: Vec<Part>, all: Vec<u64>, last: Vec<u64>, value: str, end: str) {
+    out.push_byte('[')
+    push_keys(mut out, parts, all)
+    out.push_byte(']')
+    out.push_str(end)
+    out.push_bytes(assignment(parts, last, value))
+    out.push_str(end)
+}
+
+/// With a new line at `at`, which is a line start or the end of the text.
+priv fn with_line(d: [u8], at: u64, line: std.bytes.Bytes, end: str) -> std.bytes.Bytes {
+    let new = std.bytes.Bytes.new()
+    if at > line_start(d, 0) && d[at - 1] != '\n' { new.push_str(end) }
+    new.push_bytes(line)
+    new.push_str(end)
+    replaced(d, at, at, new)
+}
+
+/// The start of the header's line, or of the comment lines right above it.
+priv fn above(d: [u8], header: u64) -> u64 {
+    let at = line_start(d, header)
+    while at > line_start(d, 0) {
+        let before = line_start(d, at - 1)
+        if byte_at(d, skip_blank(d, before)) != '#' { break }
+        at = before
+    }
+    at
+}
+
+/// The last of the statements with dotted keys that add to a table.
+priv fn Tree.last_dotted(t: Tree, pieces: Vec<Piece>, n: u64) -> u64 {
+    let most: u64 = 0
+    let at = t.nodes[n].first
+    while at != NONE {
+        let e = t.entries[at]
+        if e.node == NONE { most = std.num.max<u64>(most, pieces[e.piece].items[e.item].at) } else if t.nodes[e.node].state is .Dotted { most = std.num.max<u64>(most, t.last_dotted(pieces, e.node.to_u64())) }
+        at = e.next
+    }
+    most
+}
+
+/// Where the last statement below a header ends, and the place of the next header if there is one.
+priv fn section_end(pieces: Vec<Piece>, n: u64, node: Node) -> (u64, Option<u64>) {
+    let from: u64 = if n == 0 { 0 } else { node.item.to_u64() + 1 }
+    for p in node.piece.to_u64()..pieces.len() {
+        for i in from..pieces[p].items.len() {
+            let item = pieces[p].items[i]
+            if !(item.kind is .Table | .List) { continue }
+            // A piece doesn't know where the statement before its first one ended.
+            return (if i == 0 && p > 0 { pieces[p - 1].after } else { item.lead }, .Some(item.at))
+        }
+        from = 0
+    }
+    (pieces[pieces.len() - 1].after, .None)
+}
