@@ -27,7 +27,7 @@ test "connected and UDP sockets don't listen" {
 test "processes of one name add up" {
     let all: Vec<Process> = []
     for (pid, name, memory) in [(1u64, "node", 5_000_000u64), (2u64, "zsh", 7_000_000u64), (3u64, "node", 4_000_000u64)] {
-        all.push(Process { pid, name: name.clone(), path: "/bin/${name}", memory, cpu_ns: 61_000_000_000, started: 0 })
+        all.push(Process { pid, name: name.clone(), path: "/bin/${name}", memory, cpu_ns: 61_000_000_000 })
     }
     let out = render_groups(group(all, false), 1)
     assert out.contains("     9 MB       2m2s      2  node\n") && out.ends_with("(1 more names)\n")

@@ -4,19 +4,19 @@ namespace core
 @derive(Copy, Eq)
 pub enum Sum { Md5, Sha1, Sha384, Sha512, Blake3 }
 
-/// How much of a file one worker takes at a time for BLAKE3: a power of two of its 1024-byte leaves.
-const LEAVES: u64 = 256
-const TILE: u64 = LEAVES * std.hash.BLAKE3_CHUNK_LEN
+pub fn blake3(d: [u8]) -> [u8; 32] needs { std.tasks.Tasks } { if d.len() < lines.LARGE * 2 { std.hash.blake3(d) } else { in_branches(d, 8) } }
 
-/// BLAKE3 is a tree, so workers do its branches side by side. The last piece finishes the hash and stays out of them.
-pub fn blake3(d: [u8]) -> [u8; 32] needs { std.tasks.Tasks } {
-    if d.len() < lines.LARGE * 2 { return std.hash.blake3(d) }
-    let tiles = (d.len() - 1) / TILE
+/// BLAKE3 is a tree with leaves of 1024 bytes, so workers do its branches side by side, each of 2 to the power of
+/// `height` leaves. The last piece finishes the hash and stays out of them.
+pub fn in_branches(d: [u8], height: u64) -> [u8; 32] needs { std.tasks.Tasks } {
+    let leaves = 1u64 << height
+    let size = leaves * std.hash.BLAKE3_CHUNK_LEN
+    let tiles = (d.len() - 1) / size
     let starts: Vec<u64> = [i for i in 0..tiles]
-    let branches = std.tasks.par_map_dynamic(starts, 4) { i => std.hash.blake3_subtree_cv(d[i * TILE..(i + 1) * TILE], i * LEAVES) }
+    let branches = std.tasks.par_map_dynamic(starts, 4) { i => std.hash.blake3_subtree_cv(d[i * size..(i + 1) * size], i * leaves) }
     let h = std.hash.Blake3.new()
-    for b in branches { h.push_subtree_cv(b, 8) }
-    h.update(d[tiles * TILE..d.len()])
+    for b in branches { h.push_subtree_cv(b, height) }
+    h.update(d[tiles * size..d.len()])
     h.finish()
 }
 

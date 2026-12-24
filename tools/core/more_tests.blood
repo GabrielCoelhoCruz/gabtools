@@ -75,8 +75,8 @@ test "moving a date by months" {
 
 test "BLAKE3 in branches equals BLAKE3 in one go" {
     let d = std.bytes.Bytes.new()
-    for i in 0..1_300_000 { d.push_byte((i % 251).to_u8()) }
+    for i in 0..12_289 { d.push_byte((i % 251).to_u8()) }
     provide { std.tasks.Tasks.Deterministic } {
-        for n in [0u64, 1_024, 524_287, 524_288, 524_289, 786_432, 1_300_000] { assert blake3(d.view_range(0, n)) == std.hash.blake3(d.view_range(0, n)) }
+        for n in [4_097u64, 8_192, 12_289] { assert in_branches(d.view_range(0, n), 2) == std.hash.blake3(d.view_range(0, n)) }
     }
 }
