@@ -7,7 +7,7 @@ import json, sys
 from html import escape as esc
 from pathlib import Path
 R = Path(__file__).resolve().parent.parent; D = R/'docs'; B = R/'bench/results'
-RACE = json.loads(Path(sys.argv[1] if len(sys.argv) > 1 else B/'2026-12-24-pc.json').read_text())
+RACE = json.loads(Path(sys.argv[1] if len(sys.argv) > 1 else B/'2026-12-24-pc-0.0.22.json').read_text())
 SIZES = json.loads((B/'2026-12-24-sizes-mac.json').read_text())
 TIE = 1.03  # closer than this is level
 
@@ -21,15 +21,15 @@ GROUPS = {
  'Zlib': {'pack a 36 MB log': ('shrink', 'pigz'), 'unpack it': ('shrink', 'pigz')},
  'Floats': {'statistics of a column': ('nums', 'mawk'), 'sort by number': ('core', 'GNU')},
  'Images': {'4000x3000 PNG to a small JPEG': ('img', 'vips')},
- 'Shell': {'shell: start': ('gsh', ''), 'shell: count to 300,000': ('gsh', ''), 'shell: read 20,000 lines': ('gsh', ''), 'shell: start 300 programs': ('gsh', ''), 'shell: 300 pipes': ('gsh', ''), 'shell: 3,000 $(echo)': ('gsh', ''), 'shell: start two programs': ('gsh', ''), 'shell: for over 30,000 words': ('gsh', ''), 'shell: for ((;;))': ('gsh', ''), 'shell: nested loops with break': ('gsh', ''), 'shell: build a 100 KB string': ('gsh', ''), 'shell: s+=text, 50,000 times': ('gsh', ''), 'shell: ${x#} ${x%}': ('gsh', ''), 'shell: ${x//a/b} ${x:1:3}': ('gsh', ''), 'shell: case with patterns': ('gsh', ''), 'shell: [[ == ]] and =~': ('gsh', ''), 'shell: primes below 3,000': ('gsh', ''), 'shell: arrays, 20,000': ('gsh', ''), 'shell: tables, 5,000 keys': ('gsh', ''), 'shell: function calls': ('gsh', ''), 'shell: fib 17': ('gsh', ''), 'shell: echo 30,000 lines': ('gsh', ''), 'shell: printf, four fields': ('gsh', ''), 'shell: $(/bin/true) 100 times': ('gsh', ''), 'shell: $(basename)': ('gsh', ''), 'shell: cat into while read': ('gsh', ''), 'shell: a script with 3,300 functions': ('gsh', ''), 'shell: a script with 20,000 commands': ('gsh', '')},
+ 'Shell': {'shell: start': ('gsh', ''), 'shell: count to 300,000': ('gsh', ''), 'shell: read 20,000 lines': ('gsh', ''), 'shell: start 300 programs': ('gsh', ''), 'shell: 300 pipes': ('gsh', ''), 'shell: 3,000 $(echo)': ('gsh', ''), 'shell: start two programs': ('gsh', ''), 'shell: for over 30,000 words': ('gsh', ''), 'shell: for ((;;))': ('gsh', ''), 'shell: nested loops with break': ('gsh', ''), 'shell: build a 100 KB string': ('gsh', ''), 'shell: s+=text, 50,000 times': ('gsh', ''), 'shell: ${x#} ${x%}': ('gsh', ''), 'shell: ${x//a/b} ${x:1:3}': ('gsh', ''), 'shell: case with patterns': ('gsh', ''), 'shell: [[ == ]] and =~': ('gsh', ''), 'shell: primes below 3,000': ('gsh', ''), 'shell: arrays, 20,000': ('gsh', ''), 'shell: tables, 5,000 keys': ('gsh', ''), 'shell: function calls': ('gsh', ''), 'shell: fib 17': ('gsh', ''), 'shell: echo 30,000 lines': ('gsh', ''), 'shell: printf, four fields': ('gsh', ''), 'shell: $(/bin/true) 100 times': ('gsh', ''), 'shell: $(basename)': ('gsh', ''), 'shell: cat into while read': ('gsh', ''), 'shell: a script with 3,300 functions': ('gsh', ''), 'shell: a script with 20,000 commands': ('gsh', ''), 'shell: its own input from a pipe': ('gsh', '')},
 }
-FRONT = ['search a 36 MB file', 'find by name', 'replace with a pattern', 'awk: count by a field', 'one field of each record', 'SQLite: join', 'Markdown to HTML', 'sort words', 'lines of code by language', 'shell: count to 300,000']
+FRONT = ['search a 36 MB file', 'find by name', 'replace with a pattern', 'awk: count by a field', 'one field of each record', 'SQLite: join', 'Markdown to HTML', 'sort words', 'search 40 small files', 'shell: count to 300,000']
 assert sorted(j for g in GROUPS.values() for j in g) == sorted(RACE), 'GROUPS and the race have different jobs'
 NAMES = {'site': 'Blood repo', 'maria': 'Maria', 'bash': 'bash', 'dash': 'dash'}
 
-def ms(x): return f'{x/1000:.1f} s' if x >= 1000 else f'{x:.0f} ms' if x >= 100 else f'{x:.1f} ms'
+def ms(x): return f'{x/1000:.1f} s' if x >= 1000 else f'{x:.0f} ms' if x >= 100 else f'{x:.1f} ms' if x >= 1 else f'{x:.2f} ms'
 def mb(x): return f'{x/1e6:.1f} MB' if x >= 1e6 else f'{x/1e3:.0f} KB'
-def title(j): j = j.removeprefix('shell: '); return j if j.split()[0] in ('uniq', 'cat', 'sha256', 'awk:') else j[0].upper()+j[1:]
+def title(j): j = j.removeprefix('shell: '); return j if j.split()[0] in ('uniq', 'cat', 'sha256', 'awk:', 'for', 's+=text,', 'case', 'fib', 'echo', 'printf,') else j[0].upper()+j[1:]
 def bars(rows, mine, usual):  # [(name, value, is mine, range)], fastest first
     return sorted(((mine if s == 'mine' else NAMES.get(s, usual), x['median'], s == 'mine', f"{ms(x['min'])} to {ms(x['max'])}" if 'min' in x else '') for s, x in rows.items()), key=lambda b: b[1])
 def against(b):  # my place beside the best other: ('faster' | 'level' | 'slower', factor, its name)
@@ -54,11 +54,11 @@ def svg(ink, soft, mine, other):
 
 def markdown():
     o = ['# All numbers', '', '<!-- bench/chart.py writes this file. -->', '',
-     '24 December 2026, an Intel i5-13600K with 8 processors given to Linux (WSL 2), everything built with Blood 0.0.20, gabtools by `linux.sh`. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form.', '',
+     '24 December 2026, an Intel i5-13600K with 8 processors given to Linux (WSL 2), everything built with Blood 0.0.22 (Maria\'s shell with 0.0.20, as its README says), gabtools by `linux.sh`. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form.', '',
      '- **Blood repo**: the tools in [Blood\'s own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.', '- **Maria**: [Maria\'s tools](https://github.com/maria-rcks), in their versions of the same day. What they don\'t know themselves they pass on to the usual tool. In the git summary that was `status`; `diff` and `log` were their own.', '- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips, bat, sqlite3, cmark-gfm, Python\'s tomllib and GNU\'s tools.', '',
      'The last column compares with the fastest of the others. Within 3 in 100 counts as level.', '', f'**{SCORE}**', '',
      'Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.', '', 'To repeat it: `bench/three.py --json FILE`, then `bench/chart.py FILE`.', '']
-    num = lambda r, s: f"{r[s]['median']:,.1f}" if s in r else '-'
+    num = lambda r, s: '-' if s not in r else f"{r[s]['median']:,.{1 if r[s]['median'] >= 1 else 2}f}"
     for g, jobs in GROUPS.items():
         sides = ['mine', 'bash', 'dash', 'maria'] if g == 'Shell' else ['mine', 'usual', 'site', 'maria']
         o += [f'## {g}', '', '| Job | gabtools | '+' | '.join({'usual': 'Usual', **NAMES}[s] for s in sides[1:])+' | Against the best other |', '|---|--:|--:|--:|--:|---|']
