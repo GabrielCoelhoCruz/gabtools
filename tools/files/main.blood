@@ -38,6 +38,51 @@ priv fn wants(me: tree.Worker, f: tree.Item, pattern: str) -> bool {
     wanted(path[me.below..path.len()], std.text.from_utf8_lossy(me.name(f)), pattern)
 }
 
+/// The roots that are files themselves.
+priv fn lone(roots: Vec<str>, pattern: str) -> Vec<File> needs { std.sys.Fs } {
+    let out: Vec<File> = []
+    for r in roots {
+        let about: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(r))
+        if about is .Some(s) { if s.kind is .File && wanted(r, r[(if std.bytes.rfind_byte(r, '/') is .Some(i) { i + 1 } else { 0 })..r.len()], pattern) { out.push(File { path: r.clone(), size: s.len, changed: s.modified.ns }) } }
+    }
+    out
+}
+
+/// The paths of the wanted files, one a line and sorted, in parts, and how many. None if a name has a line break in it: that
+/// takes `list`. The lines are put together where the files are found, and all processors sort them.
+pub fn names(roots: Vec<str>, pattern: str, all: bool) -> Option<(Vec<std.bytes.Bytes>, u64)> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new(roots, tree.Options { all })
+    let parts = std.tasks.run_workers(tree.workers()) { _i =>
+        let me = tree.Worker.new()
+        let text = std.bytes.Bytes.new()
+        let count: u64 = 0
+        while w.next(mut me) { for f in me.files { if wants(me, f, pattern) {
+            if me.path != "" {
+                text.push_str(me.path)
+                if !me.path.ends_with("/") { text.push_byte('/') }
+            }
+            text.push_bytes(me.name(f))
+            // A line break in a name counts as one too many, and shows below.
+            text.push_byte('\n')
+            count += 1
+        } } }
+        (move text, count)
+    }
+    w.close()
+    let text = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for f in lone(roots, pattern) {
+        text.push_str("${f.path}\n")
+        count += 1
+    }
+    for (some, n) in parts {
+        text.push_bytes(some.view_of())
+        count += n
+    }
+    if std.bytes.count_byte(text.view_of(), '\n') != count { return .None }
+    .Some((lines.sorted(text.view_of(), lines.split(text.view_of()), .Bytes, lines.Look {}), count))
+}
+
 /// Every wanted file below `roots`.
 pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
     let w = tree.Walk.new(roots, tree.Options { all, sizes: !(order is .Name) })
@@ -48,7 +93,7 @@ pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File>
         mine
     }
     w.close()
-    let found: Vec<File> = []
+    let found = lone(roots, pattern)
     for p in move parts { found.append_move(move p) }
     // The walk finds files in no order, so equal ones go by name.
     found.sort_by { a, b =>
@@ -57,6 +102,8 @@ pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File>
     }
     found
 }
+
+priv fn rest(shown: u64, count: u64) -> str { "(${shown} of ${count} files; -n 0 shows all)\n" }
 
 pub fn render(found: Vec<File>, order: Order, lines: u64) -> str {
     let shown = if lines == 0 { found.len() } else { std.num.min(lines, found.len()) }
@@ -69,7 +116,7 @@ pub fn render(found: Vec<File>, order: Order, lines: u64) -> str {
         }
         out.push("${found[i].path}\n")
     }
-    if shown < found.len() { out.push("(${shown} of ${found.len()} files; -n 0 shows all)\n") }
+    if shown < found.len() { out.push(rest(shown, found.len())) }
     out
 }
 
@@ -82,6 +129,27 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let roots: Vec<str> = if only_folder { args.words.clone() } else if args.words.len() > 1 { args.words[1..].to_vec() } else { ["."] }
         for r in roots { let _ = std.sys.Fs.stat(r)? }
         let order: Order = if args.big { .Size } else if args.recent { .Time } else { .Name }
+        if order is .Name {
+            let sorted = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { names(roots, pattern, args.all) }
+            if sorted is .Some((parts, count)) {
+                let shown = if args.lines == 0 { count } else { std.num.min(args.lines, count) }
+                let left = shown
+                for p in parts {
+                    let text = p.view_of()
+                    let end = text.len()
+                    if shown < count {
+                        end = 0
+                        while left > 0 && end < text.len() {
+                            end = std.bytes.find_byte(text, end, text.len(), '\n') + 1
+                            left -= 1
+                        }
+                    }
+                    if end > 0 && !std.sys.Stdio.write_out_or_broken_pipe(text[0..end])? { return 0 }
+                }
+                if shown < count { let _ = std.sys.Stdio.write_out_or_broken_pipe(rest(shown, count))? }
+                return if count == 0 { 1 } else { 0 }
+            }
+        }
         let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { list(roots, pattern, args.all, order) }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(render(found, order, args.lines))?
         if found.is_empty() { 1 } else { 0 }

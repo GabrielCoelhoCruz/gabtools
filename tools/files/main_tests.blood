@@ -34,3 +34,15 @@ test "deep folders keep their place in the pattern and the ignore files above th
         }?
     }
 }
+
+test "sorted names, a root that is a file, and a name with a line break" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("files") { r =>
+            for p in ["b.ts", "a.ts", "c.js"] { std.sys.write_text("${r}/${p}", "")? }
+            assert names([r.clone()], "*.ts", false) is .Some((parts, count)) && count == 2 && std.text.from_utf8_lossy(parts[0].view_of()) == "${r}/a.ts\n${r}/b.ts\n"
+            assert names(["${r}/c.js"], "", false) is .Some((_, one)) && one == 1
+            std.sys.write_text("${r}/x\ny", "")?
+            assert names([r.clone()], "", false) is .None && list([r.clone()], "", false, .Name).len() == 4
+        }?
+    }
+}

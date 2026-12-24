@@ -121,29 +121,35 @@ pub fn eight(d: [u8], at: u64, to: u64) -> u64 {
 /// Lines dealt out to buckets, each of which can be sorted by itself: `spread[part][bucket]`.
 ///
 /// Every worker takes some of the text. A sample of the lines sets the limits between the buckets.
-priv struct Dealt { spread: Vec<Vec<Vec<Row>>>, count: u64, skip: u64 }
+priv struct Dealt { spread: Vec<Hand>, count: u64, skip: u64, rough: bool }
+
+/// What one worker dealt out. `rough` says that some head doesn't hold all of its number.
+priv struct Hand { buckets: Vec<Vec<Row>>, rough: bool }
 
 priv fn deal_all(d: [u8], parts: Vec<Part>, bytes: bool) -> Dealt needs { std.tasks.Tasks } {
     // What all lines start with decides nothing.
     let skip = if bytes { common(d, parts) } else { 0 }
     let limits = if parts.len() < 2 || std.tasks.Tasks.width() < 2 { Limits { heads: [], base: 0, shift: 0, first: [0] } } else { limits_of(d, parts, skip, bytes) }
     let spread = std.tasks.par_map_dynamic(parts, 1) { p => deal(d, p, limits, skip, bytes) }
-    Dealt { spread, count: limits.heads.len() + 1, skip }
+    Dealt { count: limits.heads.len() + 1, skip, rough: spread.any { h => h.rough }, spread }
 }
 
 /// Sorts one bucket and writes it while it is still in the processor's cache.
 priv fn bucket_text(d: [u8], t: Dealt, b: u64, order: Order, look: Look) -> std.bytes.Bytes {
     let n: u64 = 0
-    for s in t.spread { n += s[b].len() }
+    for s in t.spread { n += s.buckets[b].len() }
     let rows = Vec.with_capacity<Row>(n)
-    for s in t.spread { rows.append_copy(s[b]) }
+    for s in t.spread { rows.append_copy(s.buckets[b]) }
     let spare = rows.clone()
     by_head(mut rows, mut spare, 0, n)
     let i: u64 = 0
     while i < n {
         let j = i + 1
         while j < n && rows[j].head == rows[i].head { j += 1 }
-        if j - i > 1 { if order is .Bytes { settle_bytes(d, mut rows, mut spare, i, j, t.skip) } else { settle_numbers(d, mut rows, i, j, order is .NumberOnly) } }
+        if j - i > 1 { match order {
+            .Bytes => settle_bytes(d, mut rows, mut spare, i, j, t.skip)
+            _ => if t.rough { settle_numbers(d, mut rows, i, j, order is .NumberOnly) } else if order is .Number { order_bytes(d, mut rows, mut spare, i, j, 0) }
+        } }
         i = j
     }
     write(d, rows, order, look)
@@ -207,7 +213,8 @@ priv fn print_in_order(texts: std.sync.Channel<(u64, std.bytes.Bytes)>, count: u
 }
 
 /// Deals the lines of one part out to buckets.
-priv fn deal(d: [u8], p: Part, limits: Limits, skip: u64, bytes: bool) -> Vec<Vec<Row>> {
+priv fn deal(d: [u8], p: Part, limits: Limits, skip: u64, bytes: bool) -> Hand {
+    let rough = false
     let buckets: Vec<Vec<Row>> = []
     let some = lines_in(d, p) / (limits.heads.len() + 1) * 5 / 4 + 8
     for _i in 0..limits.heads.len() + 1 { buckets.push(Vec.with_capacity<Row>(some)) }
@@ -217,16 +224,18 @@ priv fn deal(d: [u8], p: Part, limits: Limits, skip: u64, bytes: bool) -> Vec<Ve
             while c.at < to {
                 let start = c.at
                 let end = c.line_end(d)
-                let head = if bytes { eight(d, start + skip, end) } else { number_head(d, start, end) }
+                let (head, cut): (u64, bool) = if bytes { (eight(d, start + skip, end), false) } else { number_head(d, start, end) }
+                rough = rough || cut
                 buckets[limits.bucket(head)].push(Row.new(head, start, end))
             }
         }
         .Rows { rows } => for r in rows {
-            let head = if bytes { eight(d, r.from() + skip, r.to(d)) } else { number_head(d, r.from(), r.to(d)) }
+            let (head, cut): (u64, bool) = if bytes { (eight(d, r.from() + skip, r.to(d)), false) } else { number_head(d, r.from(), r.to(d)) }
+            rough = rough || cut
             buckets[limits.bucket(head)].push(Row { head, place: r.place })
         }
     }
-    buckets
+    Hand { buckets, rough }
 }
 
 priv fn write(d: [u8], rows: Vec<Row>, order: Order, look: Look) -> std.bytes.Bytes {
@@ -336,7 +345,7 @@ priv fn limits_of(d: [u8], parts: Vec<Part>, skip: u64, bytes: bool) -> Limits n
                     (r.from(), r.to(d))
                 }
             }
-            sample.push(if bytes { eight(d, at + skip, to) } else { number_head(d, at, to) })
+            sample.push(if bytes { eight(d, at + skip, to) } else { number_head(d, at, to).0 })
         }
     }
     let heads: Vec<u64> = []
@@ -417,13 +426,18 @@ priv fn settle_bytes(d: [u8], mut rows: Vec<Row>, mut spare: Vec<Row>, i: u64, j
         }
         return
     }
-    for k in i..j { rows[k].head = eight(d, rows[k].from() + depth + 8, rows[k].to(d)) }
+    order_bytes(d, mut rows, mut spare, i, j, depth + 8)
+}
+
+/// Orders `rows[i..j]`, which are alike up to `depth`, by what follows.
+priv fn order_bytes(d: [u8], mut rows: Vec<Row>, mut spare: Vec<Row>, i: u64, j: u64, depth: u64) {
+    for k in i..j { rows[k].head = eight(d, rows[k].from() + depth, rows[k].to(d)) }
     by_head(mut rows, mut spare, i, j)
     let a = i
     while a < j {
         let b = a + 1
         while b < j && rows[b].head == rows[a].head { b += 1 }
-        if b - a > 1 { settle_bytes(d, mut rows, mut spare, a, b, depth + 8) }
+        if b - a > 1 { settle_bytes(d, mut rows, mut spare, a, b, depth) }
         a = b
     }
 }
@@ -462,9 +476,9 @@ priv fn number_at(d: [u8], from: u64, to: u64) -> Number {
     Number { negative: negative && (dot > start || end > dot), from: start, dot, end }
 }
 
-/// The number cut to three decimals, so that it orders as the numbers do. Those with more than 15 digits all count
-/// as the largest here and are compared digit by digit.
-priv fn number_head(d: [u8], from: u64, to: u64) -> u64 {
+/// The number cut to three decimals, so that it orders as the numbers do, and whether that left anything out. Those
+/// with more than 15 digits all count as the largest here and are compared digit by digit.
+priv fn number_head(d: [u8], from: u64, to: u64) -> (u64, bool) {
     let i = from
     while i < to && (d[i] == ' ' || d[i] == '\t') { i += 1 }
     let negative = i < to && d[i] == '-'
@@ -476,17 +490,20 @@ priv fn number_head(d: [u8], from: u64, to: u64) -> u64 {
         head = head * 10 + (d[i] - '0').to_u64()
         i += 1
     }
-    if i - start > 15 { head = 1u64 << 62 } else {
-        let point = i < to && d[i] == '.'
+    let cut = i - start > 15
+    if cut { head = 1u64 << 62 } else if i < to && d[i] == '.' {
+        i += 1
         for _k in 0..3 {
-            i += 1
-            if point && i < to && d[i] >= '0' && d[i] <= '9' { head = head * 10 + (d[i] - '0').to_u64() } else {
-                point = false
-                head = head * 10
+            head = head * 10
+            if i < to && d[i] >= '0' && d[i] <= '9' {
+                head += (d[i] - '0').to_u64()
+                i += 1
             }
         }
-    }
-    if negative { (1u64 << 63) - head } else { (1u64 << 63) + head }
+        while i < to && d[i] == '0' { i += 1 }
+        cut = i < to && d[i] >= '1' && d[i] <= '9'
+    } else { head = head * 1000 }
+    (if negative { (1u64 << 63) - head } else { (1u64 << 63) + head }, cut)
 }
 
 /// Compares digit by digit, so no number is too long.

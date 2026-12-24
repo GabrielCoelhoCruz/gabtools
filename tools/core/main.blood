@@ -102,7 +102,7 @@ pub fn read_options(words: [str], known: str, valued: str) -> Options fails { Re
     move o
 }
 
-/// How much `cat` and `sha256` read at a time.
+/// How much is read at a time where a file isn't mapped.
 const PIECE: u64 = 262_144
 
 priv fn whole_lines(d: [u8]) -> Vec<(u64, u64)> {
@@ -573,17 +573,16 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio, std.os.L
             let o = read_options(words, "", "")?
             for f in or_input(o.files) {
                 let h = std.crypto.Sha256.new()
-                let text = std.bytes.Bytes.with_capacity(PIECE)
-                if f == "-" { while std.sys.Stdio.read_in(mut text)? > 0 {
-                    h.update(text.view_of())
-                    text.clear()
-                } } else {
-                    let fd = std.sys.Fs.open(f, .Read)?
-                    defer std.sys.Fs.close_quiet(move fd)
-                    while std.sys.Fs.read_some_max(fd, mut text, PIECE)? > 0 {
+                if f == "-" {
+                    let text = std.bytes.Bytes.with_capacity(PIECE)
+                    while std.sys.Stdio.read_in(mut text)? > 0 {
                         h.update(text.view_of())
                         text.clear()
                     }
+                } else {
+                    let text = lines.open(f)?
+                    defer lines.close(move text)
+                    h.update(text.view_of())
                 }
                 let line = ""
                 for b in h.finish() {
