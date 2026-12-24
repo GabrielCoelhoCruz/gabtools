@@ -112,6 +112,7 @@ priv fn late_subscript(mut sh: Shell, text: str) -> Subscript {
 }
 
 /// The places C puts into its answer are 32 or 64 bits wide, which each library decides for itself.
+@inline(never)
 priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { World } fails { Stop } {
     let re: [u64; 32] = [0; 32]
     if pattern == "" { return true }

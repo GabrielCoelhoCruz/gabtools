@@ -165,6 +165,7 @@ priv fn quoted(text: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+@inline(never)
 priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     let into: Option<str> = if argv[1] == "-v" { .Some(argv[2].clone()) } else { .None }
     let k: u64 = if argv[1] == "-v" { 3 } else { 1 }

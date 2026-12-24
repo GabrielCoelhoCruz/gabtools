@@ -10,7 +10,8 @@ pub struct Word { parts: Vec<Part>, plain: bool }
 pub enum Part {
     Text { text: str, quoted: bool },
     Var { slot: u64, quoted: bool },
-    Param { of: Of, op: Op, colon: bool, words: Vec<Word>, sums: Vec<Sum>, quoted: bool },
+    /// `fixed`: the pattern and its replacement, if no variable has a part in them.
+    Param { of: Of, op: Op, colon: bool, words: Vec<Word>, sums: Vec<Sum>, fixed: Vec<str>, quoted: bool },
     Run { list: Vec<Item>, quoted: bool },
     Math { sum: Sum, quoted: bool },
     /// `~` at the start of a word.
@@ -115,6 +116,7 @@ struct Parser {
     functions: u64
     /// Text that is read while the script already runs.
     late: bool
+    depth: u64
     /// Inside "${x:-...}" a ' is a plain letter.
     literal: bool
     /// Names that bash fills in itself: where they are read, and those the script sets.
@@ -134,7 +136,7 @@ const FROM_BASH: [str; 13] = ["BASH", "BASH_VERSION", "BASH_VERSINFO", "PPID", "
 pub fn parse(src: str, late: bool, mut names: Map<str, bool>, mut code: Code) -> Vec<Item> fails { Syntax } {
     let none: Map<str, bool> = Map.new()
     let d: [u8] = src
-    let p = Parser { src: d.to_vec(), at: 0, end: src.len(), line: 1, names: std.mem.replace(mut names, move none), code: std.mem.replace(mut code, Code { bodies: [], heres: [] }), waiting: [], functions: 0, late, literal: false, asked: [], given: [], refused: [], defined: [] }
+    let p = Parser { src: d.to_vec(), at: 0, end: src.len(), line: 1, names: std.mem.replace(mut names, move none), code: std.mem.replace(mut code, Code { bodies: [], heres: [] }), waiting: [], functions: 0, late, depth: 0, literal: false, asked: [], given: [], refused: [], defined: [] }
     let got = try read_all(mut p)
     names = std.mem.replace(mut p.names, Map.new())
     code = std.mem.replace(mut p.code, Code { bodies: [], heres: [] })
@@ -265,11 +267,14 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
     let out: Vec<Item> = []
     let link: Link = .Always
     let first: u64 = 0
+    p.depth += 1
+    if p.depth > 500 { fail Syntax { line: p.line, why: "more than 500 commands inside of each other aren't supported" } }
     loop {
         skip_lines(mut p)?
         let c = peek(p, 0)
         if at_end(p) || c == ')' || (c == ';' && (peek(p, 1) == ';' || peek(p, 1) == '&')) || known(STOPS, peek_word(p)) {
             if link != .Always { fail Syntax { line: p.line, why: "a command is missing after && or ||" } }
+            p.depth -= 1
             return out
         }
         if link == .Always { first = out.len() }
@@ -607,7 +612,6 @@ priv fn read_regex(mut p: Parser) -> Word fails { Syntax } {
     let parts: Vec<Part> = []
     let text = ""
     let depth: u64 = 0
-    let class = false
     loop {
         let c = peek(p, 0)
         if at_end(p) || c == '\n' { break }
@@ -627,7 +631,8 @@ priv fn take_letter(mut p: Parser, mut text: str) {
     if peek(p, 0) == '\n' { p.line += 1 }
     p.at += 1
     while !at_end(p) && peek(p, 0) >= 128 { p.at += 1 }
-    if p.at == from + 1 && p.src[from] < 128 { text.push_byte(p.src[from]) } else { text.push(piece(p, from, p.at)) }
+    let c = p.src[from]
+    if p.at == from + 1 && c < 128 { text.push_byte(c) } else { text.push(piece(p, from, p.at)) }
 }
 
 /// Notes that the script sets a name, and gives its number.
@@ -793,7 +798,7 @@ priv fn read_declared(mut p: Parser, name: str, items: Vec<Named>, line: u64) ->
                 let c = w.byte(k)
                 let fine = w.starts_with("-") && ((c == 'a' && how != .Export) || (c == 'A' && how != .Export) || (c == 'r' && how != .Export) || (c == 'x' && how != .Export) || (c == 'g' && how == .Declare))
                 if !fine && w != "--" { fail Syntax { line, why: "`${name} ${w}` isn't supported" } }
-                if fine { flags.push_byte(c) }
+                if fine { flags.push(w[k..k + 1]) }
             }
             continue
         }
@@ -1131,7 +1136,7 @@ priv fn read_dollar(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails { S
     } else if c == '"' && !quoted { fail Syntax { line, why: "$$\"...\" isn't supported" } } else {
         p.at += 1
         let name = read_name(mut p)
-        if name == "" { parts.push(.Text { text: "$$", quoted: true }) } else if name == "LINENO" { parts.push(.Text { text: "${p.line}", quoted }) } else if is_name(name.byte(0), true) { parts.push(.Var { slot: ask(mut p, name)?, quoted }) } else { parts.push(.Param { of: sign_of(name), op: .Plain, colon: false, words: [], sums: [], quoted }) }
+        if name == "" { parts.push(.Text { text: "$$", quoted: true }) } else if name == "LINENO" { parts.push(.Text { text: "${p.line}", quoted }) } else if is_name(name.byte(0), true) { parts.push(.Var { slot: ask(mut p, name)?, quoted }) } else { parts.push(.Param { of: sign_of(name), op: .Plain, colon: false, words: [], sums: [], fixed: [], quoted }) }
     }
 }
 
@@ -1152,7 +1157,7 @@ priv fn read_param(mut p: Parser, quoted: bool) -> Part fails { Syntax } {
     if count || through { p.at += 1 }
     let name = read_name(mut p)
     if is_digit(peek(p, 0)) && name.len() == 1 && is_digit(name.byte(0)) { while is_digit(peek(p, 0)) {
-        name.push_byte(peek(p, 0))
+        name.push(piece(p, p.at, p.at + 1))
         p.at += 1
     } }
     if name == "" { fail Syntax { line, why: "`$${` needs a name" } }
@@ -1175,10 +1180,10 @@ priv fn read_param(mut p: Parser, quoted: bool) -> Part fails { Syntax } {
     }
     let words: Vec<Word> = []
     let sums: Vec<Sum> = []
-    if count { return .Param { of, op: .Count, colon: false, words, sums, quoted } }
+    if count { return .Param { of, op: .Count, colon: false, words, sums, fixed: [], quoted } }
     if peek(p, 0) == '}' {
         if of is .Slot { slot } { return .Var { slot, quoted } }
-        return .Param { of, op: .Plain, colon: false, words, sums, quoted }
+        return .Param { of, op: .Plain, colon: false, words, sums, fixed: [], quoted }
     }
     let was = p.literal
     let a = peek(p, 0)
@@ -1231,7 +1236,22 @@ priv fn read_param(mut p: Parser, quoted: bool) -> Part fails { Syntax } {
         } else { words.push(read_word(mut p, "}")?) }
     }
     p.literal = was
-    .Param { of, op, colon, words, sums, quoted }
+    let fixed: Vec<str> = []
+    if op == .Change || op == .ChangeAll || op == .ChangeHead || op == .ChangeTail || op == .Head || op == .HeadLong || op == .Tail || op == .TailLong || op == .Up || op == .UpAll || op == .Down || op == .DownAll {
+        for w in words { if fixed_pattern(w) is .Some(x) { fixed.push(x) } }
+        if fixed.len() < words.len() { fixed = [] } else if fixed.len() == 1 { fixed.push("") }
+    }
+    .Param { of, op, colon, words, sums, fixed, quoted }
+}
+
+/// The pattern of a word without variables, or nothing.
+priv fn fixed_pattern(w: Word) -> Option<str> {
+    let out = ""
+    for part in w.parts {
+        let .Text { text, quoted } = part else { return .None }
+        push_pattern(mut out, text, quoted)
+    }
+    .Some(out)
 }
 
 priv fn ends_name(c: u8) -> bool { !is_name(c, false) }

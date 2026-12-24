@@ -403,6 +403,7 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     status
 }
 
+@inline(never)
 priv fn getopts(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     if argv.len() < 3 || !is_whole_name(argv[2]) {
         complain(mut sh, fds, "getopts needs letters and a name")
@@ -641,6 +642,7 @@ priv fn next_line(mut sh: Shell, fd: i32, raw: bool, mut line: std.bytes.Bytes, 
     }
 }
 
+@inline(never)
 priv fn read(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     let raw = false
     let list = false

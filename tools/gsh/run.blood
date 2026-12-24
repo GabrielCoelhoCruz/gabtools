@@ -3,6 +3,9 @@
 namespace gsh
 
 pub fn run_list(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    // Whoever catches a failure puts this back, so nothing has to be caught here.
+    sh.nest += 1
+    if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
     for i in 0..list.len() {
         if list[i].link != .Always && (sh.status == 0) == (list[i].link == .Or) { continue }
         if sh.guarded { notice(mut sh, code, fds)? }
@@ -19,6 +22,17 @@ pub fn run_list(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bo
         if sh.careful && sh.status != 0 && !looked_at && (list[i].stages.len() > 1 || ends_shell(list[i].stages[0].body)) { fail Stop.Exit { code: sh.status } }
     }
     if sh.guarded { notice(mut sh, code, fds)? }
+    sh.nest -= 1
+}
+
+/// How many lists of commands can run inside of each other before the stack is full. One takes up to 2.5 KB of the
+/// usual 8 MB.
+const DEEPEST: u64 = 1800
+
+@cold
+priv fn too_deep(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
+    complain(mut sh, fds, "more than ${DEEPEST} functions, loops and the like inside of each other")
+    fail Stop.Exit { code: 2 }
 }
 
 priv fn ends_shell(body: Body) -> bool {
@@ -58,6 +72,7 @@ priv fn only_file(list: Vec<Item>) -> bool {
     if list[0].stages[0].body is .Simple { sets, words, .. } { sets.is_empty() && words.is_empty() } else { false }
 }
 
+@inline(never)
 priv fn read_file(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str needs { World } fails { Stop } {
     sh.ran = true
     sh.status = 1
@@ -121,6 +136,7 @@ priv fn capture(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str nee
 struct Opened { fds: Fds, files: Vec<i32> }
 
 /// `reads`: the command is `read`, which takes the text of a << from memory.
+@inline(never)
 priv fn redirect(mut sh: Shell, code: Code, list: Vec<Redirect>, fds: Fds, reads: bool) -> Option<Opened> needs { World } fails { Stop } {
     let o = Opened { fds, files: [] }
     for r in list {
@@ -272,7 +288,9 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
 /// One turn of a loop. False if it was the last.
 priv fn turn(mut sh: Shell, code: Code, body: Vec<Item>, fds: Fds, tested: bool) -> bool needs { World } fails { Stop } {
     sh.loops += 1
+    let nest = sh.nest
     let done = try run_list(mut sh, code, body, fds, tested)
+    sh.nest = nest
     sh.loops -= 1
     match done {
         .Ok(_) => true
@@ -360,6 +378,7 @@ priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World 
     add_text(mut sh, set.slot, text, fds)?
 }
 
+@inline(never)
 priv fn assign_list(mut sh: Shell, code: Code, slot: u64, add: bool, items: Vec<Entry>, fds: Fds) needs { World } fails { Stop } {
     // All values are read before the old list goes.
     let table = sh.vars[slot].kind == .Table
@@ -390,6 +409,7 @@ priv fn assign_list(mut sh: Shell, code: Code, slot: u64, add: bool, items: Vec<
     }
 }
 
+@inline(never)
 priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<Named>, fds: Fds) needs { World } fails { Stop } {
     let status: u8 = 0
     for x in items {
@@ -534,24 +554,19 @@ priv fn run_words(mut sh: Shell, code: Code, sets: Vec<Set>, move argv: Vec<str>
     done?
 }
 
-/// More calls inside of each other than this would run out of stack.
-const DEEPEST: u64 = 1000
-
 priv fn call(mut sh: Shell, code: Code, body: Command, move argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
-    if sh.calls >= DEEPEST {
-        complain(mut sh, fds, "${argv[0]}: more than ${DEEPEST} calls inside of each other")
-        fail Stop.Exit { code: 2 }
-    }
     argv[0] = sh.args[0].clone()
     let args = std.mem.replace(mut sh.args, move argv)
     let loops = sh.loops
     let frame = sh.frame
+    let nest = sh.nest
     sh.frame = sh.locals.len()
     sh.loops = 0
     sh.calls += 1
     let done = try run_command(mut sh, code, body, fds, tested, false)
     end_locals(mut sh, sh.frame)
     sh.calls -= 1
+    sh.nest = nest
     sh.loops = loops
     sh.frame = frame
     sh.args = move args
@@ -583,6 +598,7 @@ priv fn open_pipe(mut ends: std.sys.PipePair) -> bool needs { Os, std.sys.ProcSy
 /// What fits into a pipe everywhere without a reader.
 const PIPE_ROOM: u64 = 4096
 
+@inline(never)
 priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, tested: bool) needs { World } fails { Stop } {
     settle(mut sh)
     let fds = outer
@@ -657,6 +673,7 @@ priv fn no_pipe(mut sh: Shell, fds: Fds) needs { World } {
 }
 
 /// Runs one part of a pipe in this process, as if it were a copy.
+@inline(never)
 priv fn run_stage(mut sh: Shell, code: Code, c: Command, fds: Fds, tested: bool) -> u8 needs { World } {
     let rest = enter_subshell(mut sh)
     let done = try run_command(mut sh, code, c, fds, tested, true)
@@ -667,6 +684,7 @@ priv fn run_stage(mut sh: Shell, code: Code, c: Command, fds: Fds, tested: bool)
 }
 
 /// `command &`
+@inline(never)
 priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds) needs { World } fails { Stop } {
     settle(mut sh)
     let captured = outer.write == MEMORY

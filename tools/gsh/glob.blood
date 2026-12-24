@@ -159,10 +159,33 @@ priv fn unpatterned(pattern: [u8]) -> Option<str> {
 
 priv fn starts_char(d: [u8], i: u64) -> bool { i >= d.len() || d[i] < 128 || d[i] >= 192 }
 
+/// Whether a pattern is a text that stands for itself, without even a \.
+priv fn is_literal(pattern: [u8]) -> bool {
+    for c in pattern { if c == '*' || c == '?' || c == '[' || c == '\\' { return false } }
+    true
+}
+
+/// The last place of a text in another, or none.
+priv fn find_last(d: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() > d.len() { return .None }
+    let i = d.len() - needle.len() + 1
+    while i > 0 {
+        i -= 1
+        if d[i] == needle[0] && std.bytes.starts_with(d[i..d.len()], needle) { return .Some(i) }
+    }
+    .None
+}
+
 /// Where the shortest or longest piece at the start ends that fits, or none.
 priv fn head_end(text: [u8], pattern: [u8], long: bool) -> Option<u64> {
-    if unpatterned(pattern) is .Some(p) { return if std.bytes.starts_with(text, p) { .Some(p.len()) } else { .None } }
     // The commonest: ${x#*/} and ${x##*/}.
+    if pattern.len() > 1 && pattern[0] == '*' && is_literal(pattern[1..pattern.len()]) {
+        let needle = pattern[1..pattern.len()]
+        if long { return if find_last(text, needle) is .Some(at) { .Some(at + needle.len()) } else { .None } }
+        let at = std.bytes.find(text, 0, text.len(), needle)
+        return if at < text.len() { .Some(at + needle.len()) } else { .None }
+    }
+    if unpatterned(pattern) is .Some(p) { return if std.bytes.starts_with(text, p) { .Some(p.len()) } else { .None } }
     if pattern[0] == '*' && unpatterned(pattern[1..pattern.len()]) is .Some(p) && p != "" {
         let last: Option<u64> = .None
         let at = std.bytes.find(text, 0, text.len(), p)
@@ -182,8 +205,14 @@ priv fn head_end(text: [u8], pattern: [u8], long: bool) -> Option<u64> {
 
 /// Where the shortest or longest piece at the end starts that fits, or none.
 priv fn tail_start(text: [u8], pattern: [u8], long: bool) -> Option<u64> {
-    if unpatterned(pattern) is .Some(p) { return if std.bytes.ends_with(text, p) { .Some(text.len() - p.len()) } else { .None } }
     // The commonest: ${x%.*} and ${x%%.*}.
+    if pattern.len() > 1 && pattern[pattern.len() - 1] == '*' && is_literal(pattern[0..pattern.len() - 1]) {
+        let needle = pattern[0..pattern.len() - 1]
+        if !long { return find_last(text, needle) }
+        let at = std.bytes.find(text, 0, text.len(), needle)
+        return if at < text.len() { .Some(at) } else { .None }
+    }
+    if unpatterned(pattern) is .Some(p) { return if std.bytes.ends_with(text, p) { .Some(text.len() - p.len()) } else { .None } }
     let end = pattern.len() - 1
     if pattern[end] == '*' && (end == 0 || pattern[end - 1] != '\\') && unpatterned(pattern[0..end]) is .Some(p) && p != "" {
         let last: Option<u64> = .None

@@ -29,15 +29,25 @@ priv fn add(mut f: Fields, text: str, quoted: bool) {
     f.plain.push(text)
     if !f.patterns { return }
     if !quoted {
-        f.pattern.push(text)
-        if text.contains("*") || text.contains("?") || text.contains("[") { f.special = true }
-        return
+        let d: [u8] = text
+        for c in d { if c == '*' || c == '?' || c == '[' { f.special = true } }
     }
-    // & stands for what was found in ${x/a/b}.
-    for c in text.chars() {
-        if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || c == '&' || c == '-' || c == '!' || c == '^' { f.pattern.push("\\") }
-        f.pattern.push_scalar(c)
-    }
+    push_pattern(mut f.pattern, text, quoted)
+}
+
+/// Adds to a pattern. What was quoted stands for itself in it, also the & of `${x/a/b}`.
+priv fn push_pattern(mut pattern: str, text: str, quoted: bool) {
+    let d: [u8] = text
+    let from: u64 = 0
+    if quoted { for i in 0..d.len() {
+        let c = d[i]
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || c == '&' || c == '-' || c == '!' || c == '^' {
+            if i > from { pattern.push(text[from..i]) }
+            pattern.push_byte('\\')
+            from = i
+        }
+    } }
+    if from == 0 { pattern.push(text) } else { pattern.push(text[from..d.len()]) }
 }
 
 /// A value without quotes is cut at what IFS holds. Blanks only part words, anything else ends one each time.
@@ -98,6 +108,11 @@ priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
             if kind == .Number && (sh.usual || quoted || !split) { return .Some("${sh.vars[slot].n}") }
             if kind != .Text { return .None }
             if quoted || !split || (sh.vars[slot].text != "" && !divides(sh, sh.vars[slot].text)) { .Some(sh.vars[slot].text.clone()) } else { .None }
+        }
+        .Param { of: .Slot { slot }, op, fixed, quoted, .. } => {
+            if fixed.is_empty() || sh.vars[slot].kind != .Text { return .None }
+            let text = reshape(op, sh.vars[slot].text, fixed[0], fixed[1])
+            if quoted || !split || (text != "" && !divides(sh, text)) { .Some(text) } else { .None }
         }
         _ => .None
     }
@@ -185,7 +200,7 @@ priv fn expand_into(mut sh: Shell, code: Code, word: Word, mut f: Fields, fds: F
                 if text is .None && sh.strict { unset_name(mut sh, fds, slot)? }
                 add_value(mut sh, mut f, text ?? "", quoted)
             }
-            .Param { of, op, colon, words, sums, quoted } => expand_param(mut sh, code, of, op, colon, words, sums, quoted, mut f, fds)?
+            .Param { of, op, colon, words, sums, fixed, quoted } => expand_param(mut sh, code, of, op, colon, words, sums, fixed, quoted, mut f, fds)?
         }
     }
 }
@@ -204,7 +219,7 @@ priv fn joint(sh: Shell) -> str {
     sh.ifs[0..n].clone()
 }
 
-priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, words: Vec<Word>, sums: Vec<Sum>, quoted: bool, mut f: Fields, fds: Fds) needs { World } fails { Stop } {
+priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, words: Vec<Word>, sums: Vec<Sum>, fixed: Vec<str>, quoted: bool, mut f: Fields, fds: Fds) needs { World } fails { Stop } {
     let list: Vec<str> = []
     let set = false
     let many = false
@@ -262,8 +277,8 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         }
         .Cut => cut(mut sh, code, of, many, sums, mut list, fds)?
         _ => {
-            let pattern = expand_pattern(mut sh, code, words[0], fds)?
-            let new = if words.len() > 1 { expand_pattern(mut sh, code, words[1], fds)? } else { "" }
+            let pattern = if fixed.len() > 0 { fixed[0].clone() } else { expand_pattern(mut sh, code, words[0], fds)? }
+            let new = if fixed.len() > 0 { fixed[1].clone() } else if words.len() > 1 { expand_pattern(mut sh, code, words[1], fds)? } else { "" }
             for i in 0..list.len() { list[i] = reshape(op, list[i], pattern, new) }
         }
     }
