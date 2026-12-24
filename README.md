@@ -46,7 +46,7 @@ Each tool has `--help`.
 
 ## Install
 
-`./install.sh` builds the tools and links them into `~/.local/bin`. For Linux on x86-64, `./linux.sh FOLDER` builds small static files that start faster; it needs Blood 0.0.20, clang, lld and musl. `web/build.sh` builds the WebAssembly module and needs `brew install lld`.
+`./install.sh` builds the tools and links them into `~/.local/bin`. For Linux on x86-64, `./linux.sh FOLDER` builds small static files that start faster; it needs Blood 0.0.22, clang, lld and musl. `web/build.sh` builds the WebAssembly module and needs `brew install lld`.
 
 ## Numbers
 
