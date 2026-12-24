@@ -1,0 +1,75 @@
+/// The languages: how their files are called, and what their comments and texts look like.
+namespace loc
+
+/// `ends` are file endings, `names` whole names of files. `lines` start a comment up to the line's end, `open`
+/// and `close` stand around one. `texts` says in letters what can hide a comment, see `Lexer.new`.
+pub struct Language { name: str, ends: str, names: str = "", lines: str, open: str, close: str, nests: bool = false, texts: str }
+
+pub const LANGUAGES: [Language; 44] = [
+    Language { name: "Blood", ends: "blood", lines: "//", open: "", close: "", texts: "rDc" }
+    Language { name: "Rust", ends: "rs", lines: "//", open: "/*", close: "*/", nests: true, texts: "rDc" }
+    Language { name: "TypeScript", ends: "ts mts cts", lines: "//", open: "/*", close: "*/", texts: "dsb" }
+    Language { name: "TSX", ends: "tsx", lines: "//", open: "/*", close: "*/", texts: "dsb" }
+    Language { name: "JavaScript", ends: "js mjs cjs", lines: "//", open: "/*", close: "*/", texts: "dsb" }
+    Language { name: "JSX", ends: "jsx", lines: "//", open: "/*", close: "*/", texts: "dsb" }
+    Language { name: "C", ends: "c", lines: "//", open: "/*", close: "*/", texts: "dc" }
+    Language { name: "C Header", ends: "h", lines: "//", open: "/*", close: "*/", texts: "dc" }
+    Language { name: "C++", ends: "cpp cc cxx hpp hh hxx", lines: "//", open: "/*", close: "*/", texts: "Rdc" }
+    Language { name: "C#", ends: "cs", lines: "//", open: "/*", close: "*/", texts: "tdc" }
+    Language { name: "Objective-C", ends: "m mm", lines: "//", open: "/*", close: "*/", texts: "dc" }
+    Language { name: "Go", ends: "go", lines: "//", open: "/*", close: "*/", texts: "dcB" }
+    Language { name: "Python", ends: "py pyi pyw", lines: "#", open: "", close: "", texts: "tTds" }
+    Language { name: "Zig", ends: "zig zon", lines: "//", open: "", close: "", texts: "zdc" }
+    Language { name: "Swift", ends: "swift", lines: "//", open: "/*", close: "*/", nests: true, texts: "htd" }
+    Language { name: "Java", ends: "java", lines: "//", open: "/*", close: "*/", texts: "tdc" }
+    Language { name: "Kotlin", ends: "kt kts", lines: "//", open: "/*", close: "*/", nests: true, texts: "tdc" }
+    Language { name: "Scala", ends: "scala sc sbt", lines: "//", open: "/*", close: "*/", nests: true, texts: "tdc" }
+    Language { name: "Dart", ends: "dart", lines: "//", open: "/*", close: "*/", nests: true, texts: "tTds" }
+    Language { name: "PHP", ends: "php", lines: "// #", open: "/*", close: "*/", texts: "DS" }
+    Language { name: "Ruby", ends: "rb rake gemspec", names: "Rakefile Gemfile", lines: "#", open: "", close: "", texts: "DSe" }
+    Language { name: "Shell", ends: "sh bash zsh ksh fish", names: ".bashrc .zshrc .profile .bash_profile", lines: "#", open: "", close: "", texts: "Dpew" }
+    Language { name: "Lua", ends: "lua", lines: "--", open: "--[[", close: "]]", texts: "lds" }
+    Language { name: "SQL", ends: "sql", lines: "--", open: "/*", close: "*/", texts: "pq" }
+    Language { name: "HTML", ends: "html htm xhtml", lines: "", open: "<!--", close: "-->", texts: "" }
+    Language { name: "Vue", ends: "vue", lines: "", open: "<!--", close: "-->", texts: "" }
+    Language { name: "Svelte", ends: "svelte", lines: "", open: "<!--", close: "-->", texts: "" }
+    Language { name: "XML", ends: "xml svg plist", lines: "", open: "<!--", close: "-->", texts: "" }
+    Language { name: "CSS", ends: "css", lines: "", open: "/*", close: "*/", texts: "ds" }
+    Language { name: "SCSS", ends: "scss less", lines: "//", open: "/*", close: "*/", texts: "ds" }
+    Language { name: "JSON", ends: "json", lines: "", open: "", close: "", texts: "d" }
+    Language { name: "YAML", ends: "yaml yml", lines: "#", open: "", close: "", texts: "doy" }
+    Language { name: "TOML", ends: "toml", lines: "#", open: "", close: "", texts: "tUdo" }
+    Language { name: "Markdown", ends: "md markdown mdx", lines: "", open: "", close: "", texts: "" }
+    Language { name: "Makefile", ends: "mk mak", names: "Makefile makefile GNUmakefile", lines: "#", open: "", close: "", texts: "dse" }
+    Language { name: "Dockerfile", ends: "dockerfile", names: "Dockerfile Containerfile", lines: "#", open: "", close: "", texts: "dsew" }
+    Language { name: "Haskell", ends: "hs", lines: "--", open: "{-", close: "-}", nests: true, texts: "dc" }
+    Language { name: "OCaml", ends: "ml mli", lines: "", open: "(*", close: "*)", nests: true, texts: "Dc" }
+    Language { name: "Elixir", ends: "ex exs", lines: "#", open: "", close: "", texts: "tTDS" }
+    Language { name: "Nix", ends: "nix", lines: "#", open: "/*", close: "*/", texts: "nD" }
+    Language { name: "Protobuf", ends: "proto", lines: "//", open: "/*", close: "*/", texts: "ds" }
+    Language { name: "GraphQL", ends: "graphql gql", lines: "#", open: "", close: "", texts: "td" }
+    Language { name: "LLVM IR", ends: "ll", lines: ";", open: "", close: "", texts: "d" }
+    Language { name: "TeX", ends: "tex sty cls", lines: "%", open: "", close: "", texts: "e" }
+]
+
+/// Which language a file ending, with its dot, or a name belongs to.
+pub fn endings() -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..LANGUAGES.len() {
+        for e in LANGUAGES[i].ends.split(" ") { out.insert(".${e}", i) }
+        if LANGUAGES[i].names != "" { for n in LANGUAGES[i].names.split(" ") { out.insert(n.clone(), i) } }
+    }
+    out
+}
+
+/// The language of a file by its name.
+pub fn language_of(name: [u8], all: Map<str, u64>) -> Option<u64> {
+    if std.bytes.rfind_byte(name, '.') is .Some(dot) {
+        if dot > 0 {
+            if all.lookup(std.text.from_utf8_lossy(name[dot..])) is .Some(i) { return .Some(i) }
+            // Dockerfile.test
+            return all.lookup(std.text.from_utf8_lossy(name[..std.bytes.find_byte(name, 0, name.len(), '.')]))
+        }
+    }
+    all.lookup(std.text.from_utf8_lossy(name))
+}

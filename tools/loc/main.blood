@@ -1,0 +1,223 @@
+/// `loc`: how many lines of code, comments and blanks the files below some folders have, by language.
+///
+/// It knows comments from texts that look like them. Two things it doesn't see: regular expressions in JavaScript and
+/// texts behind `<<` in a shell script are read like the code around them. A docstring in Python counts as code.
+namespace loc
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "a", help: "Also hidden and ignored files")
+    all: bool,
+    @cli.Command(short: "f", help: "Show every file")
+    files: bool,
+    @cli.Command(short: "t", help: "Only these languages, by name or file ending: rust,py", default: "")
+    types: str,
+    @cli.Command(short: "s", help: "Most first: code, lines, comments, blanks or files. Or name", default: "code")
+    sort: str,
+    @cli.Command(help: "Print JSON")
+    json: bool,
+    @cli.Command(positional: true, help: "Folders or files (default: this folder)")
+    paths: Vec<str>,
+}
+
+pub struct Complaint { what: str }
+
+/// One file with its counts.
+pub struct File { path: str, language: u64, counts: Counts }
+
+/// What was counted: by language, and each file if it was asked for.
+pub struct Found {
+    by: Vec<Counts>
+    files: Vec<File>
+    /// Files that no language is known for, that hold no text, and that couldn't be read.
+    unknown: u64
+    binary: u64
+    unreadable: Vec<str>
+}
+
+priv fn Found.new() -> Found { Found { by: [Counts {} for _l in LANGUAGES], files: [], unknown: 0, binary: 0, unreadable: [] } }
+
+priv struct Job { lexers: Vec<Lexer>, endings: Map<str, u64>, wanted: Vec<bool>, each: bool }
+
+/// How much of a file is read at first. Most end before that.
+const FIRST: u64 = 65_536
+
+/// The whole of a file into `text`, which keeps its room for the next one. A file on a disk that gives less than it was
+/// asked for has ended. `made_up` ones, as in /proc, are read until nothing more comes.
+priv fn read_file(path: str, made_up: bool, mut text: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    text.clear()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let want = FIRST
+    loop {
+        text.reserve(want)
+        let got = std.sys.Fs.read_some_max(fd, mut text, want)?
+        if got == 0 || (got < want && !made_up) { return }
+        want = std.num.min<u64>(want * 4, 16_777_216)
+    }
+}
+
+/// Counts one file, whose name decides what it is.
+priv fn take(mut out: Found, job: Job, path: str, name: [u8], made_up: bool, mut text: std.bytes.Bytes) needs { std.sys.Fs } {
+    let .Some(i) = language_of(name, job.endings) else { out.unknown += 1; return }
+    if !job.wanted[i] { return }
+    let read = try { read_file(path, made_up, mut text)?; true } catch { std.sys.IoError { .. } => false }
+    if !read { out.unreadable.push(path.clone()); return }
+    let d = text.view_of()
+    let near = std.num.min<u64>(d.len(), 8_192)
+    // A zero byte near the start marks a file that isn't text.
+    if std.bytes.find_byte(d, 0, near, 0) < near { out.binary += 1; return }
+    let c = count(d, job.lexers[i])
+    out.by[i].add(c)
+    if job.each { out.files.push(File { path: path.clone(), language: i, counts: c }) }
+}
+
+priv fn name_of(path: str) -> [u8] from { path } {
+    let d: [u8] = path
+    if std.bytes.rfind_byte(d, '/') is .Some(i) { d[i + 1..] } else { d }
+}
+
+/// Counts what is below some folders while they are still being read, and some files.
+pub fn count_all(job: Job, folders: Vec<str>, files: Vec<str>, all: bool) -> Found needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let out = Found.new()
+    let text = std.bytes.Bytes.with_capacity(FIRST)
+    for f in files { take(mut out, job, f, name_of(f), true, mut text) }
+    let w = tree.Walk.new(folders, tree.Options { all, batch: 32, made_up: true })
+    let parts = std.tasks.run_workers(tree.workers()) { _i =>
+        let me = tree.Worker.new()
+        let mine = Found.new()
+        let room = std.bytes.Bytes.with_capacity(FIRST)
+        while w.next(mut me) {
+            if me.unreadable { mine.unreadable.push(if me.path == "" { "." } else { me.path.clone() }) }
+            for f in me.files { take(mut mine, job, me.path_of(f), me.name(f), me.made_up, mut room) }
+        }
+        mine
+    }
+    w.close()
+    for p in move parts {
+        let Found { by, files: more, unknown, binary, unreadable } = move p
+        for i in 0..by.len() { out.by[i].add(by[i]) }
+        out.files.append_move(move more)
+        out.unknown += unknown
+        out.binary += binary
+        out.unreadable.append_move(move unreadable)
+    }
+    out
+}
+
+/// Which languages a list like `rust,py` names.
+pub fn wanted_of(list: str) -> Vec<bool> fails { Complaint } {
+    let out: Vec<bool> = [list == "" for _l in LANGUAGES]
+    if list == "" { return out }
+    for w in list.split(",") {
+        let any = false
+        for i in 0..LANGUAGES.len() {
+            let l = LANGUAGES[i]
+            if std.text.lower(l.name) == std.text.lower(w) || (l.ends.split(" ").any { e => e == w }) { out[i] = true; any = true }
+        }
+        if !any { fail Complaint { what: "there is no language ${w}" } }
+    }
+    out
+}
+
+/// What the lines are ordered by, the most first.
+priv fn weight(c: Counts, key: str) -> u64 {
+    match key { "lines" => c.lines, "comments" => c.comments, "blanks" => c.blanks(), "files" => c.files, _ => c.code }
+}
+
+priv fn push_json(mut out: str, c: Counts) { out.push("\"files\":${c.files},\"lines\":${c.lines},\"code\":${c.code},\"comments\":${c.comments},\"blanks\":${c.blanks()}}") }
+
+priv fn total_of(f: Found) -> Counts {
+    let all = Counts {}
+    for c in f.by { all.add(c) }
+    all
+}
+
+pub fn render_json(f: Found, order: Vec<u64>, each: bool) -> str {
+    let out = "{\"languages\":["
+    for k in 0..order.len() {
+        if k > 0 { out.push(",") }
+        out.push("{\"name\":\"${LANGUAGES[order[k]].name}\",")
+        push_json(mut out, f.by[order[k]])
+    }
+    out.push("]")
+    if each {
+        out.push(",\"files\":[")
+        for k in 0..f.files.len() {
+            out.push(if k > 0 { ",{\"path\":" } else { "{\"path\":" })
+            let quoted = std.bytes.Bytes.new()
+            std.json.push_str_bytes(mut quoted, f.files[k].path)
+            out.push(std.text.from_utf8_lossy(quoted))
+            out.push(",\"language\":\"${LANGUAGES[f.files[k].language].name}\",")
+            push_json(mut out, f.files[k].counts)
+        }
+        out.push("]")
+    }
+    out.push(",\"total\":{")
+    push_json(mut out, total_of(f))
+    out.push(",\"unknown\":${f.unknown},\"binary\":${f.binary},\"unreadable\":${f.unreadable.len()}}\n")
+    out
+}
+
+priv fn push_right(mut out: str, x: str, wide: u64) {
+    for _i in std.num.min<u64>(x.len(), wide)..wide { out.push(" ") }
+    out.push(x)
+}
+
+priv fn push_line(mut out: str, name: str, wide: u64, files: str, c: Counts) {
+    out.push(name)
+    for _i in std.num.min<u64>(name.len(), wide)..wide { out.push(" ") }
+    push_right(mut out, files, 8)
+    for x in [c.lines, c.code, c.comments, c.blanks()] { push_right(mut out, "${x}", 11) }
+    out.push("\n")
+}
+
+pub fn render(f: Found, order: Vec<u64>, each: bool) -> str {
+    let wide: u64 = 14
+    if each { for x in f.files { wide = std.num.max<u64>(wide, std.num.min<u64>(x.path.len() + 4, 70)) } }
+    let out = "language"
+    for _i in 8..wide { out.push(" ") }
+    out.push("   files      lines       code   comments     blanks\n")
+    for i in order {
+        push_line(mut out, LANGUAGES[i].name, wide, "${f.by[i].files}", f.by[i])
+        if each { for x in f.files { if x.language == i { push_line(mut out, "  ${x.path}", wide, "", x.counts) } } }
+    }
+    let all = total_of(f)
+    push_line(mut out, "total", wide, "${all.files}", all)
+    let left: Vec<str> = []
+    if f.unknown > 0 { left.push("${f.unknown} of an unknown kind") }
+    if f.binary > 0 { left.push("${f.binary} that hold no text") }
+    if f.unreadable.len() > 0 { left.push("${f.unreadable.len()} unreadable") }
+    if !left.is_empty() { out.push("files not counted: ${std.text.join(left, ", ")}\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("loc", "loc 0.1.0", std.os.args())?
+        let wanted = wanted_of(args.types)?
+        if !(args.sort is "code" | "lines" | "comments" | "blanks" | "files" | "name") { fail Complaint { what: "it can't sort by ${args.sort}. See loc --help" } }
+        let folders: Vec<str> = []
+        let files: Vec<str> = []
+        for p in args.paths { if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.kind is .Dir { folders.push(p.clone()) } else { files.push(p.clone()) } }
+        if args.paths.is_empty() { folders.push(".") }
+        let job = Job { lexers: [Lexer.new(l) for l in LANGUAGES], endings: endings(), wanted, each: args.files }
+        let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { count_all(job, folders, files, args.all) }
+        let order: Vec<u64> = [i for i in 0..LANGUAGES.len() if found.by[i].files > 0]
+        if args.sort == "name" { order.sort_by { a, b => std.bytes.cmp(LANGUAGES[a].name, LANGUAGES[b].name) } } else { order.sort_by { a, b => weight(found.by[b], args.sort).cmp(weight(found.by[a], args.sort)) } }
+        found.files.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(if args.json { render_json(found, order, args.files) } else { render(found, order, args.files) })?
+        for p in found.unreadable { std.sys.Stdio.eprintln("loc: cannot read ${p}") }
+        if found.unreadable.is_empty() { 0 } else { 1 }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("loc: cannot read ${path}")
+            2
+        }
+        Complaint { what } => {
+            std.sys.Stdio.eprintln("loc: ${what}")
+            2
+        }
+        u => cli.report(u),
+    }
+}

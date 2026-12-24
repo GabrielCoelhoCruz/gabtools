@@ -1,0 +1,45 @@
+namespace loc
+
+/// Code, comments and blanks of a text in the language with this file ending.
+priv fn counted(ending: str, text: str) -> (u64, u64, u64) {
+    let c = count(text, Lexer.new(LANGUAGES[endings().lookup(".${ending}") ?? 0]))
+    (c.code, c.comments, c.blanks())
+}
+
+test "a line with code and a comment is code" {
+    assert counted("c", "int a; // one\n/* two */\n  /* three\n\n four */ int b;\n\t\n") == (2, 2, 2)
+}
+
+test "a comment sign inside of a text is no comment" {
+    assert counted("js", "a = '/*'\nb = \"//\"\n// c\n`\n// d\n`") == (5, 1, 0)
+    assert counted("rs", "let a = r#\"\n// \" \"#;\nlet q = '\"'; // x\n// y\nfn f<'a>() {}\n// z") == (4, 2, 0)
+    assert counted("py", "'''\n# a\n'''\n# b\n") == (3, 1, 0)
+}
+
+test "blocks nest only where the language says so" {
+    assert counted("rs", "/* /* */\n*/\nx\n") == (1, 2, 0)
+    assert counted("c", "/* /* */\n*/\nx\n") == (2, 1, 0)
+}
+
+test "a number sign inside of a word starts no comment in a shell script" {
+    assert counted("sh", "echo a#b \\# '\n# c'\n# d\n") == (2, 1, 0)
+}
+
+test "the name says which language it is" {
+    let all = endings()
+    assert language_of("a.b.py", all) == all.lookup(".py")
+    assert language_of("Makefile", all) == all.lookup(".mk")
+    assert language_of("Dockerfile.test", all) == all.lookup(".dockerfile")
+    assert language_of(".gitignore", all) is .None
+    assert language_of("py", all) is .None
+}
+
+test "no ending belongs to two languages, and no language has more than eight signs" {
+    let sum: u64 = 0
+    for l in LANGUAGES { sum += l.ends.split(" ").len() + if l.names == "" { 0 } else { l.names.split(" ").len() } }
+    assert sum == endings().len()
+    for l in LANGUAGES {
+        let x = Lexer.new(l)
+        assert (x.class.count { c => c >= END }) <= 8
+    }
+}

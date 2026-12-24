@@ -1,0 +1,273 @@
+/// Counting the lines of one file.
+namespace loc
+
+@derive(Copy)
+pub struct Counts { files: u64 = 0, lines: u64 = 0, code: u64 = 0, comments: u64 = 0 }
+
+pub fn Counts.blanks(c: Counts) -> u64 { c.lines - c.code - c.comments }
+
+pub fn Counts.add(mut c: Counts, d: Counts) {
+    c.files += d.files
+    c.lines += d.lines
+    c.code += d.code
+    c.comments += d.comments
+}
+
+/// Something with quotes around it. `hides`: a backslash takes the next byte with it. `runs_on`: it may go over several
+/// lines, else it ends with its line.
+priv struct Text { open: str, close: str, hides: bool, runs_on: bool }
+
+/// What a byte outside of comments and texts is.
+priv const CODE: u8 = 0
+priv const BLANK: u8 = 1
+priv const END: u8 = 2
+/// It may start a comment or a text.
+priv const START: u8 = 3
+
+/// The rules of a language, ready for use.
+pub struct Lexer {
+    priv class: Vec<u8>
+    /// `END` and `START` bytes by their low and high four bits. Each has a bit of its own, which both tables hold.
+    priv low: simd<u8, 16>
+    priv high: simd<u8, 16>
+    priv lines: Vec<str>
+    priv open: str
+    priv close: str
+    priv nests: bool
+    priv texts: Vec<Text>
+    /// Characters as in C, `'"'`. Another single quote means nothing, as in Rust's lifetimes.
+    priv chars: bool
+    /// r"..." and r#"..."#, #"..."#, and R"x(...)x".
+    priv rust_raw: bool
+    priv swift_raw: bool
+    priv cpp_raw: bool
+    /// The rest of a line behind two backslashes is a text.
+    priv zig_lines: bool
+    /// A backslash outside of texts takes the next byte with it.
+    priv escapes: bool
+    /// A line comment starts only where a word could.
+    priv word: bool
+    /// So do texts.
+    priv yaml: bool
+}
+
+pub fn Lexer.new(l: Language) -> Lexer {
+    let x = Lexer { class: [], low: std.simd.u8x16.splat(0), high: std.simd.u8x16.splat(0), lines: [], open: l.open.clone(), close: l.close.clone(), nests: l.nests, texts: [], chars: false, rust_raw: false, swift_raw: false, cpp_raw: false, zig_lines: false, escapes: false, word: false, yaml: false }
+    for _i in 0..256 { x.class.push(CODE) }
+    // Tab, the two feeds, return and space.
+    for b in [9u64, 11, 12, 13, 32] { x.class[b] = BLANK }
+    x.class[10] = END
+    for w in l.lines.split(" ") { if w != "" { x.lines.push(w.clone()) } }
+    for w in x.lines { x.class[w.byte(0).to_u64()] = START }
+    if x.open != "" { x.class[x.open.byte(0).to_u64()] = START }
+    let first = ""
+    for i in 0..l.texts.len() {
+        match l.texts.byte(i) {
+            'd' => x.texts.push(Text { open: "\"", close: "\"", hides: true, runs_on: false })
+            'D' => x.texts.push(Text { open: "\"", close: "\"", hides: true, runs_on: true })
+            'q' => x.texts.push(Text { open: "\"", close: "\"", hides: false, runs_on: true })
+            's' => x.texts.push(Text { open: "'", close: "'", hides: true, runs_on: false })
+            'S' => x.texts.push(Text { open: "'", close: "'", hides: true, runs_on: true })
+            'o' => x.texts.push(Text { open: "'", close: "'", hides: false, runs_on: false })
+            'p' => x.texts.push(Text { open: "'", close: "'", hides: false, runs_on: true })
+            'b' => x.texts.push(Text { open: "`", close: "`", hides: true, runs_on: true })
+            'B' => x.texts.push(Text { open: "`", close: "`", hides: false, runs_on: true })
+            't' => x.texts.push(Text { open: "\"\"\"", close: "\"\"\"", hides: true, runs_on: true })
+            'T' => x.texts.push(Text { open: "'''", close: "'''", hides: true, runs_on: true })
+            'U' => x.texts.push(Text { open: "'''", close: "'''", hides: false, runs_on: true })
+            'l' => x.texts.push(Text { open: "[[", close: "]]", hides: false, runs_on: true })
+            'n' => x.texts.push(Text { open: "''", close: "''", hides: false, runs_on: true })
+            'c' => { x.chars = true; first.push("'") }
+            'r' => { x.rust_raw = true; first.push("\"") }
+            'h' => { x.swift_raw = true; first.push("\"") }
+            'R' => { x.cpp_raw = true; first.push("\"") }
+            'z' => { x.zig_lines = true; first.push("\\") }
+            'e' => { x.escapes = true; first.push("\\") }
+            'w' => x.word = true
+            'y' => { x.word = true; x.yaml = true }
+            _ => {}
+        }
+    }
+    for i in 0..first.len() { x.class[first.byte(i).to_u64()] = START }
+    for t in x.texts { x.class[t.open.byte(0).to_u64()] = START }
+    let low: [u8; 16] = [0; 16]
+    let high: [u8; 16] = [0; 16]
+    // No language has more than eight.
+    let own: u8 = 1
+    for c in 0u64..256 { if x.class[c] >= END {
+        low[c & 15] |= own
+        high[c >> 4] |= own
+        own = if own == 128 { 0 } else { own * 2 }
+    } }
+    x.low = std.simd.u8x16.from_array(low)
+    x.high = std.simd.u8x16.from_array(high)
+    x
+}
+
+@inline
+priv fn has(d: [u8], at: u64, what: str) -> bool {
+    if at + what.len() > d.len() { return false }
+    for k in 0..what.len() { if d[at + k] != what.byte(k) { return false } }
+    true
+}
+
+/// Behind the next `what`, or the end of the text.
+priv fn behind(d: [u8], from: u64, what: [u8]) -> u64 {
+    let start = std.num.min<u64>(from, d.len())
+    let at = std.bytes.find(d, start, d.len(), what)
+    std.num.min<u64>(at + what.len(), d.len())
+}
+
+/// The lines so far, and what was seen on the one at hand.
+@derive(Copy)
+priv struct Tally { c: Counts, code: bool, comment: bool }
+
+@inline
+priv fn end_line(mut t: Tally) {
+    t.c.lines += 1
+    if t.code { t.c.code += 1 } else if t.comment { t.c.comments += 1 }
+    t.code = false
+    t.comment = false
+}
+
+/// Goes over a comment or text, which may have several lines.
+priv fn pass(mut t: Tally, d: [u8], from: u64, to: u64, x: Lexer, code: bool) {
+    let at = from
+    while at < to {
+        let end = std.bytes.find_byte(d, at, to, '\n')
+        while at < end && x.class[d[at].to_u64()] == BLANK { at += 1 }
+        if at < end { if code { t.code = true } else { t.comment = true } }
+        if end < to { end_line(mut t) }
+        at = end + 1
+    }
+}
+
+/// The end of a block comment whose inside starts at `from`.
+priv fn comment_end(d: [u8], from: u64, x: Lexer) -> u64 {
+    if !x.nests { return behind(d, from, x.close) }
+    let at = from
+    let deep: u64 = 1
+    while at < d.len() && deep > 0 {
+        if has(d, at, x.close) { deep -= 1; at += x.close.len() } else if has(d, at, x.open) { deep += 1; at += x.open.len() } else { at += 1 }
+    }
+    std.num.min<u64>(at, d.len())
+}
+
+/// The end of a text whose inside starts at `from`.
+priv fn text_end(d: [u8], from: u64, x: Text) -> u64 {
+    if !x.hides && x.runs_on { return behind(d, from, x.close) }
+    let first = x.close.byte(0)
+    let at = from
+    while at < d.len() {
+        let c = d[at]
+        if c == '\\' && x.hides { at += 2 } else if c == first && has(d, at, x.close) { return at + x.close.len() } else if c == '\n' && !x.runs_on { return at } else { at += 1 }
+    }
+    d.len()
+}
+
+/// The end of a raw text whose first quote is at `at`, if it is one. What makes it raw stands before the quote, but not
+/// before `floor`.
+priv fn raw_end(d: [u8], at: u64, floor: u64, x: Lexer) -> Option<u64> {
+    if d[at] != '"' || at == floor { return .None }
+    let i = at
+    if x.cpp_raw && d[i - 1] == 'R' {
+        i += 1
+        let name = i
+        while i < d.len() && i - name < 16 && d[i] != '(' && d[i] != ')' && d[i] != '\\' && d[i] != '"' && x.class[d[i].to_u64()] != BLANK && d[i] != '\n' { i += 1 }
+        if i >= d.len() || d[i] != '(' { return .None }
+        let close = std.bytes.Bytes.new()
+        close.push_byte(')')
+        close.push_bytes(d[name..i])
+        close.push_byte('"')
+        return .Some(behind(d, i + 1, close))
+    }
+    while i > floor && d[i - 1] == '#' { i -= 1 }
+    if !(x.rust_raw && i > floor && d[i - 1] == 'r') && !(x.swift_raw && i < at) { return .None }
+    let close = std.bytes.Bytes.new()
+    close.push_byte('"')
+    close.push_bytes(d[i..at])
+    .Some(behind(d, at + 1, close))
+}
+
+/// The end of a character in single quotes that starts at `at`. If none does, the quote stands for itself.
+priv fn char_end(d: [u8], at: u64) -> u64 {
+    if at + 2 >= d.len() || d[at + 1] == '\n' || d[at + 1] == '\'' { return at + 1 }
+    if d[at + 1] == '\\' {
+        if d[at + 2] == '\n' { return at + 1 }
+        // Past the byte behind the backslash, which may start a longer character.
+        let end = std.bytes.find_byte(d, at + 3, d.len(), '\'')
+        return if end < std.bytes.find_byte(d, at + 3, d.len(), '\n') { end + 1 } else { at + 1 }
+    }
+    let i = at + 2
+    while i < d.len() && d[i] & 0xc0 == 0x80 { i += 1 }
+    if i < d.len() && d[i] == '\'' { i + 1 } else { at + 1 }
+}
+
+/// Counts the lines of a text. One with nothing but blanks is blank, also inside of a comment. One where all else is
+/// comment is a comment. All others are code.
+pub fn count(all: [u8], x: Lexer) -> Counts {
+    let d = if all.len() >= 3 && all[0] == 0xef && all[1] == 0xbb && all[2] == 0xbf { all[3..] } else { all }
+    let t = Tally { c: Counts { files: 1 }, code: false, comment: false }
+    let class: [u8] = x.class
+    let i: u64 = 0
+    let floor: u64 = 0
+    while i < d.len() {
+        let c = class[d[i].to_u64()]
+        if c == CODE {
+            t.code = true
+            i = skip(d, i + 1, x)
+        } else if c == BLANK { i += 1 } else if c == END {
+            end_line(mut t)
+            i += 1
+        } else {
+            i = special(mut t, d, i, floor, x)
+            floor = i
+        }
+    }
+    if d.len() > 0 && d[d.len() - 1] != '\n' { end_line(mut t) }
+    t.c
+}
+
+/// The next byte from `from` on that is a line's end or may start something.
+@inline
+@overflow(wrap)
+priv fn skip(d: [u8], from: u64, x: Lexer) -> u64 {
+    let i = from
+    let (some, none) = (std.simd.u8x16.splat(15), std.simd.u8x16.splat(0))
+    while i + 16 <= d.len() {
+        let v = std.simd.u8x16.load(d, i)
+        let hits = (std.simd.u8x16.swizzle(x.low, v & some) & std.simd.u8x16.swizzle(x.high, v >> 4)) != none
+        let mask = hits.bitmask().to_u64()
+        if mask != 0 { return i + mask.trailing_zeros() }
+        i += 16
+    }
+    while i < d.len() && x.class[d[i].to_u64()] < END { i += 1 }
+    i
+}
+
+/// Goes over what starts at `i`: a comment, a text, or only one byte of code. Gives the place behind it.
+/// The one before ended at `floor`.
+priv fn special(mut t: Tally, d: [u8], i: u64, floor: u64, x: Lexer) -> u64 {
+    if x.open != "" && has(d, i, x.open) {
+        let end = comment_end(d, i + x.open.len(), x)
+        pass(mut t, d, i, end, x, false)
+        return end
+    }
+    let fresh = !x.word || i == 0 || x.class[d[i - 1].to_u64()] == BLANK || d[i - 1] == '\n' || is_one_of(d[i - 1], if x.yaml { "[{(,:" } else { ";&|()" })
+    if fresh { for l in x.lines { if has(d, i, l) {
+        t.comment = true
+        return std.bytes.find_byte(d, i, d.len(), '\n')
+    } } }
+    let end = i + 1
+    if d[i] == '\\' && x.escapes { end = i + 2 } else if d[i] == '\\' && x.zig_lines && has(d, i, "\\\\") { end = std.bytes.find_byte(d, i, d.len(), '\n') } else if raw_end(d, i, floor, x) is .Some(e) { end = e } else if d[i] == '\'' && x.chars { end = char_end(d, i) } else if fresh || !x.yaml {
+        for s in x.texts { if has(d, i, s.open) { end = text_end(d, i + s.open.len(), s); break } }
+    }
+    end = std.num.min<u64>(end, d.len())
+    if end == i + 1 { t.code = true } else { pass(mut t, d, i, end, x, true) }
+    end
+}
+
+priv fn is_one_of(c: u8, some: str) -> bool {
+    for k in 0..some.len() { if some.byte(k) == c { return true } }
+    false
+}

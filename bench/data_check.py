@@ -126,7 +126,141 @@ def check_gabcsv():
     check("gabcsv", "from-json with other keys", run("gabcsv", "from-json", data=b'{"a":1,"b":null}\n{"c":true,"a":"x,y"}')[0], b'a,b,c\n1,,\n"x,y",,true\n')
     check("gabcsv", "two columns with one name", run("gabcsv", "select", "a", data=b"a,a\n1,2\n")[1], 2)
 
-CHECKS = {"gabcsv": check_gabcsv}
+# loc
+
+# For each language: line comments, block comment, whether blocks nest, and the texts that hide comments. A text is
+# (start, end, what a backslash hides, whether it goes on behind the line's end).
+Q, A = ('"', '"', True, False), ("'", "'", True, False)
+QQ, AA = ('"', '"', True, True), ("'", "'", True, True)
+RAW_A = ("'", "'", False, True)
+C = (["//"], ("/*", "*/"), False)
+KINDS = {
+    "c": C + ([Q, "char"],), "h": C + ([Q, "char"],), "cpp": C + (["c++ raw", Q, "char"],), "java": C + ([('"""', '"""', True, True), Q, "char"],),
+    "rs": (["//"], ("/*", "*/"), True, ["rust raw", QQ, "char"]), "blood": (["//"], None, False, ["rust raw", QQ, "char"]),
+    "js": C + ([Q, A, ("`", "`", True, True)],), "ts": C + ([Q, A, ("`", "`", True, True)],), "go": C + ([Q, "char", ("`", "`", False, True)],),
+    "py": (["#"], None, False, [('"""', '"""', True, True), ("\'\'\'", "\'\'\'", True, True), Q, A]),
+    "sh": (["#"], None, False, [QQ, RAW_A, "escape", "word"]), "rb": (["#"], None, False, [QQ, AA, "escape"]),
+    "lua": (["--"], ("--[[", "]]"), False, [("[[", "]]", False, True), Q, A]), "sql": (["--"], ("/*", "*/"), False, [RAW_A, ('"', '"', False, True)]),
+    "html": ([], ("<!--", "-->"), False, []), "css": ([], ("/*", "*/"), False, [Q, A]), "json": ([], None, False, [Q]), "md": ([], None, False, []),
+    "toml": (["#"], None, False, [('"""', '"""', True, True), ("\'\'\'", "\'\'\'", False, True), Q, ("'", "'", False, False)]),
+    "yml": (["#"], None, False, ["word", "quotes at a word's start", Q, ("'", "'", False, False)]),
+    "hs": (["--"], ("{-", "-}"), True, [Q, "char"]), "ml": ([], ("(*", "*)"), True, [QQ, "char"]), "tex": (["%"], None, False, ["escape"]),
+    "zig": (["//"], None, False, ["zig lines", Q, "char"]), "php": (["//", "#"], ("/*", "*/"), False, [QQ, AA]),
+    "nix": (["#"], ("/*", "*/"), False, [("\'\'", "\'\'", False, True), QQ]), "swift": (["//"], ("/*", "*/"), True, ["swift raw", ('"""', '"""', True, True), Q]),
+}
+BLANK = " \t\r\v\f"
+
+def marks(text, kind):
+    """One mark for each character: c for a comment, x for everything else."""
+    lines, block, nests, texts = KINDS[kind]
+    out, i, n = [], 0, len(text)
+    def take(j, mark):
+        nonlocal i
+        j = min(j, n)
+        out.append(mark * (j - i)); i = j
+    def line_end(j):
+        e = text.find("\n", j)
+        return n if e < 0 else e
+    def behind(end, j):
+        e = text.find(end, j)
+        return n if e < 0 else e + len(end)
+    while i < n:
+        before = text[i - 1] if i else "\n"
+        starts = before in BLANK + "\n;&|()" if "quotes at a word's start" not in texts else before in BLANK + "\n[{(,:"
+        if block and text.startswith(block[0], i):
+            deep, j = 1, i + len(block[0])
+            while j < n and deep:
+                if text.startswith(block[1], j): deep -= 1; j += len(block[1])
+                elif nests and text.startswith(block[0], j): deep += 1; j += len(block[0])
+                else: j += 1
+            take(j, "c"); continue
+        if any(text.startswith(l, i) for l in lines) and (starts or "word" not in texts): take(line_end(i), "c"); continue
+        if text[i] == "\\" and "escape" in texts: take(i + 2, "x"); continue
+        if "zig lines" in texts and text.startswith("\\\\", i): take(line_end(i), "x"); continue
+        raw = None
+        if "rust raw" in texts: raw = re.compile(r'r(#*)"').match(text, i)
+        if "swift raw" in texts: raw = re.compile(r'(#+)"').match(text, i)
+        if raw: take(behind('"' + raw.group(1), raw.end()), "x"); continue
+        if "c++ raw" in texts:
+            raw = re.compile(r'R"([^()\\\s"]{0,16})\(').match(text, i)
+            if raw: take(behind(")" + raw.group(1) + '"', raw.end()), "x"); continue
+        if text[i] == "'" and "char" in texts:
+            one = re.compile(r"'(?:[^\\\n']|\\.[^\n']*)'").match(text, i)
+            take(one.end() if one else i + 1, "x"); continue
+        for t in texts:
+            if isinstance(t, str) or not text.startswith(t[0], i) or ("quotes at a word's start" in texts and not starts): continue
+            j = i + len(t[0])
+            while j < n:
+                if t[2] and text[j] == "\\": j += 2
+                elif text.startswith(t[1], j): j += len(t[1]); break
+                elif text[j] == "\n" and not t[3]: break
+                else: j += 1
+            take(j, "x"); break
+        else: take(i + 1, "x")
+    return "".join(out)
+
+def plain_count(data, kind):
+    text = data.decode("utf-8", "surrogateescape")
+    if text.startswith("\ufeff"): text = text[1:]
+    m = marks(text, kind)
+    lines = code = comments = at = 0
+    for line in re.findall(r"[^\n]*\n|[^\n]+", text):
+        seen = {m[at + k] for k, c in enumerate(line) if c not in BLANK + "\n"}
+        at += len(line); lines += 1
+        if "x" in seen: code += 1
+        elif seen: comments += 1
+    return [lines, code, comments, lines - code - comments]
+
+BITS = ["\n", "\n", "\n", "\n\n", " ", "  \t", "\r\n", "x", "foo(1)", "'", '"', "`", "\\", "\\\\", "//", "/*", "*/", "/", "*", "#", "##", "--", "--[[", "]]", "[[", "{-", "-}", "(*", "*)", "<!--", "-->", "%",
+    '"""', "\'\'\'", "''", "r#\"", "\"#", "r\"", "R\"x(", ")x\"", "R\"(", ")\"", "#\"", "'a'", "'\\n'", "'\"'", "'é'", "é", "don't", "\\\n", ":", ", ", "// c", "# c", "/* c */ y", "/* c */", "z // c"]
+
+def check_loc():
+    top = tempfile.mkdtemp(prefix="loc")
+    try:
+        want = {}
+        for k in range(3000):
+            kind = rng.choice(sorted(KINDS))
+            own = [b for l in (KINDS[kind][0], KINDS[kind][1] or ()) for b in l] or ["x"]
+            text = "".join(rng.choice(own if rng.random() < 0.2 else BITS) for _ in range(rng.choice([0, 1, 5, 30, 200])))
+            folder = os.path.join(top, "d%d" % (k % 37)); os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, "f%d.%s" % (k, kind))
+            data = text.encode()
+            if k % 50 == 0: data = b"\xef\xbb\xbf" + data
+            with open(path, "wb") as f: f.write(data)
+            want[path] = plain_count(data, kind)
+        for name, data in [("notes.unknown", b"a\nb\n"), ("pic.c", b"\x00\x01\n" * 9), (".hidden.c", b"int x;\n"), ("out/gone.c", b"int x;\n"), (".ignore", b"out\n")]:
+            path = os.path.join(top, name); os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f: f.write(data)
+        compare_loc(top, want)
+        for flag, more in [("-a", {".hidden.c", "out/gone.c"})]:
+            total = json.loads(run("loc", "--json", flag, top)[0])["total"]
+            check("loc", "hidden and ignored files with -a", total["files"], len(want) + len(more))
+        got = json.loads(run("loc", "--json", "-t", "rust,py", top)[0])
+        check("loc", "only some languages", sorted(l["name"] for l in got["languages"]), ["Python", "Rust"])
+    finally: shutil.rmtree(top)
+    # Real files: this repository.
+    root = os.path.join(HERE, "..")
+    want = {}
+    listed = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True).stdout.decode().split("\0")
+    for name in listed:
+        kind = name.rsplit(".", 1)[-1]
+        path = os.path.join(root, name)
+        if kind in KINDS and os.path.isfile(path) and not any(p.startswith(".") for p in name.split("/")):
+            with open(path, "rb") as f: want[path] = plain_count(f.read(), kind)
+    compare_loc(root, want, True)
+    check("loc", "a folder that isn't there", run("loc", "/no/such")[:2], (b"", 2))
+
+def compare_loc(top, want, some=False):
+    """Every file by itself, and the sums."""
+    got = json.loads(run("loc", "--json", "--files", top)[0])
+    ours = {f["path"]: [f[k] for k in ("lines", "code", "comments", "blanks")] for f in got["files"]}
+    for path in sorted(want): check("loc", path + (":\n" + open(path, encoding="utf-8", errors="replace", newline="").read()[:300] if len(want) and ours.get(path) != want[path] else ""), ours.get(path), want[path])
+    if not some: check("loc", "the files", sorted(ours), sorted(want))
+    for k, name in enumerate(("lines", "code", "comments", "blanks")):
+        check("loc", "all " + name, got["total"][name], sum(v[k] for v in ours.values()))
+        check("loc", "all %s by language" % name, sum(l[name] for l in got["languages"]), got["total"][name])
+
+CHECKS = {"gabcsv": check_gabcsv, "loc": check_loc}
 
 def main():
     for tool in WANTED:
