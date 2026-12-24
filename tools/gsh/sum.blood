@@ -45,14 +45,18 @@ priv fn subscript_of(g: Gathered, mut names: Map<str, bool>) -> Subscript {
         if i < d.len() && d[i] != 1 { continue }
         if i > from { parts.push(.Text { text: std.text.from_utf8_lossy(d[from..i]), quoted: true }) }
         if i < d.len() {
-            for x in g.atoms[next].parts { parts.push(x.clone()) }
+            match g.atoms[next] {
+                .Text { text, quoted, .. } => parts.push(.Text { text: text.clone(), quoted })
+                .Var { slot, quoted } => parts.push(.Var { slot, quoted })
+                .Parts { parts: more } => for x in more { parts.push(x.clone()) }
+            }
             next += 1
         }
         from = i + 1
     }
     if parts.is_empty() { parts.push(.Text { text: "", quoted: true }) }
     let made = try compile(g, mut names)
-    Subscript { key: Word { parts, plain: false }, sum: if made is .Ok(s) { [s.clone()] } else { [] } }
+    Subscript { key: word_of(move parts), sum: if made is .Ok(s) { [s.clone()] } else { [] } }
 }
 
 priv fn add_node(mut r: Reader, what: Do, a: u64, b: u64, n: i64) -> u64 {
@@ -334,12 +338,12 @@ pub fn work_out(mut sh: Shell, code: Code, s: Sum, fds: Fds) -> i64 needs { Worl
 
 /// The number of an expansion that is only a variable or an argument, without making text of it.
 priv fn atom_number(sh: Shell, w: Word) -> Option<i64> {
-    match w.parts[0] {
+    match w {
         .Var { slot, .. } => {
             let kind = sh.vars[slot].kind
             if kind == .Number { .Some(sh.vars[slot].n) } else if kind == .Text { plain_number(sh.vars[slot].text) } else { .None }
         }
-        .Param { of: .Place { n }, op: .Plain, .. } => if n > 0 && n < sh.args.len() { plain_number(sh.args[n]) } else { .None }
+        .Parts { parts } => if parts[0] is .Param { of: .Place { n }, op: .Plain, .. } && n > 0 && n < sh.args.len() { plain_number(sh.args[n]) } else { .None }
         _ => .None
     }
 }

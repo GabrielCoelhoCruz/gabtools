@@ -93,11 +93,13 @@ priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, line: u64) fails { Synt
         p.refused.push((literal(words[0]) ?? "", line))
         return ()
     }
+    // Of these any use is fine.
+    if b == .Echo || b == .Colon || b == .Bracket || b == .Test || b == .True || b == .False { return () }
     if b == .Return && p.functions == 0 && !p.late { fail Syntax { line, why: "`return` only works in a function" } }
     let argv: Vec<str> = []
     let all = true
     for w in words {
-        let text: Option<str> = if w.plain { literal(w) } else { .None }
+        let text: Option<str> = if w is .Text { text, plain: true, .. } { .Some(text.clone()) } else { .None }
         if text is .None { all = false }
         // A word that isn't known yet passes for a harmless one.
         argv.push(text ?? (if b == .Trap && argv.len() >= 2 { "EXIT" } else { "x" }))
@@ -106,7 +108,7 @@ priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, line: u64) fails { Synt
         let hidden = !all && (b == .Exec || b == .Kill || b == .Printf || b == .Set)
         if !hidden { fail Syntax { line, why } }
     }
-    if b == .Trap && argv.len() > 2 && argv[1] != "-" && words[1].plain {
+    if b == .Trap && argv.len() > 2 && argv[1] != "-" && words[1] is .Text { plain: true, .. } {
         let at: u64 = if argv[1] == "--" { 2 } else { 1 }
         let own = Code { bodies: [], heres: [] }
         let read = try parse(argv[at], true, mut p.names, mut own)

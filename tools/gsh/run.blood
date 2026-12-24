@@ -141,7 +141,7 @@ priv fn redirect(mut sh: Shell, code: Code, list: Vec<Redirect>, fds: Fds, reads
     let o = Opened { fds, files: [] }
     for r in list {
         if r.way == .Same {
-            let target = if r.to.parts[0] is .Text { text: "2", .. } { o.fds.errors } else { o.fds.write }
+            let target = if r.to is .Text { text: "2", .. } { o.fds.errors } else { o.fds.write }
             if r.fd == 1 { o.fds.write = target } else if r.fd == 2 { o.fds.errors = target } else { o.fds.read = target }
             continue
         }
@@ -160,7 +160,7 @@ priv fn redirect(mut sh: Shell, code: Code, list: Vec<Redirect>, fds: Fds, reads
             o.fds.read = file
             continue
         }
-        let words: Vec<str> = if r.to.plain { [expand_one(mut sh, code, r.to, o.fds)?] } else { expand(mut sh, code, [r.to.clone()], o.fds)? }
+        let words: Vec<str> = if r.to is .Text { plain: true, .. } { [expand_one(mut sh, code, r.to, o.fds)?] } else { expand(mut sh, code, [r.to.clone()], o.fds)? }
         if words.len() != 1 {
             complain(mut sh, o.fds, "a redirection needs one file, and here are ${words.len()}")
             close_all(o.files)
@@ -258,7 +258,7 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
                 let hit = fall
                 if !hit { for p in arm.patterns {
                     // Plain text needs no pattern made of it.
-                    hit = if p.plain && p.parts[0] is .Text { text: t, .. } { t == text } else { matches(expand_pattern(mut sh, code, p, fds)?, text) }
+                    hit = if p is .Text { text: t, plain: true, .. } { t == text } else { matches(expand_pattern(mut sh, code, p, fds)?, text) }
                     if hit { break }
                 } }
                 if !hit { continue }
@@ -358,7 +358,7 @@ priv fn side_text(sh: Shell, s: Side) -> Option<str> {
 priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World } fails { Stop } {
     if set.value is .Number { n, .. } && set.sub.is_empty() { return put_number(mut sh, set.slot, n, fds)? }
     if set.value is .One { word } && set.sub.is_empty() && !set.add {
-        if word.parts.len() == 1 && word.parts[0] is .Math { sum, .. } {
+        if word is .Parts { parts } && parts.len() == 1 && parts[0] is .Math { sum, .. } {
             let n = work_out(mut sh, code, sum, fds)?
             return put_number(mut sh, set.slot, n, fds)?
         }

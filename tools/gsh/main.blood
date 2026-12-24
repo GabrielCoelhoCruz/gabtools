@@ -80,10 +80,11 @@ priv fn run_script(mut sh: Shell, mut code: Code, script: str, file: bool) -> bo
     }
 }
 
-/// The last things a shell does. It leaves without the runtime's own end, which has nothing to do.
+/// The last things a shell does. It leaves at once: nobody needs its memory piece by piece.
 priv fn leave(mut sh: Shell, code: Code) -> u8 needs { World } {
     if sh.traps.len() > 0 { run_exit_trap(mut sh, code, TERMINAL) }
     settle(mut sh)
+    std.sys.ProcSys._exit(sh.status.to_i32())
     sh.status
 }
 

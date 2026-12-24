@@ -100,21 +100,21 @@ priv fn unset_name(mut sh: Shell, fds: Fds, slot: u64) needs { World } fails { S
 /// Most words are one text, one variable or one sum that stays one word. This gives that word, or nothing if there is
 /// more to it.
 priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
-    if w.parts.len() != 1 { return .None }
-    match w.parts[0] {
-        .Text { text, .. } => if w.plain || !split { .Some(text.clone()) } else { .None }
+    match w {
+        .Text { text, plain, .. } => if plain || !split { .Some(text.clone()) } else { .None }
         .Var { slot, quoted } => {
             let kind = sh.vars[slot].kind
             if kind == .Number && (sh.usual || quoted || !split) { return .Some("${sh.vars[slot].n}") }
             if kind != .Text { return .None }
             if quoted || !split || (sh.vars[slot].text != "" && !divides(sh, sh.vars[slot].text)) { .Some(sh.vars[slot].text.clone()) } else { .None }
         }
-        .Param { of: .Slot { slot }, op, fixed, quoted, .. } => {
+        .Parts { parts } => {
+            if parts.len() != 1 { return .None }
+            let .Param { of: .Slot { slot }, op, fixed, quoted, .. } = parts[0] else { return .None }
             if fixed.is_empty() || sh.vars[slot].kind != .Text { return .None }
             let text = reshape(op, sh.vars[slot].text, fixed[0], fixed[1])
             if quoted || !split || (text != "" && !divides(sh, text)) { .Some(text) } else { .None }
         }
-        _ => .None
     }
 }
 
@@ -125,7 +125,7 @@ priv fn expand(mut sh: Shell, code: Code, words: Vec<Word>, fds: Fds) -> Vec<str
             done.push(x)
             continue
         }
-        if w.parts[0] is .Range { from, to, step } {
+        if w is .Parts { parts } && parts[0] is .Range { from, to, step } {
             let n = from
             while if step > 0 { n <= to } else { n >= to } {
                 done.push("${n}")
@@ -159,49 +159,73 @@ priv fn expand_pattern(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str need
 /// A word behind =~, in which what was quoted stands for itself.
 priv fn expand_regex(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
     let out = ""
-    for part in w.parts {
-        let quoted = match part {
-            .Text { quoted, .. } => quoted
-            .Var { quoted, .. } => quoted
-            .Param { quoted, .. } => quoted
-            .Run { quoted, .. } => quoted
-            _ => false
-        }
-        let text = expand_one(mut sh, code, Word { parts: [part.clone()], plain: false }, fds)?
-        if !quoted {
-            out.push(text)
-            continue
-        }
-        for c in text.chars() {
-            if c < 128 && ".[]{}()*+?^$|\\".contains(std.text.from_utf8_lossy([c.to_u8()])) { out.push("\\") }
-            out.push_scalar(c)
+    match w {
+        .Text { text, quoted, .. } => push_regex(mut out, text, quoted)
+        .Var { quoted, .. } => push_regex(mut out, expand_one(mut sh, code, w, fds)?, quoted)
+        .Parts { parts } => for part in parts {
+            let quoted = match part {
+                .Text { quoted, .. } => quoted
+                .Var { quoted, .. } => quoted
+                .Param { quoted, .. } => quoted
+                .Run { quoted, .. } => quoted
+                _ => false
+            }
+            let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false }
+            expand_part(mut sh, code, part, mut f, fds)?
+            push_regex(mut out, f.plain, quoted)
         }
     }
     out
 }
 
-priv fn expand_into(mut sh: Shell, code: Code, word: Word, mut f: Fields, fds: Fds) needs { World } fails { Stop } {
-    for part in word.parts {
-        match part {
-            // Inside of ${x:-a b} plain text is cut like a value.
-            .Text { text, quoted } => if f.inner { add_value(mut sh, mut f, text, quoted) } else { add(mut f, text, quoted) }
-            .Home => add(mut f, read_slot(sh, HOME) ?? "~", true)
-            .Range { .. } => ()
-            .Math { sum, quoted } => {
-                let n = work_out(mut sh, code, sum, fds)?
-                add_value(mut sh, mut f, "${n}", quoted)
-            }
-            .Run { list, quoted } => {
-                let text = capture(mut sh, code, list, fds)?
-                add_value(mut sh, mut f, text, quoted)
-            }
-            .Var { slot, quoted } => {
-                let text = read_slot(sh, slot)
-                if text is .None && sh.strict { unset_name(mut sh, fds, slot)? }
-                add_value(mut sh, mut f, text ?? "", quoted)
-            }
-            .Param { of, op, colon, words, sums, fixed, quoted } => expand_param(mut sh, code, of, op, colon, words, sums, fixed, quoted, mut f, fds)?
+/// Adds to a pattern of C. What was quoted stands for itself in it.
+priv fn push_regex(mut out: str, text: str, quoted: bool) {
+    if !quoted { return out.push(text) }
+    let from: u64 = 0
+    let d: [u8] = text
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == '.' || c == '[' || c == ']' || c == '{' || c == '}' || c == '(' || c == ')' || c == '*' || c == '+' || c == '?' || c == '^' || c == '$' || c == '|' || c == '\\' {
+            out.push(text[from..i])
+            out.push_byte('\\')
+            from = i
         }
+    }
+    out.push(text[from..d.len()])
+}
+
+priv fn expand_into(mut sh: Shell, code: Code, word: Word, mut f: Fields, fds: Fds) needs { World } fails { Stop } {
+    match word {
+        .Text { text, quoted, .. } => add_text_part(mut sh, mut f, text, quoted)
+        .Var { slot, quoted } => add_var(mut sh, mut f, slot, quoted, fds)?
+        .Parts { parts } => for part in parts { expand_part(mut sh, code, part, mut f, fds)? }
+    }
+}
+
+/// Inside of ${x:-a b} plain text is cut like a value.
+priv fn add_text_part(mut sh: Shell, mut f: Fields, text: str, quoted: bool) needs { std.sys.Fs } { if f.inner { add_value(mut sh, mut f, text, quoted) } else { add(mut f, text, quoted) } }
+
+priv fn add_var(mut sh: Shell, mut f: Fields, slot: u64, quoted: bool, fds: Fds) needs { World } fails { Stop } {
+    let text = read_slot(sh, slot)
+    if text is .None && sh.strict { unset_name(mut sh, fds, slot)? }
+    add_value(mut sh, mut f, text ?? "", quoted)
+}
+
+priv fn expand_part(mut sh: Shell, code: Code, part: Part, mut f: Fields, fds: Fds) needs { World } fails { Stop } {
+    match part {
+        .Text { text, quoted } => add_text_part(mut sh, mut f, text, quoted)
+        .Home => add(mut f, read_slot(sh, HOME) ?? "~", true)
+        .Range { .. } => ()
+        .Math { sum, quoted } => {
+            let n = work_out(mut sh, code, sum, fds)?
+            add_value(mut sh, mut f, "${n}", quoted)
+        }
+        .Run { list, quoted } => {
+            let text = capture(mut sh, code, list, fds)?
+            add_value(mut sh, mut f, text, quoted)
+        }
+        .Var { slot, quoted } => add_var(mut sh, mut f, slot, quoted, fds)?
+        .Param { of, op, colon, words, sums, fixed, quoted } => expand_param(mut sh, code, of, op, colon, words, sums, fixed, quoted, mut f, fds)?
     }
 }
 
