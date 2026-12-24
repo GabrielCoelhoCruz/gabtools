@@ -301,7 +301,7 @@ priv fn order_of(c: Ctx, s: u32, rules: Vec<Rule>) -> Vec<u32> {
             for i in given {
                 if order.contains(i) || (step == 0 && i != start) { continue }
                 let w = way_to(c, s, i, placed, rules, [])
-                let (each, gives) = price_of(c, s, i, w, placed, rules)
+                let (each, gives) = price_of(c, s, i, w, placed, rules, rows)
                 let p = if each < 0.0 { -each + rows } else { rows * each }
                 if p < price { next = i; price = p; more = gives }
             }
@@ -317,10 +317,15 @@ priv fn order_of(c: Ctx, s: u32, rules: Vec<Rule>) -> Vec<u32> {
 
 /// What a source costs for each row before it, and how many rows it gives for one. Less than nothing is a cost that
 /// comes only once, as that of making a hash table.
-priv fn price_of(c: Ctx, s: u32, i: u32, w: Way, placed: u64, rules: Vec<Rule>) -> (f64, f64) {
+priv fn price_of(c: Ctx, s: u32, i: u32, w: Way, placed: u64, rules: Vec<Rule>, rows: f64) -> (f64, f64) {
     let gives = w.guess
     for r in rules { if r.uses == 1u64 << i.to_u64() && !(c.q.nodes[r.node].op is .Same | .Less | .More | .AtLeast | .AtMost && w.kind is .Index | .Row) { gives /= 4.0 } }
-    if w.kind is .Row | .Index { return (if w.kind is .Row && w.unique { 2.0 } else { 2.0 + w.guess * (if w.covers { 0.5 } else { 3.0 }) }, gives) }
+    if w.kind is .Row && w.unique {
+        let all = guess_rows(c.file, w.root)
+        // `make_plan` puts such a table into memory first.
+        return (if placed != 0 && all < rows { 0.4 + all / rows } else { 2.0 }, gives)
+    }
+    if w.kind is .Row | .Index { return (2.0 + w.guess * (if w.covers || w.kind is .Row { 0.5 } else { 4.0 }), gives) }
     if placed != 0 && hash_rule(c, s, i, placed, rules) is .Some(_) { return (-w.guess * 2.0, std.num.max<f64>(gives / std.num.max<f64>(w.guess, 1.0), 1.0)) }
     (w.guess, gives)
 }
@@ -378,11 +383,16 @@ fn make_plan(mut c: Ctx, s: u32, mut extra: Vec<(u64, u32, Aff, Coll)>) -> Plan 
     p.strict = is_strict(c.q, s)
     p.natural = p.terms.is_empty()
     let placed: u64 = 0
+    let rows: f64 = 1.0
     let done = Vec.filled<bool>(rules.len(), false)
     for r in 0..rules.len() { if rules[r].uses == 0 { p.first.push(rules[r].node); done[r] = true } }
     for i in p.order {
         let way = way_to(c, s, i, placed, rules, ons[i])
         let mine: Vec<Rule> = if way.left { ons[i].clone() } else { rules.clone() }
+        // Looking up rows by rowid goes down a tree each time. For more lookups than rows, a table in memory is faster.
+        let all = if way.kind is .Row && way.unique && hash_rule(c, s, i, placed, mine) is .Some(_) { guess_rows(c.file, way.root) } else { std.f64.INFINITY }
+        let many = placed != 0 && all < rows && all < 4_000_000.0
+        if many { way = way_to(c, s, i, 0, [], []); way.left = c.q.selects[s].sources[i].left }
         if placed != 0 && way.kind is .Table | .Cover | .Rows {
             if hash_rule(c, s, i, placed, mine) is .Some((node, inner, value)) {
                 // Its rows go to a table of their own, with the value to look for in front.
@@ -401,11 +411,12 @@ fn make_plan(mut c: Ctx, s: u32, mut extra: Vec<(u64, u32, Aff, Coll)>) -> Plan 
                 y.steps = [steps_of(c, old)?]
                 y.ways = [move old]
                 c.plans.push(move y)
-                way = Way { kind: .Hash, left: way.left, regs: way.regs.clone(), same: [value], turns: [x.turn], by: x.by(), copies, guess: way.guess }
+                way = Way { kind: .Hash, left: way.left, regs: way.regs.clone(), same: [value], turns: [x.turn], by: x.by(), copies, guess: if many { 1.0 } else { std.num.max<f64>(way.guess / 100.0, 1.0) } }
                 extra.push((p.ways.len(), (c.plans.len() - 1).to_u32(), x.turn, x.by()))
             }
         }
         if count == 1 { find_order(c, s, mut p, mut way) }
+        rows *= std.num.max<f64>(way.guess, 1.0)
         fill_wants(mut c, s, i, mut way)
         placed |= 1u64 << i.to_u64()
         let checks: Vec<u32> = []

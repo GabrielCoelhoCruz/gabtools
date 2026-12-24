@@ -13,7 +13,9 @@ pub struct Sink {
     most: u64 = std.u64.MAX
     full: bool = false
     out: std.bytes.Bytes = std.bytes.Bytes.new()
-    groups: Option<Groups> = .None
+    groups: Groups = Groups.none()
+    /// Rows only have to be counted.
+    counts: bool = false
     keys: Vec<Val> = []
     by: Vec<Coll> = []
     /// For each source of a LEFT JOIN, whether its row was found.
@@ -40,12 +42,7 @@ fn row(c: Ctx, mut w: Worker, mut s: Sink, id: u32) fails { Stop } {
             s.count += 1
         }
         .Groups => {
-            let g = std.mem.take(mut s.groups)
-            let .Some(x) = g else { return }
-            let y = x
-            let done = try y.take(c, mut w, id, mut s.keys, s.by)
-            s.groups = .Some(y)
-            if done is .Err(e) { fail Stop { why: e.why.clone() } }
+            s.groups.take(c, mut w, id, mut s.keys, s.by)?
         }
         .Rows => emit(c, mut w, mut s, id, [])?
     }
@@ -124,11 +121,11 @@ priv fn whole_number(c: Ctx, mut w: Worker, n: u32) -> i64 fails { Stop } {
 }
 
 /// A sink for the rows of a select, as far as one worker sees them.
-fn sink_for(c: Ctx, id: u32, exact: bool, all_late: bool, need: u64) -> Sink {
+fn sink_for(c: Ctx, id: u32, pace: Pace, need: u64) -> Sink {
     let x = c.q.selects[c.plans[id].select]
     let extra = c.plans[id].select != id
-    if x.grouped && !extra { return Sink { goal: .Groups, groups: .Some(Groups.new(c, id, exact, all_late)), by: colls_of(c.q, x.groups) } }
-    let s = Sink { goal: .Rows, by: colls_of(c.q, c.plans[id].outs) }
+    if x.grouped && !extra { return Sink { goal: .Groups, groups: Groups.new(c, id, pace), by: colls_of(c.q, x.groups), hits: Vec.filled<bool>(c.plans[id].ways.len(), false), counts: x.groups.is_empty() && x.bare.is_empty() && x.totals.all({ t => t.fun is .CountAll && t.filter == NONE }) } }
+    let s = Sink { goal: .Rows, by: colls_of(c.q, c.plans[id].outs), hits: Vec.filled<bool>(c.plans[id].ways.len(), false) }
     if extra { return s }
     if c.plans[id].natural { s.most = need } else if !x.distinct && need < 100_000 {
         s.best = need
@@ -218,19 +215,16 @@ fn run_inside(c: Ctx, mut w: Worker, s: u32, need: u64) -> Rows fails { Stop } {
     }
     let wanted = std.num.min<u64>(most, need)
     let end = if wanted > std.u64.MAX - skip { std.u64.MAX } else { wanted + skip }
-    let k = sink_for(c, s, true, false, end)
+    let k = sink_for(c, s, .Exact, end)
     if end == 0 { k.full = true }
     let start = true
     for n in c.plans[s].first { if start && !holds(c, mut w, n)? { start = false } }
     if start && !k.full { join(c, mut w, mut k, s, 0)? }
     if x.grouped {
-        let g = std.mem.take(mut k.groups)
+        let g = std.mem.replace(mut k.groups, Groups.none())
         k = Sink { goal: .Rows, by: colls_of(c.q, c.plans[s].outs) }
-        if g is .Some(y) {
-            let z = y
-            z.at_least_one(c, s)
-            finish_groups(c, mut w, z, s, mut k)?
-        }
+        g.at_least_one(c, s)
+        finish_groups(c, mut w, g, s, mut k)?
     }
     let sorting = sorting_of(c, s)
     let shown = c.plans[s].outs.len()
@@ -248,10 +242,10 @@ fn Rows.at(r: Rows, i: u64) -> u64 { r.picked[i] }
 // From here on, all processors work side by side.
 
 /// What a worker made of some of the rows.
-struct Piece { vals: Vec<Val>, count: u64, kept: std.bytes.Bytes, groups: Option<Groups>, why: str }
+struct Piece { vals: Vec<Val>, count: u64, kept: std.bytes.Bytes, groups: Groups, why: str }
 
 /// Lets values point to where all workers find them.
-fn settle(mut c: Ctx, mut vals: Vec<Val>, part: u16) { for v in mut vals { if v.place is .Kept { v.place = .Shared; v.part = part } } }
+fn settle(mut vals: Vec<Val>, part: u16) { for v in mut vals { if v.place is .Kept { v.place = .Shared; v.part = part } } }
 
 fn share_text(mut c: Ctx, move kept: std.bytes.Bytes) -> u16 fails { Stop } {
     if c.texts.len() > 60_000 { fail stop("the query makes too many parts") }
@@ -263,18 +257,13 @@ priv fn settle_piece(mut c: Ctx, mut p: Piece) fails { Stop } {
     if p.why != "" { fail Stop { why: p.why.clone() } }
     if p.kept.len() == 0 { return }
     let part = share_text(mut c, std.mem.take(mut p.kept))?
-    settle(mut c, mut p.vals, part)
-    let had = std.mem.take(mut p.groups)
-    if had is .Some(y) {
-        let g = y
-        settle(mut c, mut g.keys, part)
-        settle(mut c, mut g.bare, part)
-        for a in mut g.accs { if a.best.place is .Kept { a.best.place = .Shared; a.best.part = part } }
-        for i in 0..g.totals {
-            settle(mut c, mut g.late[i].vals, part)
-            settle(mut c, mut g.had[i].vals, part)
-        }
-        p.groups = .Some(g)
+    settle(mut p.vals, part)
+    settle(mut p.groups.keys, part)
+    settle(mut p.groups.bare, part)
+    for a in mut p.groups.accs { if a.best.place is .Kept { a.best.place = .Shared; a.best.part = part } }
+    for i in 0..p.groups.totals {
+        settle(mut p.groups.late[i].vals, part)
+        settle(mut p.groups.had[i].vals, part)
     }
 }
 
@@ -325,15 +314,15 @@ fn run_piece(c: Ctx, mut w: Worker, mut s: Sink, id: u32, cuts: Cuts, k: u64) fa
 }
 
 /// Runs some pieces of a plan, each into a sink of its own.
-priv fn run_pieces(mut c: Ctx, id: u32, cuts: Cuts, from: u64, to: u64, all_late: bool, need: u64) -> Vec<Piece> needs { std.tasks.Tasks } fails { Stop } {
+priv fn run_pieces(mut c: Ctx, id: u32, cuts: Cuts, from: u64, to: u64, pace: Pace, need: u64) -> Vec<Piece> needs { std.tasks.Tasks } fails { Stop } {
     let numbers: Vec<u64> = [k for k in from..to]
     let work: Ctx = c
     let pieces = std.tasks.par_map_dynamic(numbers, 1) { k =>
         let w = Worker.new(work)
-        let s = sink_for(work, id, cuts.count == 1, all_late, need)
+        let s = sink_for(work, id, if cuts.count == 1 { .Exact } else { pace }, need)
         let done = try run_piece(work, mut w, mut s, id, cuts, k)
         s.prune(work, w)
-        Piece { vals: std.mem.take(mut s.vals), count: s.count, kept: std.mem.take(mut w.kept), groups: std.mem.take(mut s.groups), why: if done is .Err(e) { e.why.clone() } else { "" } }
+        Piece { vals: std.mem.take(mut s.vals), count: s.count, kept: std.mem.take(mut w.kept), groups: std.mem.replace(mut s.groups, Groups.none()), why: if done is .Err(e) { e.why.clone() } else { "" } }
     }
     for p in mut pieces { settle_piece(mut c, mut p)? }
     pieces
@@ -368,7 +357,7 @@ fn gather(mut c: Ctx, s: u32, need: u64) -> Rows needs { std.tasks.Tasks } fails
         let pieces: Vec<Piece> = []
         if start {
             let cuts = cuts_of(mut c, mut w, s, std.tasks.Tasks.width(), false)?
-            pieces = run_pieces(mut c, s, cuts, 0, cuts.count, false, std.u64.MAX)?
+            pieces = run_pieces(mut c, s, cuts, 0, cuts.count, .RealLater, std.u64.MAX)?
         }
         for x in put_together(mut c, s, move pieces)? { counts.push(x.count); blocks.push(x.vals.clone()) }
     } else if start {
@@ -378,7 +367,7 @@ fn gather(mut c: Ctx, s: u32, need: u64) -> Rows needs { std.tasks.Tasks } fails
         let some: u64 = if c.plans[s].natural && end < 100_000 && cuts.count > 1 { cuts.count = std.num.max<u64>(cuts.count, std.num.min<u64>(cuts.count * 8, if cuts.rows > 0 { cuts.rows } else { std.num.max<u64>(cuts.steps.len(), c.plans[s].steps[0].len()) })); 1 } else { cuts.count }
         while at < cuts.count && had < end {
             let to = std.num.min<u64>(at + some, cuts.count)
-            for p in run_pieces(mut c, s, cuts, at, to, false, end)? { counts.push(p.count); had += p.count; blocks.push(p.vals.clone()) }
+            for p in run_pieces(mut c, s, cuts, at, to, .RealLater, end)? { counts.push(p.count); had += p.count; blocks.push(p.vals.clone()) }
             at = to
             some *= 4
         }
@@ -395,9 +384,8 @@ priv fn put_together(mut c: Ctx, s: u32, move pieces: Vec<Piece>) -> Vec<Piece> 
     let parts = pieces
     let by = colls_of(c.q, c.q.selects[s].groups)
     for round in 0u64..2 {
-        let count: u64 = 0
         let again = false
-        for p in parts { if p.groups is .Some(g) { count += g.count; if g.again { again = true } } }
+        for p in parts { if p.groups.again { again = true } }
         let shares: u64 = if parts.len() < 2 || c.q.selects[s].groups.is_empty() { 1 } else { std.tasks.Tasks.width() }
         let numbers: Vec<u64> = [k for k in 0..shares]
         let work: Ctx = c
@@ -405,13 +393,13 @@ priv fn put_together(mut c: Ctx, s: u32, move pieces: Vec<Piece>) -> Vec<Piece> 
         if !again {
             done = std.tasks.par_map_dynamic(numbers, 1) { k =>
                 let w = Worker.new(work)
-                let g = Groups.new(work, s, true, false)
-                if parts.len() == 1 { if parts[0].groups is .Some(x) { g = x.clone() } } else { for p in parts { if p.groups is .Some(x) { g.merge(work, mut w, s, x, by, k, shares) } } }
+                let g = Groups.new(work, s, .Exact)
+                if parts.len() == 1 { g = parts[0].groups.clone() } else { for p in parts { g.merge(work, mut w, s, p.groups, by, k, shares) } }
                 if g.again { return_again() } else {
                     g.at_least_one(work, s)
                     let out = Sink { goal: .Rows, by: colls_of(work.q, work.plans[s].outs) }
                     let done = try finish_groups(work, mut w, g, s, mut out)
-                    Piece { vals: std.mem.take(mut out.vals), count: out.count, kept: std.mem.take(mut w.kept), groups: .None, why: if done is .Err(e) { e.why.clone() } else { "" } }
+                    Piece { vals: std.mem.take(mut out.vals), count: out.count, kept: std.mem.take(mut w.kept), groups: Groups.none(), why: if done is .Err(e) { e.why.clone() } else { "" } }
                 }
             }
             for d in done { if d.why == AGAIN { again = true } }
@@ -423,14 +411,14 @@ priv fn put_together(mut c: Ctx, s: u32, move pieces: Vec<Piece>) -> Vec<Piece> 
         // Rarely: integers before real numbers, or sums beyond 64 bits.
         let w = Worker.new(c)
         let cuts = cuts_of(mut c, mut w, s, std.tasks.Tasks.width(), false)?
-        parts = run_pieces(mut c, s, cuts, 0, cuts.count, true, std.u64.MAX)?
+        parts = run_pieces(mut c, s, cuts, 0, cuts.count, .AllLater, std.u64.MAX)?
     }
     []
 }
 
 const AGAIN: str = "again"
 
-priv fn return_again() -> Piece { Piece { vals: [], count: 0, kept: std.bytes.Bytes.new(), groups: .None, why: AGAIN } }
+priv fn return_again() -> Piece { Piece { vals: [], count: 0, kept: std.bytes.Bytes.new(), groups: Groups.none(), why: AGAIN } }
 
 /// Makes a store of rows.
 fn store_of(r: Rows) -> Store {
@@ -452,7 +440,7 @@ pub fn prepare(mut c: Ctx, ready: Vec<u32>, top: u32) needs { std.tasks.Tasks } 
             let cuts = cuts_of(mut c, mut w, id, std.tasks.Tasks.width(), false)?
             let blocks: Vec<Vec<Val>> = []
             let counts: Vec<u64> = []
-            for x in run_pieces(mut c, id, cuts, 0, cuts.count, false, std.u64.MAX)? { counts.push(x.count); blocks.push(x.vals.clone()) }
+            for x in run_pieces(mut c, id, cuts, 0, cuts.count, .RealLater, std.u64.MAX)? { counts.push(x.count); blocks.push(x.vals.clone()) }
             let wide = c.plans[id].outs.len()
             let store = store_of(Rows.new(wide, wide, move blocks, counts))
             store.make_heads(c, mut w, turn, by)
@@ -471,13 +459,13 @@ pub fn prepare(mut c: Ctx, ready: Vec<u32>, top: u32) needs { std.tasks.Tasks } 
         if find {
             // Kept as the comparison wants them.
             let w = Worker.new(c)
-            for i in 0..store.vals.len() {
-                let x = turned(c, mut w, store.vals[i], turn)
-                store.vals[i] = w.keep(x)
+            for v in mut store.vals {
+                let x = turned(c, mut w, v, turn)
+                v = w.keep(x)
                 w.heap.clear()
             }
             let part = share_text(mut c, std.mem.take(mut w.kept))?
-            settle(mut c, mut store.vals, part)
+            settle(mut store.vals, part)
             store.make_heads(c, mut w, .None, by)
         }
         c.stores.push(move store)

@@ -100,7 +100,8 @@ fn whole_real(x: f64) -> Val {
 fn number_in(v: Val, d: [u8]) -> Val {
     if v.kind is .Null | .Int | .Real { return v }
     let s = said(d)
-    if !s.real && !s.large { int(s.int) } else { real(s.num) }
+    // Arithmetic takes 5 with a zero byte behind it for a real number.
+    if !s.real && !s.large && !s.cut { int(s.int) } else { real(s.num) }
 }
 
 fn cast(v: Val, d: [u8], to: Aff) -> Val {
@@ -115,7 +116,9 @@ fn cast(v: Val, d: [u8], to: Aff) -> Val {
         .Numeric => {
             if v.is_number() { return v }
             let s = said(d)
-            if !s.real && !s.large { int(s.int) } else { whole_real(s.num) }
+            if !s.real && !s.large { return int(s.int) }
+            // Here SQLite makes integers only of real numbers below 2 to the 51.
+            if s.num >= -2_251_799_813_685_248.0 && s.num < 2_251_799_813_685_248.0 { whole_real(s.num) } else { real(s.num) }
         }
         _ => v
     }

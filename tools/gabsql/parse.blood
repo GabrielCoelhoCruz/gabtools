@@ -41,6 +41,7 @@ pub struct Node {
     to: u64 = 0
 }
 
+@derive(Copy)
 pub struct Item { node: u32, name: u32, star: bool, table: u32 }
 
 @derive(Copy)
@@ -89,6 +90,8 @@ pub struct Select {
     from: u64 = 0
     /// Registers that hold the row that stands for a group.
     bare: Vec<u32> = []
+    /// The result columns are being bound, which can't see each other's names.
+    naming: bool = false
 }
 
 /// A column of a result.
@@ -96,7 +99,19 @@ pub struct Out { name: str, node: u32, aff: Aff, coll: Coll, force: u8 }
 
 /// `sum(x)` and the like.
 @derive(Copy)
-pub struct Total { fun: Fun, arg: u32, distinct: bool, filter: u32, sep: Val, reg: u32, coll: Coll }
+pub struct Total {
+    fun: Fun
+    arg: u32
+    distinct: bool
+    filter: u32
+    sep: Val
+    reg: u32
+    coll: Coll
+    /// It was written with DISTINCT, which changes nothing for min and max.
+    said_distinct: bool
+    /// The row with this min or max stands for the group.
+    picks: bool = false
+}
 
 struct Common { name: u32, names: Vec<u32>, from: u64, to: u64, known: u64 }
 

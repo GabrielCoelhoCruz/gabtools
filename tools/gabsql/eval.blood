@@ -127,8 +127,17 @@ priv fn int_of(c: Ctx, w: Worker, v: Val) -> i64 {
     match v.kind { .Null => 0, .Int => v.i(), .Real => v.f().to_i64(), _ => said(text(c, w, v)).int }
 }
 
+@inline
 fn eval(c: Ctx, mut w: Worker, n: u32) -> Val fails { Stop } {
-    let x = c.q.nodes[n]
+    match c.q.nodes[n].op {
+        .Reg | .Total => w.regs[c.q.nodes[n].a]
+        .Const => c.q.nodes[n].val
+        _ => common(c, mut w, c.q.nodes[n])?
+    }
+}
+
+/// The expressions that most queries are made of.
+priv fn common(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
     match x.op {
         .Const => x.val
         .Reg | .Total => w.regs[x.a]
@@ -356,7 +365,7 @@ fn next_letter(d: [u8], at: u64) -> u64 {
 @inline
 priv fn fold(x: u32) -> u32 { if x >= 'A' && x <= 'Z' { x + 32 } else { x } }
 
-/// LIKE and GLOB see a text only up to a zero byte.
+/// LIKE, GLOB, substr and the calendar see a text only up to a zero byte.
 @inline
 priv fn to_zero(d: [u8]) -> [u8] from { d } { d[..std.bytes.find_byte(d, 0, d.len(), 0)] }
 
@@ -486,7 +495,8 @@ priv fn call(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
             let v = eval(c, mut w, c.q.kids[kid + i])?
             if best.is_null() || v.is_null() { best = NULL; continue }
             let o = compare(c, w, v, best, x.by())
-            if x.fun is .Min && o is .Less || x.fun is .Max && !(o is .Less) { if !(o is .Equal) { best = v } }
+            // Of 1 and 1.0, min takes the last and max the first.
+            if x.fun is .Min && !(o is .Greater) || x.fun is .Max && o is .Greater { best = v }
         }
         return best
     }
@@ -658,7 +668,7 @@ priv fn substr(c: Ctx, mut w: Worker, x: Node, a: Val) -> Val fails { Stop } {
     }
     let bytes = a.kind is .Blob
     let t = if bytes { a } else { as_text(c, mut w, a) }
-    let d = text(c, w, t)
+    let d = if bytes { text(c, w, t) } else { to_zero(text(c, w, t)) }
     let plain = bytes || std.bytes.is_ascii(d)
     let size: i64 = 0
     if plain { size = d.len().to_i64() } else if start < 0 { let at: u64 = 0; while at < d.len() { at = next_letter(d, at); size += 1 } }
@@ -725,7 +735,7 @@ priv fn calendar(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
     for i in first + 1..std.num.max<u32>(x.count, first + 1) { changes.push(std.text.from_utf8_lossy(text(c, w, c.q.nodes[c.q.kids[x.first + i]].val))) }
     let out = w.buffer()
     let format: [u8] = if first == 1 { text(c, w, c.q.nodes[c.q.kids[x.first]].val) } else { "" }
-    let d: [u8] = if x.count <= first { "now" } else if value.kind is .Text | .Blob { text(c, w, value) } else { "" }
+    let d: [u8] = if x.count <= first { "now" } else if value.kind is .Text | .Blob { to_zero(text(c, w, value)) } else { "" }
     if x.count <= first { value.kind = .Text }
     let v = tell_time(x.fun, value, d, changes, format, c.now, mut out)
     if !(v.kind is .Text) { w.spare = out; return v }

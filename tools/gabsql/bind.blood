@@ -74,7 +74,9 @@ pub fn Binder.select(mut b: Binder, s: u32) fails { Stop } {
         b.around.push(s)
         b.joins(s)?
         b.stars(s)?
+        b.q.selects[s].naming = true
         for i in 0..b.q.selects[s].items.len() { b.expression(b.q.selects[s].items[i].node, true)? }
+        b.q.selects[s].naming = false
         if b.q.selects[s].filter != NONE { b.expression(b.q.selects[s].filter, false)? }
         for i in 0..b.q.selects[s].groups.len() {
             let n = b.item_for(s, b.q.selects[s].groups[i], "GROUP BY")?
@@ -91,8 +93,8 @@ pub fn Binder.select(mut b: Binder, s: u32) fails { Stop } {
         }
         if !b.q.selects[s].totals.is_empty() { b.q.selects[s].grouped = true }
         if b.q.selects[s].having != NONE && !b.q.selects[s].grouped { fail stop("HAVING needs a GROUP BY") }
-        if b.q.selects[s].grouped { b.stand_ins(s)? }
-        let _ = try b.around.pop()
+        if b.q.selects[s].grouped { b.stand_ins(s) }
+        b.around.truncate(b.around.len() - 1)
     }
     // LIMIT can't see the columns.
     let hidden = std.mem.take(mut b.around)
@@ -126,7 +128,8 @@ priv fn Binder.compound(mut b: Binder, s: u32) fails { Stop } {
     for i in 0..b.q.selects[s].order.len() {
         let n = b.q.selects[s].order[i].node
         let x = b.q.nodes[n]
-        let y = if x.op is .Collate { b.q.nodes[x.a] } else { x }
+        let y = x
+        while y.op is .Collate { y = b.q.nodes[y.a] }
         let k = position(b.q, y, "ORDER BY", b.q.selects[s].outs.len())?
         if k == NONE && y.op is .Column && y.a == NONE {
             for a in b.q.selects[s].arms { if k == NONE { for j in 0..b.q.selects[a.1].outs.len() { if k == NONE && same_word(b.q.selects[a.1].outs[j].name, b.q.names[y.b]) { k = j.to_u32() } } } }
@@ -139,18 +142,29 @@ priv fn Binder.compound(mut b: Binder, s: u32) fails { Stop } {
 
 /// The place that an integer like the 2 in ORDER BY 2 stands for.
 priv fn position(q: Query, x: Node, what: str, count: u64) -> u32 fails { Stop } {
-    if !(x.op is .Const) || !(x.val.kind is .Int) || x.val.i().abs() > 0x7fff_ffff { return NONE }
-    if x.val.i() < 1 || x.val.i() > count.to_i64() { fail stop("${what} ${x.val.i()}: there are ${count} columns") }
-    (x.val.bits - 1).to_u32()
+    let y = x
+    let minus = false
+    while y.op is .Neg | .Plus {
+        if y.op is .Neg { minus = !minus }
+        y = q.nodes[y.a]
+    }
+    if !(y.op is .Const) || !(y.val.kind is .Int) || y.val.i() < -0x7fff_ffff || y.val.i() > 0x7fff_ffff { return NONE }
+    let k = if minus { -y.val.i() } else { y.val.i() }
+    if k < 1 || k > count.to_i64() { fail stop("${what} ${k}: there are ${count} columns") }
+    (k - 1).to_u32()
 }
 
 /// Names and numbers of result columns stand for these columns.
-priv fn Binder.item_for(b: Binder, s: u32, n: u32, what: str) -> u32 fails { Stop } {
+priv fn Binder.item_for(mut b: Binder, s: u32, n: u32, what: str) -> u32 fails { Stop } {
     let x = b.q.nodes[n]
     if x.bound { return n }
+    if x.op is .Collate {
+        let under = b.item_for(s, x.a, what)?
+        b.q.nodes[n].a = under
+        return n
+    }
     let k = position(b.q, x, what, b.q.selects[s].items.len())?
     if k != NONE { return b.q.selects[s].items[k].node }
-    if x.op is .Neg && b.q.nodes[x.a].op is .Const && b.q.nodes[x.a].val.kind is .Int { fail stop("${what} takes no negative number") }
     if x.op is .Column && x.a == NONE {
         // In ORDER BY the result comes first, in GROUP BY the tables.
         if what == "GROUP BY" { if b.lookup(s, NONE, x.b)?.0 != NONE { return n } }
@@ -473,7 +487,7 @@ priv fn Binder.column(mut b: Binder, n: u32, x: Node, totals: bool) fails { Stop
             for j in k + 1..b.around.len() { b.q.selects[b.around[j]].outer = true }
             return
         }
-        if x.a != NONE { continue }
+        if x.a != NONE || b.q.selects[s].naming { continue }
         for y in b.q.selects[s].items {
             if y.star || y.name == NONE || !same_word(b.q.names[y.name], b.q.names[x.b]) { continue }
             if k + 1 != b.around.len() { fail stop("${b.q.names[x.b]} is a result of the query around this one, which can't be used here") }
@@ -495,7 +509,7 @@ priv fn Binder.column(mut b: Binder, n: u32, x: Node, totals: bool) fails { Stop
 priv fn Binder.total(mut b: Binder, n: u32, x: Node, totals: bool) fails { Stop } {
     if !totals || b.around.is_empty() { fail stop("sums over rows can't stand in WHERE, ON or GROUP BY, nor inside of each other") }
     let s = b.around[b.around.len() - 1]
-    let t = Total { fun: x.fun, arg: NONE, distinct: x.c == 1 && !(x.fun is .Least | .Most), filter: x.b, sep: NULL, reg: 0, coll: .Binary }
+    let t = Total { fun: x.fun, arg: NONE, distinct: x.c == 1 && !(x.fun is .Least | .Most), filter: x.b, sep: NULL, reg: 0, coll: .Binary, said_distinct: x.c == 1 }
     if x.count > 0 {
         t.arg = b.q.kids[x.first]
         b.expression(t.arg, false)?
@@ -515,6 +529,14 @@ priv fn Binder.total(mut b: Binder, n: u32, x: Node, totals: bool) fails { Stop 
     if t.filter != NONE { b.expression(t.filter, false)? }
     b.q.owners.push((s, NONE))
     t.reg = (b.q.owners.len() - 1).to_u32()
+    if t.fun is .Least | .Most {
+        // The last one picks the row, as in SQLite, which takes one that is written twice for the first of the two.
+        let twice = b.q.selects[s].totals.any { o => o.fun == t.fun && o.said_distinct == t.said_distinct && same_nodes(b.q, o.arg, t.arg) && same_nodes(b.q, o.filter, t.filter) }
+        if !twice {
+            for i in 0..b.q.selects[s].totals.len() { b.q.selects[s].totals[i].picks = false }
+            t.picks = true
+        }
+    }
     b.q.selects[s].totals.push(t)
     b.q.nodes[n].a = t.reg
     b.q.nodes[n].b = NONE
@@ -530,6 +552,29 @@ priv fn Binder.touches(b: Binder, n: u32, s: u32) -> bool {
     if regs.is_empty() { return true }
     for r in regs { if b.q.owners[r].0 == s { return true } }
     false
+}
+
+/// Whether two expressions are written alike. Those with a select in them never are.
+priv fn same_nodes(q: Query, m: u32, n: u32) -> bool {
+    if m == n { return true }
+    if m == NONE || n == NONE { return false }
+    let x = q.nodes[m]
+    let y = q.nodes[n]
+    if x.op != y.op || x.fun != y.fun || x.count != y.count || x.coll != y.coll || x.force != y.force || x.aff != y.aff || x.turn != y.turn { return false }
+    match x.op {
+        .Reg => return x.a == y.a
+        .Select | .Exists | .InSelect => return false
+        .Const => {
+            if x.val.kind != y.val.kind || x.val.len != y.val.len { return false }
+            if !(x.val.kind is .Text | .Blob) { return x.val.bits == y.val.bits }
+            let len = x.val.len.to_u64()
+            return q.text.view_range(x.val.bits, x.val.bits + len) == q.text.view_range(y.val.bits, y.val.bits + len)
+        }
+        _ => {}
+    }
+    if !same_nodes(q, x.a, y.a) || !same_nodes(q, x.b, y.b) || !same_nodes(q, x.c, y.c) { return false }
+    for i in 0..x.count { if !same_nodes(q, q.kids[x.first + i], q.kids[y.first + i]) { return false } }
+    true
 }
 
 /// All registers that an expression reads, also inside of selects in it.
@@ -561,19 +606,14 @@ fn regs_of_select(q: Query, s: u32, mut out: Vec<u32>) {
 }
 
 /// Which registers a group has to remember a row's values of.
-priv fn Binder.stand_ins(mut b: Binder, s: u32) fails { Stop } {
+priv fn Binder.stand_ins(mut b: Binder, s: u32) {
     let regs: Vec<u32> = []
     for i in b.q.selects[s].items { regs_in(b.q, i.node, mut regs) }
     regs_in(b.q, b.q.selects[s].having, mut regs)
     for t in b.q.selects[s].order { regs_in(b.q, t.node, mut regs) }
-    let keys: Vec<u32> = []
-    for g in b.q.selects[s].groups { if b.q.nodes[g].op is .Reg { keys.push(b.q.nodes[g].a) } }
-    let ends: u64 = 0
-    for t in b.q.selects[s].totals { if t.fun is .Least | .Most { ends += 1 } }
     let out: Vec<u32> = []
     for r in regs {
         if b.q.owners[r].0 != s || b.q.owners[r].1 == NONE || out.contains(r) { continue }
-        if ends > 1 && !keys.contains(r) { fail stop("with more than one min or max, a column outside of them and of GROUP BY could come from either row") }
         out.push(r)
     }
     b.q.selects[s].bare = out

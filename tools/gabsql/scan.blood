@@ -66,7 +66,7 @@ fn File.by_row(f: File, root: u64, id: i64) -> Option<Cell> fails { Stop } {
 /// A place between the entries of an index: before the first that starts with the `n` values from `base` on, or
 /// after the last such one.
 @derive(Copy)
-struct Bound { base: u64, n: u64, after: bool, open: bool }
+struct Bound { base: u32, n: u32, after: bool, open: bool }
 
 @derive(Copy)
 struct Range { a: Bound, b: Bound, lo: i64, hi: i64, empty: bool }
@@ -75,14 +75,14 @@ const OPEN: Bound = Bound { base: 0, n: 0, after: false, open: true }
 const EVERYTHING: Range = Range { a: OPEN, b: OPEN, lo: std.i64.MIN, hi: std.i64.MAX, empty: false }
 
 /// How an entry of an index compares with `n` values. None if that lies on another page.
-priv fn compare_entry(c: Ctx, w: Worker, d: [u8], x: Cell, parts: [Part], base: u64, n: u64) -> Option<Ordering> fails { Stop } {
+priv fn compare_entry(c: Ctx, w: Worker, d: [u8], x: Cell, parts: [Part], base: u32, n: u32) -> Option<Ordering> fails { Stop } {
     let end = x.at + x.local
     let whole = x.local == x.size
     let (size, at) = varint(d, x.at, end)?
     let kinds = x.at + size
     if kinds > end { if whole { fail broken("an entry's head is too long") }; return .None }
     let body = kinds
-    for i in 0..n {
+    for i in 0..n.to_u64() {
         if at >= kinds { fail broken("an entry of an index is too short") }
         let (kind, next) = varint(d, at, kinds)?
         at = next
@@ -90,7 +90,7 @@ priv fn compare_entry(c: Ctx, w: Worker, d: [u8], x: Cell, parts: [Part], base: 
         if wide > end || body + wide > end { if whole { fail broken("an entry is shorter than its head says") }; return .None }
         let v = value_at(d, x.place, kind, body)
         body += wide
-        let y = w.probe[base + i]
+        let y = w.probe[base.to_u64() + i]
         let o = if v.is_number() && y.is_number() { compare_numbers(v, y) } else if rank(v.kind) != rank(y.kind) { rank(v.kind).cmp(rank(y.kind)) } else if v.is_null() { Ordering.Equal } else { compare_text(d[v.bits..v.bits + v.len.to_u64()], text(c, w, y), if v.kind is .Text { parts[i].coll } else { .Binary }) }
         if !(o is .Equal) { return .Some(if parts[i].down { o.reverse() } else { o }) }
     }
@@ -153,8 +153,8 @@ fn range_of(c: Ctx, mut w: Worker, way: Way) -> Range fails { Stop } {
         return r
     }
     if !(way.kind is .Index) || (way.same.is_empty() && way.least == NONE && way.most == NONE) { return r }
-    let base = w.probe.len()
-    let n = way.same.len()
+    let base = w.probe.len().to_u32()
+    let n = way.same.len().to_u32()
     let front: Vec<Val> = []
     for i in 0..n {
         let v = eval_as(c, mut w, way.same[i], way.turns[i])?
@@ -175,7 +175,7 @@ fn range_of(c: Ctx, mut w: Worker, way: Way) -> Range fails { Stop } {
     if way.most != NONE {
         let high = eval_as(c, mut w, way.most, way.most_turn)?
         if high.is_null() { r.empty = true }
-        let at = w.probe.len()
+        let at = w.probe.len().to_u32()
         w.probe.append_copy(front)
         w.probe.push(high)
         last = Bound { base: at, n: n + 1, after: way.most_open == down, open: false }
@@ -206,6 +206,7 @@ fn visit(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64, step: Step, r: Ran
     if way.kind is .Table | .Row {
         let from = if r.lo == std.i64.MIN { 0 } else { row_place(p, d, r.lo)? }
         let to = if r.hi == std.i64.MAX { p.cells } else { row_place(p, d, r.hi + 1)? }
+        if s.counts && c.plans[id].checks[k].is_empty() && !way.left && k + 1 == c.plans[id].order.len() { s.groups.count_rows(if to > from { to - from } else { 0 }); return }
         for j in from..std.num.max<u64>(from, to) {
             let x = c.file.table_cell(p, d, if back { from + to - 1 - j } else { j })?
             if way.row != NONE { w.regs[way.row] = int(x.row) }
@@ -221,6 +222,7 @@ fn visit(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64, step: Step, r: Ran
         if !r.a.open { from = entry_place(c, mut w, p, way.parts, r.a)? }
         if !r.b.open { to = entry_place(c, mut w, p, way.parts, r.b)? }
     }
+    if s.counts && c.plans[id].checks[k].is_empty() && !way.left && k + 1 == c.plans[id].order.len() { s.groups.count_rows(if to > from { to - from } else { 0 }); return }
     for j in from..std.num.max<u64>(from, to) {
         let x = c.file.index_cell(p, d, if back { from + to - 1 - j } else { j })?
         load(c, mut w, x, way.index_wants)?
@@ -254,7 +256,7 @@ fn visit_rows(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64, from: u64, to
 fn join(c: Ctx, mut w: Worker, mut s: Sink, id: u32, k: u64) fails { Stop } {
     if k == c.plans[id].order.len() { row(c, mut w, mut s, id)?; return }
     let way = c.plans[id].ways[k]
-    if way.left { while s.hits.len() <= k { s.hits.push(false) }; s.hits[k] = false }
+    if way.left { s.hits[k] = false }
     match way.kind {
         .Rows => visit_rows(c, mut w, mut s, id, k, 0, c.stores[way.store].count)?
         .Hash => {

@@ -115,7 +115,7 @@ pub struct Sorting { from: u64, terms: Vec<Term>, by: Vec<Coll> }
 
 /// A row, with the start of what it is sorted by.
 @derive(Copy)
-pub struct Ranked { head: u64, id: u64 }
+pub struct Ranked { head: u64, more: u64, id: u64 }
 
 @inline
 fn head_by(c: Ctx, w: Worker, v: Val, t: Term, by: Coll) -> u64 {
@@ -127,6 +127,7 @@ fn head_by(c: Ctx, w: Worker, v: Val, t: Term, by: Coll) -> u64 {
 @inline
 fn Rows.compare(r: Rows, c: Ctx, w: Worker, x: Sorting, a: Ranked, b: Ranked) -> Ordering {
     if a.head != b.head { return a.head.cmp(b.head) }
+    if a.more != b.more { return a.more.cmp(b.more) }
     for k in 0..x.terms.len() {
         let o = compare_by(c, w, r.value(a.id, x.from + k), r.value(b.id, x.from + k), x.terms[k], x.by[k])
         if !(o is .Equal) { return o }
@@ -134,7 +135,17 @@ fn Rows.compare(r: Rows, c: Ctx, w: Worker, x: Sorting, a: Ranked, b: Ranked) ->
     a.id.cmp(b.id)
 }
 
-fn Rows.entry(r: Rows, c: Ctx, w: Worker, x: Sorting, id: u64) -> Ranked { Ranked { head: head_by(c, w, r.value(id, x.from), x.terms[0], x.by[0]), id } }
+fn Rows.entry(r: Rows, c: Ctx, w: Worker, x: Sorting, id: u64) -> Ranked {
+    let v = r.value(id, x.from)
+    let more: u64 = 0
+    if v.kind is .Text && x.by[0] is .Binary {
+        // A head holds all but two bits of the first eight bytes, so this starts with the last of those.
+        let d = text(c, w, v)
+        if d.len() >= 15 { more = std.bytes.load_u64_be(d, 7) } else { for i in 7u64..15 { more = more << 8 | (if i < d.len() { d[i].to_u64() } else { 0 }) } }
+        if x.terms[0].desc { more = ~more }
+    }
+    Ranked { head: head_by(c, w, v, x.terms[0], x.by[0]), more, id }
+}
 
 /// Sorts the rows. Equal ones stay in the order in which they were read.
 fn Rows.sort(mut r: Rows, c: Ctx, w: Worker, x: Sorting) {

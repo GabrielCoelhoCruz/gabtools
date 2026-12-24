@@ -208,9 +208,10 @@ fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
 @inline
 fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
 
-/// What a text says as a number. `whole`: all of it is one. `real`: it has a point or an exponent.
+/// What a text says as a number. `whole`: all of it is one. `real`: it has a point or an exponent. `cut`: a zero
+/// byte follows it, which ends a number for SQLite, whatever comes behind.
 @derive(Copy)
-struct Said { whole: bool, real: bool, int: i64, large: bool, num: f64 }
+struct Said { whole: bool, cut: bool, real: bool, int: i64, large: bool, num: f64 }
 
 /// Reads the number a text starts with. Without one it is 0. `large` says that the integer has no room in 64 bits.
 fn said(d: [u8]) -> Said {
@@ -227,7 +228,7 @@ fn said(d: [u8]) -> Said {
         if n > 0 { kept += 1 }
         at += 1
     }
-    let r = Said { whole: false, real: false, int: 0, large: false, num: 0.0 }
+    let r = Said { whole: false, cut: false, real: false, int: 0, large: false, num: 0.0 }
     let digits = at - start
     r.large = kept > 19 || n > (if minus { 1u64 << 63 } else { (1u64 << 63) - 1 })
     r.int = if r.large { if minus { std.i64.MIN } else { std.i64.MAX } } else { (if minus { 0u64.wrapping_sub(n) } else { n }).to_i64() }
@@ -261,9 +262,9 @@ fn said(d: [u8]) -> Said {
             at = k
         } else { ok = false }
     }
-    let end = at
     while at < d.len() && is_blank(d[at]) { at += 1 }
-    r.whole = digits > 0 && ok && at == d.len()
+    r.cut = digits > 0 && ok && at < d.len() && d[at] == 0
+    r.whole = r.cut || digits > 0 && ok && at == d.len()
     if digits == 0 { r.real = false; return r }
     // `12e` alone is no number, but its start is an integer. `1.e` starts with a real one.
     if !ok { r.real = point }
@@ -271,7 +272,6 @@ fn said(d: [u8]) -> Said {
     let x = if n == 0 { 0.0 } else if kept <= 19 && n <= 9_007_199_254_740_992 && e >= -22 && e <= 22 {
         if e < 0 { n.to_f64() / TENS[(-e).to_u64()] } else { n.to_f64() * TENS[e.to_u64()] }
     } else { read_real(n, e) }
-    let _ = end
     r.num = if minus { -x } else { x }
     r
 }

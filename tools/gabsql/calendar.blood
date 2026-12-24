@@ -6,7 +6,6 @@ const LAST_MOMENT: i64 = 464_269_060_799_999
 const EPOCH: i64 = 210_866_760_000_000
 
 /// A moment as one number, as a date and as a time of day, as far as each of them is known.
-@derive(Copy)
 struct Moment {
     ms: i64 = 0
     has_ms: bool = false

@@ -38,24 +38,30 @@ const PENDING: u64 = 0x4000_0000
 
 /// Takes the lock that SQLite's readers take. While it is held, nobody writes to the file itself.
 /// Where the file system knows no locks, `Stamp` still shows a change.
-pub fn lock(fd: std.os.Fd) needs { std.sys.Fs } fails { Stop } {
-    if !shared(fd, PENDING, 1)? { fail stop("another program is writing to the database. Try again") }
-    let got = shared(fd, PENDING + 2, 510)?
-    let _ = try std.sys.Fs.lock(fd, .RangeUnlock { start: PENDING, len: 1 })
-    if !got { fail stop("another program is writing to the database. Try again") }
+pub fn lock(fd: std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    // Most writes are over soon.
+    for _i in 0..200 {
+        if shared(fd, PENDING, 1) {
+            let got = shared(fd, PENDING + 2, 510)
+            if (try std.sys.Fs.lock(fd, .RangeUnlock { start: PENDING, len: 1 })) is .Err(e) { if got && would_wait(e) { fail stop("cannot unlock the database") } }
+            if got { return }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail stop("another program is writing to the database. Try again")
 }
 
 /// Keeps others from copying the log back into the file, as a reader that doesn't use the log would.
 pub fn lock_log(index: std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
     for _i in 0..200 {
-        if shared(index, 123, 1)? { return }
+        if shared(index, 123, 1) { return }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     fail stop("another program is busy with the database's log. Try again")
 }
 
 /// False if somebody else holds the bytes for himself.
-priv fn shared(fd: std.os.Fd, start: u64, len: u64) -> bool needs { std.sys.Fs } fails { Stop } {
+priv fn shared(fd: std.os.Fd, start: u64, len: u64) -> bool needs { std.sys.Fs } {
     let r = try std.sys.Fs.lock(fd, .RangeShared { start, len })
     if r is .Err(e) { return !would_wait(e) }
     true
@@ -113,7 +119,7 @@ pub fn is_page_size(n: u64) -> bool { n >= 512 && n <= 65_536 && n & (n - 1) == 
 /// Where the last complete transaction in a log ends, which pages it holds, and how large the database is after it.
 struct Log { places: Vec<u64>, pages: u64, size: u64 }
 
-priv fn frames(d: [u8]) -> Log fails { Stop } {
+priv fn frames(d: [u8], main: u64) -> Log fails { Stop } {
     let none = Log { places: [], pages: 0, size: 0 }
     if d.len() < 32 { return none }
     let magic = std.bytes.load_u32_be(d, 0)
@@ -124,7 +130,9 @@ priv fn frames(d: [u8]) -> Log fails { Stop } {
     if !is_page_size(size) || sum.0 != std.bytes.load_u32_be(d, 24) || sum.1 != std.bytes.load_u32_be(d, 28) { return none }
     if std.bytes.load_u32_be(d, 4) != 3_007_000 { fail stop("the database's log has a newer format") }
     let salt = std.bytes.load_u64_be(d, 16)
-    let places: Vec<u64> = []
+    // A transaction writes every page it adds, so there can't be more than these.
+    let most = main / size + d.len() / (size + 24)
+    let places = Vec.filled<u64>(most + 1, 0)
     let waiting: Vec<(u64, u64)> = []
     let pages: u64 = 0
     let at: u64 = 32
@@ -137,13 +145,10 @@ priv fn frames(d: [u8]) -> Log fails { Stop } {
         waiting.push((page, at + 24))
         let commit = std.bytes.load_u32_be(d, at + 4).to_u64()
         if commit > 0 {
+            if commit > most { fail broken("its log leaves out pages") }
             pages = commit
-            for (p, place) in waiting {
-                // A page beyond the end that the transaction left can't be asked for.
-                if p > pages { continue }
-                while places.len() <= p { places.push(0) }
-                places[p] = place + 1
-            }
+            // A page beyond the end that the transaction left can't be asked for.
+            for (p, place) in waiting { if p <= most { places[p] = place + 1 } }
             waiting.clear()
         }
         at += 24 + size
@@ -152,7 +157,7 @@ priv fn frames(d: [u8]) -> Log fails { Stop } {
 }
 
 pub fn File.open(main: [u8], log: [u8]) -> File fails { Stop } {
-    let l = frames(log)?
+    let l = frames(log, main.len())?
     let f = File { main, log, logged: move l.places, size: 0, usable: 0, pages: l.pages }
     if f.pages == 0 { f.logged = [] }
     if main.len() == 0 && f.pages == 0 { return f }
