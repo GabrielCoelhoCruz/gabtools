@@ -1,0 +1,6 @@
+namespace webcount
+
+test "lines, words and bytes" {
+    let d = " two words\nand\tthree more \n"
+    assert webcount(d, 0) == 2 && webcount(d, 1) == 5 && webcount(d, 2) == 27 && webcount("", 1) == 0
+}

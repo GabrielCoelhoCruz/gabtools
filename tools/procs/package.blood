@@ -1,0 +1,6 @@
+Package {
+    name: "procs"
+    version: "0.1.0"
+    entry: "procs.main"
+    ffi: Ffi { symbols: ["proc_listallpids", "proc_pidinfo", "proc_pidfdinfo", "proc_pidpath"] }
+}

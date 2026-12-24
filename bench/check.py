@@ -29,7 +29,7 @@ dims = lambda f: re.findall(r'pixel(?:Width|Height): (\d+)', run(['sips', '-g', 
 race('img: 4000x3000 png to 1200 jpg', ['sips', '-Z', '1200', '-s', 'format', 'jpeg', str(pic), '--out', str(T/'out.s.jpg')], [B+'img', str(pic), '-o', str(T/'out.g.jpg'), '-m', '1200'], lambda a, b: dims(T/'out.g.jpg') == ['1200', '900'], lambda: (T/'out.g.jpg').unlink(missing_ok=True))
 js = T/'x.jsonl'; js.write_text(''.join(json.dumps({'id': i, 'user': {'name': f'u{i}', 'tags': ['a', 'b']}, 'n': r.random()})+'\n' for i in range(200_000)))
 race('jslook: 200k records', ['jq', '-c', '[paths|map(if type=="number" then "[]" else . end)]|unique', str(js)], [B+'jslook', str(js)], lambda a, b: b.stdout.startswith(b'200000 records, 7 paths') and b'.user.tags[]  string x400000' in b.stdout)
-race('files: *.ts', ['fd', '-t', 'f', '-g', '*.ts', '.', code], [B+'files', '-n', '0', '*.ts', code], lambda a, b: sorted(a.stdout.splitlines()) == sorted(b.stdout.splitlines()))
+race('files: *.ts', ['fd', '-t', 'f', '-g', '*.ts', code], [B+'files', '-n', '0', '*.ts', code], lambda a, b: sorted(a.stdout.splitlines()) == sorted(b.stdout.splitlines()))
 race('weigh', f"find '{code}' -type f -print0 | xargs -0 stat -f %z | awk '{{s+=$1}} END{{print NR, s}}'", [B+'weigh', code], lambda a, b: (int(a.stdout.split()[0]) == int(re.search(rb'in (\d+) files', b.stdout)[1])) or (a.stdout, b.stdout[:60]))
 L = log.read_text().splitlines(True)[:200_000]; (T/'a').write_text(''.join(L)); L[::500] = ['changed\n']*len(L[::500]); (T/'b').write_text(''.join(L))
 def patches(a, b): (T/'p').write_bytes(b.stdout); return run(f'cp {T}/a {T}/a2 && patch -s {T}/a2 {T}/p && cmp {T}/a2 {T}/b')[1].returncode == 0 and b.returncode == 1

@@ -1,0 +1,50 @@
+namespace procs
+
+priv fn socket_of(kind: u8, state: u8, v4: bool, address: [u8; 4]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(792)
+    let d = b.slice_mut(0, 792)
+    d[256] = kind
+    d[344] = state
+    d[268] = 11
+    d[269] = 184
+    d[288] = if v4 { 1 } else { 2 }
+    for i in 0..4 { d[324 + i] = address[i] }
+    b
+}
+
+test "a listening TCP socket gives its port and reach" {
+    assert read_socket(socket_of(2, 1, true, [127, 0, 0, 1]).view_of()) == .Some((3000u64, false))
+    assert read_socket(socket_of(2, 1, true, [0, 0, 0, 0]).view_of()) == .Some((3000u64, true))
+    assert read_socket(socket_of(2, 1, false, [0, 0, 0, 1]).view_of()) == .Some((3000u64, false))
+    assert read_socket(socket_of(2, 1, false, [0, 0, 0, 0]).view_of()) == .Some((3000u64, true))
+}
+
+test "connected and UDP sockets don't listen" {
+    assert read_socket(socket_of(2, 4, true, [0, 0, 0, 0]).view_of()) is .None
+    assert read_socket(socket_of(1, 1, true, [0, 0, 0, 0]).view_of()) is .None
+}
+
+test "processes of one name add up" {
+    let all: Vec<Process> = []
+    for (pid, name, memory) in [(1u64, "node", 5_000_000u64), (2u64, "zsh", 7_000_000u64), (3u64, "node", 4_000_000u64)] {
+        all.push(Process { pid, name: name.clone(), path: "/bin/${name}", memory, cpu_ns: 61_000_000_000, started: 0 })
+    }
+    let out = render_groups(group(all, false), 1)
+    assert out.contains("     9 MB       2m2s      2  node\n") && out.ends_with("(1 more names)\n")
+}
+
+test "a program without a path keeps its name" {
+    let b = std.bytes.Bytes.zeroed(232)
+    assert kept_name(b.view_of()) == "?"
+    let d = b.slice_mut(0, 232)
+    d[48] = 'a'
+    assert kept_name(d) == "a"
+    d[64] = 'b'
+    d[65] = 'c'
+    assert kept_name(d) == "bc"
+}
+
+test "time" {
+    assert time_text(ticks_to_ns(24_000_000)) == "1s"
+    assert time_text(3_700_000_000_000) == "1h1m"
+}

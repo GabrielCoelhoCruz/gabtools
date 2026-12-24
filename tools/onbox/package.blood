@@ -1,0 +1,5 @@
+Package {
+    name: "onbox"
+    version: "0.1.0"
+    entry: "onbox.main"
+}

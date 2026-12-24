@@ -1,6 +1,7 @@
 /// `fetch`: gets a page or file over https and follows redirects.
 ///
-/// Its TLS is Blood's own, which nobody has audited. Don't send passwords or tokens with it.
+/// Its TLS is Blood's own, which nobody has audited. Don't send passwords or tokens with it. It trusts the
+/// certificate authorities in /etc/ssl/cert.pem, as macOS's curl does, and not changes made in Keychain Access.
 namespace fetch
 
 @derive(cli.Command)
@@ -11,6 +12,15 @@ pub struct Args {
     headers: bool,
     @cli.Command(positional: true, help: "https://...")
     urls: Vec<str>,
+}
+
+/// Asking the keychain about every certificate takes half a second. The system's own list is one file.
+priv layer ListedRoots: std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let pem = std.bytes.Bytes.new()
+        std.sys.Fs.read_into("/etc/ssl/cert.pem", mut pem)?
+        std.sys.RootSource.Pem { bytes: pem }
+    }
 }
 
 /// The reply as text: status and headers only when asked for.
@@ -36,7 +46,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.sys.Stdio.eprintln("fetch: ${args.out} is already there")
             return 1
         }
-        let r = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let r = provide { ListedRoots, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
             try { http.execute_with_redirects(http.ClientRequest.get(args.urls[0]).with_header("User-Agent", "fetch/0.1")?, http.RedirectConfig {})? } catch {
                 _ => {
                     std.sys.Stdio.eprintln("fetch: no reply. Is the address right, and https?")

@@ -1,0 +1,152 @@
+/// `ghlook`: a pull request in one short answer: state, failed and running checks, reviews and open threads.
+/// It asks GitHub once, through `gh`, which keeps the login. It changes nothing.
+namespace ghlook
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "R", help: "OWNER/REPO (default: this checkout's)", default: "")
+    repo: str,
+    @cli.Command(short: "a", help: "Also the checks that passed")
+    all: bool,
+    @cli.Command(positional: true, help: "Pull request number or link")
+    words: Vec<str>,
+}
+
+const QUERY: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){number title state isDraft mergeable reviewDecision headRefName baseRefName additions deletions changedFiles url author{login} latestReviews(first:20){nodes{author{login} state}} reviewThreads(first:100){totalCount nodes{isResolved path line comments(first:1){nodes{author{login} body}}}} comments(last:3){totalCount nodes{author{login} body}} commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){totalCount nodes{__typename ...on CheckRun{name status conclusion detailsUrl} ...on StatusContext{context state targetUrl}}}}}}}}}}"
+
+pub struct Target {
+    owner: str
+    name: str
+    number: u64
+}
+
+/// A number with or without `#`, or a link. `gh` puts the checkout's names in for `{owner}` and `{repo}`.
+pub fn read_target(word: str, repo: str) -> Option<Target> {
+    let start = "https://github.com/"
+    if word.starts_with(start) {
+        let rest = word[start.len()..word.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() < 4 || parts[2] != "pull" { return .None }
+        let number = std.num.parse_u64(parts[3]) ?? 0
+        return if number == 0 { .None } else { .Some(Target { owner: parts[0].clone(), name: parts[1].clone(), number }) }
+    }
+    let number = std.num.parse_u64(if word.starts_with("#") { word[1..word.len()] } else { word }) ?? 0
+    if number == 0 { return .None }
+    if repo == "" { return .Some(Target { owner: "{owner}", name: "{repo}", number }) }
+    let parts = repo.split("/")
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" { return .None }
+    .Some(Target { owner: parts[0].clone(), name: parts[1].clone(), number })
+}
+
+priv fn login(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(a) = c.opt_field("author")? else { return "ghost" }
+    if a.kind()? is .Null { return "ghost" }
+    a.field("login")?.as_str()?
+}
+
+/// The first line that says something, cut to `most` bytes. Bots start with hidden HTML comments.
+pub fn first_line(text: str, most: u64) -> str {
+    let line = ""
+    for l in text.split("\n") {
+        let t = l.trim()
+        if t == "" || t.starts_with("<!--") { continue }
+        line = t.clone()
+        break
+    }
+    if line.len() <= most { return line.clone() }
+    "${line[0..line.floor_char_boundary(most)]}..."
+}
+
+priv fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(f) = c.opt_field(key)? else { return "" }
+    if f.kind()? is .Str { f.as_str()? } else { "" }
+}
+
+pub fn render(reply: str, all: bool) -> str fails { std.json.Bad } {
+    let pr = std.json.Cursor.new(reply).field("data")?.field("repository")?.field("pullRequest")?
+    let draft = if pr.field("isDraft")?.as_bool()? { " draft" } else { "" }
+    let out = "#${pr.field("number")?.as_u64()?} ${text_of(pr, "title")?}\n"
+    out.push("${text_of(pr, "state")?}${draft} by ${login(pr)?}, ${text_of(pr, "headRefName")?} -> ${text_of(pr, "baseRefName")?}, ")
+    out.push("+${pr.field("additions")?.as_u64()?} -${pr.field("deletions")?.as_u64()?} in ${pr.field("changedFiles")?.as_u64()?} files\n")
+    let decision = text_of(pr, "reviewDecision")?
+    out.push("merge: ${text_of(pr, "mergeable")?}, review: ${if decision == "" { "none asked for" } else { decision }}\n")
+
+    let commits = pr.field("commits")?.field("nodes")?
+    let checks = ""
+    let counts: Map<str, u64> = Map.new()
+    let missing: u64 = 0
+    while commits.next_elem()? is .Some(n) {
+        let .Some(roll) = n.field("commit")?.opt_field("statusCheckRollup")? else { continue }
+        if roll.kind()? is .Null { continue }
+        let contexts = roll.field("contexts")?
+        missing = contexts.field("totalCount")?.as_u64()?
+        let list = contexts.field("nodes")?
+        while list.next_elem()? is .Some(c) {
+            if missing > 0 { missing -= 1 }
+            let run = text_of(c, "__typename")? == "CheckRun"
+            let name = text_of(c, if run { "name" } else { "context" })?
+            let ended = text_of(c, if run { "conclusion" } else { "state" })?
+            let state: str = if ended != "" { ended } else { text_of(c, "status")? }
+            let i = counts.ensure_str(state, 0)
+            counts.with_value_mut(i) { mut x => x += 1 }
+            let fine = state == "SUCCESS" || state == "SKIPPED" || state == "NEUTRAL"
+            if all || !fine { checks.push("  ${state} ${name}  ${text_of(c, if run { "detailsUrl" } else { "targetUrl" })?}\n") }
+        }
+    }
+    let words: Vec<str> = []
+    counts.for_each { state, n => words.push("${n} ${state}") }
+    out.push("checks: ${if words.is_empty() { "none" } else { std.text.join(words, ", ") }}\n${checks}")
+    if missing > 0 { out.push("  (${missing} more checks not read)\n") }
+
+    let reviews = pr.field("latestReviews")?.field("nodes")?
+    while reviews.next_elem()? is .Some(r) { out.push("review: ${text_of(r, "state")?} by ${login(r)?}\n") }
+
+    let threads = pr.field("reviewThreads")?.field("nodes")?
+    let open: u64 = 0
+    let lines = ""
+    while threads.next_elem()? is .Some(t) {
+        if t.field("isResolved")?.as_bool()? { continue }
+        open += 1
+        let line = t.field("line")?
+        let place = if line.kind()? is .Number { ":${line.as_u64()?}" } else { "" }
+        let said = t.field("comments")?.field("nodes")?
+        if said.next_elem()? is .Some(c) { lines.push("  ${text_of(t, "path")?}${place} ${login(c)?}: ${first_line(text_of(c, "body")?, 160)}\n") }
+    }
+    out.push("open threads: ${open}\n${lines}")
+
+    let comments = pr.field("comments")?
+    let total = comments.field("totalCount")?.as_u64()?
+    if total > 0 { out.push("comments: ${total}, the last ones:\n") }
+    let last = comments.field("nodes")?
+    while last.next_elem()? is .Some(c) { out.push("  ${login(c)?}: ${first_line(text_of(c, "body")?, 160)}\n") }
+    out.push("${text_of(pr, "url")?}\n")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    try {
+        let args = cli.parse_versioned<Args>("ghlook", "ghlook 0.1.0", std.os.args())?
+        let found: Option<Target> = if args.words.len() == 1 { read_target(args.words[0], args.repo) } else { .None }
+        let .Some(t) = found else {
+            std.sys.Stdio.eprintln("ghlook: name one pull request, by number or link. See ghlook --help")
+            return 2
+        }
+        let cmd = std.sys.command("gh")
+        for w in ["api", "graphql", "-F", "owner=${t.owner}", "-F", "name=${t.name}", "-F", "number=${t.number}", "-f", "query=${QUERY}"] { std.sys.arg(mut cmd, w) }
+        cmd.stderr = .Inherit
+        let r = std.sys.Process.run_status(cmd)?
+        if !(r.status is .Code(0)) { return 1 }
+        std.sys.Stdio.write_out(render(r.stdout, args.all)?)?
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("ghlook: cannot start gh")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("ghlook: GitHub's answer isn't what I expected. Use gh pr view")
+            1
+        }
+        u => cli.report(u),
+    }
+}

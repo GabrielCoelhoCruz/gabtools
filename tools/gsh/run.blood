@@ -1,0 +1,568 @@
+// Walks the tree and starts programs. The shell is one process, so what other shells do in a copy of
+// themselves, `( )`, `$( )` and the last part of a pipe, happens here and is undone afterwards.
+namespace gsh
+
+pub extern service Os {
+    fn pipe(mut fds: std.sys.PipePair) -> i32 = "pipe";
+    fn read(fd: i32, mut into: [u8]) -> i64 = "read";
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write";
+    fn close(fd: i32) -> i32 = "close";
+    fn chdir(@ptr path: [u8]) -> i32 = "chdir";
+    fn getcwd(@ptr mut into: [u8], size: u64) -> u64 = "getcwd";
+    /// Fills in the X's of a path that ends with a zero byte.
+    fn mkstemp(@ptr mut path: [u8]) -> i32 = "mkstemp";
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink";
+    fn close_in(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
+    fn lseek(fd: i32, by: i64, from: i32) -> i64 = "lseek";
+}
+
+/// Why a list of commands ended early.
+pub enum Stop { Exit { code: u8 }, Break { levels: u64 }, Continue { levels: u64 } }
+
+@derive(Copy)
+struct Fds { read: i32, write: i32, errors: i32 }
+
+pub struct Shell {
+    values: Map<str, str>
+    exported: Map<str, bool>
+    args: Vec<str>
+    status: u8
+    folder: str
+    /// set -e, -u and -o pipefail
+    careful: bool
+    strict: bool
+    pipefail: bool
+    loops: u64
+    /// The program a pipe's stage left running, or 0.
+    started: i32
+    /// The pipe to the next stage while a stage runs, or -1, and the file a builtin filled instead of it.
+    feeding: i32
+    handed: i32
+    /// Where programs were found, by PATH and name.
+    found: Map<str, str>
+}
+
+const TERMINAL: Fds = Fds { read: 0, write: 1, errors: 2 }
+
+priv fn look(values: Map<str, str>, name: str) -> Option<str> {
+    let v: Option<str> = try values.get(name)
+    v
+}
+
+priv fn enter(folder: str) -> bool needs { Os } {
+    let path = std.bytes.Bytes.new()
+    path.push_str(folder)
+    path.push_byte(0)
+    Os.chdir(path.view_of()) == 0
+}
+
+priv fn put(fd: i32, text: str) -> bool needs { Os } {
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() {
+        let n = Os.write(fd, d[at..d.len()])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Writes a builtin's output. Nobody reads the pipe to the next stage yet and it could fill up, so what is more
+/// than a pipe always takes goes into a file that the next stage reads instead.
+priv fn emit(mut sh: Shell, fds: Fds, text: str) -> bool needs { Os } {
+    if sh.feeding < 0 || fds.write != sh.feeding || text.len() <= 512 { return put(fds.write, text) }
+    let file = scratch()
+    if file < 0 { return false }
+    let fine = put(file, text)
+    let _ = Os.lseek(file, 0, 0)
+    sh.handed = file
+    fine
+}
+
+priv fn complain(fds: Fds, text: str) needs { Os } { let _ = put(fds.errors, "gsh: ${text}\n") }
+
+priv fn value_of(sh: Shell, name: str) -> Option<str> needs { std.sys.Process } {
+    match name {
+        "?" => .Some("${sh.status}")
+        "#" => .Some("${sh.args.len() - 1}")
+        "$$" => .Some("${std.sys.Process.pid()}")
+        "@" => .Some(std.text.join(sh.args[1..].to_vec(), " "))
+        "*" => .Some(std.text.join(sh.args[1..].to_vec(), " "))
+        _ => {
+            let c = name.byte(0)
+            if c >= '0' && c <= '9' {
+                let i = (c - '0').to_u64()
+                if i < sh.args.len() { .Some(sh.args[i].clone()) } else { .None }
+            } else { look(sh.values, name) }
+        }
+    }
+}
+
+/// The words a word becomes. `open` is the one still being read.
+struct Fields { done: Vec<str>, plain: str, pattern: str, special: bool, open: bool, split: bool }
+
+priv fn close_field(mut f: Fields) needs { std.sys.Fs } {
+    if !f.open { return }
+    // The command `[` is no pattern: that takes a `]` too.
+    let pattern = f.special && f.split && (f.pattern.contains("*") || f.pattern.contains("?") || f.pattern.contains("]"))
+    let files: Vec<str> = if pattern { expand_files(f.pattern) } else { [] }
+    if files.is_empty() { f.done.push(f.plain.clone()) } else { for x in files { f.done.push(x.clone()) } }
+    f.plain = ""
+    f.pattern = ""
+    f.special = false
+    f.open = false
+}
+
+priv fn add(mut f: Fields, text: str, quoted: bool) {
+    if quoted { f.open = true }
+    if text == "" { return }
+    f.open = true
+    f.plain.push(text)
+    let special = text.contains("*") || text.contains("?") || text.contains("[")
+    if !quoted {
+        f.pattern.push(text)
+        if special { f.special = true }
+        return
+    }
+    f.pattern.push(if special || text.contains("\\") || text.contains("]") { text.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?").replace("[", "\\[").replace("]", "\\]") } else { text })
+}
+
+/// A value without quotes is cut at blanks.
+priv fn add_value(mut f: Fields, text: str, quoted: bool) needs { std.sys.Fs } {
+    if quoted || !f.split { return add(mut f, text, quoted) }
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() {
+        let end = at
+        while end < d.len() && d[end] != ' ' && d[end] != '\t' && d[end] != '\n' { end += 1 }
+        add(mut f, text[at..end], false)
+        if end < d.len() { close_field(mut f) }
+        at = end + 1
+    }
+}
+
+priv fn expand_into(mut sh: Shell, word: Word, mut f: Fields, fds: Fds, quoted_inside: bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    for part in word.parts {
+        match part {
+            .Text { text, quoted } => add(mut f, text, quoted || quoted_inside)
+            .Home => add(mut f, sh.values.get("HOME") ?? "~", true)
+            .Math { text } => {
+                if sh.strict { check_set(sh, text, fds)? }
+                let n = try { calculate(text, sh.values)? } catch {
+                    BadMath { why } => {
+                        complain(fds, why)
+                        fail Stop.Exit { code: 1 }
+                    }
+                }
+                add(mut f, "${n}", quoted_inside)
+            }
+            .Run { list, quoted } => add_value(mut f, capture(mut sh, list, fds)?, quoted || quoted_inside)
+            .Var { name, quoted, op, other } => {
+                let q = quoted || quoted_inside
+                if name == "@" && quoted && op == "" {
+                    for i in 1..sh.args.len() {
+                        if i > 1 { close_field(mut f) }
+                        add(mut f, sh.args[i], true)
+                    }
+                    continue
+                }
+                let value = value_of(sh, name)
+                if op == "-" || op == ":-" {
+                    if value is .None || (op == ":-" && value == .Some("")) {
+                        expand_into(mut sh, other[0], mut f, fds, q)?
+                        continue
+                    }
+                } else if value is .None && sh.strict && name != "@" && name != "*" {
+                    complain(fds, "${name} isn't set")
+                    fail Stop.Exit { code: 127 }
+                }
+                let text = value ?? ""
+                add_value(mut f, if op == "#" { "${text.char_count()}" } else { text }, q)
+            }
+        }
+    }
+}
+
+priv fn check_set(sh: Shell, text: str, fds: Fds) needs { Os } fails { Stop } {
+    let i: u64 = 0
+    while i < text.len() {
+        let from = i
+        while i < text.len() && is_name(text.byte(i), false) { i += 1 }
+        if i > from && is_name(text.byte(from), true) && look(sh.values, text[from..i]) is .None {
+            complain(fds, "${text[from..i]} isn't set")
+            fail Stop.Exit { code: 127 }
+        }
+        if i == from { i += 1 }
+    }
+}
+
+priv fn expand(mut sh: Shell, words: Vec<Word>, fds: Fds) -> Vec<str> needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: true }
+    for w in words {
+        expand_into(mut sh, w, mut f, fds, false)?
+        close_field(mut f)
+    }
+    move f.done
+}
+
+/// One word that is never cut, as after `=` and `>`.
+priv fn expand_one(mut sh: Shell, w: Word, fds: Fds) -> str needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false }
+    expand_into(mut sh, w, mut f, fds, false)?
+    move f.plain
+}
+
+/// A file without a name, for output that is read again. A pipe could fill up with nobody reading.
+priv fn scratch() -> i32 needs { Os } {
+    let path = std.bytes.Bytes.new()
+    path.push_str("/tmp/gsh.XXXXXXXX")
+    path.push_byte(0)
+    let n = path.len()
+    let fd = Os.mkstemp(mut path.slice_mut(0, n))
+    if fd >= 0 { let _ = Os.unlink(path.view_of()) }
+    fd
+}
+
+/// Runs a list and undoes what it did to the shell itself.
+priv fn apart(mut sh: Shell, list: Vec<Item>, fds: Fds, tested: bool) -> u8 needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let inner = copy_of(sh)
+    inner.loops = 0
+    let code = try {
+        run_list(mut inner, list, fds, tested)?
+        inner.status
+    } catch {
+        Stop.Exit { code } => code,
+        _ => inner.status,
+    }
+    if inner.folder != sh.folder { let _ = enter(sh.folder) }
+    if inner.found.len() > sh.found.len() { sh.found = inner.found.clone() }
+    code
+}
+
+priv fn copy_of(sh: Shell) -> Shell {
+    Shell { values: sh.values.clone(), exported: sh.exported.clone(), args: sh.args.clone(), status: sh.status, folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, pipefail: sh.pipefail, loops: sh.loops, started: 0, feeding: -1, handed: -1, found: sh.found.clone() }
+}
+
+priv fn capture(mut sh: Shell, list: Vec<Item>, fds: Fds) -> str needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let file = scratch()
+    if file < 0 {
+        complain(fds, "cannot write to /tmp")
+        fail Stop.Exit { code: 1 }
+    }
+    // As in bash, -e doesn't reach into $( ).
+    let careful = sh.careful
+    sh.careful = false
+    sh.status = apart(mut sh, list, Fds { read: fds.read, write: file, errors: fds.errors }, false)
+    sh.careful = careful
+    let _ = Os.lseek(file, 0, 0)
+    let text = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.zeroed(65_536)
+    loop {
+        let n = Os.read(file, mut piece.slice_mut(0, 65_536))
+        if n <= 0 { break }
+        text.push_bytes(piece.view_range(0, n.to_u64()))
+    }
+    let _ = Os.close(file)
+    let end = text.len()
+    while end > 0 && text.view_of()[end - 1] == '\n' { end -= 1 }
+    std.text.from_utf8_lossy(text.view_range(0, end))
+}
+
+pub fn run_list(mut sh: Shell, list: Vec<Item>, fds: Fds, tested: bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    for i in 0..list.len() {
+        let skip = match list[i].link {
+            .Always => false
+            .And => sh.status != 0
+            .Or => sh.status == 0
+        }
+        if skip { continue }
+        // Whether something looks at the status, so that -e leaves it alone.
+        let looked_at = tested || list[i].not || (i + 1 < list.len() && !(list[i + 1].link is .Always))
+        run_pipe(mut sh, list[i].stages, fds, looked_at)?
+        if list[i].not { sh.status = if sh.status == 0 { 1 } else { 0 } }
+        if sh.careful && sh.status != 0 && !looked_at { fail Stop.Exit { code: sh.status } }
+    }
+}
+
+priv fn run_pipe(mut sh: Shell, stages: Vec<Command>, fds: Fds, tested: bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if stages.len() == 1 { return run_command(mut sh, stages[0], fds, tested, false)? }
+    let pids: Vec<i32> = []
+    let codes: Vec<u8> = []
+    let input = fds.read
+    for i in 0..stages.len() {
+        let last = i + 1 == stages.len()
+        let out = fds.write
+        let next: i32 = -1
+        if !last {
+            let ends = std.sys.PipePair { read: -1, write: -1 }
+            if Os.pipe(mut ends) != 0 {
+                complain(fds, "cannot open a pipe")
+                sh.status = 1
+                break
+            }
+            out = ends.write
+            next = ends.read
+        }
+        let inner = copy_of(sh)
+        inner.loops = 0
+        if !last { inner.feeding = out }
+        let code = try {
+            run_command(mut inner, stages[i], Fds { read: input, write: out, errors: fds.errors }, tested, true)?
+            inner.status
+        } catch {
+            Stop.Exit { code } => code,
+            _ => inner.status,
+        }
+        if inner.folder != sh.folder { let _ = enter(sh.folder) }
+        if inner.found.len() > sh.found.len() { sh.found = inner.found.clone() }
+        pids.push(inner.started)
+        codes.push(code)
+        if input != fds.read { let _ = Os.close(input) }
+        if !last { let _ = Os.close(out) }
+        if inner.handed >= 0 {
+            // The next stage reads the file and not the pipe.
+            let _ = Os.close(next)
+            next = inner.handed
+        }
+        input = next
+    }
+    let failed: u8 = 0
+    for i in 0..pids.len() {
+        if pids[i] > 0 { codes[i] = wait_for(pids[i]) }
+        if codes[i] != 0 { failed = codes[i] }
+    }
+    sh.status = if sh.pipefail { failed } else { codes[codes.len() - 1] }
+}
+
+priv fn wait_for(pid: i32) -> u8 needs { std.sys.ProcSys } {
+    let s = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let r: Option<i32> = try std.sys.ProcSys.wait(pid, mut s, 0)
+        if r is .Some(p) && p == pid { break }
+        if (try std.sys.ProcSys.send_signal(pid, 0)) is .Err(_) { return 127 }
+    }
+    let signal = s.value & 127
+    if signal == 0 { ((s.value >> 8) & 255).to_u8() } else { (128 + signal).to_u8() }
+}
+
+/// The files of a command's redirections, to be closed after it.
+struct Opened { fds: Fds, files: Vec<i32> }
+
+priv fn redirect(mut sh: Shell, list: Vec<Redirect>, fds: Fds) -> Option<Opened> needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let o = Opened { fds, files: [] }
+    for r in list {
+        if r.way is .Same {
+            let to_errors = r.to.parts[0] is .Text { text: "2", .. }
+            let target = if to_errors { o.fds.errors } else { o.fds.write }
+            if r.fd == 1 { o.fds.write = target } else if r.fd == 2 { o.fds.errors = target }
+            continue
+        }
+        let path = expand_one(mut sh, r.to, fds)?
+        // On macOS: create 0x200, empty 0x400, append 8, write 1, and don't hand it to programs 0x1000000.
+        let flags: i32 = match r.way {
+            .Read => 0x100_0000
+            .Append => 0x100_0209
+            _ => 0x100_0601
+        }
+        let fd = try { std.os.Libc.open(path, flags, 0o666)? } catch {
+            std.os.Errno { code } => {
+                complain(fds, "${path}: ${if code == 2 { "no such file or folder" } else if code == 13 { "no permission" } else if code == 21 { "is a folder" } else { "cannot open it" }}")
+                close_all(o.files)
+                return .None
+            }
+        }
+        o.files.push(fd)
+        if r.way is .Both {
+            o.fds.write = fd
+            o.fds.errors = fd
+        } else if r.fd == 0 { o.fds.read = fd } else if r.fd == 1 { o.fds.write = fd } else { o.fds.errors = fd }
+    }
+    .Some(o)
+}
+
+priv fn close_all(files: Vec<i32>) needs { Os } { for f in files { let _ = Os.close(f) } }
+
+/// `staged` leaves a program running and its number in `sh.started`, for a pipe to wait for.
+priv fn run_command(mut sh: Shell, c: Command, outer: Fds, tested: bool, staged: bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if c.body is .Simple { sets, words } { return run_simple(mut sh, sets, words, c.redirects, outer, staged)? }
+    let .Some(o) = redirect(mut sh, c.redirects, outer)? else {
+        sh.status = 1
+        return ()
+    }
+    let stop: Option<Stop> = try {
+        run_body(mut sh, c.body, o.fds, tested)?
+        .None
+    } catch {
+        Stop.Exit { code } => .Some(.Exit { code }),
+        Stop.Break { levels } => .Some(.Break { levels }),
+        Stop.Continue { levels } => .Some(.Continue { levels }),
+    }
+    close_all(o.files)
+    match stop {
+        .Some(.Exit { code }) => fail Stop.Exit { code }
+        .Some(.Break { levels }) => fail Stop.Break { levels }
+        .Some(.Continue { levels }) => fail Stop.Continue { levels }
+        .None => ()
+    }
+}
+
+priv fn run_body(mut sh: Shell, body: Body, fds: Fds, tested: bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    match body {
+        .Simple { .. } => ()
+        .Group { apart: alone, body } => {
+            if alone { sh.status = apart(mut sh, body, fds, tested) } else { run_list(mut sh, body, fds, tested)? }
+        }
+        .If { arms, other } => {
+            for arm in arms {
+                run_list(mut sh, arm.0, fds, true)?
+                if sh.status == 0 { return run_list(mut sh, arm.1, fds, tested)? }
+            }
+            sh.status = 0
+            run_list(mut sh, other, fds, tested)?
+        }
+        .Loop { until, cond, body } => {
+            let code: u8 = 0
+            loop {
+                sh.loops += 1
+                run_list(mut sh, cond, fds, true)?
+                sh.loops -= 1
+                if (sh.status == 0) == until { break }
+                let more = turn(mut sh, body, fds, tested)?
+                code = sh.status
+                if !more { break }
+            }
+            sh.status = code
+        }
+        .For { name, over, given, body } => {
+            let list: Vec<str> = if given { expand(mut sh, over, fds)? } else { sh.args[1..].to_vec() }
+            sh.status = 0
+            for x in list {
+                sh.values.insert(name.clone(), x.clone())
+                if !turn(mut sh, body, fds, tested)? { break }
+            }
+        }
+    }
+}
+
+/// One turn of a loop. False if it was the last.
+priv fn turn(mut sh: Shell, body: Vec<Item>, fds: Fds, tested: bool) -> bool needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    sh.loops += 1
+    let outside = sh.loops - 1
+    let more = try {
+        run_list(mut sh, body, fds, tested)?
+        true
+    } catch {
+        Stop.Exit { code } => fail Stop.Exit { code },
+        Stop.Break { levels } => {
+            sh.loops = outside
+            if levels > 1 { fail Stop.Break { levels: levels - 1 } }
+            false
+        }
+        Stop.Continue { levels } => {
+            sh.loops = outside
+            if levels > 1 { fail Stop.Continue { levels: levels - 1 } }
+            true
+        }
+    }
+    sh.loops = outside
+    more
+}
+
+priv fn run_simple(mut sh: Shell, sets: Vec<(str, Word)>, words: Vec<Word>, redirects: Vec<Redirect>, outer: Fds, staged: bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let argv = expand(mut sh, words, outer)?
+    let .Some(o) = redirect(mut sh, redirects, outer)? else {
+        sh.status = 1
+        return ()
+    }
+    let given: Vec<(str, str)> = []
+    for (name, w) in sets { given.push((name.clone(), expand_one(mut sh, w, o.fds)?)) }
+    if argv.is_empty() {
+        // The status is that of the last $( ), or 0.
+        let runs = false
+        for (_n, w) in sets { for part in w.parts { if part is .Run { .. } { runs = true } } }
+        for w in words { for part in w.parts { if part is .Run { .. } { runs = true } } }
+        if !runs { sh.status = 0 }
+        for (name, v) in given { sh.values.insert(name.clone(), v.clone()) }
+        close_all(o.files)
+        return ()
+    }
+    if is_builtin(argv) {
+        let old: Vec<(str, Option<str>)> = []
+        for (name, v) in given {
+            old.push((name.clone(), look(sh.values, name)))
+            sh.values.insert(name.clone(), v.clone())
+        }
+        let stop: Option<Stop> = try {
+            builtin(mut sh, argv, o.fds)?
+            .None
+        } catch {
+            Stop.Exit { code } => .Some(.Exit { code }),
+            Stop.Break { levels } => .Some(.Break { levels }),
+            Stop.Continue { levels } => .Some(.Continue { levels }),
+        }
+        for (name, v) in old { if v is .Some(x) { sh.values.insert(name.clone(), x.clone()) } else { let _ = sh.values.remove(name) } }
+        close_all(o.files)
+        return match stop {
+            .Some(.Exit { code }) => fail Stop.Exit { code }
+            .Some(.Break { levels }) => fail Stop.Break { levels }
+            .Some(.Continue { levels }) => fail Stop.Continue { levels }
+            .None => ()
+        }
+    }
+    let pid = start(mut sh, argv, given, o.fds)
+    close_all(o.files)
+    if pid < 0 { sh.status = (0 - pid).to_u8() } else if staged { sh.started = pid } else { sh.status = wait_for(pid) }
+}
+
+/// Starts a program and gives its number, or minus the status if there is none.
+priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<(str, str)>, fds: Fds) -> i32 needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else { find_program(mut sh, argv[0]) }
+    let .Some(path) = program else {
+        complain(fds, "${argv[0]}: no such command")
+        return -127
+    }
+    let env: Vec<str> = []
+    sh.values.for_each { k, v =>
+        let replaced = false
+        for g in given { if g.0 == k { replaced = true } }
+        if !replaced && sh.exported.contains(k) { env.push("${k}=${v}") }
+    }
+    for g in given { env.push("${g.0}=${g.1}") }
+    let acts = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.actions_init(mut acts)
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    // First out of the way, then into place, so that no file overwrites one still needed.
+    let _ = std.sys.ProcSys.actions_dup(mut acts, fds.read, 200)
+    let _ = std.sys.ProcSys.actions_dup(mut acts, fds.write, 201)
+    let _ = std.sys.ProcSys.actions_dup(mut acts, fds.errors, 202)
+    for i: i32 in 0..3 { let _ = std.sys.ProcSys.actions_dup(mut acts, 200 + i, i) }
+    for i: i32 in 0..3 { let _ = Os.close_in(mut acts, 200 + i) }
+    // SIGPIPE ends programs again, and nothing else that is open here reaches them (4 and 0x4000).
+    let set = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = 1u64 << 12
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut set)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, 0x4004)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let code = try { std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(acts), .Some(attrs), argv, env)? } catch { std.os.Errno { code } => code }
+    let _ = std.sys.ProcSys.actions_destroy(mut acts)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    if code == 0 { return pid.value }
+    complain(fds, "${argv[0]}: ${if code == 2 { "no such file" } else if code == 13 { "no permission to run it" } else { "cannot run it (error ${code})" }}")
+    if code == 2 { -127 } else { -126 }
+}
+
+priv fn find_program(mut sh: Shell, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = sh.values.get("PATH") ?? "/usr/bin:/bin"
+    let key = "${path}\n${name}"
+    if look(sh.found, key) is .Some(known_path) { return .Some(known_path) }
+    for dir in path.split(":") {
+        let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
+        if (try std.sys.Fs.stat(full)) is .Ok(s) && s.kind is .File && s.mode & 0o111 != 0 {
+            // A relative folder means another place after cd.
+            if full.starts_with("/") { sh.found.insert(key, full.clone()) }
+            return .Some(full)
+        }
+    }
+    .None
+}

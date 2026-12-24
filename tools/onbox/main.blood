@@ -1,0 +1,114 @@
+/// `onbox`: runs a command for this git checkout on another machine, over ssh.
+///
+/// `onbox HOST -- make test` copies the files git knows and new ones it doesn't ignore to `~/onbox/<folder>`
+/// there, runs the command and ends with its exit code. Files that look like secrets stay here. It deletes
+/// nothing on either side, so a file you delete here stays there.
+namespace onbox
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "b", help: "Copy this file or folder back afterwards", default: "")
+    back: str,
+    @cli.Command(short: "q", help: "Don't say what is copied")
+    quiet: bool,
+    @cli.Command(positional: true, help: "HOST -- COMMAND...")
+    words: Vec<str>,
+}
+
+/// Names that keys and passwords usually have.
+pub fn is_secret(path: str) -> bool {
+    let slash = if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 }
+    let name = std.text.lower(path[slash..path.len()])
+    if name.ends_with(".example") || name.ends_with(".sample") || name.ends_with(".pub") { return false }
+    if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") || name == ".npmrc" || name == ".netrc" { return true }
+    for end in [".pem", ".key", ".p8", ".p12", ".pfx", ".keystore", ".jks"] { if name.ends_with(end) { return true } }
+    name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("credentials") || name.starts_with("secrets.")
+}
+
+/// One word for a POSIX shell.
+pub fn quote(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+/// A host as ssh takes it. One that starts with `-` would be an option.
+pub fn is_host(word: str) -> bool {
+    if word == "" || word.starts_with("-") { return false }
+    let d: [u8] = word
+    for c in d { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '@') { return false } }
+    true
+}
+
+/// The folder's own name, with nothing in it that a shell reads as more than a letter.
+pub fn folder_name(root: str) -> str {
+    let slash = if std.bytes.rfind_byte(root, '/') is .Some(i) { i + 1 } else { 0 }
+    let out = ""
+    let d: [u8] = root[slash..root.len()]
+    for c in d { out.push(if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' { std.text.from_utf8_lossy([c]) } else { "-" }) }
+    if out == "" { "root" } else { out }
+}
+
+/// Splits git's list, which ends each name with a zero byte, into what goes and what stays.
+pub fn sort_out(list: str) -> (Vec<str>, Vec<str>) {
+    let go: Vec<str> = []
+    let stay: Vec<str> = []
+    for path in list.split("\0") {
+        if path == "" { continue }
+        if is_secret(path) { stay.push(path.clone()) } else { go.push(path.clone()) }
+    }
+    (move go, move stay)
+}
+
+priv fn run(words: Vec<str>, show: bool) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(words[0])
+    for w in words[1..] { std.sys.arg(mut cmd, w) }
+    cmd.stderr = .Inherit
+    if show { cmd.stdout = .Inherit }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn code_of(o: std.sys.Output) -> u8 { if o.status is .Code(c) { c } else { 1 } }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    try {
+        let args = cli.parse_versioned<Args>("onbox", "onbox 0.1.0", std.os.args())?
+        if args.words.len() < 2 || !is_host(args.words[0]) {
+            std.sys.Stdio.eprintln("onbox: onbox HOST -- COMMAND. See onbox --help")
+            return 2
+        }
+        if args.back.starts_with("/") || args.back.starts_with("-") || args.back.contains("..") {
+            std.sys.Stdio.eprintln("onbox: -b takes a path inside this folder")
+            return 2
+        }
+        let host = args.words[0].clone()
+        let top = run(["git", "rev-parse", "--show-toplevel"], false)?
+        if code_of(top) != 0 { return 1 }
+        let root = top.stdout.trim().clone()
+        let listed = run(["git", "-C", root.clone(), "ls-files", "-z", "--cached", "--others", "--exclude-standard"], false)?
+        if code_of(listed) != 0 { return 1 }
+        let (go, stay) = sort_out(listed.stdout)
+        // A file that was deleted but not committed is still in git's list.
+        let there: Vec<str> = []
+        for path in go { if std.sys.Fs.exists(std.path.join(root, path)) ?? false { there.push(path.clone()) } }
+        if !args.quiet { std.sys.Stdio.eprintln("onbox: ${there.len()} files to ${host}:onbox/${folder_name(root)}") }
+        if stay.len() > 0 { std.sys.Stdio.eprintln("onbox: kept here, they look like secrets: ${std.text.join(stay, ", ")}") }
+        let note = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/onbox.${std.sys.Process.pid()}"
+        std.sys.write_text(note, std.text.join(there, "\0"))?
+        let folder = "onbox/${folder_name(root)}"
+        // One login serves every step. ssh closes it by itself five seconds after the last.
+        let shared = "-oControlMaster=auto -oControlPersist=5 -oControlPath=${note}.s"
+        let sent = run(["rsync", "-a", "-e", "ssh ${shared}", "--rsync-path=mkdir -p ${quote(folder)} && rsync", "--from0", "--files-from=${note}", "${root}/", "${host}:${folder}/"], true)?
+        std.sys.Fs.remove(note) ?? ()
+        if code_of(sent) != 0 { return code_of(sent) }
+        let command: Vec<str> = [quote(w) for w in args.words[1..]]
+        let done = run(["ssh", "-oControlMaster=auto", "-oControlPersist=5", "-oControlPath=${note}.s", host.clone(), "cd ${quote(folder)} && ${std.text.join(command, " ")}"], true)?
+        if args.back != "" {
+            let got = run(["rsync", "-a", "-e", "ssh ${shared}", "--relative", "${host}:${folder}/./${args.back}", "${root}/"], true)?
+            if code_of(got) != 0 && code_of(done) == 0 { return code_of(got) }
+        }
+        code_of(done)
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("onbox: cannot use ${path}")
+            1
+        }
+        u => cli.report(u),
+    }
+}

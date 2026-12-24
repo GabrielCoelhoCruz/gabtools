@@ -1,0 +1,7 @@
+/// A WebAssembly module, for a page or Node, that imports nothing.
+Package {
+    name: "webcount"
+    version: "0.1.0"
+    entry: "webcount.webcount"
+    ffi: Ffi { symbols: ["webcount"] }
+}

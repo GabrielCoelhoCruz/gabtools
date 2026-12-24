@@ -30,14 +30,45 @@ pub fn wanted(rel: str, name: str, pattern: str) -> bool {
     walk.glob_at(pattern, 0, if pattern.contains("/") { rel } else { name }, 0, .Sensitive)
 }
 
-pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File> needs { std.sys.Fs } {
-    let opts = walk.Options.new(roots)
+priv struct Part { root: str, rel: str }
+
+/// Every wanted file below `roots`. The folders two levels down are read side by side, each with the ignore
+/// files above it.
+pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File> needs { std.sys.Fs, std.tasks.Tasks } {
+    let found: Vec<File> = []
+    for root in roots {
+        let deeper: Vec<Part> = []
+        scan(root, "", pattern, all, order, 2, mut found, mut deeper)
+        let lists = std.tasks.par_map_dynamic(deeper, 1) { p =>
+            let files: Vec<File> = []
+            let none: Vec<Part> = []
+            scan(p.root, p.rel, pattern, all, order, 0, mut files, mut none)
+            files
+        }
+        for files in lists { for f in files { found.push(File { path: f.path.clone(), size: f.size, changed: f.changed }) } }
+    }
+    match order {
+        .Name => found.sort_by { a, b => a.path.cmp(b.path) }
+        .Size => found.sort_by { a, b => b.size.cmp(a.size) }
+        .Time => found.sort_by { a, b => b.changed.cmp(a.changed) }
+    }
+    found
+}
+
+/// Adds the wanted files below `root`, which is `above` seen from where the search starts. Folders at `depth`
+/// go to `deeper` (0 = no limit).
+priv fn scan(root: str, above: str, pattern: str, all: bool, order: Order, depth: u64, mut found: Vec<File>, mut deeper: Vec<Part>) needs { std.sys.Fs } {
+    let opts = walk.Options.new([root.clone()])
+    opts.max_depth = depth
     opts.hidden = all
     opts.no_ignore = all
     let w = walk.Walk.new(opts)
-    let found: Vec<File> = []
     while w.next() is .Some(e) {
-        if !(e.kind is .File) || !wanted(e.rel, e.name, pattern) { continue }
+        let rel = if above == "" { e.rel.clone() } else { "${above}/${e.rel}" }
+        if depth > 0 && e.kind is .Dir && std.bytes.count_byte(e.rel, '/') + 1 == depth {
+            deeper.push(Part { root: e.path.clone(), rel: rel.clone() })
+        }
+        if !(e.kind is .File) || !wanted(rel, e.name, pattern) { continue }
         let f = File { path: if e.path.starts_with("./") { e.path[2..e.path.len()].clone() } else { e.path.clone() }, size: 0, changed: 0 }
         if !(order is .Name) {
             if (try std.sys.Fs.stat(f.path)) is .Ok(s) {
@@ -47,12 +78,6 @@ pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File>
         }
         found.push(f)
     }
-    match order {
-        .Name => {}
-        .Size => found.sort_by { a, b => b.size.cmp(a.size) }
-        .Time => found.sort_by { a, b => b.changed.cmp(a.changed) }
-    }
-    found
 }
 
 pub fn render(found: Vec<File>, order: Order, lines: u64) -> str {
@@ -79,7 +104,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let roots: Vec<str> = if only_folder { args.words.clone() } else if args.words.len() > 1 { args.words[1..].to_vec() } else { ["."] }
         for r in roots { let _ = std.sys.Fs.stat(r)? }
         let order: Order = if args.big { .Size } else if args.recent { .Time } else { .Name }
-        let found = list(roots, pattern, args.all, order)
+        let found = provide { std.tasks.PoolTasks } { list(roots, pattern, args.all, order) }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(render(found, order, args.lines))?
         if found.is_empty() { 1 } else { 0 }
     } catch {

@@ -1,0 +1,5 @@
+Package {
+    name: "ghlook"
+    version: "0.1.0"
+    entry: "ghlook.main"
+}

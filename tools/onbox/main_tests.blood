@@ -1,0 +1,18 @@
+namespace onbox
+
+test "what looks like a secret stays" {
+    for bad in [".env", "a/.env.local", "prod.env", "k/server.pem", "id_ed25519", "x/Credentials.json", ".npmrc"] { assert is_secret(bad) }
+    for good in [".env.example", "src/env.ts", "id_ed25519.pub", "keys.ts", "secretsmith.ts"] { assert !is_secret(good) }
+    let (go, stay) = sort_out("a b\0.env\0c\0")
+    assert go == ["a b", "c"] && stay == [".env"]
+}
+
+test "words can't leave their quotes" {
+    assert quote("it's; rm") == "'it'\\''s; rm'"
+}
+
+test "hosts and folders hold nothing for a shell or ssh" {
+    assert is_host("dev@10.0.0.1") && is_host("my-box")
+    for bad in ["", "-oProxyCommand=x", "a;b", "a b", "$$x"] { assert !is_host(bad) }
+    assert folder_name("/x/my app's") == "my-app-s"
+}

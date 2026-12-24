@@ -1,0 +1,24 @@
+namespace ghlook
+
+const REPLY: str = r#"{"data":{"repository":{"pullRequest":{"number":7,"title":"Fix it","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":null,"headRefName":"fix","baseRefName":"main","additions":3,"deletions":1,"changedFiles":2,"url":"https://x/7","author":{"login":"ada"},"latestReviews":{"nodes":[{"author":null,"state":"APPROVED"}]},"reviewThreads":{"totalCount":2,"nodes":[{"isResolved":true,"path":"a","line":1,"comments":{"nodes":[]}},{"isResolved":false,"path":"b.ts","line":null,"comments":{"nodes":[{"author":{"login":"bob"},"body":"Why?\nmore"}]}}]},"comments":{"totalCount":0,"nodes":[]},"commits":{"nodes":[{"commit":{"oid":"1","statusCheckRollup":{"state":"FAILURE","contexts":{"totalCount":3,"nodes":[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://t"},{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://l"},{"__typename":"CheckRun","name":"e2e","status":"IN_PROGRESS","conclusion":null,"detailsUrl":"https://e"}]}}}}]}}}}}"#
+
+test "what needs attention is shown, what passed is only counted" {
+    let out = render(REPLY, false)?
+    assert out.starts_with("#7 Fix it\nOPEN by ada, fix -> main, +3 -1 in 2 files\n")
+    assert out.contains("checks: 1 FAILURE, 1 SUCCESS, 1 IN_PROGRESS\n  FAILURE test  https://t\n  IN_PROGRESS e2e  https://e\n")
+    assert !out.contains("lint") && render(REPLY, true)?.contains("SUCCESS lint")
+    assert out.contains("review: APPROVED by ghost\nopen threads: 1\n  b.ts bob: Why?\n")
+}
+
+test "a comment's first line is one people see" {
+    assert first_line("<!-- bot -->\n\n  Hello there\nmore", 5) == "Hello..."
+    assert first_line("<!-- bot -->", 5) == ""
+}
+
+test "numbers, links and repositories" {
+    assert read_target("#12", "") is .Some(a) && a.number == 12 && a.owner == "{owner}"
+    assert read_target("https://github.com/o/r/pull/3/files", "") is .Some(b) && b.owner == "o" && b.name == "r" && b.number == 3
+    assert read_target("4", "o/r") is .Some(c) && c.name == "r"
+    for bad in ["x", "0", "https://github.com/o/r/issues/3"] { assert read_target(bad, "") is .None }
+    assert read_target("4", "nope") is .None
+}

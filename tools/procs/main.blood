@@ -1,0 +1,233 @@
+/// `procs`: which programs use the most memory or processor time, and who listens on which port. For macOS.
+///
+/// Programs of the same name are one line. `procs node` shows each process of that name, `procs :3000` who
+/// listens there and `procs :` every port. It only reads.
+namespace procs
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "c", help: "Most processor time first, instead of most memory")
+    cpu: bool,
+    @cli.Command(short: "n", help: "Lines shown (0 = all)", default: "20")
+    lines: u64,
+    @cli.Command(positional: true, help: "Part of a name, :PORT, or : for all ports")
+    words: Vec<str>,
+}
+
+/// libproc, which `ps` and `lsof` use too. Every size is in bytes.
+extern service Kernel {
+    fn all(mut pids: [u8]) -> i32 = "proc_listallpids";
+    fn info(pid: i32, flavor: i32, arg: u64, mut into: [u8]) -> i32 = "proc_pidinfo";
+    fn socket(pid: i32, fd: i32, flavor: i32, mut into: [u8]) -> i32 = "proc_pidfdinfo";
+    fn path(pid: i32, mut into: [u8]) -> i32 = "proc_pidpath";
+}
+
+pub struct Process {
+    pid: u64
+    name: str
+    path: str
+    memory: u64
+    cpu_ns: u64
+    started: i64
+}
+
+pub struct Listener {
+    port: u64
+    pid: u64
+    name: str
+    /// Whether other machines can reach it.
+    open: bool
+}
+
+// Flavors and offsets of <sys/proc_info.h>.
+const TASK_ALL: i32 = 2
+const TASK_ALL_SIZE: u64 = 232
+const LIST_FDS: i32 = 1
+const FD_SOCKET: i32 = 3
+const FD_SOCKET_SIZE: u64 = 792
+
+priv fn u32_at(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+/// macOS counts processor time in ticks of 125/3 ns on Apple silicon.
+pub fn ticks_to_ns(ticks: u64) -> u64 { ticks / 3 * 125 + ticks % 3 * 125 / 3 }
+
+/// The name the kernel itself keeps, at most 31 bytes.
+pub fn kept_name(d: [u8]) -> str {
+    for (from, to) in [(64u64, 96u64), (48u64, 64u64)] {
+        let end = from
+        while end < to && d[end] != 0 { end += 1 }
+        if end > from { return std.text.from_utf8_lossy(d[from..end]) }
+    }
+    "?"
+}
+
+/// What the kernel tells about one process.
+pub fn read_info(pid: u64, path: str, d: [u8]) -> Process {
+    let slash = if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 }
+    Process {
+        pid, path: path.clone(), name: path[slash..path.len()].clone(),
+        memory: std.bytes.load_u64_le(d, 144),
+        cpu_ns: ticks_to_ns(std.bytes.load_u64_le(d, 152) + std.bytes.load_u64_le(d, 160)),
+        started: std.bytes.load_u64_le(d, 120).to_i64(),
+    }
+}
+
+/// A listening TCP socket's port, and whether it is bound to more than this machine.
+pub fn read_socket(d: [u8]) -> Option<(u64, bool)> {
+    // Kind 2 is TCP, state 1 is LISTEN.
+    if u32_at(d, 256) != 2 || u32_at(d, 344) != 1 { return .None }
+    let port = d[268].to_u64() * 256 + d[269].to_u64()
+    let v4 = d[288] & 1 == 1
+    let local = if v4 { d[324] == 127 } else {
+        let zeros = true
+        for i in 312..327 { if d[i] != 0 { zeros = false } }
+        zeros && d[327] == 1
+    }
+    .Some((port, !local))
+}
+
+fn pids() -> Vec<u64> needs { Kernel } {
+    let buf = std.bytes.Bytes.zeroed(65_536)
+    let n = Kernel.all(mut buf.slice_mut(0, 65_536))
+    let out: Vec<u64> = []
+    if n <= 0 { return out }
+    for i in 0..std.num.min<u64>(n.to_u64(), 16_384) {
+        let pid = u32_at(buf.view_of(), i * 4)
+        if pid > 0 { out.push(pid) }
+    }
+    out
+}
+
+fn look_at(pid: u64) -> Option<Process> needs { Kernel } {
+    let d = std.bytes.Bytes.zeroed(TASK_ALL_SIZE)
+    if Kernel.info(pid.to_i32(), TASK_ALL, 0, mut d.slice_mut(0, TASK_ALL_SIZE)) != TASK_ALL_SIZE.to_i32() { return .None }
+    let p = std.bytes.Bytes.zeroed(4_096)
+    let n = Kernel.path(pid.to_i32(), mut p.slice_mut(0, 4_096))
+    // A program whose file was replaced since it started, as by an upgrade, has no path. It still has a name.
+    let path = if n > 0 { std.text.from_utf8_lossy(p.view_range(0, n.to_u64())) } else { kept_name(d.view_of()) }
+    .Some(read_info(pid, path, d.view_of()))
+}
+
+fn listeners(p: Process) -> Vec<Listener> needs { Kernel } {
+    let out: Vec<Listener> = []
+    let fds = std.bytes.Bytes.zeroed(65_536)
+    let n = Kernel.info(p.pid.to_i32(), LIST_FDS, 0, mut fds.slice_mut(0, 65_536))
+    if n <= 0 { return out }
+    let d = std.bytes.Bytes.zeroed(FD_SOCKET_SIZE)
+    for i in 0..n.to_u64() / 8 {
+        if u32_at(fds.view_of(), i * 8 + 4) != 2 { continue }
+        let fd = u32_at(fds.view_of(), i * 8).to_i32()
+        if Kernel.socket(p.pid.to_i32(), fd, FD_SOCKET, mut d.slice_mut(0, FD_SOCKET_SIZE)) != FD_SOCKET_SIZE.to_i32() { continue }
+        let .Some((port, open)) = read_socket(d.view_of()) else { continue }
+        // The same port over IPv4 and IPv6 is one line.
+        let known = false
+        for l in mut out {
+            if l.port == port {
+                l.open = l.open || open
+                known = true
+            }
+        }
+        if !known { out.push(Listener { port, pid: p.pid, name: p.name.clone(), open }) }
+    }
+    out
+}
+
+priv fn right(text: str, width: u64) -> str {
+    let out = ""
+    for _i in std.num.min(text.len(), width)..width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+pub fn time_text(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    if s < 60 { "${s}s" } else if s < 3_600 { "${s / 60}m${s % 60}s" } else { "${s / 3_600}h${s % 3_600 / 60}m" }
+}
+
+/// One line for each name, its processes added up.
+pub fn group(all: Vec<Process>, cpu: bool) -> Vec<(str, u64, u64, u64)> {
+    let sums: Map<str, (u64, u64, u64)> = Map.new()
+    for p in all {
+        let i = sums.ensure_str(p.name, (0u64, 0u64, 0u64))
+        sums.with_value_mut(i) { mut s =>
+            s.0 += 1
+            s.1 += p.memory
+            s.2 += p.cpu_ns
+        }
+    }
+    let out: Vec<(str, u64, u64, u64)> = []
+    sums.for_each { name, s => out.push((name.clone(), s.0, s.1, s.2)) }
+    out.sort_by { a, b => if cpu { b.3.cmp(a.3) } else { b.2.cmp(a.2) } }
+    out
+}
+
+pub fn render_groups(rows: Vec<(str, u64, u64, u64)>, lines: u64) -> str {
+    let out = "   MEMORY   CPU TIME  COUNT  NAME\n"
+    let shown = if lines == 0 { rows.len() } else { std.num.min(lines, rows.len()) }
+    for i in 0..shown {
+        let r = rows[i]
+        out.push("${right("${r.2 / 1_000_000} MB", 9)}  ${right(time_text(r.3), 9)}  ${right("${r.1}", 5)}  ${r.0}\n")
+    }
+    if shown < rows.len() { out.push("(${rows.len() - shown} more names)\n") }
+    out
+}
+
+pub fn render_ports(list: Vec<Listener>) -> str {
+    let out = " PORT     PID  REACHED FROM   NAME\n"
+    for l in list { out.push("${right("${l.port}", 5)}  ${right("${l.pid}", 6)}  ${if l.open { "other machines" } else { "this Mac      " }}  ${l.name}\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("procs", "procs 0.1.0", std.os.args())?
+        if args.words.len() > 1 {
+            std.sys.Stdio.eprintln("procs: one word: part of a name, :PORT, or :")
+            return 2
+        }
+        let word: str = if args.words.is_empty() { "" } else { args.words[0].clone() }
+        let port = if word.starts_with(":") && word.len() > 1 { std.num.parse_u64(word[1..word.len()]) ?? 0 } else { 0 }
+        if word.starts_with(":") && word.len() > 1 && (port == 0 || port > 65_535) {
+            std.sys.Stdio.eprintln("procs: ${word} is no port")
+            return 2
+        }
+        let all: Vec<Process> = []
+        let ports: Vec<Listener> = []
+        let hidden: u64 = 0
+        provide { Kernel } {
+            for pid in pids() {
+                let .Some(p) = look_at(pid) else {
+                    hidden += 1
+                    continue
+                }
+                if word.starts_with(":") { for l in listeners(p) { if port == 0 || l.port == port { ports.push(Listener { port: l.port, pid: l.pid, name: l.name.clone(), open: l.open }) } } }
+                all.push(p)
+            }
+        }
+        if word.starts_with(":") {
+            ports.sort_by { a, b => if a.port == b.port { a.pid.cmp(b.pid) } else { a.port.cmp(b.port) } }
+            if ports.is_empty() {
+                std.sys.Stdio.eprintln("procs: no process of yours listens there")
+                return 1
+            }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(render_ports(ports))?
+            return 0
+        }
+        if word == "" {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe("${render_groups(group(all, args.cpu), args.lines)}(${hidden} processes of the system or other users aren't counted)\n")?
+            return 0
+        }
+        let found: Vec<Process> = []
+        for p in all { if std.text.lower(p.path).contains(std.text.lower(word)) { found.push(p.clone()) } }
+        found.sort_by { a, b => if args.cpu { b.cpu_ns.cmp(a.cpu_ns) } else { b.memory.cmp(a.memory) } }
+        let out = "    PID     MEMORY   CPU TIME  PATH\n"
+        let shown = if args.lines == 0 { found.len() } else { std.num.min(args.lines, found.len()) }
+        for i in 0..shown { out.push("${right("${found[i].pid}", 7)}  ${right("${found[i].memory / 1_000_000} MB", 9)}  ${right(time_text(found[i].cpu_ns), 9)}  ${found[i].path}\n") }
+        if shown < found.len() { out.push("(${found.len() - shown} more)\n") }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+        if found.is_empty() { 1 } else { 0 }
+    } catch {
+        std.sys.IoError { .. } => 1
+        u => cli.report(u),
+    }
+}

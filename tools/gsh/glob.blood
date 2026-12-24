@@ -1,0 +1,108 @@
+// * ? and [ ] in file names. In a pattern, \ before a byte means the byte itself.
+namespace gsh
+
+pub fn matches(pattern: [u8], name: [u8]) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    loop {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = .Some((p + 1, n))
+            p += 1
+            continue
+        }
+        if n == name.len() { return p == pattern.len() }
+        let next: Option<(u64, u64)> = if p < pattern.len() { one_matches(pattern, p, name, n) } else { .None }
+        if next is .Some((a, b)) {
+            p = a
+            n = b
+            continue
+        }
+        // The last star takes one byte more.
+        let .Some((a, b)) = star else { return false }
+        if b >= name.len() { return false }
+        star = .Some((a, b + 1))
+        p = a
+        n = b + 1
+    }
+}
+
+/// Whether the pattern's next piece fits the name's next character, and where both go on.
+priv fn one_matches(pattern: [u8], p: u64, name: [u8], n: u64) -> Option<(u64, u64)> {
+    let width = std.num.min(char_len(name[n]), name.len() - n)
+    if pattern[p] == '?' { return .Some((p + 1, n + width)) }
+    if pattern[p] == '[' {
+        let i = p + 1
+        let not = i < pattern.len() && (pattern[i] == '!' || pattern[i] == '^')
+        if not { i += 1 }
+        let first = i
+        let hit = false
+        while i < pattern.len() && (pattern[i] != ']' || i == first) {
+            if pattern[i] == '\\' && i + 1 < pattern.len() { i += 1 }
+            let low = pattern[i]
+            let high = low
+            if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
+                high = pattern[i + 2]
+                i += 2
+            }
+            if name[n] >= low && name[n] <= high { hit = true }
+            i += 1
+        }
+        if i < pattern.len() { return if hit != not { .Some((i + 1, n + width)) } else { .None } }
+    }
+    let at = if pattern[p] == '\\' && p + 1 < pattern.len() { p + 1 } else { p }
+    if pattern[at] == name[n] { .Some((at + 1, n + 1)) } else { .None }
+}
+
+/// The files a pattern names, sorted. Empty if there are none.
+pub fn expand_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = [if pattern.starts_with("/") { "/" } else { "" }]
+    let pieces = pattern.split("/")
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        if piece == "" { continue }
+        let last = i + 1 == pieces.len()
+        let next: Vec<str> = []
+        let d: [u8] = piece
+        let special = false
+        let plain = ""
+        let k: u64 = 0
+        while k < d.len() {
+            if d[k] == '*' || d[k] == '?' || d[k] == '[' { special = true }
+            if d[k] == '\\' && k + 1 < d.len() { k += 1 }
+            let from = k
+            k += 1
+            while k < d.len() && d[k] >= 128 { k += 1 }
+            plain.push(piece[from..k])
+        }
+        for base in found {
+            if !special {
+                let path = "${base}${plain}"
+                if std.sys.Fs.exists(path) ?? false { next.push(if last { path } else { "${path}/" }) }
+                continue
+            }
+            let entries = std.sys.Fs.list(if base == "" { "." } else { base }) ?? []
+            for e in entries {
+                if e.name.starts_with(".") && !piece.starts_with(".") { continue }
+                if !matches(piece, e.name) { continue }
+                let path = "${base}${e.name}"
+                if last { next.push(path) } else if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .Dir { next.push("${path}/") }
+            }
+        }
+        found = move next
+    }
+    found.sort_by { a, b => std.bytes.cmp(a, b) }
+    if found.len() == 1 && (found[0] == "" || found[0] == "/") { return [] }
+    found
+}
+
+/// The bytes of the character that starts with `c`.
+priv fn char_len(c: u8) -> u64 { if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
+
+priv fn trim_blanks(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && (text.byte(from) == ' ' || text.byte(from) == '\t') { from += 1 }
+    while to > from && (text.byte(to - 1) == ' ' || text.byte(to - 1) == '\t') { to -= 1 }
+    text[from..to].clone()
+}

@@ -1,0 +1,16 @@
+/// `webcount`: counts a text's lines, words or bytes in a web page, as `core wc` does in a terminal.
+namespace webcount
+
+/// `what` is 0 for lines, 1 for words and 2 for bytes.
+@export("webcount")
+pub fn webcount(text: [u8], what: u32) -> u32 {
+    if what == 2 { return text.len().to_u32() }
+    let n: u32 = 0
+    let inside = false
+    for c in text {
+        let space = c == ' ' || (c >= 9 && c <= 13)
+        if what == 0 { if c == '\n' { n += 1 } } else if !space && !inside { n += 1 }
+        inside = !space
+    }
+    n
+}

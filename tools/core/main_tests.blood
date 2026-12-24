@@ -1,0 +1,44 @@
+namespace core
+
+priv fn text(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+test "heads and tails, with and without a last line end" {
+    let d = "a\nb\nc"
+    assert d[0..head_end(d, 2)] == "a\nb\n" && head_end(d, 9) == 5 && head_end(d, 0) == 0
+    assert d[tail_start(d, 1)..d.len()] == "c" && d[tail_start(d, 2)..d.len()] == "b\nc" && tail_start(d, 9) == 0
+    assert tail_start("a\nb\n", 1) == 2 && tail_start("a\nb\n", 0) == 4 && tail_start("", 3) == 0 && tail_start("\n\n", 1) == 1
+}
+
+test "sorting by bytes and by number" {
+    assert text(sorted("b\na\nB\n", false, false, false)) == "B\na\nb\n"
+    assert text(sorted("abcdefghZ\nabcdefghA\nabcdefgh\n", true, false, false)) == "abcdefghZ\nabcdefghA\nabcdefgh\n"
+    assert text(sorted("10\n9\n-3\nx\n1.5\n1.50\n -20\n", false, true, false)) == " -20\n-3\nx\n1.5\n1.50\n9\n10\n"
+    assert text(sorted("2 b\n2 a\n1\n", true, true, false)) == "2 b\n2 a\n1\n"
+    assert text(sorted("2 b\n2 a\n1\n", false, true, true)) == "1\n2 b\n"
+    assert text(sorted("123456789012345678901\n123456789012345678900\n", false, true, false)) == "123456789012345678900\n123456789012345678901\n"
+    assert text(sorted("a\nb\na", false, false, true)) == "a\nb\n"
+}
+
+test "equal neighbours" {
+    assert text(joined("a\na\nb\n", true, false, false)) == "   2 a\n   1 b\n"
+    assert text(joined("a\na\nb\n", false, true, false)) == "a\n" && text(joined("a\na\nb\n", false, false, true)) == "b\n"
+}
+
+test "fields and bytes" {
+    assert text(cut("a:b:c\nnone\n", read_list("1,3")?, true, ':')) == "a:c\nnone\n"
+    assert text(cut("abcdef\n", read_list("2-3,5-")?, false, ':')) == "bcef\n"
+    assert text(cut("a::c\n", read_list("2")?, true, ':')) == "\n"
+    for bad in ["0", "3-1", "x", "1-2-3"] { assert (try read_list(bad)) is .Err(_) }
+}
+
+test "paths" {
+    assert basename("/a/b.ts", ".ts") == "b" && basename("a/b//", "") == "b" && basename("/", "") == "/" && basename(".ts", ".ts") == ".ts"
+    assert dirname("/a/b") == "/a" && dirname("a") == "." && dirname("/a") == "/" && dirname("a//b/") == "a"
+}
+
+test "options come before files and unknown ones are refused" {
+    assert (try read_options(["-rx", "f"], "r", "n")) is .Err(_)
+    let p = read_options(["-r", "-5", "f", "-x"], "r", "n")?
+    assert p.flags == "r" && p.count == .Some("5") && p.files == ["f", "-x"]
+    assert (try read_options(["-z"], "r", "n")) is .Err(_)
+}

@@ -1,0 +1,110 @@
+/// `gsh`: a small shell for scripts, close to POSIX sh.
+///
+/// It reads the whole script first. If there is something in it that it doesn't know, it says where and runs
+/// nothing, so a script is never left half done for a missing feature.
+namespace gsh
+
+const HELP: str = r#"gsh -c 'COMMANDS' [NAME [ARGUMENT]...]
+gsh FILE [ARGUMENT]...
+gsh -n FILE                only say whether it could run this
+gsh                        commands from standard input, one line at a time in a terminal
+
+Knows: programs, pipes, && || ! ;  > >> < 2> 2>&1 &>  'quotes' "quotes" \
+       $NAME ${NAME} ${NAME:-word} ${NAME-word} ${#NAME} $? $# $@ $* $1 $$  $(commands) $((sums))
+       * ? [a-z] in file names, ~, NAME=value, if, while, until, for, { } and ( )
+       : true false echo pwd cd exit export unset set read test [ break continue shift exec
+Refuses before it runs anything: functions, case, <<, &, arrays, [[ ]], {a,b}, ${NAME%word}
+"#
+
+priv fn here() -> str needs { Os } {
+    let b = std.bytes.Bytes.zeroed(4_096)
+    if Os.getcwd(mut b.slice_mut(0, 4_096), 4_096) == 0 { return "/" }
+    std.text.from_utf8_lossy(b.view_range(0, std.bytes.find_byte(b.view_of(), 0, 4_096, 0)))
+}
+
+priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, Os } {
+    let sh = Shell { values: Map.new(), exported: Map.new(), args, status: 0, folder: "/", careful: false, strict: false, pipefail: false, loops: 0, started: 0, feeding: -1, handed: -1, found: Map.new() }
+    for (k, v) in std.sys.Env.vars() {
+        sh.values.insert(k.clone(), v.clone())
+        sh.exported.insert(k.clone(), true)
+    }
+    // What programs inherit from another shell doesn't change how this one reads words.
+    let _ = sh.values.remove("IFS")
+    sh.folder = here()
+    sh.values.insert("PWD", sh.folder.clone())
+    sh
+}
+
+/// Runs a script and gives the status, and whether the shell is to end.
+priv fn run_script(mut sh: Shell, script: str) -> (u8, bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let list = try { parse(script)? } catch {
+        Syntax { line, why } => {
+            complain(TERMINAL, "line ${line}: ${why}. Nothing was run")
+            return (2, false)
+        }
+    }
+    try {
+        run_list(mut sh, list, TERMINAL, false)?
+        (sh.status, false)
+    } catch {
+        Stop.Exit { code } => (code, true),
+        _ => (sh.status, false),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let words = std.os.args()
+    let first: str = if words.is_empty() { "" } else { words[0].clone() }
+    if first == "--help" || first == "-h" || (first.starts_with("-") && first != "-c" && first != "-n") || (words.len() < 2 && (first == "-c" || first == "-n")) {
+        let _ = try std.sys.Stdio.write_out(HELP)
+        return if first == "--help" || first == "-h" { 0 } else { 2 }
+    }
+    provide { Os, std.sys.ProcSys, std.os.Libc } {
+        if first == "" && std.sys.Stdio.is_tty(0) { return talk() }
+        let script = ""
+        let args: Vec<str> = ["gsh"]
+        if first == "-c" {
+            script = words[1].clone()
+            if words.len() > 2 { args = words[2..].to_vec() }
+        } else {
+            let text = std.bytes.Bytes.new()
+            let path: str = if first == "-n" { words[1].clone() } else { first.clone() }
+            let done: Option<bool> = try {
+                if path == "" { while std.sys.Stdio.read_in(mut text)? > 0 {} } else { std.sys.Fs.read_into(path, mut text)? }
+                .Some(true)
+            } catch { std.sys.IoError { .. } => .None }
+            if done is .None {
+                complain(TERMINAL, "cannot read ${path}")
+                return 127
+            }
+            script = std.text.from_utf8_lossy(text.view_of())
+            if first == "-n" { return if (try parse(script)) is .Err(e) {
+                complain(TERMINAL, "line ${e.line}: ${e.why}")
+                2
+            } else { 0 } }
+            if path != "" { args = words.clone() }
+        }
+        let sh = new_shell(args)
+        run_script(mut sh, script).0
+    }
+}
+
+/// A line at a time, with a prompt.
+priv fn talk() -> u8 needs { std.sys.Env, Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let sh = new_shell(["gsh"])
+    loop {
+        let _ = put(2, "${sh.folder} $$ ")
+        let line = std.bytes.Bytes.new()
+        let one = std.bytes.Bytes.zeroed(1)
+        let got = false
+        while Os.read(0, mut one.slice_mut(0, 1)) == 1 {
+            got = true
+            if one.view_of()[0] == '\n' { break }
+            line.push_byte(one.view_of()[0])
+        }
+        if !got { return sh.status }
+        let (code, ended) = run_script(mut sh, std.text.from_utf8_lossy(line.view_of()))
+        sh.status = code
+        if ended { return code }
+    }
+}

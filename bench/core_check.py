@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Random calls of `core` beside the macOS tools: output and success have to be equal."""
+import os, random, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+CORE = str(Path(__file__).resolve().parent.parent/'bin/core'); N = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+T = Path(tempfile.mkdtemp()); r = random.Random(seed); ENV = {**os.environ, 'LC_ALL': 'C'}
+def text():
+    kind = r.randrange(5)
+    if kind == 0: return r.choice(['', '\n', 'a', 'a\n', '\n\n', ' \n', 'a\n\nb'])
+    word = lambda: r.choice(['a', 'b', 'B', 'ab', '', ' ', 'x y', '10', '9', '-3', '1.5', '1.50', '007', '-0', '0', '.5', '-.5', '1.', 'é', '\t', 'a:b:c', ':', '::', '12345678901234567890', 'abcdefgh', 'abcdefghi', '+4', '- 1', '1e3', '--2'])
+    s = '\n'.join(word()+r.choice(['', ':', ' '])+word() if r.random() < .5 else word() for _ in range(r.choice([1, 3, 20, 3000])))
+    return s+r.choice(['', '\n'])
+def pick(*x): return r.choice(x)
+def closed(d): return d if not d or d.endswith(b'\n') else d+b'\n'
+def call(i):
+    f, g = T/f'{i}a', T/f'{i}b'; f.write_text(text()); g.write_text(text()); files = pick([f], [f], [f, g], []); n = str(pick(0, 1, 2, 5, 2999, 9999)) ; two = [str(x) for x in files]; one = two[:1]
+    lst = pick('1', '2', '1,3', '2-', '-2', '2-3', '1-', '3,1', '1,1')
+    t = r.randrange(13)
+    if t == 0: a = ['cat', *two]; b = a
+    elif t == 1: n = pick('1', '2', '5', '2999', '9999'); a = ['head', *pick(['-n', n], ['-'+n], ['-n'+n]), *two]; b = a
+    elif t == 2: a = ['tail', *pick(['-n', n], ['-n', '+'+n], ['-n'+n]), *one]; b = a
+    elif t == 3: a = ['wc', *pick([], ['-l'], ['-w'], ['-c'], ['-lc'], ['-wl']), *two]; b = a
+    elif t in (4, 5): a = ['sort', *pick([], ['-r'], ['-n'], ['-u'], ['-nr'], ['-nu'], ['-ru'], ['-nru']), *two]; b = a
+    elif t == 6: a = ['uniq', *pick([], ['-c'], ['-d'], ['-u']), *one]; b = a
+    elif t == 7: a = ['cut', '-d', pick(':', ' '), '-f', lst, *two]; b = a
+    elif t == 8: a = ['cut', '-c', lst, *two]; b = ['cut', '-b', lst, *two]
+    elif t == 9: a = ['seq', *pick([n], ['3', n], ['-5', '2', '9'], ['10', '-3', '-4'])]; b = a
+    elif t == 10: a = ['sha256', *(two or ['-'])]; b = ['shasum', '-a', '256', *(two or ['-'])]
+    elif t == 11: a = ['tac', *one]; b = ['tail', '-r', *one]
+    else: p = pick('/', '//', 'a', 'a/', '/a', '/a/b.ts', 'a//b', './x', '..', 'a/b/', '//a', 'a//', '.ts'); a, b = pick((['basename', p],)*2, (['basename', p, '.ts'],)*2, (['dirname', p],)*2)
+    data = text().encode() if not files else b''
+    if a[0] in ('cut', 'uniq'):  # macOS leaves a last line open and joins the next file to it. core closes it, as GNU does.
+        for x in files: x.write_bytes(closed(x.read_bytes()))
+        data = closed(data)
+    return a, b, data
+def run(job):
+    a, b, data = job; x = subprocess.run([CORE, *a], input=data, capture_output=True, env=ENV); y = subprocess.run(b, input=data, capture_output=True, env=ENV)
+    # `tail -r` leaves a last line without a line end joined to the next one.
+    same = x.stdout == y.stdout and (x.returncode == 0) == (y.returncode == 0)
+    if a[0] == 'tac': src = Path(a[1]).read_bytes() if len(a) > 1 else data; same = x.stdout == b''.join(l+b'\n' for l in reversed(src.split(b'\n')[:-1] if src.endswith(b'\n') or not src else src.split(b'\n')))
+    return same, a, x.stdout[:200], y.stdout[:200], x.stderr[:200], y.stderr[:200]
+with ThreadPoolExecutor(6) as ex: out = list(ex.map(run, [call(i) for i in range(N)]))
+bad = [o for o in out if not o[0]]; tools = {}
+for o in out: tools.setdefault(o[1][0], [0, 0])[0] += 1; tools[o[1][0]][1] += not o[0]
+print(f'{N} calls, {len(bad)} different', {k: v for k, v in tools.items()})
+for o in bad[:int(os.environ.get('SHOW', 8))]: print([str(x).replace(str(T), 'T') for x in o[1]], '\n  core ', o[2], o[4], '\n  usual', o[3], o[5])
+sys.exit(bool(bad))

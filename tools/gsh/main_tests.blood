@@ -1,0 +1,42 @@
+namespace gsh
+
+priv fn why(script: str) -> str { if (try parse(script)) is .Err(e) { "${e.line}: ${e.why}" } else { "" } }
+
+test "what isn't known is refused with its line" {
+    assert why("echo a\nfoo() { echo; }") == "2: functions and arrays aren't supported"
+    assert why("a &").contains("background") && why("case x in").contains("`case`") && why("echo {a,b}").contains("braces")
+    assert why("echo 'a\nb").starts_with("1: a '") && why("if true; then").contains("missing") && why("a | ").contains("missing")
+    assert why("a && ").contains("missing") && why("echo )").contains("doesn't belong")
+    assert why("a; b && c || d | e > f 2>&1; ( g ); { h; }; for i in 1; do i; done") == "" && why("") == "" && why("# x\n\n") == ""
+}
+
+priv fn sum(text: str) -> i64 {
+    let values: Map<str, str> = Map.new()
+    values.insert("x", "5")
+    calculate(text, values) ?? -999
+}
+
+test "sums" {
+    assert sum("1 + 2 * 3") == 7 && sum("(1+2)*3") == 9 && sum("-7 / 2") == -3 && sum("-7 % 3") == -1 && sum("10-3-2") == 5
+    assert sum("x*2") == 10 && sum("$$x+none") == 5 && sum("1<2 == 1") == 1 && sum("!x") == 0
+    assert sum("1/0") == -999 && sum("(1") == -999 && sum("08") == -999 && sum("1 2") == -999
+    assert sum("9223372036854775807+1") < -999
+}
+
+test "file patterns" {
+    assert matches("*.ts", "a.ts") && !matches("*.ts", "a.tsx") && matches("a*b*c", "aXbYbc") && !matches("a*b", "a")
+    assert matches("?", "é") && matches("[a-c]x", "bx") && !matches("[!a-c]x", "bx") && matches("\\*", "*") && !matches("\\*", "a")
+    assert matches("[", "[") && matches("[]]", "]") && matches("**", "")
+}
+
+test "patterns through folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r/d")?
+        for p in ["/r/a.x", "/r/b.x", "/r/.c.x", "/r/d/e.x"] { std.sys.write_text(p, "")? }
+        assert expand_files("/r/*.x") == ["/r/a.x", "/r/b.x"] && expand_files("/r/*/e.x") == ["/r/d/e.x"] && expand_files("/r/no*").is_empty()
+    }
+}
+
+test "echo's escapes" {
+    assert unescape("a\\tb\\n\\q\\\\") == ("a\tb\n\\q\\", false) && unescape("a\\cb") == ("a", true) && unescape("a\\") == ("a\\", false)
+}
