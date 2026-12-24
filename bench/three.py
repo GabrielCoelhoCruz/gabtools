@@ -20,6 +20,9 @@ if not os.path.exists('done'):
     open('two', 'w').write('one two\n'*20_000)
     subprocess.run('git clone -q --depth 200 https://github.com/cli/cli gitrepo && cd gitrepo && for f in $(ls *.md); do echo x >> $f; done; cd .. && cp -r /w/blood repo && rm -rf repo/.git && git -C repo init -q', shell=True, check=False)
     open('done', 'w').close()
+if not os.path.exists('t.csv'):
+    q = random.Random(2)
+    with open('t.csv', 'w') as f: f.write('id,status,amount\n'); f.writelines(f"{i},{q.choice(['queued', 'done', 'failed'])},{q.randint(1, 10**6)}\n" for i in range(1_500_000))
 if not os.path.exists('pic.png'):
     # A picture with soft shapes and some noise.
     W, H = 4000, 3000; q = random.Random(1); noise = bytes(q.randrange(12) for _ in range(65536)); rows = []
@@ -49,6 +52,7 @@ JQ = 'reduce (inputs|paths|map(if type=="number" then "[]" else . end)|join(".")
 pipe = lambda s, u, p: ['sh', '-c', f'{s} {p} | {u} -c | {s} -rn']
 G = R+'/brep/dist/linux-x86_64/'
 sh = lambda s: {'bash': ['bash', '-c', s], 'dash': ['dash', '-c', s], 'maria': [R+'/bsh.bin', '-c', s], 'mine': [M+'/gsh', '-c', s]}
+def awk(p): return {'usual': ['mawk', p, 'log'], 'site': [S+'/bawk2', p, 'log'], 'mine': [M+'/gabawk', p, 'log']}
 def search(p, *o, where='repo'): return {'usual': ['rg', '-n', *o, p, where], 'site': [S+'/bgrep', '-n', *o, p, where], 'maria': [G+'grep', '-rn' if where == 'repo' else '-n', '-E', p, where], 'mine': [M+'/look', p, where]}
 J = {
  'search a folder, many hits': (search('import'), None), 'search a folder, few hits': (search('sha256_blocks_raw'), None), 'search a folder, pattern': (search('fn [a-z]+_quiet'), None),
@@ -66,6 +70,15 @@ J = {
  'sha256': ({'usual': ['sha256sum', 'log'], 'site': [S+'/bhash', '-a', 'sha256', 'log'], 'maria': [R+'/bin/bcore', 'sha256sum', 'log'], 'mine': [M+'/core', 'sha256', 'log']}, lambda o: re.search(rb'[0-9a-f]{64}', o)[0]),
  'git summary': ({'usual': ['sh', '-c', 'cd gitrepo; git status --short; git diff --stat HEAD; git log -5'], 'maria': ['sh', '-c', f'cd gitrepo; {R}/bit/dist/git status --short; {R}/bit/dist/git diff --stat HEAD; {R}/bit/dist/git log -5'], 'mine': [M+'/gitlook', 'gitrepo']}, lambda o: None),
  'folder sizes': ({'usual': ['sh', '-c', 'du -ab repo | sort -rn | head -40'], 'site': [S+'/bdu', '--json', 'repo'], 'mine': [M+'/weigh', 'repo']}, lambda o: None),
+ 'replace a word': ({'usual': ['sed', 's/status=404/missing/', 'log'], 'site': [S+'/bsed', 's/status=404/missing/', 'log'], 'mine': [M+'/gabsed', 's/status=404/missing/', 'log']}, None),
+ 'replace with a pattern': ({'usual': ['sed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log'], 'site': [S+'/bsed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log'], 'mine': [M+'/gabsed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log']}, None),
+ 'awk: a field where another fits': (awk('$4 == "status=500" {print $3}'), None), 'awk: count by a field': (awk('{n[$2 " " $4]++} END {for (k in n) print n[k], k}'), bag),
+ 'one field of each record': ({'usual': ['jq', '-r', '.user.name', 'x.jsonl'], 'site': [S+'/bjq', '-r', '.user.name', 'x.jsonl'], 'mine': [M+'/gabjq', '-r', '.user.name', 'x.jsonl']}, None),
+ 'records where it holds': ({'usual': ['jq', '-c', 'select(.n > 0.5)', 'x.jsonl'], 'site': [S+'/bjq', '-c', 'select(.n > 0.5)', 'x.jsonl'], 'mine': [M+'/gabjq', '-c', 'select(.n > 0.5)', 'x.jsonl']}, lambda o: [json.loads(l) for l in o.splitlines()]),
+ 'CSV: two columns': ({'usual': ['cut', '-d', ',', '-f', '1,3', 't.csv'], 'site': [S+'/bcsv', 'select', 'id,amount', 't.csv'], 'mine': [M+'/gabcsv', 'select', 'id,amount', 't.csv']}, None),
+ 'CSV: rows where it holds': ({'usual': ['mawk', '-F,', 'NR == 1 || $3 > 500000', 't.csv'], 'site': [S+'/bcsv', 'filter', 'amount', '>', '500000', 't.csv'], 'mine': [M+'/gabcsv', 'filter', 'amount', '>', '500000', 't.csv']}, None),
+ 'lines of code by language': ({'site': [S+'/blood-loc', 'repo'], 'mine': [M+'/loc', 'repo']}, lambda o: None),
+ 'fuzzy filter, 1,000,000 lines': ({'usual': ['sh', '-c', 'fzf --literal --filter ab12 < words'], 'site': ['sh', '-c', S+'/bfzf ab12 < words'], 'mine': ['sh', '-c', M+'/pick ab12 < words']}, bag),
  'pack a 36 MB log': ({'usual': ['sh', '-c', f'rm -f {Z}/log.gz; pigz -k -6 {Z}/log'], 'mine': ['sh', '-c', f'rm -f {Z}/log.gz; {M}/shrink {Z}/log']}, lambda o: made('log.gz', lambda b: hashlib.md5(gzip.decompress(b)).hexdigest())),
  'unpack it': ({'usual': ['sh', '-c', f'pigz -dc {Z}/in/log.gz > {Z}/out'], 'mine': ['sh', '-c', f'rm -f {Z}/in/log; {M}/shrink -d {Z}/in/log.gz && mv {Z}/in/log {Z}/out']}, lambda o: made('out', lambda b: hashlib.md5(b).hexdigest())),
  '4000x3000 PNG to a small JPEG': ({'usual': ['vipsthumbnail', 'pic.png', '-s', '1200', '-o', Z+'/small.jpg'], 'mine': ['sh', '-c', f'rm -f {Z}/small.jpg; {M}/img pic.png -o {Z}/small.jpg -m 1200']}, lambda o: made('small.jpg', lambda b: re.search(rb'\xff\xc0..\x08(.{4})', b, re.S)[1])),
