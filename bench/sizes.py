@@ -10,5 +10,5 @@ def size(p):
         m = re.search(r'architecture arm64e?\n(?:.*\n)*?\s+size (\d+)', o)
         if m: return int(m[1])
     return os.path.getsize(p)
-pairs = {'look': 'rg', 'files': 'fd', 'gsh': 'bash', 'dif': 'diff', 'weigh': 'du', 'shrink': 'gzip', 'fetch': 'curl', 'gabjq': 'jq', 'gabsed': 'sed', 'gabawk': 'awk', 'pick': 'fzf'}
+pairs = {'look': 'rg', 'files': 'fd', 'gsh': 'bash', 'dif': 'diff', 'weigh': 'du', 'shrink': 'gzip', 'fetch': 'curl', 'gabjq': 'jq', 'gabsed': 'sed', 'gabawk': 'awk', 'pick': 'fzf', 'gabcat': 'bat', 'gabsql': 'sqlite3'}
 Path(sys.argv[1]).write_text(json.dumps({m: {'mine': size(R/'bin'/m), 'usual': size(shutil.which(u)), 'name': u} for m, u in pairs.items() if shutil.which(u)}, indent=1)+'\n')

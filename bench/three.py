@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Races gabtools (mine), the tools from the Blood repository (site), Maria's tools (maria) and the usual ones.
 
-Runs on Linux, where all of them build: three.py [--runs N] [--only WORD] [--json FILE]. Binaries: $MINE, $SITE, $MARIA.
+Runs on Linux, where all of them build: three.py [--runs N] [--only WORD,WORD] [--json FILE]. Binaries: $MINE, $SITE, $MARIA.
 Output goes to a file in memory: through a pipe, the reader would be the slowest part. The answers of the first round are
 compared, and that round isn't counted. In every other one, status and size must stay the same. Sides take turns.
 """
-import argparse, collections, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
+import argparse, collections, sqlite3, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
+from pathlib import Path
 a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); A = a.parse_args()
 M, S, R = (os.environ.get(k, d) for k, d in (('MINE', '/w/mine'), ('SITE', '/w/site'), ('MARIA', '/w/maria')))
 D = os.environ.get('DATA', '/w/data'); os.makedirs(D, exist_ok=True); os.chdir(D); os.environ.update(LC_ALL='C', GIT_PAGER='cat', PATH=os.environ['PATH'])
@@ -32,6 +33,19 @@ if not os.path.exists('pic.png'):
         row[1::3] = bytes(128+sx[x]+a//2+n[x] & 255 for x in range(W)); row[2::3] = bytes(120+cx[x]+b+n[x] & 255 for x in range(W)); row[3::3] = bytes(110+sx[x]+b//2 & 255 for x in range(W)); rows.append(bytes(row))
     chunk = lambda t, d: struct.pack('>I', len(d))+t+d+struct.pack('>I', zlib.crc32(t+d))
     open('pic.png', 'wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))+chunk(b'IDAT', zlib.compress(b''.join(rows), 6))+chunk(b'IEND', b''))
+if not os.path.exists('t.toml'):
+    q = random.Random(3)
+    with open('t.toml', 'w') as f:
+        for i in range(90_000): f.write(f'[server.s{i}]\n# number {i}\nhost = "h{q.randint(1, 999)}.example"\nports = [{q.randint(1, 65535)}, {q.randint(1, 65535)}]\nload = {q.random():.4f}\non = {q.choice(["true", "false"])}\n\n')
+if not os.path.exists('t.md'):
+    # The Markdown and the C of both repositories, joined and repeated.
+    def joined(*ends): return b'\n\n'.join(p.read_bytes() for d in ('repo', 'gitrepo') for p in sorted(Path(d).rglob('*')) if p.suffix in ends and p.is_file() and '.git' not in p.parts)
+    d = joined('.md'); open('t.md', 'wb').write((d+b'\n\n')*10); d = joined('.c', '.h'); open('t.c', 'wb').write(d[:d.index(b'\n', 400_000)+1]); open('big.c', 'wb').write(d*4)
+if not os.path.exists('t.db'):
+    q = random.Random(4); c = sqlite3.connect('new.db')
+    c.execute('create table people(id integer primary key, name text, city text)'); c.execute('create table orders(id integer primary key, person integer, state text, cents integer, note text)')
+    c.executemany('insert into people values(?,?,?)', ((i, f'name {i}', f'city {q.randint(1, 300)}') for i in range(1, 50_001)))
+    c.executemany('insert into orders values(?,?,?,?,?)', ((i, q.randint(1, 50_000), q.choice(['queued', 'done', 'failed']), q.randint(1, 10**9), f'{q.getrandbits(160):x}') for i in range(1, 1_400_001))); c.commit(); c.close(); os.rename('new.db', 't.db')
 # What packs and unpacks works in memory.
 Z = '/dev/shm/three'; shutil.rmtree(Z, ignore_errors=True); os.makedirs(Z+'/in'); shutil.copy('log', Z)
 subprocess.run([M+'/shrink', Z+'/log'], stdout=subprocess.DEVNULL); shutil.move(Z+'/log.gz', Z+'/in/log.gz')
@@ -51,12 +65,18 @@ AWK = '{s+=$2; if(NR==1||$2<m)m=$2; if($2>x)x=$2} END{printf "count %d\\nsum %.4
 JQ = 'reduce (inputs|paths|map(if type=="number" then "[]" else . end)|join(".")) as $p ({}; .[$p]+=1)'
 pipe = lambda s, u, p: ['sh', '-c', f'{s} {p} | {u} -c | {s} -rn']
 G = R+'/brep/dist/linux-x86_64/'
+def sql(q): return {'usual': ['sqlite3', '-readonly', 't.db', q], 'site': [S+'/bsqlite', 't.db', q], 'mine': [M+'/gabsql', 't.db', q]}
+table = lambda o: o.replace(b'\t', b'|')
+def color(f): c = ['--color=always', '--style=plain', '--paging=never']; return {'usual': ['batcat', *c, f], 'site': [S+'/bbat', *c, f], 'mine': [M+'/gabcat', '--color=always', f]}
+plain = lambda o: hashlib.md5(re.sub(rb'\x1b\[[0-9;]*m', b'', o)).hexdigest()
+# Without p: bmd shows a raw HTML comment as a paragraph of text, the others leave it out.
+tags = lambda o: collections.Counter(re.findall(rb'<(h[1-6]|li|pre|table|tr|em|strong|del|blockquote)\b', o))
 sh = lambda s: {'bash': ['bash', '-c', s], 'dash': ['dash', '-c', s], 'maria': [R+'/bsh.bin', '-c', s], 'mine': [M+'/gsh', '-c', s]}
 def awk(p): return {'usual': ['mawk', p, 'log'], 'site': [S+'/bawk2', p, 'log'], 'mine': [M+'/gabawk', p, 'log']}
 def search(p, *o, where='repo'): return {'usual': ['rg', '-n', *o, p, where], 'site': [S+'/bgrep', '-n', *o, p, where], 'maria': [G+'grep', '-rn' if where == 'repo' else '-n', '-E', p, where], 'mine': [M+'/look', p, where]}
 J = {
  'search a folder, many hits': (search('import'), None), 'search a folder, few hits': (search('sha256_blocks_raw'), None), 'search a folder, pattern': (search('fn [a-z]+_quiet'), None),
- 'search a 45 MB file': (search('status=500 ms=8', where='log'), found),
+ 'search a 36 MB file': (search('status=500 ms=8', where='log'), found),
  'find by name': ({'usual': ['fdfind', '-t', 'f', '-g', '*.blood', 'repo'], 'site': [S+'/bfd', '-t', 'f', '-g', '*.blood', 'repo'], 'maria': [G+'find', 'repo', '-type', 'f', '-name', '*.blood'], 'mine': [M+'/files', '-n', '0', '*.blood', 'repo']}, bag),
  'count equal lines, 300 kinds': ({'usual': pipe('sort', 'uniq', 'few'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' few | "+S+'/bsort -rn'], 'maria': pipe(R+'/bin/bcore sort', R+'/bin/bcore uniq', 'few'), 'mine': [M+'/tally', 'few']}, bag),
  'count equal lines, all differ': ({'usual': pipe('sort', 'uniq', 'words'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' words | "+S+'/bsort -rn'], 'maria': pipe(R+'/bin/bcore sort', R+'/bin/bcore uniq', 'words'), 'mine': [M+'/tally', 'words']}, bag),
@@ -79,6 +99,15 @@ J = {
  'CSV: rows where it holds': ({'usual': ['mawk', '-F,', 'NR == 1 || $3 > 500000', 't.csv'], 'site': [S+'/bcsv', 'filter', 'amount', '>', '500000', 't.csv'], 'mine': [M+'/gabcsv', 'filter', 'amount', '>', '500000', 't.csv']}, None),
  'lines of code by language': ({'site': [S+'/blood-loc', 'repo'], 'mine': [M+'/loc', 'repo']}, lambda o: None),
  'fuzzy filter, 1,000,000 lines': ({'usual': ['sh', '-c', 'fzf --literal --filter ab12 < words'], 'site': ['sh', '-c', S+'/bfzf ab12 < words'], 'mine': ['sh', '-c', M+'/pick ab12 < words']}, bag),
+ 'TOML to JSON': ({'usual': ['python3', '-c', 'import json, sys, tomllib; json.dump(tomllib.load(open("t.toml", "rb")), sys.stdout)'], 'site': [S+'/btoml', 't.toml'], 'mine': [M+'/gabtoml', 't.toml']}, json.loads),
+ 'TOML: change one value': ({'site': [S+'/btoml', '--set', 'server.s45000.load=1.5', 't.toml'], 'mine': [M+'/gabtoml', '--set', 'server.s45000.load=1.5', 't.toml']}, None),
+ 'Markdown to HTML': ({'usual': ['cmark-gfm', '-e', 'table', '-e', 'strikethrough', '-e', 'autolink', '-e', 'tasklist', 't.md'], 'site': [S+'/bmd', '--gfm', '--html', 't.md'], 'mine': [M+'/gabmd', '--gfm', '--html', 't.md']}, tags),
+ 'Markdown for a terminal': ({'site': [S+'/bmd', '--gfm', '--ansi', 't.md'], 'mine': [M+'/gabmd', '--gfm', 't.md']}, lambda o: None),
+ 'color 400 KB of C': (color('t.c'), plain), 'color 13 MB of C': ({k: v for k, v in color('big.c').items() if k != 'usual'}, plain),
+ 'SQLite: group and sum': (sql('select state, count(*), sum(cents) from orders group by state order by state'), table),
+ 'SQLite: top 20': (sql('select id, cents from orders order by cents desc, id limit 20'), table),
+ 'SQLite: join': (sql('select city, count(*), sum(cents) from orders join people on people.id = person group by city order by city'), table),
+ 'SQLite: one row by its key': (sql('select id, state, cents, note from orders where id = 700000'), table),
  'pack a 36 MB log': ({'usual': ['sh', '-c', f'rm -f {Z}/log.gz; pigz -k -6 {Z}/log'], 'mine': ['sh', '-c', f'rm -f {Z}/log.gz; {M}/shrink {Z}/log']}, lambda o: made('log.gz', lambda b: hashlib.md5(gzip.decompress(b)).hexdigest())),
  'unpack it': ({'usual': ['sh', '-c', f'pigz -dc {Z}/in/log.gz > {Z}/out'], 'mine': ['sh', '-c', f'rm -f {Z}/in/log; {M}/shrink -d {Z}/in/log.gz && mv {Z}/in/log {Z}/out']}, lambda o: made('out', lambda b: hashlib.md5(b).hexdigest())),
  '4000x3000 PNG to a small JPEG': ({'usual': ['vipsthumbnail', 'pic.png', '-s', '1200', '-o', Z+'/small.jpg'], 'mine': ['sh', '-c', f'rm -f {Z}/small.jpg; {M}/img pic.png -o {Z}/small.jpg -m 1200']}, lambda o: made('small.jpg', lambda b: re.search(rb'\xff\xc0..\x08(.{4})', b, re.S)[1])),
@@ -96,7 +125,7 @@ def go(c):
 out = {}; bad = 0; print('load', os.getloadavg(), 'cores', os.cpu_count(), 'runs', A.runs)
 print(f'{"job":31}'+''.join(f'{s:>17}' for s in ('usual', 'site', 'maria', 'mine'))+'   mine against the best other')
 for name, (sides, view) in J.items():
-    if A.only not in name: continue
+    if not any(w in name for w in A.only.split(',')): continue
     sides = {k: v for k, v in sides.items() if not A.sides or k in A.sides.split(',')}
     if name.startswith('search a folder'): view = lambda o: found(o) > 0
     X = {k: [] for k in sides}; answers = {}; firsts = {}; changed = []; order = list(sides)

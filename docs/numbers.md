@@ -2,15 +2,15 @@
 
 <!-- bench/chart.py writes this file. -->
 
-24 December 2026, an Intel i5-13600K with 8 processors given to Linux (WSL 2), everything built with Blood 0.0.20, gabtools by `linux.sh`. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with two limits: of the folder searches only that each found something, and git summary, folder sizes and lines of code not at all, because each tool writes them in its own form.
+24 December 2026, an Intel i5-13600K with 8 processors given to Linux (WSL 2), everything built with Blood 0.0.20, gabtools by `linux.sh`. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form.
 
 - **Blood repo**: the tools in [Blood's own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.
 - **Maria**: [Maria's tools](https://github.com/maria-rcks).
-- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips and GNU's tools.
+- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips, bat, sqlite3, cmark-gfm, Python's tomllib and GNU's tools.
 
 The last column compares with the fastest of the others. Within 3 in 100 counts as level.
 
-**Fastest in 28 of 42 jobs, level in 8, behind in 6.**
+**Fastest in 38 of 52 jobs, level in 8, behind in 6.**
 
 Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.
 
@@ -20,7 +20,7 @@ To repeat it: `bench/three.py --json FILE`, then `bench/chart.py FILE`.
 
 | Job | gabtools | Usual | Blood repo | Maria | Against the best other |
 |---|--:|--:|--:|--:|---|
-| Search a 45 MB file, `look` | 1.7 | 6.3 | 7.6 | 3.6 | 2.09x faster than Maria |
+| Search a 36 MB file, `look` | 1.7 | 6.3 | 7.6 | 3.6 | 2.09x faster than Maria |
 | Search a folder, many hits, `look` | 10.5 | 13.0 | 10.5 | 11.7 | level with Blood repo |
 | Search a folder, few hits, `look` | 10.3 | 13.3 | 10.1 | 11.3 | level with Blood repo |
 | Search a folder, pattern, `look` | 10.8 | 13.4 | 10.4 | 11.5 | 1.04x slower than Blood repo |
@@ -51,6 +51,8 @@ To repeat it: `bench/three.py --json FILE`, then `bench/chart.py FILE`.
 | Folder sizes, `weigh` | 2.4 | 20.6 | 2.6 | - | 1.07x faster than Blood repo |
 | Lines of code by language, `loc` | 17.9 | - | 12.9 | - | 1.38x slower than Blood repo |
 | Fuzzy filter, 1,000,000 lines, `pick` | 12.4 | 95.5 | 10.4 | - | 1.19x slower than Blood repo |
+| Color 400 KB of C, `gabcat` | 1.8 | 294.7 | 2.2 | - | 1.20x faster than Blood repo |
+| Color 13 MB of C, `gabcat` | 11.7 | - | 43.1 | - | 3.70x faster than Blood repo |
 
 ## JSON
 
@@ -61,6 +63,24 @@ To repeat it: `bench/three.py --json FILE`, then `bench/chart.py FILE`.
 | Shape of 200,000 records, `jslook` | 84.3 | 7,326.5 | 937.3 | - | 11.12x faster than Blood repo |
 | CSV: two columns, `gabcsv` | 11.7 | 40.2 | 18.9 | - | 1.62x faster than Blood repo |
 | CSV: rows where it holds, `gabcsv` | 13.0 | 147.2 | 25.9 | - | 2.00x faster than Blood repo |
+
+## SQLite
+
+| Job | gabtools | Usual | Blood repo | Maria | Against the best other |
+|---|--:|--:|--:|--:|---|
+| SQLite: group and sum, `gabsql` | 20.5 | 278.0 | 96.6 | - | 4.72x faster than Blood repo |
+| SQLite: top 20, `gabsql` | 13.0 | 64.7 | 37.2 | - | 2.87x faster than Blood repo |
+| SQLite: join, `gabsql` | 37.5 | 566.0 | 241.4 | - | 6.44x faster than Blood repo |
+| SQLite: one row by its key, `gabsql` | 0.3 | 0.8 | 0.6 | - | 1.66x faster than Blood repo |
+
+## Markdown and TOML
+
+| Job | gabtools | Usual | Blood repo | Maria | Against the best other |
+|---|--:|--:|--:|--:|---|
+| Markdown to HTML, `gabmd` | 19.0 | 316.3 | 61.3 | - | 3.22x faster than Blood repo |
+| Markdown for a terminal, `gabmd` | 26.9 | - | 88.0 | - | 3.27x faster than Blood repo |
+| TOML to JSON, `gabtoml` | 18.8 | 1,556.3 | 39.3 | - | 2.09x faster than Blood repo |
+| TOML: change one value, `gabtoml` | 15.2 | - | 32.9 | - | 2.16x faster than Blood repo |
 
 ## Zlib
 
@@ -110,3 +130,5 @@ The program file on an Apple M5 Pro, only the part for its processor. Shared lib
 | `gabsed` | 1.3 MB | `sed` | 88 KB |
 | `gabawk` | 1.6 MB | `awk` | 154 KB |
 | `pick` | 831 KB | `fzf` | 5.5 MB |
+| `gabcat` | 1.0 MB | `bat` | 6.4 MB |
+| `gabsql` | 1.3 MB | `sqlite3` | 1.6 MB |

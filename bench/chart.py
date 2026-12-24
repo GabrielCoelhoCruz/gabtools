@@ -13,15 +13,17 @@ TIE = 1.03  # closer than this is level
 
 # job: (my tool, the usual one). Every job of the race has to be in one group.
 GROUPS = {
- 'Grep': {'search a 45 MB file': ('look', 'ripgrep'), 'search a folder, many hits': ('look', 'ripgrep'), 'search a folder, few hits': ('look', 'ripgrep'), 'search a folder, pattern': ('look', 'ripgrep'), 'find by name': ('files', 'fd')},
- 'Tools': {'replace a word': ('gabsed', 'GNU'), 'replace with a pattern': ('gabsed', 'GNU'), 'awk: a field where another fits': ('gabawk', 'mawk'), 'awk: count by a field': ('gabawk', 'mawk'), 'count equal lines, 300 kinds': ('tally', 'GNU'), 'count equal lines, all differ': ('tally', 'GNU'), 'diff, 200,000 lines': ('dif', 'GNU'), 'sort words': ('core', 'GNU'), 'sort a log': ('core', 'GNU'), 'count words': ('core', 'GNU'), 'count lines': ('core', 'GNU'), 'uniq -c': ('core', 'GNU'), 'cut a field': ('core', 'GNU'), 'cat': ('core', 'GNU'), 'last 1,000 lines': ('core', 'GNU'), 'first 10 lines': ('core', 'GNU'), 'sha256': ('core', 'GNU'), 'git summary': ('gitlook', 'git'), 'folder sizes': ('weigh', 'GNU'), 'lines of code by language': ('loc', ''), 'fuzzy filter, 1,000,000 lines': ('pick', 'fzf')},
+ 'Grep': {'search a 36 MB file': ('look', 'ripgrep'), 'search a folder, many hits': ('look', 'ripgrep'), 'search a folder, few hits': ('look', 'ripgrep'), 'search a folder, pattern': ('look', 'ripgrep'), 'find by name': ('files', 'fd')},
+ 'Tools': {'replace a word': ('gabsed', 'GNU'), 'replace with a pattern': ('gabsed', 'GNU'), 'awk: a field where another fits': ('gabawk', 'mawk'), 'awk: count by a field': ('gabawk', 'mawk'), 'count equal lines, 300 kinds': ('tally', 'GNU'), 'count equal lines, all differ': ('tally', 'GNU'), 'diff, 200,000 lines': ('dif', 'GNU'), 'sort words': ('core', 'GNU'), 'sort a log': ('core', 'GNU'), 'count words': ('core', 'GNU'), 'count lines': ('core', 'GNU'), 'uniq -c': ('core', 'GNU'), 'cut a field': ('core', 'GNU'), 'cat': ('core', 'GNU'), 'last 1,000 lines': ('core', 'GNU'), 'first 10 lines': ('core', 'GNU'), 'sha256': ('core', 'GNU'), 'git summary': ('gitlook', 'git'), 'folder sizes': ('weigh', 'GNU'), 'lines of code by language': ('loc', ''), 'fuzzy filter, 1,000,000 lines': ('pick', 'fzf'), 'color 400 KB of C': ('gabcat', 'bat'), 'color 13 MB of C': ('gabcat', '')},
  'JSON': {'one field of each record': ('gabjq', 'jq'), 'records where it holds': ('gabjq', 'jq'), 'shape of 200,000 records': ('jslook', 'jq'), 'CSV: two columns': ('gabcsv', 'cut'), 'CSV: rows where it holds': ('gabcsv', 'mawk')},
+ 'SQLite': {'SQLite: group and sum': ('gabsql', 'sqlite3'), 'SQLite: top 20': ('gabsql', 'sqlite3'), 'SQLite: join': ('gabsql', 'sqlite3'), 'SQLite: one row by its key': ('gabsql', 'sqlite3')},
+ 'Markdown and TOML': {'Markdown to HTML': ('gabmd', 'cmark-gfm'), 'Markdown for a terminal': ('gabmd', ''), 'TOML to JSON': ('gabtoml', 'Python'), 'TOML: change one value': ('gabtoml', '')},
  'Zlib': {'pack a 36 MB log': ('shrink', 'pigz'), 'unpack it': ('shrink', 'pigz')},
  'Floats': {'statistics of a column': ('nums', 'mawk'), 'sort by number': ('core', 'GNU')},
  'Images': {'4000x3000 PNG to a small JPEG': ('img', 'vips')},
  'Shell': {'shell: start': ('gsh', ''), 'shell: count to 300,000': ('gsh', ''), 'shell: read 20,000 lines': ('gsh', ''), 'shell: start 300 programs': ('gsh', ''), 'shell: 300 pipes': ('gsh', ''), 'shell: 3,000 $(echo)': ('gsh', '')},
 }
-FRONT = ['search a 45 MB file', 'find by name', 'replace with a pattern', 'awk: count by a field', 'one field of each record', 'sort words', 'lines of code by language', 'shell: count to 300,000']
+FRONT = ['search a 36 MB file', 'find by name', 'replace with a pattern', 'awk: count by a field', 'one field of each record', 'SQLite: join', 'Markdown to HTML', 'sort words', 'lines of code by language', 'shell: count to 300,000']
 assert sorted(j for g in GROUPS.values() for j in g) == sorted(RACE), 'GROUPS and the race have different jobs'
 NAMES = {'site': 'Blood repo', 'maria': 'Maria', 'bash': 'bash', 'dash': 'dash'}
 
@@ -52,8 +54,8 @@ def svg(ink, soft, mine, other):
 
 def markdown():
     o = ['# All numbers', '', '<!-- bench/chart.py writes this file. -->', '',
-     '24 December 2026, an Intel i5-13600K with 8 processors given to Linux (WSL 2), everything built with Blood 0.0.20, gabtools by `linux.sh`. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with two limits: of the folder searches only that each found something, and git summary, folder sizes and lines of code not at all, because each tool writes them in its own form.', '',
-     '- **Blood repo**: the tools in [Blood\'s own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.', '- **Maria**: [Maria\'s tools](https://github.com/maria-rcks).', '- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips and GNU\'s tools.', '',
+     '24 December 2026, an Intel i5-13600K with 8 processors given to Linux (WSL 2), everything built with Blood 0.0.20, gabtools by `linux.sh`. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form.', '',
+     '- **Blood repo**: the tools in [Blood\'s own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.', '- **Maria**: [Maria\'s tools](https://github.com/maria-rcks).', '- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips, bat, sqlite3, cmark-gfm, Python\'s tomllib and GNU\'s tools.', '',
      'The last column compares with the fastest of the others. Within 3 in 100 counts as level.', '', f'**{SCORE}**', '',
      'Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.', '', 'To repeat it: `bench/three.py --json FILE`, then `bench/chart.py FILE`.', '']
     num = lambda r, s: f"{r[s]['median']:,.1f}" if s in r else '-'
@@ -71,7 +73,7 @@ def page():
     tabs = {g: ('', [card(title(j), ALL[j], ms, verdict(ALL[j])) for j in jobs]) for g, jobs in GROUPS.items()}
     def sized(m, x): b = sorted([(m, x['mine'], True, ''), (x['name'], x['usual'], False, '')], key=lambda b: b[1]); w, f, n = against(b); return card(f"{m} and {x['name']}", b, mb, f'same size as {n}' if w == 'level' else f"{f:.2f}x {'smaller' if w == 'faster' else 'larger'} than {n}")
     tabs['Size'] = ("The program file on an Apple M5 Pro. Shared libraries don't count, and most of the usual programs do more.", [sized(m, x) for m, x in SIZES.items()])
-    r = RACE['search a 45 MB file']; best = f"{r['usual']['median']/r['mine']['median']:.2f}"
+    r = RACE['search a 36 MB file']; best = f"{r['usual']['median']/r['mine']['median']:.2f}"
     nav = ''.join(f'<button role="tab" id="t{i}" aria-controls="p{i}">{g}</button>' for i, g in enumerate(tabs))
     body = ''.join(f'<section role="tabpanel" id="p{i}" aria-labelledby="t{i}"><h2>{g}</h2>'+(f'<p class="n">{n}</p>' if n else '')+f'<div class="g">{"".join(c)}</div></section>' for i, (g, (n, c)) in enumerate(tabs.items()))
     return (R/'bench/page.html').read_text().replace('{{best}}', best).replace('{{score}}', SCORE).replace('{{tabs}}', nav).replace('{{panels}}', body)
