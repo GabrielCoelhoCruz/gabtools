@@ -35,8 +35,16 @@ pub enum Kind {
 @derive(Copy)
 pub struct Item { kind: Kind, from: u32, to: u32, closed: u32, start: u64, end: u64, at: u64, lead: u64 }
 
+/// Headers are dealt out by the hash of their key's first part, so that several processors can put tables together.
+pub const SHARES: u64 = 16
+
+/// Which share a key at the top of the document belongs to.
+@inline
+pub fn share_of(k: Key) -> u64 { (k.hash >> 28).to_u64() }
+
 /// What was read of the text from `from` to `stop`. `after` is where the last statement ended, behind its line end.
-pub struct Piece { from: u64, stop: u64, after: u64, out: std.bytes.Bytes, keys: Vec<Key>, names: Vec<Key>, items: Vec<Item>, bad: Option<Bad> }
+/// `heads` has the places of the headers in `items`, by their share.
+pub struct Piece { from: u64, stop: u64, after: u64, out: std.bytes.Bytes, keys: Vec<Key>, names: Vec<Key>, items: Vec<Item>, heads: Vec<Vec<u32>>, bad: Option<Bad> }
 
 /// Which version of TOML to read, and whether to keep all keys, for edits.
 @derive(Copy)
@@ -48,6 +56,7 @@ pub struct Reader {
     keys: Vec<Key>
     names: Vec<Key>
     items: Vec<Item>
+    heads: Vec<Vec<u32>>
     /// Where the piece starts.
     base: u64
     deep: u64
@@ -55,7 +64,7 @@ pub struct Reader {
 }
 
 pub fn Reader.new(rules: Rules, base: u64, size: u64) -> Reader {
-    Reader { rules, out: std.bytes.Bytes.with_capacity(size + size / 4 + 64), keys: [], names: [], items: [], base, deep: 0, seen: Seen.new() }
+    Reader { rules, out: std.bytes.Bytes.with_capacity(size + size / 4 + 64), keys: [], names: [], items: [], heads: [[] for _i in 0..SHARES], base, deep: 0, seen: Seen.new() }
 }
 
 /// Finds out whether a key occurs twice. `bits` settles it for most small tables, `table` for large ones.
@@ -680,6 +689,7 @@ priv fn Reader.header(mut r: Reader, d: [u8], from: u64, lead: u64) -> u64 fails
     if byte_at(d, at) != ']' || (list && byte_at(d, at + 1) != ']') { fail Bad { what: if list { "expected ]]" } else { "expected ]" }, at } }
     at += if list { 2 } else { 1 }
     let end = r.out.len()
+    r.heads[share_of(r.names[first])].push(r.items.len().to_u32())
     r.items.push(Item { kind: if list { .List } else { .Table }, from: first.to_u32(), to: r.names.len().to_u32(), closed: 0, start: end, end: at, at: from, lead })
     finish_line(d, at)?
 }
@@ -727,7 +737,7 @@ pub fn read_piece(d: [u8], from: u64, to: u64, rules: Rules) -> Piece {
         if r.out.len() > 0xffff_ffff { fail Bad { what: "too much text to read at once", at: from } }
     }
     if read is .Err(e) { bad = .Some(Bad { what: e.what.clone(), at: e.at }) }
-    Piece { from, stop: at, after, out: move r.out, keys: move r.keys, names: move r.names, items: move r.items, bad }
+    Piece { from, stop: at, after, out: move r.out, keys: move r.keys, names: move r.names, items: move r.items, heads: move r.heads, bad }
 }
 
 priv fn first_wrong(d: [u8], from: u64, to: u64) -> u64 {

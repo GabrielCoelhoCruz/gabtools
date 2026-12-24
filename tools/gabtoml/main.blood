@@ -109,14 +109,6 @@ pub fn place_of(d: [u8], at: u64) -> (u64, u64) {
     (std.bytes.count_byte(d[..to], '\n') + 1, column)
 }
 
-/// The document as one line of JSON.
-priv fn print_json(pieces: Vec<Piece>, t: Tree) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let o = Out.new(true)
-    t.write(pieces, 0, mut o)?
-    o.push("\n")?
-    o.flush()?
-}
-
 /// Puts `text` in place of a file in one step and keeps who may read it. A link stays, and what it leads to changes.
 priv fn save(name: str, text: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let path = std.path.resolve(name)?
@@ -164,7 +156,7 @@ priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.t
 priv fn work(a: Args, name: str, d: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Bad, Complaint } {
     if a.format {
         let pieces = read(d, a.rules)
-        let _t = Tree.of(pieces)?
+        let _trees = trees_of(pieces)?
         let new = formatted(d, pieces, a.rules)?
         if a.check { return if std.bytes.eq(d, new) { 0 } else { 1 } }
         put_out(a, name, d, new)?
@@ -185,13 +177,13 @@ priv fn work(a: Args, name: str, d: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdi
         return 0
     }
     let pieces = read(d, a.rules)
-    let t = Tree.of(pieces)?
+    let trees = trees_of(pieces)?
     if a.check { return 0 }
     if a.get is .Some(path) {
         let parts: Vec<Part> = []
         let _ = read_path(path, false, a.rules, mut parts)?
         let o = Out.new(true)
-        if !t.get(pieces, parts, mut o)? {
+        if !trees[tree_for(trees.len(), parts[0].name())].get(pieces, parts, mut o)? {
             std.sys.Stdio.eprintln("gabtoml: there is no ${path}")
             return 1
         }
@@ -199,7 +191,7 @@ priv fn work(a: Args, name: str, d: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdi
         o.flush()?
         return 0
     }
-    print_json(pieces, t)?
+    print_all(trees, pieces)?
     0
 }
 

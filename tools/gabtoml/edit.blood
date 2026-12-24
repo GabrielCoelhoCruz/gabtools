@@ -127,8 +127,9 @@ pub fn changed(d: [u8], c: Change, rules: Rules) -> Option<std.bytes.Bytes> need
     }
     let read_rules = Rules { keep: true, ..rules }
     let pieces = read(d, read_rules)
-    let t = Tree.of(pieces)?
     let parts = c.path
+    let trees = trees_of(pieces)?
+    let .Some(t) = trees.try_remove(tree_for(trees.len(), parts[0].name())) else { return .None }
     let n: u64 = 0
     // The parts so far that are keys, how many of them lead to the last table with a header, and whether a list came.
     let named: Vec<u64> = []

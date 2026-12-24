@@ -28,8 +28,9 @@ pub struct Entry { key: Key, next: u32, node: u32, piece: u32, item: u32 }
 @derive(Copy)
 priv struct Slot { node: u32, entry: u32, key: u32, hash: u32 }
 
-/// `now` is the table that the last header opened.
-pub struct Tree { nodes: Vec<Node>, entries: Vec<Entry>, priv slots: Vec<Slot>, priv used: u64, priv now: u64, priv section: u32 }
+/// The tables of a document, or those of one share. `tops` are the entries of the document itself, in order. `now` is the
+/// table that the last header opened.
+pub struct Tree { nodes: Vec<Node>, entries: Vec<Entry>, tops: Vec<u32>, priv slots: Vec<Slot>, priv used: u64, priv now: u64, priv section: u32 }
 
 /// Where a key was found: an entry, and for plain statements which of the piece's keys.
 @derive(Copy)
@@ -38,20 +39,85 @@ pub struct Found { entry: u32, key: u32 }
 /// Up to this many keys are compared one by one.
 const SMALL: u32 = 16
 
-pub fn Tree.of(pieces: Vec<Piece>) -> Tree fails { Bad } {
-    let t = Tree { nodes: [new_node(.Header, 0, NONE, 0)], entries: [], slots: [], used: 0, now: 0, section: 0 }
+priv fn Tree.new() -> Tree { Tree { nodes: [new_node(.Header, 0, NONE, 0)], entries: [], tops: [], slots: [], used: 0, now: 0, section: 0 } }
+
+priv fn Tree.item(mut t: Tree, pieces: Vec<Piece>, p: u64, i: u64) fails { Bad } {
+    match pieces[p].items[i].kind {
+        .Plain => t.plain(pieces, p, i)?
+        .Dotted => t.dotted(pieces, p, i)?
+        _ => t.header(pieces, p, i)?
+    }
+}
+
+@inline
+priv fn is_head(item: Item) -> bool { item.kind is .Table | .List }
+
+/// All tables, one after the other.
+priv fn one_tree(pieces: Vec<Piece>) -> Tree fails { Bad } {
+    let t = Tree.new()
+    for p in 0..pieces.len() { for i in 0..pieces[p].items.len() { t.item(pieces, p, i)? } }
+    t
+}
+
+/// What stands before the first header, and the tables of one share.
+priv fn share_tree(pieces: Vec<Piece>, share: u64) -> Tree fails { Bad } {
+    let t = Tree.new()
+    let i: u64 = 0
+    while i < pieces[0].items.len() && !is_head(pieces[0].items[i]) {
+        t.item(pieces, 0, i)?
+        i += 1
+    }
     for p in 0..pieces.len() {
-        for i in 0..pieces[p].items.len() {
-            match pieces[p].items[i].kind {
-                .Plain => t.plain(pieces, p, i)?
-                .Dotted => t.dotted(pieces, p, i)?
-                _ => t.header(pieces, p, i)?
+        for head in pieces[p].heads[share] {
+            t.header(pieces, p, head.to_u64())?
+            i = head.to_u64() + 1
+            while i < pieces[p].items.len() && !is_head(pieces[p].items[i]) {
+                t.item(pieces, p, i)?
+                i += 1
             }
         }
-        if pieces[p].bad is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
     }
     t
 }
+
+/// The tables of a document: in one tree, or for many tables one for each share.
+pub fn trees_of(pieces: Vec<Piece>) -> Vec<Tree> needs { std.tasks.Tasks } fails { Bad } {
+    let (heads, busy): (u64, u64) = (0, 0)
+    let cut = true
+    for p in 0..pieces.len() {
+        for h in pieces[p].heads { heads += h.len() }
+        // A piece that goes on with the table of the one before can't be read by itself.
+        if p > 0 && !pieces[p].items.is_empty() && !is_head(pieces[p].items[0]) { cut = false }
+    }
+    let top: u64 = 0
+    while top < pieces[0].items.len() && !is_head(pieces[0].items[top]) { top += 1 }
+    let keys = if top > 0 { pieces[0].items[top - 1].to.to_u64() } else { 0 }
+    for s in 0..SHARES { if pieces.any({ p => !p.heads[s].is_empty() }) { busy += 1 } }
+    let out: Vec<Tree> = []
+    let first: Option<Bad> = .None
+    if cut && heads > 4096 && busy > 1 && keys + top < 1000 {
+        let numbers: Vec<u64> = [i for i in 0..SHARES]
+        let made = std.tasks.par_map_dynamic(numbers, 1) { s => try share_tree(pieces, s) }
+        for m in move made { match move m {
+            .Ok(t) => out.push(move t)
+            .Err(e) => if first is .None || (first is .Some(f) && e.at < f.at) { first = .Some(Bad { what: e.what.clone(), at: e.at }) }
+        } }
+    } else {
+        let made = try one_tree(pieces)
+        match move made {
+            .Ok(t) => out.push(move t)
+            .Err(e) => first = .Some(Bad { what: e.what.clone(), at: e.at })
+        }
+    }
+    // Only the last piece can be broken. What is wrong before that comes first.
+    if first is .Some(f) { fail Bad { what: f.what.clone(), at: f.at } }
+    if pieces[pieces.len() - 1].bad is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
+    out
+}
+
+/// Which of the trees has what is under a key at the top.
+@inline
+pub fn tree_for(count: u64, k: Key) -> u64 { if count == 1 { 0 } else { share_of(k) } }
 
 @inline
 priv fn new_node(state: State, piece: u64, item: u32, section: u32) -> Node { Node { state, first: NONE, last: NONE, count: 0, indexed: false, section, piece: piece.to_u32(), item } }
@@ -133,6 +199,7 @@ priv fn Tree.add(mut t: Tree, pieces: Vec<Piece>, n: u64, e: Entry, more: u32) {
     if last == NONE { t.nodes[n].first = at } else { t.entries[last].next = at }
     t.nodes[n].last = at
     t.nodes[n].count += more
+    if n == 0 { t.tops.push(at) }
     if t.nodes[n].state is .List { return }
     if t.nodes[n].indexed { t.index_entry(pieces, n, at) } else if t.nodes[n].count > SMALL && last != NONE {
         t.nodes[n].indexed = true
@@ -256,28 +323,141 @@ pub fn Tree.write(t: Tree, pieces: Vec<Piece>, n: u64, mut o: Out) needs { std.s
     o.push(if list { "[" } else { "{" })?
     let at = t.nodes[n].first
     while at != NONE {
-        let e = t.entries[at]
-        let piece = pieces[e.piece]
-        let item = piece.items[e.item]
-        at = e.next
-        if is_plain(item, e) {
-            if item.start == item.end { continue }
-            if !first { o.push(",")? }
-            o.push(piece.out.view_range(item.start, item.end))?
-            // It may end in an element that has nothing yet.
-            first = item.from == item.to
-            continue
-        }
-        if !first { o.push(",")? }
-        first = false
-        if !list {
-            o.push("\"")?
-            o.push(key_text(piece.out, e.key))?
-            o.push("\":")?
-        }
-        if e.node == NONE { o.push(piece.out.view_range(item.start, item.end))? } else { t.write(pieces, e.node.to_u64(), mut o)? }
+        t.write_entry(pieces, at.to_u64(), list, mut first, mut o)?
+        at = t.entries[at].next
     }
     o.push(if list { "]" } else { "}" })?
+}
+
+/// `first` says that nothing comes before that would need a comma.
+@inline
+priv fn Tree.write_entry(t: Tree, pieces: Vec<Piece>, at: u64, list: bool, mut first: bool, mut o: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let e = t.entries[at]
+    let item = pieces[e.piece].items[e.item]
+    let out: [u8] = pieces[e.piece].out
+    if !first && !(is_plain(item, e) && item.start == item.end) { o.push(",")? }
+    if is_plain(item, e) {
+        o.push(out[item.start..item.end])?
+        // It may end in an element that has nothing yet.
+        first = if item.start == item.end { first } else { item.from == item.to }
+        return
+    }
+    first = false
+    if !list {
+        // The key with its quotes.
+        o.push(out[e.key.from.to_u64() - 1..e.key.from.to_u64() + e.key.size.to_u64() + 1])?
+        o.push(":")?
+    }
+    if e.node == NONE { o.push(out[item.start..item.end])? } else { t.write(pieces, e.node.to_u64(), mut o)? }
+}
+
+/// Writes what piece `p` added at the top of the document.
+priv fn write_tops(trees: Vec<Tree>, pieces: Vec<Piece>, p: u64, mut first: bool, mut o: Out) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let next: Vec<u64> = []
+    for t in trees {
+        let (from, to): (u64, u64) = (0, t.tops.len())
+        while from < to {
+            let m = (from + to) / 2
+            if t.entries[t.tops[m]].piece < p { from = m + 1 } else { to = m }
+        }
+        next.push(from)
+    }
+    loop {
+        // The trees have their entries in order. The next one is the first of all.
+        let best = std.u64.MAX
+        let item = NONE
+        for k in 0..trees.len() {
+            while next[k] < trees[k].tops.len() {
+                let e = trees[k].entries[trees[k].tops[next[k]]]
+                if e.piece != p { break }
+                // All trees have what comes before the first header. Only one of them writes it.
+                let owner = if is_plain(pieces[p].items[e.item], e) { 0 } else { tree_for(trees.len(), e.key) }
+                if owner != k {
+                    next[k] += 1
+                    continue
+                }
+                if e.item < item {
+                    item = e.item
+                    best = k
+                }
+                break
+            }
+        }
+        if best == std.u64.MAX { return }
+        trees[best].write_entry(pieces, trees[best].tops[next[best]].to_u64(), false, mut first, mut o)?
+        next[best] += 1
+    }
+}
+
+/// Prints the whole document as one line of JSON.
+pub fn print_all(trees: Vec<Tree>, pieces: Vec<Piece>) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tops: u64 = 0
+    for t in trees { tops += t.tops.len() }
+    let first = true
+    if tops < 1000 || pieces.len() < 2 {
+        let o = Out.new(true)
+        o.push("{")?
+        for p in 0..pieces.len() { write_tops(trees, pieces, p, mut first, mut o)? }
+        o.push("}\n")?
+        o.flush()?
+        return
+    }
+    std.sys.Stdio.write_out("{")?
+    let done: std.sync.Channel<(u64, Out)> = std.sync.Channel.unbounded()
+    // Room for a few texts goes round, so that nobody runs far ahead.
+    let room: std.sync.Channel<Out> = std.sync.Channel.unbounded()
+    let workers = std.num.min<u64>(std.tasks.Tasks.width(), pieces.len())
+    for _i in 0..workers * 2 { let _ = room.send(Out.new(false)) }
+    let taken = std.sync.Atomic.new<u64>(0)
+    let ended = std.tasks.run_workers(workers + 1) { w =>
+        if w == 0 {
+            let failed = print_in_order(done, room, pieces.len())
+            room.close()
+            failed
+        } else {
+            while (try room.recv()) is .Ok(empty) {
+                let p = taken.fetch_add(1, .Relaxed)
+                if p >= pieces.len() { break }
+                let o = empty
+                o.text.clear()
+                let before = false
+                let _ = try write_tops(trees, pieces, p, mut before, mut o)
+                let _ = done.send((p, o))
+            }
+            Option<std.sys.IoError>.None
+        }
+    }
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move room)
+    for e in move ended { if e is .Some(x) { fail x } }
+}
+
+/// Prints `count` texts by their numbers, in whatever order they come, and gives their room back. Each starts with a
+/// comma, which the first one loses.
+priv fn print_in_order(texts: std.sync.Channel<(u64, Out)>, room: std.sync.Channel<Out>, count: u64) -> Option<std.sys.IoError> needs { std.sys.Stdio } {
+    let waiting: Vec<Option<Out>> = [.None for _i in 0..count]
+    let next: u64 = 0
+    let failed: Option<std.sys.IoError> = .None
+    let (open, first) = (true, true)
+    while next < count {
+        let got: Option<(u64, Out)> = try texts.recv()
+        let .Some((k, text)) = got else { break }
+        waiting[k] = .Some(text)
+        while next < count && waiting[next] is .Some(_) {
+            let ready = std.mem.replace(mut waiting[next], .None) ?? Out.new(false)
+            next += 1
+            if next == count { ready.text.push_str("}\n") }
+            if open && ready.text.len() > 0 {
+                let from: u64 = if first && ready.text.byte(0) == ',' { 1 } else { 0 }
+                if from == 1 || next == count { first = false }
+                let wrote = try std.sys.Stdio.write_out_or_broken_pipe(ready.text.view_range(from, ready.text.len()))
+                open = wrote is .Ok(true)
+                if wrote is .Err(e) { failed = .Some(e) }
+            }
+            let _ = room.send(ready)
+        }
+    }
+    failed
 }
 
 // Paths
