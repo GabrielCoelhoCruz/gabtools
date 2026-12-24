@@ -39,8 +39,6 @@ Each tool has `--help`.
 
 ## Numbers
 
-Apple M5 Pro, 23 December 2026, medians of 5 to 9 runs that took turns, on a machine doing other work. `bench/bench.py` repeats them and compares every answer with another tool's.
-
 ### Against the Blood repository's tools and Maria's
 
 Wall time in ms, medians of 9 rounds in which the sides took turns, 24 December 2026, on a 12-core Linux server. All were built with Blood 0.0.20. "Site" is the tools in Blood's own repository, such as `bgrep`, `bsort` and `bjq`. "Maria" is [Maria's tools](https://github.com/maria-rcks). "Usual" is `rg`, `fd`, `jq`, `mawk`, bash and GNU's tools. "Mine before" is gabtools the day before. Every answer was compared.
