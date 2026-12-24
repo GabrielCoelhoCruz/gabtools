@@ -141,6 +141,7 @@ touch ran; local x=1
 touch ran; { trap 'if' EXIT; }
 touch ran; printf '%(%Y)T' 1
 touch ran; exec
+touch ran; exec < f
 touch ran; echo 0> # f
 touch ran; 10> f
 touch ran; cat <<'E
@@ -366,9 +367,29 @@ E
 inner $1; outer() { echo "new outer $1"; }; echo still; }; outer 1; outer 2; inner 3; f() { f() { echo second; }; echo first; }; f; f; g() { [ $1 = 0 ] && return; echo $1; g $(($1-1)); }; g 3; (g() { echo changed; }; g); g 1; c='g'; $c 2; unset -f g; g 2>/dev/null; echo $?
 
 x="a b"; y=c; echo pre$x"$x"$y 'q'"$x"'q' $y$y ${y}d "$y"'$y' $x$y; z=~/$y; echo ${z##*/}; e=; echo a$e b "$e" $e c; w='*'; echo "$w" x"$w"; : $x word 'a b'; if :; then :; fi; done=1; echo $done; echo if then fi do done { } [[ ]]; thenx=2 finish=3; echo $thenx $finish; echo done; 'if' 2>/dev/null; echo $?
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do echo "$a"; done' > w; seq 20000 | sh -c 'exec 3<&0; "$SELF" w <&3 >o1 & "$SELF" w <&3 >o2 & wait'; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do echo "$a"; done' > w; seq 20000 | sh -c 'exec 3<&0; for i in 1 2 3 4; do "$SELF" w <&3 >o$i & done; wait'; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do echo "$a"; done' > w; mkfifo p; seq 20000 > p & sh -c 'exec 3<p; "$SELF" w <&3 >o1 & "$SELF" w <&3 >o2 & wait'; wait; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*; rm p
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do echo "$a"; done' > w; seq 20000 | { read -r a; echo $a > o0; sh -c 'exec 3<&0; cat <&3 >o1 &'; while read -r a || [ -n "$a" ]; do echo "$a"; done > o2; sleep 0.3; }; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
+seq 60 | { read a; (read b; echo $b); x=$(read c; echo $c; (read d; echo $d)); echo $x; f() { read "$1"; }; f e; f g; echo $e $g; if read h && [ $h = 8 ]; then echo yes; fi; until read i; do :; done; while read j; do [ $j = 20 ] && break; done; echo $i $j; echo in | { read k; echo $k; }; read l; sh -c 'read m; echo $m'; read n; read o; echo $l $n $o; { read q; echo $q; } < /dev/null; (exec cat | head -1) > /dev/null; }; seq 9 | (trap 'read t; echo t$t' EXIT; read a; echo $a); seq 9 | { (trap 'read t; echo t$t' EXIT; read a; echo $a); read b; echo $b; }
+
+seq 2000 | { n=0; while read a; do n=$((n+1)); [ $n = 700 ] && break; done; f() { cat | wc -l | tr -d ' '; }; echo $a; read a; echo $a; f; }; seq 2000 | { read a; seq 3 | { read b; read c; echo $b $c; }; read d; echo $a $d; echo x | { (read e; echo $e) | cat; }; read g; echo $g; cat | tail -1; }; seq 3000 | (while read a; do echo $a; done) | { while read a; do b=$a; done; echo $b; }
 '''
 # The same for bash 5 only: what 3.2 doesn't have, and scripts in which it has a bug.
 FIVE = r'''
+seq 20000 | { while read -r a || [ -n "$a" ]; do echo "$a"; done > o1 & while read -r a || [ -n "$a" ]; do echo "$a"; done > o2; wait; }; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do echo "$a"; done' > w; seq 20000 | { n=0; while read -r a || [ -n "$a" ]; do echo "$a"; n=$((n+1)); [ $n = 50 ] && { "$SELF" w > o2 & }; [ $n = 90 ] && { cat > o3 & }; done > o1; wait; }; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do echo "$a"; done' > w; seq 20000 | { read -r a; echo $a > o0; "$SELF" w & while read -r a || [ -n "$a" ]; do echo "$a"; done > o2; wait; } > o1; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
+seq 20000 | { echo x | { read b; true; }; f() { while read -r a || [ -n "$a" ]; do echo "$a"; done; }; (f > o1 & f > o2; wait); x=$(f & f; wait); echo "$x" > o3; }; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
 (echo a; sleep 0.2; echo b; sleep 0.2; printf c) | { while read x; do echo "<$x>"; done; echo "[$x]"; }; (echo one; sleep 0.3; echo two) | { read x; echo $x; cat; }; printf 'a\0b\nc\\\nd\n' | { read x; echo $x; read y; echo $y; read z; echo $?; }; seq 4 | while read x; do seq 3 | { read y; echo $x$y; cat >/dev/null; }; done
 
 seq 6 | { read a; { read b; echo $b; } < /etc/hosts >/dev/null; read c; echo $a $c; f() { read z; echo "f$z"; }; f; f; for i in 1; do read q; echo $q; done; }; seq 3 | { read a; echo x | { read b; echo $b; }; read c; echo $a $c; }; seq 3 | { read a; true & wait; read b; echo $a $b; }; seq 5 | { read a; cat & wait; read b; echo $b; }
