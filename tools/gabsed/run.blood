@@ -877,6 +877,24 @@ fn Machine.run_range(mut m: Machine, s: Script, d: [u8]) -> bool needs { std.sys
     true
 }
 
+/// Where the first `n` lines end.
+priv fn end_of_line(d: [u8], n: u64) -> u64 {
+    let at: u64 = 0
+    let left = n
+    // Counting is faster than looking for each one.
+    while at + 65_536 < d.len() {
+        let more = std.bytes.count_byte(d[at..at + 65_536], '\n')
+        if more >= left { break }
+        left -= more
+        at += 65_536
+    }
+    while left > 0 && at < d.len() {
+        at = std.num.min<u64>(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len())
+        left -= 1
+    }
+    if n == 0 { 0 } else { at }
+}
+
 /// Output that goes out in order.
 @derive(Copy)
 struct Out { open: bool, closed: bool, line: u64 }
@@ -896,7 +914,8 @@ struct Made { k: u64, text: std.bytes.Bytes, open: bool, failed: Option<std.sys.
 
 /// Runs a script whose lines are independent over a whole text, on all processors if it is large. With `kept` on, the
 /// output goes there.
-fn run_alone(s: Script, d: [u8], mut o: Out, mut kept: Kept) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+fn run_alone(s: Script, all_of_it: [u8], mut o: Out, mut kept: Kept) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let d = if s.last_line is .Some(n) { all_of_it[..end_of_line(all_of_it, if n > o.line { n - o.line } else { 0 })] } else { all_of_it }
     let pieces = lines.pieces(d, if s.settings.zero { 1 } else { lines.share(d.len()) })
     let before: Vec<u64> = Vec.filled<u64>(pieces.len(), 0)
     if s.counts {

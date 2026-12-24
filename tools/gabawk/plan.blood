@@ -473,6 +473,14 @@ priv fn Machine.run_apart(mut m: Machine, p: Program, plan: Plan, d: [u8], to: u
             whole = whole && y == y.trunc()
         }
     } }
+    if whole && weight == 0.0 && plan.sums.contains(true) {
+        // The first lines mostly show what kind of numbers there are, so that no piece has to be done twice.
+        let t = Machine.from(m.start(p, plan.sums), p)
+        let end = std.bytes.find_byte(d, std.num.min<u64>(16_384, to), to, '\n')
+        let some = work_on(p, plan, d, (0, std.num.min<u64>(end + 1, to)), 0, m.nr, m.fnr, mut t)
+        t.close()
+        whole = some.whole
+    }
     let log = std.sync.Atomic.new<bool>(!whole)
     let stop = std.sync.Atomic.new<bool>(false)
     let taken = std.sync.Atomic.new<u64>(0)

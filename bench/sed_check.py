@@ -59,7 +59,10 @@ def command(ere, depth=0):
         if r.random() < .15: a += '!'
     k = r.randrange(22); one = a if GNU or ',' not in a else '2'  # macOS gives some commands just one address
     if k < 9:
-        p, g = regex(ere); to = ''.join(pick('X', '&', '-', 'yy', '\\&', *[f'\\{i+1}' for i in range(g)]) for _ in range(pick(0, 1, 1, 2, 3)))
+        p, g = regex(ere)
+        # GNU's groups take the first choice of a | that fits. POSIX, macOS and gabsed take the longest.
+        if GNU and '|' in p: g = 0
+        to = ''.join(pick('X', '&', '-', 'yy', '\\&', *[f'\\{i+1}' for i in range(g)]) for _ in range(pick(0, 1, 1, 2, 3)))
         return f'{a}s/{p}/{to}/{pick("", "", "g", "g", "p", "2", "gp")}'
     if k == 9: return f'{a}y/abcé/xyzw/'
     if k == 10: return a + pick('p', 'd', 'p')

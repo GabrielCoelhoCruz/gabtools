@@ -128,6 +128,8 @@ pub struct Script {
     /// Whether line numbers or the last line matter.
     counts: bool
     asks_last: bool
+    /// With `-n` and nothing but line numbers, no line after this one does anything.
+    last_line: Option<u64>
     /// Finds the lines that have to be worked on. The others go by `rest`.
     trigger: Option<regex.Matcher>
     rest: Rest
@@ -145,7 +147,7 @@ struct Reader {
 }
 
 pub fn read_script(text: [u8], settings: Settings) -> Script fails { Bad } {
-    let out = Script { settings, commands: [], regexes: [], replaces: [], tables: [], texts: [], files: ["/dev/stdout", "/dev/stderr"], ranges: 0, alone: false, counts: false, asks_last: false, trigger: .None, rest: .Keep, trigger_re: .None }
+    let out = Script { settings, commands: [], regexes: [], replaces: [], tables: [], texts: [], files: ["/dev/stdout", "/dev/stderr"], ranges: 0, alone: false, counts: false, asks_last: false, last_line: .None, trigger: .None, rest: .Keep, trigger_re: .None }
     let r = Reader { p: text.to_vec(), at: 0, out, blocks: [], labels: [], jumps: [] }
     if std.bytes.starts_with(r.p, "#n") && (r.p.len() == 2 || r.p[2] == '\n') { r.out.settings.quiet = true }
     try { r.commands()? } catch { Bad { why } => { fail Bad { why: "character ${std.num.min<u64>(r.at + 1, r.p.len())}: ${why}" } } }
@@ -665,7 +667,20 @@ priv fn Script.study(mut s: Script) {
         }
     }
     s.alone = alone
+    s.find_last_line()
     if alone && !s.settings.zero { s.study_rest() }
+}
+
+priv fn Script.find_last_line(mut s: Script) {
+    if !s.alone || !s.settings.quiet || s.settings.zero { return }
+    let most: u64 = 0
+    for c in s.commands {
+        let .Line { n } = c.from else { return }
+        if c.not { return }
+        most = std.num.max<u64>(most, n)
+        if c.to is .Line { n: to } { most = std.num.max<u64>(most, to) } else if !(c.to is .Always) { return }
+    }
+    s.last_line = .Some(most)
 }
 
 /// If a line without any match goes by untouched, or not at all, one search over the whole text finds the others.
