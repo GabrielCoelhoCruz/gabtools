@@ -53,3 +53,16 @@ test "a folder with many files goes out in parts, and every one once" {
         }?
     }
 }
+
+test "names are in the order of whole paths, where a folder's name goes on with a slash" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("tree") { r =>
+            for d in ["${r}/a/a", "${r}/a-b", "${r}/abcdefgh", "${r}/empty"] { std.sys.Fs.make_dir_all(d)? }
+            let paths: Vec<str> = ["${r}/a/a/z", "${r}/a/b", "${r}/a-b/c", "${r}/a.b", "${r}/a0", "${r}/abcdefgh/1", "${r}/abcdefgh.", "${r}/abcdefgh0"]
+            for p in paths { std.sys.write_text(p, "")? }
+            paths.sort()
+            let .Some((parts, count)) = names([r.clone()], "*", true) else { assert false; return }
+            assert count == 8 && std.text.from_utf8_lossy(parts[0].view_of()) == "${std.text.join(paths, "\n")}\n"
+        }?
+    }
+}

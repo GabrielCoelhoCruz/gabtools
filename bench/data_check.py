@@ -214,14 +214,19 @@ def plain_count(data, kind):
 BITS = ["\n", "\n", "\n", "\n\n", " ", "  \t", "\r\n", "x", "foo(1)", "'", '"', "`", "\\", "\\\\", "//", "/*", "*/", "/", "*", "#", "##", "--", "--[[", "]]", "[[", "{-", "-}", "(*", "*)", "<!--", "-->", "%",
     '"""', "\'\'\'", "''", "r#\"", "\"#", "r\"", "R\"x(", ")x\"", "R\"(", ")\"", "#\"", "'a'", "'\\n'", "'\"'", "'é'", "é", "don't", "\\\n", ":", ", ", "// c", "# c", "/* c */ y", "/* c */", "z // c"]
 
+def filler():
+    """What lies between signs, so that they fall on every place of a block and texts go over its edge."""
+    return rng.choice(["a", "a", " ", "\t ", "ab ", "a\n", " \n"]) * rng.choice([1, 2, 7, 15, 31, 33, 62, 63, 64, 65, 130])
+
 def check_loc():
     top = tempfile.mkdtemp(prefix="loc")
     try:
         want = {}
-        for k in range(3000):
+        for k in range(6000):
             kind = rng.choice(sorted(KINDS))
             own = [b for l in (KINDS[kind][0], KINDS[kind][1] or ()) for b in l] or ["x"]
-            text = "".join(rng.choice(own if rng.random() < 0.2 else BITS) for _ in range(rng.choice([0, 1, 5, 30, 200])))
+            long = rng.choice([0, 0, 0.3])
+            text = "".join(filler() if rng.random() < long else rng.choice(own if rng.random() < 0.2 else BITS) for _ in range(rng.choice([0, 1, 5, 30, 200])))
             folder = os.path.join(top, "d%d" % (k % 37)); os.makedirs(folder, exist_ok=True)
             path = os.path.join(folder, "f%d.%s" % (k, kind))
             data = text.encode()
@@ -308,6 +313,21 @@ def check_pick():
     many = "\n".join("%s %d" % (one_line(), i) for i in range(100000)).encode()
     full = run("pick", "fb", data=many)[0].splitlines(True)
     for n in (1, 10, 5000): check("pick", "the first %d of many" % n, run("pick", "-n", str(n), "fb", data=many)[0], b"".join(full[:n]))
+
+    # A large file as standard input is mapped, a pipe is read. Both must be left at their end.
+    with tempfile.TemporaryDirectory() as top:
+        for name, data in [("large", many), ("open end", many + b" fb"), ("small", many[:9000]), ("empty", b"")]:
+            path = os.path.join(top, name)
+            with open(path, "wb") as f: f.write(data)
+            for query in ("fb", "main 1"):
+                want = run("pick", query, data=data)[:2]
+                check("pick", "%s, a file by its name" % name, run("pick", query, path)[:2], want)
+                for skip in (0, 7000):
+                    with open(path, "rb") as f:
+                        os.lseek(f.fileno(), skip, os.SEEK_SET)
+                        p = subprocess.run([os.path.join(BIN, "pick"), query], stdin=f, capture_output=True)
+                        check("pick", "%s from byte %d as standard input" % (name, skip), (p.stdout, p.returncode), run("pick", query, data=data[skip:])[:2] if skip else want)
+                        check("pick", "%s is left at its end" % name, os.lseek(f.fileno(), 0, os.SEEK_CUR), max(len(data), skip))
 
 # race
 

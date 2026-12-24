@@ -18,6 +18,14 @@ test "heads and tails, with and without a last line end" {
     assert tail_start("a\nb\n", 1) == 2 && tail_start("a\nb\n", 0) == 4 && tail_start("", 3) == 0 && tail_start("\n\n", 1) == 1
 }
 
+test "the last lines of a text longer than a block" {
+    let d = ""
+    for _i in 0..50 { d.push("abc\n") }
+    for n in 0u64..50 { assert tail_start(d, n) == 200 - n * 4 }
+    assert tail_start(d, 50) == 0 && tail_start(d, 51) == 0
+    assert tail_start(d[..199], 1) == 196
+}
+
 test "sorting by bytes and by number" {
     provide { std.tasks.Tasks.Deterministic } {
         assert text(sorted("b\na\nB\n", false, false, false)) == "B\na\nb\n"
