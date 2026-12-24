@@ -68,6 +68,7 @@ pub struct Refused { what: str, at: u64 }
 @derive(Copy, Eq)
 priv enum Token { End, Name, Field, Var, Number, Quote, Format, Sign }
 
+@derive(Copy)
 priv enum Known { Var, Param, Label, Def { body: u32, count: u64 } }
 priv struct Name { text: str, known: Known, depth: u64 }
 
@@ -213,7 +214,7 @@ priv fn keep(mut p: Parser, parts: Vec<u32>) -> u32 {
     first
 }
 
-priv fn bind_name(mut p: Parser, text: str, move known: Known) {
+priv fn bind_name(mut p: Parser, text: str, known: Known) {
     let counts = !(known is .Def { .. })
     if counts { p.depth += 1 }
     p.names.push(Name { text: text.clone(), known, depth: p.depth })
@@ -465,7 +466,7 @@ priv fn variable(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
 }
 
 priv fn place_of(mut h: Heap, text: str, at: u64) -> Value {
-    let none = Doc { text: "", nodes: [] }
+    let none = Doc { text: "", parts: [] }
     let line = std.bytes.count_byte(text[..at], '\n') + 1
     let (file, name, key) = (h.str("file"), h.str("<top-level>"), h.str("line"))
     let v = h.object(2)
@@ -609,8 +610,7 @@ priv fn text(mut p: Parser, mut h: Heap, how: Format) -> u32 fails { Refused } {
             if c == '\\' {
                 let end = escape_end(d, at) ?? 0
                 if end == 0 { fail Refused { what: "a bad escape", at } }
-                let v = decode(mut h, d[at..end])
-                let _ = v
+                let _ = decode(mut h, d[at..end])
                 at = end
             } else {
                 h.text.push_byte(c)
@@ -662,9 +662,7 @@ priv fn word_or_call(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
         "def" | "then" | "else" | "elif" | "end" | "as" | "and" | "or" | "catch" | "label" | "import" | "include" | "__loc__" => fail Refused { what: "unexpected ${name}", at }
         _ => {}
     }
-    let args: Vec<(u64, u64)> = []
     let parts: Vec<u32> = []
-    let _ = args
     if take(mut p, "(")? {
         loop {
             parts.push(pipe(mut p, mut h)?)

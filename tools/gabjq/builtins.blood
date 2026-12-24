@@ -1,7 +1,7 @@
 /// What single steps and functions of jq's language do to values.
 namespace gabjq
 
-/// The C library's functions. Others can differ in the last digit.
+/// The C library's functions. Other ones can differ in the last digit.
 pub shareable extern service Maths {
     fn pow(x: f64, y: f64) -> f64 = "pow";
     fn log(x: f64) -> f64 = "log";
@@ -9,6 +9,8 @@ pub shareable extern service Maths {
     fn log10(x: f64) -> f64 = "log10";
     fn exp(x: f64) -> f64 = "exp";
     fn exp2(x: f64) -> f64 = "exp2";
+    /// Finds a byte. All it is used for is to say where that byte lies.
+    fn memchr(@ptr d: [u8], c: i32, count: u64) -> u64 = "memchr";
 }
 
 // Getting parts
@@ -16,12 +18,12 @@ pub shareable extern service Maths {
 priv fn field(mut r: Run, doc: Doc, v: Value, name: Value, hash: u32) -> Value fails { Fault } {
     if v.kind is .Null { return NOTHING }
     if !is_object(v) { fail index_error(mut r, doc, v, name) }
-    if v.kind is .Object || doc.nodes[v.b].slow { return member_named(mut r.h, doc, v, name) ?? NOTHING }
+    if v.kind is .Object || doc.node(v.b).slow { return member_named(mut r.h, doc, v, name) ?? NOTHING }
     let at = v.b + 1
     for _k in 0..v.a {
-        let n = doc.nodes[at]
+        let n = doc.node(at)
         if n.next == hash && n.end - n.at == name.a && std.bytes.eq(doc.text[n.at.to_u64()..n.end.to_u64()], bytes(r.h, doc, name)) { return at_node(doc, at + 1) }
-        at = doc.nodes[at + 1].next.to_u64()
+        at = doc.behind(at + 1)
     }
     NOTHING
 }
@@ -119,7 +121,8 @@ priv fn slice_key(mut r: Run, doc: Doc, from: Value, to: Value) -> Value {
 
 // Paths
 
-priv fn get_path(mut r: Run, doc: Doc, v: Value, path: Value, _all: bool) -> Value fails { Fault } {
+@inline(never)
+priv fn get_path(mut r: Run, doc: Doc, v: Value, path: Value) -> Value fails { Fault } {
     if !is_list(path) { fail error(mut r, "Path must be specified as an array") }
     let x = v
     for k in children(mut r.h, doc, path) {
@@ -130,15 +133,18 @@ priv fn get_path(mut r: Run, doc: Doc, v: Value, path: Value, _all: bool) -> Val
 }
 
 /// `v` with `x` at the end of a path, whose keys from `i` on are left.
+@inline(never)
 priv fn set_path(mut r: Run, doc: Doc, v: Value, keys: Vec<Value>, i: u64, x: Value) -> Value fails { Fault } {
     if i == keys.len() { return x }
     let key = keys[i]
     if is_list(key) { fail error(mut r, "Cannot update field at array index of array") }
-    let old = if i + 1 == keys.len() && !(is_text(key) || is_number(key)) { index(mut r, doc, v, key)? } else if i + 1 == keys.len() { NOTHING } else { index(mut r, doc, v, key)? }
+    // What the last key leads to is replaced, so it isn't looked at.
+    let old = if i + 1 == keys.len() && (is_text(key) || is_number(key)) { NOTHING } else { index(mut r, doc, v, key)? }
     let new = set_path(mut r, doc, old, keys, i + 1, x)?
     put(mut r, doc, v, key, new)?
 }
 
+@inline(never)
 priv fn put(mut r: Run, doc: Doc, v: Value, key: Value, x: Value) -> Value fails { Fault } {
     if is_text(key) && (is_object(v) || v.kind is .Null) {
         let to = if v.kind is .Null { r.h.object(1) } else { v }
@@ -167,6 +173,7 @@ priv fn put(mut r: Run, doc: Doc, v: Value, key: Value, x: Value) -> Value fails
 }
 
 /// `v` without what the paths lead to.
+@inline(never)
 priv fn del_paths(mut r: Run, doc: Doc, v: Value, paths: Vec<Value>) -> Value fails { Fault } {
     let all: Vec<Vec<Value>> = []
     for x in sorted(mut r, doc, paths, paths) {
@@ -179,6 +186,7 @@ priv fn del_paths(mut r: Run, doc: Doc, v: Value, paths: Vec<Value>) -> Value fa
 
 /// Paths with the same key at `depth` stand together, the shortest first. What goes from one list goes at once, so that
 /// every index means the list as it was.
+@inline(never)
 priv fn del_sorted(mut r: Run, doc: Doc, v: Value, paths: [Vec<Value>], depth: u64) -> Value fails { Fault } {
     let out = v
     let gone: Vec<Value> = []
@@ -235,6 +243,7 @@ priv fn keys_of(r: Run, path: u32) -> Vec<Value> {
 }
 
 /// `path = value`
+@inline(never)
 priv fn assign(mut r: Run, p: Program, doc: Doc, path: u32, home: u32, v: Value, x: Value) -> Value needs { Maths } fails { Fault } {
     let count = r.places.len()
     let bin = collect(mut r, p, doc, path, home, v, ROOT)?
@@ -252,6 +261,7 @@ priv fn assign(mut r: Run, p: Program, doc: Doc, path: u32, home: u32, v: Value,
 }
 
 /// `path |= body`, or `path op= x` without a body. Where the body gives nothing, the place is deleted.
+@inline(never)
 priv fn update(mut r: Run, p: Program, doc: Doc, path: u32, body: u32, op: Op, x: Value, home: u32, v: Value) -> Value needs { Maths } fails { Fault } {
     let count = r.places.len()
     let bin = collect(mut r, p, doc, path, home, v, ROOT)?
@@ -300,6 +310,7 @@ priv fn cannot(mut r: Run, doc: Doc, a: Value, b: Value, what: str) -> Fault {
     error(mut r, "${x} and ${y} cannot be ${what}")
 }
 
+@inline(never)
 pub fn math(mut r: Run, doc: Doc, op: Op, a: Value, b: Value) -> Value fails { Fault } {
     let numbers = is_number(a) && is_number(b)
     match op {
@@ -350,8 +361,7 @@ pub fn math(mut r: Run, doc: Doc, op: Op, a: Value, b: Value) -> Value fails { F
             let less = children(mut r.h, doc, b)
             let out: Vec<Value> = []
             for x in children(mut r.h, doc, a) {
-                let found = false
-                for y in less { if same(mut r.h, doc, x, y) { found = true; break } }
+                let found = for y in less { if same(mut r.h, doc, x, y) { break true } } else { false }
                 if !found { out.push(x) }
             }
             r.h.list(out)
@@ -377,6 +387,7 @@ pub fn math(mut r: Run, doc: Doc, op: Op, a: Value, b: Value) -> Value fails { F
 }
 
 /// `a * b` of objects: where both have an object, those are merged too.
+@inline(never)
 priv fn merged(mut r: Run, doc: Doc, a: Value, b: Value) -> Value {
     let out = a
     for m in members(mut r.h, doc, b) {
@@ -387,6 +398,7 @@ priv fn merged(mut r: Run, doc: Doc, a: Value, b: Value) -> Value {
     out
 }
 
+@inline(never)
 priv fn split(mut r: Run, doc: Doc, a: Value, b: Value) -> Value {
     let x = plain(mut r.h, doc, a)
     let y = plain(mut r.h, doc, b)
@@ -500,6 +512,7 @@ priv fn need_list(mut r: Run, doc: Doc, v: Value, what: str) -> Vec<Value> fails
     children(mut r.h, doc, v)
 }
 
+@inline(never)
 priv fn indices(mut r: Run, doc: Doc, v: Value, part: Value) -> Value fails { Fault } {
     let out: Vec<Value> = []
     if is_text(v) && is_text(part) {
@@ -520,8 +533,7 @@ priv fn indices(mut r: Run, doc: Doc, v: Value, part: Value) -> Value fails { Fa
         if few.is_empty() { return if is_list(part) { r.h.list([]) } else { NOTHING } }
         for i in 0..all.len() {
             if i + few.len() > all.len() { break }
-            let found = true
-            for k in 0..few.len() { if !same(mut r.h, doc, all[i + k], few[k]) { found = false; break } }
+            let found = for k in 0..few.len() { if !same(mut r.h, doc, all[i + k], few[k]) { break false } } else { true }
             if found { out.push(number(i.to_f64())) }
         }
         return r.h.list(out)
@@ -540,8 +552,7 @@ priv fn contains(mut r: Run, doc: Doc, a: Value, b: Value) -> bool fails { Fault
     if is_list(a) && is_list(b) {
         let all = children(mut r.h, doc, a)
         for y in children(mut r.h, doc, b) {
-            let found = false
-            for x in all { if contained(mut r, doc, x, y)? { found = true; break } }
+            let found = for x in all { if contained(mut r, doc, x, y)? { break true } } else { false }
             if !found { return false }
         }
         return true
@@ -565,6 +576,7 @@ priv fn to_text(mut r: Run, doc: Doc, v: Value) -> Value {
     r.h.str(out)
 }
 
+@inline(never)
 priv fn format(mut r: Run, doc: Doc, how: Format, v: Value, mut out: std.bytes.Bytes) fails { Fault } {
     match how {
         .Plain => {
@@ -650,6 +662,7 @@ priv fn format(mut r: Run, doc: Doc, how: Format, v: Value, mut out: std.bytes.B
 }
 
 /// Reads one JSON value from a text and keeps it in the heap.
+@inline(never)
 priv fn from_json(mut r: Run, d: Vec<u8>) -> Value fails { Fault } {
     let nodes: Vec<Node> = []
     let reader = Reader.new()
@@ -660,7 +673,7 @@ priv fn from_json(mut r: Run, d: Vec<u8>) -> Value fails { Fault } {
         if got is .Err(e) { bad = e.what.clone() } else if skip_blank(d, at) < d.len() { bad = "Unexpected extra JSON values" }
     }
     if bad != "" { fail error(mut r, "${bad} (while parsing '${std.text.from_utf8_lossy(d)}')") }
-    let doc = Doc { text: d, nodes }
+    let doc = Doc { text: d, parts: [nodes] }
     kept(mut r.h, doc, at_node(doc, 0))
 }
 
@@ -696,10 +709,67 @@ priv fn need_number(mut r: Run, doc: Doc, v: Value) -> f64 fails { Fault } {
 
 // Functions with one value
 
-priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, count: u32, home: u32, v: Value, base: u64) -> Value needs { Maths } fails { Fault } {
-    // A function that runs a filter has no arguments in `values`.
-    let a = if count > 0 && !takes_filter(name) { r.values[base] } else { NOTHING }
+/// Those that run a filter themselves, and the like of them without one.
+@inline(never)
+priv fn with_filter(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, count: u32, home: u32, v: Value) -> Value needs { Maths } fails { Fault } {
     let f = if count > 0 { p.parts[first] } else { NONE }
+    match name {
+        .SortBy => {
+            let all = need_list(mut r, doc, v, "sorted")?
+            let keys = keys_by(mut r, p, doc, f, home, all)?
+            let out = sorted(mut r, doc, all, keys)
+            r.h.list(out)
+        }
+        .GroupBy | .UniqueBy | .Unique => {
+            let all = need_list(mut r, doc, v, if name is .GroupBy { "grouped" } else { "sorted" })?
+            let keys = if name is .Unique { all.clone() } else { keys_by(mut r, p, doc, f, home, all)? }
+            let pairs = sorted_pairs(mut r, doc, all, keys)
+            let out: Vec<Value> = []
+            let i: u64 = 0
+            while i < pairs.len() {
+                let j = i + 1
+                while j < pairs.len() && same(mut r.h, doc, pairs[i].0, pairs[j].0) { j += 1 }
+                if name is .GroupBy {
+                    let group: Vec<Value> = [x.1 for x in pairs.view_of()[i..j]]
+                    out.push(r.h.list(group))
+                } else { out.push(pairs[i].1) }
+                i = j
+            }
+            r.h.list(out)
+        }
+        .Min | .Max | .MinBy | .MaxBy => {
+            let all = need_list(mut r, doc, v, "iterated over")?
+            if all.is_empty() { return NOTHING }
+            let keys = if name is .Min | .Max { all.clone() } else { keys_by(mut r, p, doc, f, home, all)? }
+            let least = name is .Min | .MinBy
+            let best: u64 = 0
+            for i in 1..all.len() { if (compare(mut r.h, doc, keys[i], keys[best]) is .Less) == least { best = i } }
+            all[best]
+        }
+        .Last => {
+            let to = follow(mut r, .Last { found: false, path: 0 }, NOTHING)
+            each(mut r, p, doc, f, home, v, 0, to)?
+            let x = r.state[to]
+            unfollow(mut r)
+            x
+        }
+        .IsEmpty => {
+            let bin = new_bin(mut r)
+            let to = follow(mut r, .Collect { bin, paths: false }, NOTHING)
+            limited(mut r, p, doc, f, home, v, 0, 1, to)?
+            unfollow(mut r)
+            r.bins_used -= 1
+            yes(r.bins[bin].is_empty())
+        }
+        .Replace => replace(mut r, p, doc, first, home, v)?
+        _ => fail refused(mut r, "this function has no single value")
+    }
+}
+
+@inline(never)
+priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, count: u32, home: u32, v: Value, base: u64) -> Value needs { Maths } fails { Fault } {
+    if takes_filter(name) || name is .Unique | .Min | .Max { return with_filter(mut r, p, doc, name, first, count, home, v)? }
+    let a = if count > 0 { r.values[base] } else { NOTHING }
     match name {
         .Negate => {
             if !is_number(a) {
@@ -820,38 +890,6 @@ priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, cou
             let out = sorted(mut r, doc, all, all)
             r.h.list(out)
         }
-        .SortBy => {
-            let all = need_list(mut r, doc, v, "sorted")?
-            let keys = keys_by(mut r, p, doc, f, home, all)?
-            let out = sorted(mut r, doc, all, keys)
-            r.h.list(out)
-        }
-        .GroupBy | .UniqueBy | .Unique => {
-            let all = need_list(mut r, doc, v, if name is .GroupBy { "grouped" } else { "sorted" })?
-            let keys = if name is .Unique { all.clone() } else { keys_by(mut r, p, doc, f, home, all)? }
-            let pairs = sorted_pairs(mut r, doc, all, keys)
-            let out: Vec<Value> = []
-            let i: u64 = 0
-            while i < pairs.len() {
-                let j = i + 1
-                while j < pairs.len() && same(mut r.h, doc, pairs[i].0, pairs[j].0) { j += 1 }
-                if name is .GroupBy {
-                    let group: Vec<Value> = [x.1 for x in pairs.view_of()[i..j]]
-                    out.push(r.h.list(group))
-                } else { out.push(pairs[i].1) }
-                i = j
-            }
-            r.h.list(out)
-        }
-        .Min | .Max | .MinBy | .MaxBy => {
-            let all = need_list(mut r, doc, v, "iterated over")?
-            if all.is_empty() { return NOTHING }
-            let keys = if name is .Min | .Max { all.clone() } else { keys_by(mut r, p, doc, f, home, all)? }
-            let least = name is .Min | .MinBy
-            let best: u64 = 0
-            for i in 1..all.len() { if (compare(mut r.h, doc, keys[i], keys[best]) is .Less) == least { best = i } }
-            all[best]
-        }
         .Flatten | .FlattenTo => {
             let depth = if name is .Flatten { 1e9 } else { need_number(mut r, doc, a)? }
             if depth < 0.0 { fail error(mut r, "flatten depth must not be negative") }
@@ -963,7 +1001,7 @@ priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, cou
             r.h.stamp = r.stamps
             set_path(mut r, doc, v, keys, 0, r.values[base + 1])?
         }
-        .GetPath => get_path(mut r, doc, v, a, true)?
+        .GetPath => get_path(mut r, doc, v, a)?
         .DelPaths => {
             if !is_list(a) { fail error(mut r, "Paths must be specified as an array") }
             let paths = children(mut r.h, doc, a)
@@ -972,26 +1010,10 @@ priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, cou
             r.h.stamp = r.stamps
             del_paths(mut r, doc, v, paths)?
         }
-        .Last => {
-            let to = follow(mut r, .Last { found: false, path: 0 }, NOTHING)
-            each(mut r, p, doc, f, home, v, 0, to)?
-            let x = r.state[to]
-            unfollow(mut r)
-            x
-        }
-        .IsEmpty => {
-            let bin = new_bin(mut r)
-            let to = follow(mut r, .Collect { bin, paths: false }, NOTHING)
-            limited(mut r, p, doc, f, home, v, 0, 1, to)?
-            unfollow(mut r)
-            r.bins_used -= 1
-            yes(r.bins[bin].is_empty())
-        }
         .Test => {
             let found = matches(mut r, doc, v, a, r.values[base + 1], true)?
             yes(!found.is_empty())
         }
-        .Replace => replace(mut r, p, doc, first, home, v)?
         .Debug | .Stderr => {
             let out = std.bytes.Bytes.new()
             write(mut r.h, doc, v, COMPACT, 0, mut out)
@@ -1019,6 +1041,7 @@ priv fn flatten(mut r: Run, doc: Doc, v: Value, depth: f64, mut out: Vec<Value>)
     for x in children(mut r.h, doc, v) { if is_list(x) && depth != 0.0 { flatten(mut r, doc, x, depth - 1.0, mut out) } else { out.push(x) } }
 }
 
+@inline(never)
 priv fn join(mut r: Run, doc: Doc, v: Value, by: Value) -> Value fails { Fault } {
     if !is_list(v) && !is_object(v) { fail cannot_iterate(mut r, doc, v) }
     let all = children(mut r.h, doc, v)
@@ -1036,6 +1059,7 @@ priv fn join(mut r: Run, doc: Doc, v: Value, by: Value) -> Value fails { Fault }
 }
 
 /// Members from pairs. A key is under `key`, `name`, `Name` or `Key`, a value under `value` or `Value`.
+@inline(never)
 priv fn from_entries(mut r: Run, doc: Doc, v: Value) -> Value fails { Fault } {
     if !is_list(v) && !is_object(v) { fail cannot_iterate(mut r, doc, v) }
     let out = r.h.object(size(v))
@@ -1125,6 +1149,7 @@ priv fn folds_long(text: str) -> bool {
 }
 
 /// All places where a pattern matches, as jq's `match` shows them. `quick` wants to know only whether there is one.
+@inline(never)
 priv fn matches(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, quick: bool) -> Vec<Value> fails { Fault } {
     let (hits, text) = found(mut r, doc, v, pattern, flags, quick)?
     if quick { return [NOTHING for _h in hits] }
@@ -1167,6 +1192,7 @@ priv fn matches(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, qu
 }
 
 /// What a pattern finds in a text, and that text without escapes.
+@inline(never)
 priv fn found(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, quick: bool) -> (Vec<Hit>, Value) fails { Fault } {
     if !is_text(v) {
         let text = shown(mut r, doc, v)
@@ -1260,6 +1286,7 @@ priv fn found(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, quic
 }
 
 /// `sub(pattern; text; flags)`. The text is made from the groups that have names.
+@inline(never)
 priv fn replace(mut r: Run, p: Program, doc: Doc, first: u32, home: u32, v: Value) -> Value needs { Maths } fails { Fault } {
     let pattern = only(mut r, p, doc, p.parts[first], home, v)?
     let flags = only(mut r, p, doc, p.parts[first + 2], home, v)?

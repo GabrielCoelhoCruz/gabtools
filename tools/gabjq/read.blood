@@ -28,9 +28,17 @@ pub struct Value { kind: Kind, a: u32, b: u64 }
 @derive(Copy)
 pub struct Node { at: u32, end: u32, next: u32, count: u32, kind: Kind, odd: bool, slow: bool }
 
-/// Input and what was read of it. `odd` marks a value that can't be printed as it stands, `slow` an object with keys
+/// Input and what was read of it. Several workers can read, so the nodes come in parts. The number of a node has its part
+/// in the high 32 bits, and `next` counts within a part. `odd` marks a value that can't be printed as it stands, `slow` an object with keys
 /// that are escaped or occur twice.
-pub struct Doc { text: [u8], nodes: Vec<Node> }
+pub struct Doc { text: [u8], parts: Vec<Vec<Node>> }
+
+@inline
+pub fn Doc.node(doc: Doc, i: u64) -> Node { doc.parts[i >> 32][i & 0xffff_ffff] }
+
+/// The number of the node behind a value and all it holds.
+@inline
+pub fn Doc.behind(doc: Doc, i: u64) -> u64 { i >> 32 << 32 | doc.node(i).next.to_u64() }
 
 /// What is wrong with the input, and where.
 pub struct Bad { what: str, at: u64 }
@@ -326,7 +334,7 @@ pub fn zeros(mut v: Vec<u32>, size: u64) {
 /// The value at a node.
 @inline
 pub fn at_node(doc: Doc, i: u64) -> Value {
-    let n = doc.nodes[i]
+    let n = doc.node(i)
     match n.kind {
         .DocList | .DocObject => Value { kind: n.kind, a: n.count, b: i }
         .DocStr | .DocEscaped | .DocDigits => Value { kind: n.kind, a: n.end - n.at, b: n.at.to_u64() }

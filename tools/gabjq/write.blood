@@ -28,7 +28,7 @@ pub fn write(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64, mut out: std
             h.text.truncate(from)
         }
         .DocList | .DocObject => {
-            let n = doc.nodes[v.b]
+            let n = doc.node(v.b)
             if !n.odd && s.indent == 0 && !s.sorted && !s.ascii { out.push_bytes(doc.text[n.at.to_u64()..n.end.to_u64()]) } else if n.kind is .DocList { write_node_list(mut h, doc, v, s, depth, mut out) } else if s.sorted || n.slow { write_members(mut h, doc, v, s, depth, mut out) } else { write_node_object(mut h, doc, v, s, depth, mut out) }
         }
         .List => {
@@ -61,7 +61,7 @@ priv fn write_node_list(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64, m
         if i > 0 { out.push_byte(',') }
         line(mut out, s, depth + 1)
         write(mut h, doc, at_node(doc, at), s, depth + 1, mut out)
-        at = doc.nodes[at].next.to_u64()
+        at = doc.behind(at)
     }
     line(mut out, s, depth)
     out.push_byte(']')
@@ -78,7 +78,7 @@ priv fn write_node_object(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64,
         out.push_byte(':')
         if s.indent > 0 { out.push_byte(' ') }
         write(mut h, doc, at_node(doc, at + 1), s, depth + 1, mut out)
-        at = doc.nodes[at + 1].next.to_u64()
+        at = doc.behind(at + 1)
     }
     line(mut out, s, depth)
     out.push_byte('}')

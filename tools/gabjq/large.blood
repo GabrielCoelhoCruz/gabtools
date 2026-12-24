@@ -1,0 +1,226 @@
+/// Reading and running on several processors at once.
+namespace gabjq
+
+/// What was read: the nodes, where each value starts among them, and what is wrong behind the last.
+pub struct Read { parts: Vec<Vec<Node>>, starts: Vec<u64>, bad: Option<Bad> }
+
+/// A text shorter than this isn't worth sharing.
+const SPLIT: u64 = 1_048_576
+
+/// Cuts a text where a line starts that can start a value. A cut inside of one shows when the piece before is read.
+priv fn cuts(d: [u8], count: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let size = d.len() / count + 1
+    let from: u64 = 0
+    while from < d.len() {
+        let to = from + size
+        while to < d.len() {
+            to = std.bytes.find_byte(d, to, d.len(), '\n') + 1
+            if to < d.len() && d[to] > ' ' && d[to] != ']' && d[to] != '}' && d[to] != ',' { break }
+        }
+        if to > d.len() { to = d.len() }
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// A list of the values at these nodes.
+pub fn list_of(mut h: Heap, doc: Doc, starts: Vec<u64>) -> Value {
+    let all: Vec<Value> = Vec.with_capacity(starts.len())
+    for i in starts { all.push(at_node(doc, i)) }
+    h.list(all)
+}
+
+/// One node for every line, or for the whole text.
+pub fn read_lines(text: [u8], whole: bool) -> Read {
+    let out = Read { parts: [[]], starts: [], bad: .None }
+    if (try std.bytes.validate_utf8(text)) is .Err(e) {
+        out.bad = .Some(Bad { what: "the input isn't UTF-8", at: e.at })
+        return out
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = if whole { text.len() } else { std.bytes.find_byte(text, at, text.len(), '\n') }
+        let i = out.starts.len()
+        // A line isn't JSON, so nothing in it is an escape.
+        out.parts[0].push(Node { at: at.to_u32(), end: end.to_u32(), next: (i + 1).to_u32(), count: 0, kind: .DocStr, odd: true, slow: false })
+        out.starts.push(i)
+        at = end + 1
+    }
+    out
+}
+
+/// The nodes of the values between two places, their starts, and where reading stopped.
+priv struct Piece { nodes: Vec<Node>, starts: Vec<u64>, at: u64, bad: Option<Bad> }
+
+/// Reads values up to `to`. In a list there is a comma between them.
+priv fn read_piece(text: [u8], from: u64, to: u64, listed: bool) -> Piece {
+    let out = Piece { nodes: Vec.with_capacity<Node>((to - from) / 12), starts: [], at: from, bad: .None }
+    if (try std.bytes.validate_utf8(text[from..to])) is .Err(e) {
+        out.bad = .Some(Bad { what: "the input isn't UTF-8", at: from + e.at })
+        return out
+    }
+    let reader = Reader.new()
+    let d = text[..to]
+    loop {
+        out.at = skip_blank(text, out.at)
+        if out.at >= to { break }
+        out.starts.push(out.nodes.len())
+        let got = try read_value(if listed { text } else { d }, mut out.at, mut reader, mut out.nodes)
+        if got is .Err(e) {
+            out.starts.truncate(out.starts.len() - 1)
+            out.bad = .Some(e)
+            break
+        }
+        if !listed { continue }
+        out.at = skip_blank(text, out.at)
+        if out.at >= text.len() || text[out.at] != ',' { break }
+        out.at = skip_blank(text, out.at + 1)
+    }
+    out
+}
+
+/// Puts pieces together. The first keeps its starts, those of the others get the number of their part.
+priv fn together(move pieces: Vec<Piece>) -> Read {
+    let out = Read { parts: [], starts: [], bad: .None }
+    for p in move pieces {
+        let high = out.parts.len() << 32
+        for s in p.starts { out.starts.push(high | s) }
+        out.parts.push(move p.nodes)
+        out.bad = move p.bad
+    }
+    out
+}
+
+/// Reads all values of a text.
+pub fn read_values(text: [u8]) -> Read needs { std.tasks.Tasks } {
+    let count = if text.len() < SPLIT { 1 } else { std.tasks.Tasks.width() * 2 }
+    let pieces = std.tasks.par_map_dynamic(cuts(text, count), 1) { c => read_piece(text, c.0, c.1, false) }
+    for i in 0..pieces.len() { if pieces[i].bad is .Some(_) {
+        // Perhaps it was only cut badly. From here on the text is read in one go.
+        let from = cuts(text, count)[i].0
+        pieces.truncate(i)
+        pieces.push(read_piece(text, from, text.len(), false))
+        break
+    } }
+    together(move pieces)
+}
+
+/// Reads a large list, the first value of a text, from `at` on, which goes behind it. `None` says that it has to be read
+/// in one go, and leaves `at` alone.
+///
+/// The list is cut where an element seems to start: where the text looks as it does before the second one. That may be
+/// inside of a text or a deeper list. But the piece before a cut starts at an element and is read element by element. If
+/// it doesn't stop just at the cut, the cut was wrong, and nothing of this is used.
+pub fn read_list(text: [u8], mut at: u64) -> Option<Read> needs { std.tasks.Tasks } {
+    let first = skip_blank(text, at + 1)
+    let reader = Reader.new()
+    let nodes: Vec<Node> = []
+    let end = first
+    if (try read_value(text, mut end, mut reader, mut nodes)) is .Err(_) { return .None }
+    let second = skip_blank(text, end)
+    if second >= text.len() || text[second] != ',' { return .None }
+    second = skip_blank(text, second + 1)
+    // An object is known by its first key.
+    let known = second
+    if nodes[0].kind is .DocObject { known = std.num.min<u64>(std.bytes.find_byte(text, second, text.len(), ':'), second + 40) } else if nodes[0].kind is .DocList { known += 1 }
+    if known >= text.len() { return .None }
+    let mark = text[end..known]
+    let count = std.tasks.Tasks.width() * 2
+    let size = (text.len() - first) / count + 1
+    let from: Vec<u64> = [first]
+    for k in 1..count {
+        let last = from[from.len() - 1]
+        let near = first + k * size
+        if near <= last { continue }
+        let .Some(hit) = find(text, mark, near) else { break }
+        from.push(hit + (second - end))
+    }
+    let numbers: Vec<u64> = [i for i in 0..from.len()]
+    let pieces = std.tasks.par_map_dynamic(numbers, 1) { i => read_piece(text, from[i], if i + 1 < from.len() { from[i + 1] } else { text.len() }, true) }
+    for i in 0..pieces.len() {
+        if pieces[i].bad is .Some(_) { return .None }
+        if i + 1 < from.len() && pieces[i].at != from[i + 1] { return .None }
+    }
+    let close = pieces[pieces.len() - 1].at
+    if close >= text.len() || text[close] != ']' { return .None }
+    at = close + 1
+    .Some(together(move pieces))
+}
+
+/// What a filter does with a list at its top, if its elements can be shared among workers.
+@derive(Copy)
+priv enum Shape {
+    /// `.[] | f`: prints what `f` gives for each. Without `f` the element itself.
+    Apart { f: u32 },
+    /// `[.[] | f]` or `.`
+    Listed { f: u32 },
+    Whole,
+}
+
+priv fn shape_of(p: Program, root: u32) -> Shape {
+    match p.steps[root] {
+        .Here => .Listed { f: NONE }
+        .Each { of, .. } => if p.steps[of] is .Here { .Apart { f: NONE } } else { .Whole }
+        .Pipe { left, right } => if shape_of(p, left) is .Apart { f: NONE } { .Apart { f: right } } else { .Whole }
+        .List { body } if body != NONE => if shape_of(p, body) is .Apart { f } { .Listed { f } } else { .Whole }
+        _ => .Whole
+    }
+}
+
+/// Runs the filter on a list whose elements start at these nodes.
+pub fn on_list(job: Job, text: [u8], move parts: Vec<Vec<Node>>, starts: Vec<u64>) -> Done needs { Maths, std.tasks.Tasks } {
+    let doc = Doc { text, parts }
+    let shape = shape_of(job.program, job.root)
+    let failed: Option<bool> = .None
+    let halted: Option<u8> = .None
+    let (listed, f) = match shape { .Apart { f } => (false, f), .Listed { f } => (true, f), .Whole => (false, NONE) }
+    if shape is .Whole {
+        let r = runner(job)
+        let v = list_of(mut r.h, doc, starts)
+        let _ = step(mut r, job, doc, v, mut failed, mut halted)
+        return done_of(mut r, failed, halted, .None)
+    }
+    let size = starts.len() / (std.tasks.Tasks.width() * 4) + 1
+    let shares: Vec<u64> = [i for i in 0..(starts.len() + size - 1) / size]
+    let done = std.tasks.par_map_dynamic(shares, 1) { k =>
+        let r = runner(job)
+        r.inside = listed
+        let mark = r.h.mark()
+        let ended: Option<bool> = .None
+        let stopped: Option<u8> = .None
+        for i in k * size..std.num.min<u64>((k + 1) * size, starts.len()) {
+            if !run_step(mut r, job, doc, f, at_node(doc, starts[i]), mut ended, mut stopped) || ended is .Some(true) { break }
+            r.reset(mark)
+        }
+        done_of(mut r, ended, stopped, .None)
+    }
+    let all = done_of(mut runner(job), .Some(false), .None, .None)
+    if listed { all.out.push_byte('[') }
+    for d in move done {
+        // The first piece starts with the comma that stands before every element.
+        all.out.push_bytes(if listed && all.out.len() == 1 && d.out.len() > 0 { d.out.view_range(1, d.out.len()) } else { d.out.view_of() })
+        all.errors.push(d.errors)
+        if d.printed {
+            all.printed = true
+            all.last_true = d.last_true
+        }
+        if d.failed is .Some(true) {
+            all.failed = .Some(true)
+            // For -e, what an input printed before an error doesn't count.
+            all.printed = false
+            all.last_true = false
+            if listed { all.out.clear() }
+            return all
+        }
+    }
+    if listed {
+        if all.out.len() > 1 { line(mut all.out, job.style, 0) }
+        all.out.push_byte(']')
+        if job.raw < 2 { all.out.push_byte('\n') }
+        all.printed = true
+        all.last_true = true
+    }
+    all
+}

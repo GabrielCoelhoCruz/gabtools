@@ -477,11 +477,45 @@ def compare(case):
 def smaller(case):
     """The first single document that still differs, to show a short example."""
     flags, filter, data = case
+    if len(data) > 100000: return compare(case)
     for line in data.split(b"\n"):
         one = (flags, filter, line + b"\n")
         r = compare(one)
         if r[0] == "different": return r
     return compare(case)
+
+def large():
+    """Inputs over a megabyte, which gabjq cuts up. Some are made so that a cut falls inside of a value."""
+    few = [document(3) for _ in range(300)]
+    many = [rng.choice(few) for _ in range(12000)]
+    record = lambda i: '{"id":%d,"s":"x,{\\"id\\":%d","in":[{"id":1},{"id":2}],"n":%s}' % (i, i, rng.choice(NUMBERS))
+    records = [record(i) for i in range(20000)]
+    lists = {
+        "elements": "[" + ",".join(many) + "]",
+        "records": "[" + ",".join(records) + "]",
+        "spaced": "[ " + ", ".join(records) + " ]\n",
+        "pretty": json.dumps([json.loads(r) for r in records[:12000]], indent=2),
+        "deep": "[[" + ",".join(records) + "],[" + ",".join(records[:9]) + "]]",
+        "numbers": "[" + ",".join(str(i) for i in range(200000)) + "]",
+        "texts": "[" + ",".join(json.dumps(rng.choice(TEXTS) + ",\"a\",") for _ in range(120000)) + "]",
+        "broken end": "[" + ",".join(records) + ",]",
+        "broken middle": "[" + ",".join(records[:9000]) + ",,1," + ",".join(records[9000:]) + "]",
+        "two lists": "[" + ",".join(records) + "][" + ",".join(records[:9000]) + "] 5 6",
+    }
+    lines = {
+        "lines": "\n".join(records) + "\n",
+        "mixed lines": "\n".join(many),
+        "pretty values": "\n".join(json.dumps(json.loads(r), indent=2) for r in records[:12000]),
+        "broken line": "\n".join(records[:15000] + ["{oops"] + records[15000:]),
+        "values over lines": "\n".join(r.replace(",", ",\n") for r in records),
+        "one long": '{"items":[' + ",\n".join(records) + "]}",
+    }
+    out = []
+    for text in lists.values():
+        for flags, f in [(["-c"], "."), ([], "."), (["-c"], ".[]"), (["-c"], ".[] | .id?"), (["-c"], "[.[] | .id?]"), (["-c"], "map(.id)"), (["-c"], ".[] | .id"), (["-c"], "length"), (["-ce"], ".[] | select(.id? == 5) | .n"), ([], "[.[] | select(.id? == 5)]"), (["-c"], "[.[] | empty]"), (["-c"], "map(.id?) | add"), (["-j"], ".[]"), (["-c"], ".[1]"), (["-c", "-s"], "length"), (["-c"], "[limit(3; .[])]"), (["--tab"], "map(.in?)")]: out.append((flags, f, text.encode()))
+    for text in lines.values():
+        for flags, f in [(["-c"], "."), (["-c"], ".id?"), (["-c"], ".id"), (["-c", "-s"], "length, .[7]"), (["-c", "-s"], "map(.id?)"), (["-c", "-n"], "[inputs | .id?] | length"), (["-c", "-n"], "reduce inputs as $x (0; . + 1)"), (["-r"], ".s?"), (["-R"], "length"), (["-c"], "[., input] | length"), (["-ce"], "select(.id? == 5)")]: out.append((flags, f, text.encode()))
+    return out
 
 def main():
     start = time.time()
@@ -496,6 +530,7 @@ def main():
     cases += [(["-c", "-n"], f, b"1 2 3 4") for f in ["input", "[inputs]", "input, input", "reduce inputs as $x (0; .+$x)", "[limit(2; inputs)]", "first(inputs)", ".", "[input, (input|.*2)]", "try input catch 1", "[.,input]"]]
     cases += [(f, ".", b"a b\n1\n\nlast") for f in (["-R"], ["-Rs"], ["-Rn"], ["-Rr"])] + [(["-Rn"], "[inputs]", b"a\nb\n"), (["-R"], "split(\" \")", b"a b\nc")]
     cases += [(["-c", "--arg", "x", "1", "--argjson", "y", '{"a":[1.0]}'], f, b"null") for f in ["$x, $y", "$ARGS", "[$x, $y.a]", "{$x, $y}", "$z", "$ENV.HOME, env.PATH"]]
+    cases += large()
     count = {"same": 0, "refused": 0, "different": 0, "skipped": 0, "looser": 0}
     refused, shown = {}, 0
     with ThreadPoolExecutor(6) as pool:

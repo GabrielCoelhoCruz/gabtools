@@ -64,6 +64,8 @@ pub struct Run {
     /// How many updates there were.
     stamps: u64
     levels: u64
+    /// Where the stack was at the start.
+    stack: u64
     style: Style
     /// 1 prints texts as they are, 2 without a line end.
     raw: u64
@@ -73,6 +75,10 @@ pub struct Run {
     inputs: Vec<u64>
     /// What is wrong with the input behind them, if something is.
     broken: str
+    /// The list of all inputs, for `input` with -n and -s.
+    waiting: Option<Value>
+    /// What is printed are elements of a list. Each gets a comma before it.
+    inside: bool
     printed: bool
     last_true: bool
     regexes: Vec<Compiled>
@@ -80,11 +86,11 @@ pub struct Run {
 }
 
 pub fn Run.new(h: Heap, style: Style, raw: u64) -> Run {
-    Run { h: h.clone(), bound: [Bound { before: 0, value: NOTHING, step: 0, home: 0 }], next: [.Print], state: [NOTHING], places: [Place { before: 0, key: NOTHING }, Place { before: 0, key: NOTHING }, Place { before: 0, key: NOTHING }], bins: [], bins_used: 0, values: [], tries: 0, labels: 0, stamps: 1, levels: 0, style, raw, out: std.bytes.Bytes.new(), errors: "", inputs: [], broken: "", printed: false, last_true: false, regexes: [], now: 0.0 }
+    Run { h: h.clone(), bound: [Bound { before: 0, value: NOTHING, step: 0, home: 0 }], next: [.Print], state: [NOTHING], places: [Place { before: 0, key: NOTHING }, Place { before: 0, key: NOTHING }, Place { before: 0, key: NOTHING }], bins: [], bins_used: 0, values: [], tries: 0, labels: 0, stamps: 1, levels: 0, stack: 0, style, raw, out: std.bytes.Bytes.new(), errors: "", inputs: [], broken: "", waiting: .None, inside: false, printed: false, last_true: false, regexes: [], now: 0.0 }
 }
 
 /// Runs the filter on one input. It prints to `out`.
-pub fn Run.input(mut r: Run, p: Program, doc: Doc, root: u32, v: Value) needs { Maths } fails { Fault } { each(mut r, p, doc, root, 0, v, 0, 0)? }
+pub fn Run.input(mut r: Run, p: Program, doc: Doc, root: u32, v: Value) needs { Maths } fails { Fault } { if root == NONE { print(mut r, doc, v) } else { each(mut r, p, doc, root, 0, v, 0, 0)? } }
 
 /// Forgets all of the last input but `out`.
 pub fn Run.reset(mut r: Run, m: Mark) {
@@ -148,6 +154,7 @@ priv fn new_bin(mut r: Run) -> u64 {
 }
 
 /// All values of a step, in a bin that the caller gives back by lowering `bins_used`.
+@inline(never)
 priv fn collect(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, path: u32) -> u64 needs { Maths } fails { Fault } {
     let bin = new_bin(mut r)
     let then = follow(mut r, .Collect { bin, paths: path != 0 }, NOTHING)
@@ -179,6 +186,7 @@ priv fn bind(mut r: Run, home: u32, value: Value) -> u32 {
 }
 
 /// Binds the variables of a pattern and returns the entry of the last.
+@inline(never)
 priv fn bind_all(mut r: Run, p: Program, doc: Doc, pattern: Pattern, home: u32, v: Value, input: Value) -> u32 needs { Maths } fails { Fault } {
     let e = home
     match pattern {
@@ -293,14 +301,22 @@ priv fn with_path(n: Next, path: u32) -> Next {
     }
 }
 
+@inline(never)
 priv fn lost(mut r: Run, doc: Doc, v: Value) -> Fault {
     let text = start_of(mut r, doc, v, 26)
     error(mut r, "Invalid path expression with result ${text}")
 }
 
+@inline(never)
 priv fn print(mut r: Run, doc: Doc, v: Value) {
     r.printed = true
     r.last_true = is_true(v)
+    if r.inside {
+        r.out.push_byte(',')
+        line(mut r.out, r.style, 1)
+        write(mut r.h, doc, v, r.style, 1, mut r.out)
+        return
+    }
     if r.raw > 0 && is_text(v) {
         let x = plain(mut r.h, doc, v)
         r.out.push_bytes(bytes(r.h, doc, x))
@@ -314,39 +330,112 @@ priv fn truth_of(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Valu
     unfollow(mut r)
 }
 
-/// How many calls may be inside each other. A deeper one ends with an error before the stack does.
-const LEVELS: u64 = 4_000
+/// How much of the stack steps inside each other may use. A thread has 8 MB, and printing or comparing needs some too.
+const STACK: u64 = 5_500_000
 
-priv fn enter(mut r: Run) fails { Fault } {
+/// Where the stack is now.
+@inline(never)
+priv fn stack_place() -> u64 needs { Maths } {
+    let spot: [u8; 1] = [1]
+    Maths.memchr(spot, 1, 1)
+}
+
+/// Counts a step inside another. One that is too deep ends with an error before the stack does.
+@inline
+priv fn enter(mut r: Run) needs { Maths } fails { Fault } {
     r.levels += 1
-    if r.levels > LEVELS { fail refused(mut r, "the filter calls itself more than ${LEVELS} times deep, which isn't supported") }
+    if r.levels % 8 != 0 { return }
+    let here = stack_place()
+    if r.levels == 8 || here > r.stack { r.stack = here }
+    if r.stack - here > STACK { fail refused(mut r, "filters this deep inside each other aren't supported") }
 }
 
 /// Hands every value of a step to `then`.
 pub fn each(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
-    if path == 0 && p.single[step] {
-        let x = one(mut r, p, doc, step, home, v)?
-        give(mut r, p, doc, then, x, 0)?
-        return
+    enter(mut r)?
+    let count = r.bound.len()
+    walk_steps(mut r, p, doc, step, home, v, path, then)?
+    r.bound.truncate(count)
+    r.levels -= 1
+}
+
+/// `each` without the tidying up. What comes last in a step is done in the same loop, so a function that calls itself at
+/// its end needs no more stack for it.
+@inline
+priv fn walk_steps(mut r: Run, p: Program, doc: Doc, first: u32, start: u32, input: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
+    let (step, home, v) = (first, start, input)
+    while path != 0 || !p.single[step] {
+        match p.steps[step] {
+            .Here => return give(mut r, p, doc, then, v, path)?
+            .Pipe { left, right } => {
+                if !p.single[left] || path != 0 { return piped(mut r, p, doc, left, right, home, v, path, then)? }
+                v = one(mut r, p, doc, left, home, v)?
+                step = right
+            }
+            .Comma { left, right } => {
+                each(mut r, p, doc, left, home, v, path, then)?
+                step = right
+            }
+            .If { when, yes, no } => {
+                if !p.single[when] { return chosen(mut r, p, doc, step, when, home, v, path, then)? }
+                step = if is_true(one(mut r, p, doc, when, home, v)?) { yes } else { no }
+            }
+            .Bind { from, names, body } => {
+                if !p.single[from] { return bound_each(mut r, p, doc, step, from, home, v, path, then)? }
+                let x = one(mut r, p, doc, from, home, v)?
+                home = bind_all(mut r, p, doc, p.patterns[names], home, x, v)?
+                step = body
+            }
+            .Call { body, up: n, first: a, count } => {
+                let e = up(r, home, n)
+                for i in a..a + count {
+                    r.bound.push(Bound { before: e, value: NOTHING, step: p.parts[i], home })
+                    e = (r.bound.len() - 1).to_u32()
+                }
+                if r.bound.len() > 50_000_000 { fail refused(mut r, "a function that calls itself this often isn't supported") }
+                home = e
+                step = body
+            }
+            .Param { up: n } => {
+                let b = r.bound[up(r, home, n)]
+                home = b.home
+                step = b.step
+            }
+            _ => return other(mut r, p, doc, step, home, v, path, then)?
+        }
     }
+    let x = one(mut r, p, doc, step, home, v)?
+    give(mut r, p, doc, then, x, 0)?
+}
+
+@inline(never)
+priv fn piped(mut r: Run, p: Program, doc: Doc, left: u32, right: u32, home: u32, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
+    let to = follow(mut r, .On { step: right, home, then }, NOTHING)
+    each(mut r, p, doc, left, home, v, path, to)?
+    unfollow(mut r)
+}
+
+/// `if`, `and` and `or` on a test with several values.
+@inline(never)
+priv fn chosen(mut r: Run, p: Program, doc: Doc, step: u32, when: u32, home: u32, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
+    let to = follow(mut r, .Choose { step, home, input: v, path, then }, NOTHING)
+    each(mut r, p, doc, when, home, v, 0, to)?
+    unfollow(mut r)
+}
+
+@inline(never)
+priv fn bound_each(mut r: Run, p: Program, doc: Doc, step: u32, from: u32, home: u32, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
+    let to = follow(mut r, .Names { step, home, input: v, path, then }, NOTHING)
+    each(mut r, p, doc, from, home, v, 0, to)?
+    unfollow(mut r)
+}
+
+/// The steps that aren't as common.
+@inline(never)
+priv fn other(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
     match p.steps[step] {
-        .Here => give(mut r, p, doc, then, v, path)?
         .Const { value } => give(mut r, p, doc, then, value, after(path))?
         .Var { up: n } => give(mut r, p, doc, then, r.bound[up(r, home, n)].value, after(path))?
-        .Pipe { left, right } => {
-            if p.single[left] && path == 0 {
-                let x = one(mut r, p, doc, left, home, v)?
-                each(mut r, p, doc, right, home, x, 0, then)?
-                return
-            }
-            let to = follow(mut r, .On { step: right, home, then }, NOTHING)
-            each(mut r, p, doc, left, home, v, path, to)?
-            unfollow(mut r)
-        }
-        .Comma { left, right } => {
-            each(mut r, p, doc, left, home, v, path, then)?
-            each(mut r, p, doc, right, home, v, path, then)?
-        }
         .Field { of, name, hash, soft: true } if path == 0 && p.single[of] => {
             let x = one(mut r, p, doc, of, home, v)?
             if is_object(x) || x.kind is .Null {
@@ -354,35 +443,15 @@ pub fn each(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, pa
                 give(mut r, p, doc, then, y, 0)?
             }
         }
-        .Each { of, soft: false } => {
-            if path == 0 && p.single[of] {
-                let x = one(mut r, p, doc, of, home, v)?
-                spread(mut r, p, doc, x, 0, then)?
-                return
-            }
-            arguments_from(mut r, p, doc, step, home, v, path, 1, then)?
+        .Each { of, soft: false } if path == 0 && p.single[of] => {
+            let x = one(mut r, p, doc, of, home, v)?
+            spread(mut r, p, doc, x, 0, then)?
         }
-        .Field { .. } | .Each { .. } => arguments_from(mut r, p, doc, step, home, v, path, 1, then)?
-        .At { .. } => arguments_from(mut r, p, doc, step, home, v, path, 2, then)?
+        .Field { .. } | .Each { .. } | .Assign { .. } | .Change { .. } => arguments_from(mut r, p, doc, step, home, v, path, 1, then)?
+        .At { .. } | .Math { .. } => arguments_from(mut r, p, doc, step, home, v, path, 2, then)?
         .Slice { .. } => arguments_from(mut r, p, doc, step, home, v, path, 3, then)?
-        .Math { .. } => arguments_from(mut r, p, doc, step, home, v, path, 2, then)?
         .Make { count, .. } | .Text { count, .. } => arguments_from(mut r, p, doc, step, home, v, path, count, then)?
-        .Assign { .. } | .Change { .. } => arguments_from(mut r, p, doc, step, home, v, path, 1, then)?
-        .If { when, yes, no } => {
-            if p.single[when] {
-                let x = one(mut r, p, doc, when, home, v)?
-                each(mut r, p, doc, if is_true(x) { yes } else { no }, home, v, path, then)?
-                return
-            }
-            let to = follow(mut r, .Choose { step, home, input: v, path, then }, NOTHING)
-            each(mut r, p, doc, when, home, v, 0, to)?
-            unfollow(mut r)
-        }
-        .And { left, .. } | .Or { left, .. } => {
-            let to = follow(mut r, .Choose { step, home, input: v, path, then }, NOTHING)
-            each(mut r, p, doc, left, home, v, 0, to)?
-            unfollow(mut r)
-        }
+        .And { left, .. } | .Or { left, .. } => chosen(mut r, p, doc, step, left, home, v, path, then)?
         .Else { left, right } => {
             let to = follow(mut r, .Alternative { then }, NOTHING)
             each(mut r, p, doc, left, home, v, path, to)?
@@ -391,41 +460,10 @@ pub fn each(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, pa
             if !found { each(mut r, p, doc, right, home, v, path, then)? }
         }
         .Try { body, handler } => attempt(mut r, p, doc, body, handler, home, v, path, then)?
-        .Bind { from, names, body } => {
-            if p.single[from] {
-                let count = r.bound.len()
-                let x = one(mut r, p, doc, from, home, v)?
-                let e = bind_all(mut r, p, doc, p.patterns[names], home, x, v)?
-                each(mut r, p, doc, body, e, v, path, then)?
-                r.bound.truncate(count)
-                return
-            }
-            let to = follow(mut r, .Names { step, home, input: v, path, then }, NOTHING)
-            each(mut r, p, doc, from, home, v, 0, to)?
-            unfollow(mut r)
-        }
         .Reduce { start, .. } | .Foreach { start, .. } => {
             let to = follow(mut r, .Folded { step, home, input: v, path, then }, NOTHING)
             each(mut r, p, doc, start, home, v, path, to)?
             unfollow(mut r)
-        }
-        .Call { body, up: n, first, count } => {
-            enter(mut r)?
-            let kept = r.bound.len()
-            let e = up(r, home, n)
-            for i in first..first + count {
-                r.bound.push(Bound { before: e, value: NOTHING, step: p.parts[i], home })
-                e = (r.bound.len() - 1).to_u32()
-            }
-            each(mut r, p, doc, body, e, v, path, then)?
-            r.bound.truncate(kept)
-            r.levels -= 1
-        }
-        .Param { up: n } => {
-            enter(mut r)?
-            let b = r.bound[up(r, home, n)]
-            each(mut r, p, doc, b.step, b.home, v, path, then)?
-            r.levels -= 1
         }
         .Label { body } => {
             r.labels += 1
@@ -437,14 +475,15 @@ pub fn each(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, pa
             if got is .Err(f) { if !(f.stop is .Break) || f.id != id { fail f } }
         }
         .Break { up: n } => fail Fault { stop: .Break, value: NOTHING, id: r.bound[up(r, home, n)].value.b, past: std.u64.MAX }
-        .List { .. } | .Update { .. } => {
+        .Native { name, first, count } => native(mut r, p, doc, step, name, first, count, home, v, path, then)?
+        _ => {
             let x = one(mut r, p, doc, step, home, v)?
             give(mut r, p, doc, then, x, after(path))?
         }
-        .Native { name, first, count } => native(mut r, p, doc, step, name, first, count, home, v, path, then)?
     }
 }
 
+@inline(never)
 priv fn attempt(mut r: Run, p: Program, doc: Doc, body: u32, handler: u32, home: u32, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
     let held = hold(r)
     let failed: Option<Fault> = .None
@@ -468,29 +507,31 @@ priv fn attempt(mut r: Run, p: Program, doc: Doc, body: u32, handler: u32, home:
 }
 
 /// Each element of a list or value of an object.
+@inline(never)
 priv fn spread(mut r: Run, p: Program, doc: Doc, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
     if path == LOST { fail lost(mut r, doc, v) }
     if is_list(v) {
         let at = v.b + 1
         for i in 0..size(v) {
             let x = if v.kind is .List { r.h.cells[v.b + i] } else { at_node(doc, at) }
-            if v.kind is .DocList { at = doc.nodes[at].next.to_u64() }
+            if v.kind is .DocList { at = doc.behind(at) }
             give(mut r, p, doc, then, x, if path == 0 { 0 } else { step_to(mut r, path, number(i.to_f64())) })?
         }
         return
     }
     if !is_object(v) { fail cannot_iterate(mut r, doc, v) }
-    if v.kind is .DocObject && !doc.nodes[v.b].slow {
+    if v.kind is .DocObject && !doc.node(v.b).slow {
         let at = v.b + 1
         for _i in 0..v.a {
             give(mut r, p, doc, then, at_node(doc, at + 1), if path == 0 { 0 } else { step_to(mut r, path, at_node(doc, at)) })?
-            at = doc.nodes[at + 1].next.to_u64()
+            at = doc.behind(at + 1)
         }
         return
     }
     for m in members(mut r.h, doc, v) { give(mut r, p, doc, then, m.1, if path == 0 { 0 } else { step_to(mut r, path, m.0) })? }
 }
 
+@inline(never)
 priv fn cannot_iterate(mut r: Run, doc: Doc, v: Value) -> Fault {
     let text = shown(mut r, doc, v)
     error(mut r, "Cannot iterate over ${text}")
@@ -529,6 +570,7 @@ priv fn argument(p: Program, step: u32, i: u32) -> u32 {
 }
 
 /// Runs a step once for every combination of its arguments' values.
+@inline(never)
 priv fn arguments_from(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, path: u32, count: u32, then: u32) needs { Maths } fails { Fault } {
     let base = r.values.len()
     for _i in 0..count { r.values.push(NOTHING) }
@@ -572,6 +614,7 @@ priv fn order(p: Program, step: u32, i: u32) -> u32 {
 }
 
 /// A step whose arguments are known.
+@inline(never)
 priv fn finish(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, path: u32, base: u64, then: u32) needs { Maths } fails { Fault } {
     let s = p.steps[step]
     let x = if r.values.len() > base { r.values[base] } else { NOTHING }
@@ -603,7 +646,7 @@ priv fn finish(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value,
     if s is .Each { .. } { spread(mut r, p, doc, x, 0, then)?; return }
     if s is .Native { name: .Range, count, .. } { range(mut r, p, doc, base, count, path, then)?; return }
     if s is .Native { name: .GetPath, .. } {
-        let y = get_path(mut r, doc, v, x, true)?
+        let y = get_path(mut r, doc, v, x)?
         let to = path
         if path == LOST { fail lost(mut r, doc, v) }
         if path != 0 { for k in children(mut r.h, doc, x) { to = step_to(mut r, to, k) } }
@@ -627,6 +670,7 @@ priv fn finish(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value,
 priv fn is_soft(s: Step) -> bool { s is .Each { soft: true, .. } | .Field { soft: true, .. } | .At { soft: true, .. } | .Slice { soft: true, .. } }
 
 /// The value of a step from its arguments, which start at `base`.
+@inline(never)
 priv fn made(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, base: u64) -> Value needs { Maths } fails { Fault } {
     match p.steps[step] {
         .Field { name, hash, .. } => field(mut r, doc, r.values[base], name, hash)?
@@ -664,6 +708,7 @@ priv fn made(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, b
 }
 
 /// The value of a step that has exactly one.
+@inline(never)
 pub fn one(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value) -> Value needs { Maths } fails { Fault } {
     match p.steps[step] {
         .Here => v
@@ -714,7 +759,7 @@ pub fn one(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value) -> 
             y
         }
         .Update { path, body } => update(mut r, p, doc, path, body, .Add, NOTHING, home, v)?
-        .Native { name, first, count } if takes_filter(name) => function(mut r, p, doc, name, first, count, home, v, 0)?
+        .Native { name, first, count } if takes_filter(name) => with_filter(mut r, p, doc, name, first, count, home, v)?
         .Make { count, .. } | .Text { count, .. } | .Native { count, .. } => with_arguments(mut r, p, doc, step, home, v, count)?
         .At { .. } => with_arguments(mut r, p, doc, step, home, v, 2)?
         .Slice { .. } => with_arguments(mut r, p, doc, step, home, v, 3)?
@@ -723,6 +768,7 @@ pub fn one(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value) -> 
     }
 }
 
+@inline(never)
 priv fn with_arguments(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, count: u32) -> Value needs { Maths } fails { Fault } {
     let base = r.values.len()
     for _i in 0..count { r.values.push(NOTHING) }
@@ -740,6 +786,7 @@ priv fn with_arguments(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v
 
 // Folds
 
+@inline(never)
 priv fn fold(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, input: Value, start: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
     if p.steps[step] is .Reduce { .. } {
         reduce(mut r, p, doc, step, home, input, start, path)?
@@ -759,6 +806,7 @@ priv fn fold(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, input: Valu
 }
 
 /// Runs a `reduce` and leaves its result in the state of the last entry.
+@inline(never)
 priv fn reduce(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, input: Value, start: Value, path: u32) needs { Maths } fails { Fault } {
     let .Reduce { from: source, .. } = p.steps[step] else { return }
     let slot = follow(mut r, .Folded { step, home, input, path, then: 0 }, start)
@@ -768,6 +816,7 @@ priv fn reduce(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, input: Va
 }
 
 /// One value of the source of a `reduce` or `foreach`.
+@inline(never)
 priv fn fold_step(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, to: u32) needs { Maths } fails { Fault } {
     let slot = r.state[to].a
     let had = r.state[slot]
@@ -799,6 +848,7 @@ priv fn fold_step(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Val
 
 // Functions that give any number of values
 
+@inline(never)
 priv fn native(mut r: Run, p: Program, doc: Doc, step: u32, name: Native, first: u32, count: u32, home: u32, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
     let a = if count > 0 { p.parts[first] } else { NONE }
     match name {
@@ -830,11 +880,21 @@ priv fn native(mut r: Run, p: Program, doc: Doc, step: u32, name: Native, first:
         .Below => below(mut r, p, doc, v, path, then)?
         .Recurse | .Repeat => repeat(mut r, p, doc, a, home, v, path, name is .Repeat, then)?
         .While | .Until => loop_on(mut r, p, doc, step, a, p.parts[first + 1], home, v, path, then)?
+        .Input if r.waiting is .Some(_) => {
+            let x = r.waiting ?? NOTHING
+            r.waiting = .None
+            give(mut r, p, doc, then, x, after(path))?
+        }
         .Input => {
             if r.inputs.is_empty() { fail error(mut r, if r.broken == "" { "No more inputs" } else { r.broken.clone() }) }
             let at = r.inputs[r.inputs.len() - 1]
             r.inputs.truncate(r.inputs.len() - 1)
             give(mut r, p, doc, then, at_node(doc, at), after(path))?
+        }
+        .Inputs if r.waiting is .Some(_) => {
+            let x = r.waiting ?? NOTHING
+            r.waiting = .None
+            give(mut r, p, doc, then, x, after(path))?
         }
         .Inputs => {
             while !r.inputs.is_empty() {
@@ -854,7 +914,7 @@ priv fn native(mut r: Run, p: Program, doc: Doc, step: u32, name: Native, first:
             give(mut r, p, doc, then, v, path)?
         }
         _ => if takes_filter(name) {
-            let x = function(mut r, p, doc, name, first, count, home, v, 0)?
+            let x = with_filter(mut r, p, doc, name, first, count, home, v)?
             give(mut r, p, doc, then, x, after(path))?
         } else { arguments_from(mut r, p, doc, step, home, v, path, count, then)? }
     }
@@ -863,6 +923,7 @@ priv fn native(mut r: Run, p: Program, doc: Doc, step: u32, name: Native, first:
 priv fn only_or_input(mut r: Run, p: Program, doc: Doc, a: u32, home: u32, v: Value) -> Value needs { Maths } fails { Fault } { if a == NONE { v } else { only(mut r, p, doc, a, home, v)? } }
 
 /// The first `most` values of a step.
+@inline(never)
 priv fn limited(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, path: u32, most: u64, then: u32) needs { Maths } fails { Fault } {
     r.labels += 1
     let id = r.labels
@@ -874,6 +935,7 @@ priv fn limited(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value
 }
 
 /// A value and all below it.
+@inline(never)
 priv fn below(mut r: Run, p: Program, doc: Doc, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
     enter(mut r)?
     give(mut r, p, doc, then, v, path)?
@@ -885,6 +947,7 @@ priv fn below(mut r: Run, p: Program, doc: Doc, v: Value, path: u32, then: u32) 
 }
 
 /// A value, then the step's values for it, and so on for each of them. `after_first` leaves out the value itself.
+@inline(never)
 priv fn repeat(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, path: u32, after_first: bool, then: u32) needs { Maths } fails { Fault } {
     let x = v
     if path == 0 && p.single[step] {
@@ -903,6 +966,7 @@ priv fn repeat(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value,
 }
 
 /// `while(test; step)` and `until(test; step)`.
+@inline(never)
 priv fn loop_on(mut r: Run, p: Program, doc: Doc, step: u32, when: u32, body: u32, home: u32, v: Value, path: u32, then: u32) needs { Maths } fails { Fault } {
     if path != 0 { fail refused(mut r, "a path through while or until isn't supported") }
     let is_until = p.steps[step] is .Native { name: .Until, .. }
@@ -950,6 +1014,7 @@ priv fn all_of(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value)
     (move out, if got is .Err(f) { .Some(f) } else { .None })
 }
 
+@inline(never)
 priv fn range(mut r: Run, p: Program, doc: Doc, base: u64, count: u32, path: u32, then: u32) needs { Maths } fails { Fault } {
     let n: Vec<f64> = []
     for i in 0..count.to_u64() {

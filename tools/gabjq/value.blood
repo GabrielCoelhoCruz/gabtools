@@ -242,7 +242,7 @@ pub fn open_list(mut h: Heap, doc: Doc, v: Value) -> Value {
     let i = v.b + 1
     for _k in 0..size(v) {
         h.cells.push(at_node(doc, i))
-        i = doc.nodes[i].next.to_u64()
+        i = doc.behind(i)
     }
     h.opened = v.b
     h.opened_as = out
@@ -254,7 +254,7 @@ pub fn element(mut h: Heap, doc: Doc, v: Value, i: u64) -> Value {
     if v.kind is .List { return h.cells[v.b + i] }
     if i > 8 { return h.cells[open_list(mut h, doc, v).b + i] }
     let at = v.b + 1
-    for _k in 0..i { at = doc.nodes[at].next.to_u64() }
+    for _k in 0..i { at = doc.behind(at) }
     at_node(doc, at)
 }
 
@@ -352,12 +352,12 @@ priv fn row_of(h: Heap, doc: Doc, o: Rows, n: u64, key: [u8], hash: u32) -> Opti
 /// The value of a key in an object.
 pub fn member(mut h: Heap, doc: Doc, v: Value, key: [u8], hash: u32) -> Option<Value> {
     if v.kind is .DocObject {
-        if doc.nodes[v.b].slow { return member_in(h, doc, open_object(mut h, doc, v), key, hash) }
+        if doc.node(v.b).slow { return member_in(h, doc, open_object(mut h, doc, v), key, hash) }
         let at = v.b + 1
         for _k in 0..v.a {
-            let n = doc.nodes[at]
+            let n = doc.node(at)
             if n.next == hash && std.bytes.eq(doc.text[n.at.to_u64()..n.end.to_u64()], key) { return .Some(at_node(doc, at + 1)) }
-            at = doc.nodes[at + 1].next.to_u64()
+            at = doc.behind(at + 1)
         }
         return .None
     }
@@ -373,14 +373,14 @@ priv fn member_in(h: Heap, doc: Doc, v: Value, key: [u8], hash: u32) -> Option<V
 /// The value of a key that is itself a value.
 pub fn member_named(mut h: Heap, doc: Doc, v: Value, key: Value) -> Option<Value> {
     let k = plain(mut h, doc, key)
-    let object = if v.kind is .DocObject && doc.nodes[v.b].slow { open_object(mut h, doc, v) } else { v }
+    let object = if v.kind is .DocObject && doc.node(v.b).slow { open_object(mut h, doc, v) } else { v }
     if object.kind is .Object { return member_in(h, doc, object, bytes(h, doc, k), hash_of(bytes(h, doc, k))) }
     let hash = hash_of(bytes(h, doc, k))
     let at = v.b + 1
     for _i in 0..v.a {
-        let n = doc.nodes[at]
+        let n = doc.node(at)
         if n.next == hash && std.bytes.eq(doc.text[n.at.to_u64()..n.end.to_u64()], bytes(h, doc, k)) { return .Some(at_node(doc, at + 1)) }
-        at = doc.nodes[at + 1].next.to_u64()
+        at = doc.behind(at + 1)
     }
     .None
 }
@@ -391,9 +391,9 @@ pub fn open_object(mut h: Heap, doc: Doc, v: Value) -> Value {
     let out = h.object(size(v))
     let at = v.b + 1
     // It may have more keys than different ones.
-    while at < doc.nodes[v.b].next.to_u64() {
+    while at < doc.behind(v.b) {
         out = with_member(mut h, doc, out, at_node(doc, at), at_node(doc, at + 1))
-        at = doc.nodes[at + 1].next.to_u64()
+        at = doc.behind(at + 1)
     }
     out
 }
@@ -455,11 +455,11 @@ pub fn without_member(mut h: Heap, doc: Doc, v: Value, key: Value) -> Value {
 /// The members in the order they came in.
 pub fn members(mut h: Heap, doc: Doc, v: Value) -> Vec<(Value, Value)> {
     let out: Vec<(Value, Value)> = Vec.with_capacity(size(v))
-    if v.kind is .DocObject && !doc.nodes[v.b].slow {
+    if v.kind is .DocObject && !doc.node(v.b).slow {
         let at = v.b + 1
         for _k in 0..size(v) {
             out.push((at_node(doc, at), at_node(doc, at + 1)))
-            at = doc.nodes[at + 1].next.to_u64()
+            at = doc.behind(at + 1)
         }
         return out
     }
@@ -490,7 +490,7 @@ pub fn children(mut h: Heap, doc: Doc, v: Value) -> Vec<Value> {
         let at = v.b + 1
         for _k in 0..size(v) {
             out.push(at_node(doc, at))
-            at = doc.nodes[at].next.to_u64()
+            at = doc.behind(at)
         }
     }
     out

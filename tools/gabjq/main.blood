@@ -72,10 +72,13 @@ priv fn runner(job: Job) -> Run {
 }
 
 /// Runs the filter on one value. False says that nothing more should run.
-priv fn step(mut r: Run, job: Job, doc: Doc, v: Value, mut failed: Option<bool>, mut halted: Option<u8>) -> bool needs { Maths } {
+priv fn step(mut r: Run, job: Job, doc: Doc, v: Value, mut failed: Option<bool>, mut halted: Option<u8>) -> bool needs { Maths } { run_step(mut r, job, doc, job.root, v, mut failed, mut halted) }
+
+/// The same for a part of the filter. `NONE` prints the value itself.
+priv fn run_step(mut r: Run, job: Job, doc: Doc, root: u32, v: Value, mut failed: Option<bool>, mut halted: Option<u8>) -> bool needs { Maths } {
     failed = .Some(false)
     let (printed, last_true) = (r.printed, r.last_true)
-    let got = try r.input(job.program, doc, job.root, v)
+    let got = try r.input(job.program, doc, root, v)
     let .Err(f) = got else { return true }
     // For -e, what an input printed before an error doesn't count.
     r.printed = printed
@@ -107,7 +110,7 @@ priv fn step(mut r: Run, job: Job, doc: Doc, v: Value, mut failed: Option<bool>,
 pub fn run_all(job: Job, text: [u8], most: u64, mut at: u64) -> Done needs { Maths } {
     let r = runner(job)
     let mark = r.h.mark()
-    let doc = Doc { text, nodes: [] }
+    let doc = Doc { text, parts: [[]] }
     let reader = Reader.new()
     let failed: Option<bool> = .None
     let halted: Option<u8> = .None
@@ -116,9 +119,9 @@ pub fn run_all(job: Job, text: [u8], most: u64, mut at: u64) -> Done needs { Mat
     while left > 0 {
         at = skip_blank(text, at)
         if at >= text.len() { break }
-        doc.nodes.clear()
+        doc.parts[0].clear()
         let from = at
-        let got = try read_value(text, mut at, mut reader, mut doc.nodes)
+        let got = try read_value(text, mut at, mut reader, mut doc.parts[0])
         if got is .Err(e) {
             at = from
             return done_of(mut r, .None, .None, .Some(e))
@@ -131,56 +134,26 @@ pub fn run_all(job: Job, text: [u8], most: u64, mut at: u64) -> Done needs { Mat
 }
 
 /// Runs the filter with all inputs at hand: once with null or an array of them, or on each, where it may take more.
-pub fn run_whole(job: Job, args: Args, text: [u8]) -> Done needs { Maths } {
+pub fn run_whole(job: Job, args: Args, text: [u8]) -> Done needs { Maths, std.tasks.Tasks } {
     let r = runner(job)
-    let doc = Doc { text, nodes: [] }
-    let starts: Vec<u64> = []
-    let bad: Option<Bad> = .None
-    if (try std.bytes.validate_utf8(text)) is .Err(e) { return done_of(mut r, .None, .None, .Some(Bad { what: "the input isn't UTF-8", at: e.at })) }
-    if args.slurp && !args.raw_input { doc.nodes.push(Node { at: 0, end: 0, next: 0, count: 0, kind: .DocList, odd: true, slow: false }) }
-    if args.raw_input {
-        let at: u64 = 0
-        while at < text.len() {
-            let end = if args.slurp { text.len() } else { std.bytes.find_byte(text, at, text.len(), '\n') }
-            starts.push(doc.nodes.len())
-            // A line isn't JSON, so nothing in it is an escape.
-            doc.nodes.push(Node { at: at.to_u32(), end: end.to_u32(), next: (doc.nodes.len() + 1).to_u32(), count: 0, kind: .DocStr, odd: true, slow: false })
-            at = end + 1
-        }
-    } else {
-        let reader = Reader.new()
-        let at: u64 = 0
-        loop {
-            at = skip_blank(text, at)
-            if at >= text.len() { break }
-            starts.push(doc.nodes.len())
-            let got = try read_value(text, mut at, mut reader, mut doc.nodes)
-            if got is .Err(e) {
-                bad = .Some(e)
-                starts.truncate(starts.len() - 1)
-                break
-            }
-        }
-    }
+    let all = if args.raw_input { read_lines(text, args.slurp) } else { read_values(text) }
+    let doc = Doc { text, parts: move all.parts }
+    let bad = move all.bad
     let failed: Option<bool> = .None
     let halted: Option<u8> = .None
     let first = NOTHING
-    if args.slurp {
-        if bad is .Some(_) { return done_of(mut r, .None, .None, bad) }
-        if args.raw_input { first = if starts.is_empty() { r.h.str("") } else { at_node(doc, 0) } } else {
-            doc.nodes[0].next = doc.nodes.len().to_u32()
-            doc.nodes[0].count = starts.len().to_u32()
-            first = at_node(doc, 0)
-        }
-        starts.clear()
-    }
-    starts.reverse()
-    r.inputs = move starts
     if bad is .Some(b) { r.broken = b.what.clone() }
-    if args.null_input {
-        if args.slurp && !args.raw_input { r.inputs = [0] }
-        let _ = step(mut r, job, doc, NOTHING, mut failed, mut halted)
-    } else if args.slurp { let _ = step(mut r, job, doc, first, mut failed, mut halted) } else {
+    if args.slurp {
+        if bad is .Some(_) { return done_of(mut r, .None, .None, move bad) }
+        if args.raw_input { first = if all.starts.is_empty() { r.h.str("") } else { at_node(doc, 0) } } else { first = list_of(mut r.h, doc, all.starts) }
+        all.starts.clear()
+    }
+    all.starts.reverse()
+    r.inputs = move all.starts
+    if args.null_input || args.slurp {
+        if args.null_input && args.slurp { r.waiting = .Some(first) }
+        let _ = step(mut r, job, doc, if args.null_input { NOTHING } else { first }, mut failed, mut halted)
+    } else {
         let mark = r.h.mark()
         while !r.inputs.is_empty() {
             let next = r.inputs[r.inputs.len() - 1]
@@ -189,25 +162,7 @@ pub fn run_whole(job: Job, args: Args, text: [u8]) -> Done needs { Maths } {
             r.reset(mark)
         }
     }
-    done_of(mut r, failed, halted, if halted is .None { bad } else { .None })
-}
-
-/// Cuts a text where a line starts that can start a value. A cut inside of one shows when the piece before is read.
-priv fn cuts(d: [u8], count: u64) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    let size = d.len() / count + 1
-    let from: u64 = 0
-    while from < d.len() {
-        let to = from + size
-        while to < d.len() {
-            to = std.bytes.find_byte(d, to, d.len(), '\n') + 1
-            if to < d.len() && d[to] > ' ' && d[to] != ']' && d[to] != '}' && d[to] != ',' { break }
-        }
-        if to > d.len() { to = d.len() }
-        out.push((from, to))
-        from = to
-    }
-    out
+    done_of(mut r, failed, halted, if halted is .None { move bad } else { .None })
 }
 
 /// What all inputs so far came to.
@@ -231,7 +186,11 @@ priv fn shift(mut t: Total, by: u64) {
 
 /// Runs the filter on all values of a text and prints as it goes.
 priv fn stream(job: Job, text: [u8], mut t: Total) needs { Maths, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let at: u64 = 0
+    let at = skip_blank(text, 0)
+    if text.len() - at >= SPLIT && text[at] == '[' {
+        if read_list(text, mut at) is .Some(all) { show(mut t, on_list(job, text, move all.parts, all.starts))? }
+    }
+    if at >= text.len() || !(t.halted is .None) || !t.open { return }
     // The first value shows whether there are many.
     show(mut t, run_all(job, text, 1, mut at))?
     while at < text.len() && t.halted is .None && t.bad is .None && t.open {
@@ -289,14 +248,14 @@ priv fn read_all(paths: Vec<str>) -> std.ReadMap needs { std.sys.Fs, std.sys.Std
 
 /// Reads JSON for a variable into the heap: one value, or all as a list.
 priv fn value_of(mut h: Heap, text: [u8], many: bool) -> Option<Value> {
-    let doc = Doc { text, nodes: [] }
+    let doc = Doc { text, parts: [[]] }
     let reader = Reader.new()
     let all: Vec<Value> = []
     let at = skip_blank(text, 0)
     if !std.bytes.is_valid_utf8(text) { return .None }
     while at < text.len() {
-        doc.nodes.clear()
-        if (try read_value(text, mut at, mut reader, mut doc.nodes)) is .Err(_) { return .None }
+        doc.parts[0].clear()
+        if (try read_value(text, mut at, mut reader, mut doc.parts[0])) is .Err(_) { return .None }
         h.opened = std.u64.MAX
         all.push(kept(mut h, doc, at_node(doc, 0)))
         at = skip_blank(text, at)
@@ -308,7 +267,7 @@ priv fn value_of(mut h: Heap, text: [u8], many: bool) -> Option<Value> {
 /// The variables that the command line and the environment set.
 priv fn globals_of(args: Args, filter: str, mut h: Heap) -> Vec<(str, Value)> needs { std.sys.Fs, std.sys.Env } fails { Complaint, std.sys.IoError } {
     let out: Vec<(str, Value)> = []
-    let none = Doc { text: "", nodes: [] }
+    let none = Doc { text: "", parts: [] }
     let given: Vec<(str, Value)> = []
     for x in args.arg { given.push((x.0.clone(), h.str(x.1))) }
     for x in args.argjson {
