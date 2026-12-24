@@ -1,0 +1,613 @@
+/// The blocks of a document: quotes, lists, headings, paragraphs and so on, found line by line.
+namespace gabmd
+
+@derive(Copy, Eq)
+pub enum Kind { Quote, QuoteEnd, List, ListEnd, Item, ItemEnd, Paragraph, Heading, Code, Html, Rule, Table, Row, TableEnd }
+
+/// One step on the way through a document. What holds other blocks has a step where it starts and one where it ends.
+@derive(Copy)
+pub struct Node {
+    kind: Kind
+    /// List: `-`, `+` and `*`, or `.` and `)` behind numbers. Heading: its level. Code: the fence, or 0.
+    /// Item: 1 for an open task, 2 for a done one.
+    mark: u8 = 0
+    /// List: no blank lines between its parts.
+    tight: bool = true
+    /// The text is `spans[from..to]` instead of `d[from..to]`.
+    split: bool = false
+    from: u64 = 0
+    to: u64 = 0
+    /// List: the first number. Code: where the words behind the fence start. Table: where its columns start in `sides`.
+    more: u64 = 0
+}
+
+/// Whole lines of a text, with `pad` blanks in front of them.
+@derive(Copy)
+pub struct Span { from: u64, to: u64, pad: u64 }
+
+/// How the cells of a column stand.
+@derive(Copy, Eq)
+pub enum Side { None, Left, Middle, Right }
+
+/// The blocks of a piece of a document.
+pub struct Page { nodes: Vec<Node>, spans: Vec<Span>, sides: Vec<Side>, targets: Vec<Target> }
+
+/// A quote or a list item that is open.
+@derive(Copy)
+priv struct Frame {
+    item: bool
+    /// How many columns the lines of an item stand to the right.
+    need: u64 = 0
+    mark: u8 = 0
+    /// The step where its list starts.
+    list: u64 = 0
+    /// Something is in it.
+    filled: bool = false
+    /// A blank line came behind what is in it.
+    gap: bool = false
+    /// Only the list goes on.
+    ended: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Leaf { None, Paragraph, Fence, Indented, Html, Table }
+
+/// Reads lines. `at` is the next one. The text must end with a line end, and have no other kinds of line end than `\\n`.
+pub struct Parser {
+    page: Page
+    at: u64
+    priv gfm: bool
+    priv frames: Vec<Frame>
+    /// Which of the frames are quotes.
+    priv quotes: Vec<u64>
+    priv leaf: Leaf
+    /// The block that takes lines. It gets into the page when it is closed, but its place there is kept.
+    priv node: Node
+    /// Fence: how many, and how far it stands to the right.
+    priv fence: u64
+    priv shift: u64
+    /// Which of the seven kinds of HTML block.
+    priv html: u8
+    /// Indented code up to the last line that isn't blank.
+    priv kept: Node
+    priv kept_spans: u64
+    priv kept_to: u64
+    /// The last line was blank, in a way that sets blocks apart.
+    priv gap: bool
+    /// The paragraph can't become a table.
+    priv no_table: bool
+    priv columns: u64
+    /// Cells that rows of the table lack.
+    priv missing: u64
+}
+
+/// A table may lack this many cells. Without a limit, a wide head over short rows makes a page out of all proportion.
+priv const MISSING: u64 = 0x80000
+
+/// The line at hand. `at` is as far as it was read, which is column `col`.
+@derive(Copy)
+priv struct Line {
+    at: u64
+    col: u64
+    end: u64
+    /// The first byte that is no blank, and its column.
+    ink: u64
+    ink_col: u64
+    /// `at` is a tab of which only a part was read.
+    torn: bool
+}
+
+pub fn Parser.new(at: u64, gfm: bool) -> Parser {
+    let node = Node { kind: .Paragraph }
+    Parser { page: Page { nodes: [], spans: [], sides: [], targets: [] }, at, gfm, frames: [], quotes: [], leaf: .None, node, fence: 0, shift: 0, html: 0, kept: node, kept_spans: 0, kept_to: 0, gap: false, no_table: false, columns: 0, missing: 0 }
+}
+
+/// Finds the next byte that is no blank.
+@inline
+priv fn Line.look(mut l: Line, d: [u8]) {
+    if l.ink >= l.at && l.ink_col > 0 { return }
+    let i = l.at
+    let c = l.col
+    while i < l.end {
+        if d[i] == ' ' { c += 1 } else if d[i] == '\t' { c += 4 - c % 4 } else { break }
+        i += 1
+    }
+    l.ink = i
+    l.ink_col = c
+}
+
+/// Goes `n` columns to the right, over blanks. A tab may be left half read.
+priv fn Line.skip(mut l: Line, d: [u8], n: u64) {
+    let left = n
+    while left > 0 && l.at < l.end {
+        if d[l.at] == '\t' {
+            let wide = 4 - l.col % 4
+            if wide > left { l.col += left; l.torn = true; return }
+            l.col += wide
+            left -= wide
+        } else {
+            l.col += 1
+            left -= 1
+        }
+        l.torn = false
+        l.at += 1
+    }
+}
+
+/// Goes to `to`, over anything that has no tabs, or to the first ink.
+@inline
+priv fn Line.go(mut l: Line, to: u64) {
+    if to == l.ink { l.col = l.ink_col } else { l.col = if to > l.ink { l.ink_col + (to - l.ink) } else { l.col + (to - l.at) } }
+    l.at = to
+    l.torn = false
+}
+
+@inline
+priv fn blank_at(d: [u8], i: u64, end: u64) -> bool { i >= end || d[i] == ' ' || d[i] == '\t' }
+
+/// The start of the blanks before `to`.
+@inline
+pub fn trimmed(d: [u8], from: u64, to: u64) -> u64 {
+    let k = to
+    while k > from && (d[k - 1] == ' ' || (d[k - 1] >= 9 && d[k - 1] <= 13)) { k -= 1 }
+    k
+}
+
+/// Reads lines up to `stop`.
+pub fn Parser.read(mut p: Parser, d: [u8], stop: u64) {
+    while p.at < stop {
+        let from = p.at
+        let end = std.bytes.find_byte(d, from, d.len(), '\n')
+        p.at = std.num.min<u64>(end + 1, d.len())
+        p.line(d, from, end)
+    }
+}
+
+/// Goes on until the fence or HTML block that is open now ends, and at most to `stop`.
+pub fn Parser.finish_open(mut p: Parser, d: [u8], stop: u64) {
+    while p.at < stop && p.runs_on() { p.read(d, p.at + 1) }
+}
+
+/// Only these go on over blank lines and text without indentation.
+pub fn Parser.runs_on(p: Parser) -> bool { p.frames.is_empty() && (p.leaf == .Fence || (p.leaf == .Html && p.html < 6)) }
+
+pub fn Parser.end(mut p: Parser, d: [u8]) { p.settle(d, 0) }
+
+priv fn Parser.line(mut p: Parser, d: [u8], from: u64, end: u64) {
+    let l = Line { at: from, col: 0, end, ink: 0, ink_col: 0, torn: false }
+    // The open quotes and items that this line goes on with.
+    let open: u64 = 0
+    let quotes: u64 = 0
+    while open < p.frames.len() {
+        l.look(d)
+        let f = p.frames[open]
+        if !f.item {
+            if l.ink >= end || d[l.ink] != '>' || l.ink_col - l.col > 3 { break }
+            p.pass_quote(d, mut l)
+            quotes += 1
+            open += 1
+        } else if f.ended { break } else if l.ink < end || f.filled {
+            if l.ink_col - l.col >= f.need { l.skip(d, f.need); open += 1 } else if l.ink >= end {
+                // Nothing follows, which is fine for all items up to the next quote.
+                l.go(l.ink)
+                open = if quotes < p.quotes.len() { p.quotes[quotes] } else { p.frames.len() }
+                if open > 0 && open == p.frames.len() && p.frames[open - 1].item && !p.frames[open - 1].filled { open -= 1 }
+                break
+            } else { break }
+        } else { break }
+    }
+    l.look(d)
+    let all = open == p.frames.len()
+    let blank = l.ink >= end
+    let indent = l.ink_col - l.col
+    if all { match p.leaf {
+        .Fence => {
+            if indent < 4 && !blank && d[l.ink] == p.node.mark {
+                let i = l.ink
+                while i < end && d[i] == p.node.mark { i += 1 }
+                if i - l.ink >= p.fence && trimmed(d, i, end) == i { p.close(d); p.gap = false; return }
+            }
+            l.skip(d, std.num.min<u64>(p.shift, indent))
+            p.add(l)
+            p.gap = false
+            return
+        }
+        .Html => {
+            if p.html < 6 || !blank {
+                p.add(l)
+                if html_ends(d, l.ink, end, p.html) { p.close(d) }
+                p.gap = blank
+                return
+            }
+        }
+        .Indented => if indent >= 4 || blank {
+            l.skip(d, std.num.min<u64>(indent, 4))
+            p.add(l)
+            if !blank { p.keep() }
+            p.gap = blank && (open == 0 || p.frames[open - 1].item)
+            return
+        }
+        _ => {}
+    } }
+    if blank {
+        if p.leaf != .None { p.close(d) }
+        p.close_frames(open, true)
+        p.gap = open == 0 || p.frames[open - 1].item
+        return
+    }
+    p.blocks(d, mut l, open)
+    p.gap = false
+}
+
+/// Goes over a `>` and a blank behind it.
+priv fn Parser.pass_quote(p: Parser, d: [u8], mut l: Line) {
+    l.go(l.ink + 1)
+    if l.at < l.end && (d[l.at] == ' ' || d[l.at] == '\t') { l.skip(d, 1) }
+}
+
+/// Finds what starts on a line that isn't blank and goes on with the first `open` frames.
+priv fn Parser.blocks(mut p: Parser, d: [u8], mut l: Line, open: u64) {
+    let end = l.end
+    let c = open
+    // Whether the line may go on with a paragraph, if need be without the marks of what it is in.
+    let lazy = p.leaf == .Paragraph
+    let text = lazy && open == p.frames.len()
+    // Up to here, the line is no rule.
+    let no_rule: u64 = 0
+    loop {
+        l.look(d)
+        if l.ink >= end { return }
+        if l.ink_col - l.col >= 4 {
+            if lazy { break }
+            p.start(d, c, .Indented, Node { kind: .Code })
+            l.skip(d, 4)
+            p.add(l)
+            p.keep()
+            return
+        }
+        let i = l.ink
+        let b = d[i]
+        if b == '>' {
+            p.settle(d, c)
+            p.note(c)
+            p.page.nodes.push(Node { kind: .Quote })
+            p.quotes.push(c)
+            p.frames.push(Frame { item: false })
+            p.pass_quote(d, mut l)
+            c += 1
+            lazy = false
+            text = false
+            continue
+        }
+        if b == '#' {
+            let k = i
+            while k < end && d[k] == '#' { k += 1 }
+            if k - i <= 6 && blank_at(d, k, end) {
+                let from = k
+                while from < end && blank_at(d, from, end) { from += 1 }
+                let to = trimmed(d, from, end)
+                let hash = to
+                while hash > from && d[hash - 1] == '#' { hash -= 1 }
+                if hash < to && blank_at(d, hash - 1, end) { to = trimmed(d, from, hash) }
+                p.settle(d, c)
+                p.note(c)
+                p.page.nodes.push(Node { kind: .Heading, mark: (k - i).to_u8(), from, to })
+                return
+            }
+        } else if b == '`' || b == '~' {
+            let k = i
+            while k < end && d[k] == b { k += 1 }
+            if k - i >= 3 && (b == '~' || std.bytes.find_byte(d, k, end, '`') >= end) {
+                p.start(d, c, .Fence, Node { kind: .Code, mark: b, more: k })
+                p.fence = k - i
+                p.shift = l.ink_col - l.col
+                return
+            }
+        } else if b == '<' {
+            let kind = html_starts(d, i, end, !lazy)
+            if kind > 0 {
+                p.start(d, c, .Html, Node { kind: .Html })
+                p.html = kind
+                p.add(l)
+                if html_ends(d, i, end, kind) { p.close(d) }
+                return
+            }
+        }
+        if text && (b == '=' || b == '-') {
+            let k = i
+            while k < end && d[k] == b { k += 1 }
+            if trimmed(d, k, end) == k && p.has_text(d) {
+                p.node.kind = .Heading
+                p.node.mark = if b == '=' { 1 } else { 2 }
+                p.page.nodes.push(p.node)
+                p.leaf = .None
+                return
+            }
+        }
+        if (b == '*' || b == '-' || b == '_') && i >= no_rule {
+            let k = i
+            let n: u64 = 0
+            while k < end && (d[k] == b || d[k] == ' ' || d[k] == '\t') { if d[k] == b { n += 1 }; k += 1 }
+            if n >= 3 && trimmed(d, k, end) == k {
+                p.settle(d, c)
+                p.note(c)
+                p.page.nodes.push(Node { kind: .Rule })
+                return
+            }
+            no_rule = k
+        }
+        if (b == '-' || b == '*' || b == '+' || (b >= '0' && b <= '9')) && p.item(d, mut l, c, text) {
+            c += 1
+            lazy = false
+            text = false
+            continue
+        }
+        if p.gfm && text && !p.no_table && (b == '|' || b == ':' || b == '-') && p.table(d, i, end) { return }
+        break
+    }
+    if lazy { p.add_text(mut l); return }
+    if p.leaf == .Table && c == open && open == p.frames.len() {
+        let cells = count_cells(d, l.ink, end)
+        if cells > 0 && p.missing <= MISSING {
+            p.page.nodes.push(Node { kind: .Row, from: l.ink, to: end })
+            p.missing += p.columns - std.num.min<u64>(cells, p.columns)
+            return
+        }
+    }
+    p.start(d, c, .Paragraph, Node { kind: .Paragraph })
+    p.no_table = false
+    p.add_text(mut l)
+}
+
+/// Starts a list item with the mark at the first ink, if there is one.
+priv fn Parser.item(mut p: Parser, d: [u8], mut l: Line, c: u64, in_text: bool) -> bool {
+    let end = l.end
+    let k = l.ink
+    let mark = d[k]
+    let number: u64 = 0
+    if mark >= '0' && mark <= '9' {
+        while k < end && k - l.ink < 9 && d[k] >= '0' && d[k] <= '9' {
+            number = number * 10 + (d[k] - '0').to_u64()
+            k += 1
+        }
+        if k >= end || (d[k] != '.' && d[k] != ')') { return false }
+        mark = d[k]
+    }
+    k += 1
+    if !blank_at(d, k, end) { return false }
+    // In the middle of a paragraph, only a list that starts with something, at 1, is meant as one.
+    if in_text && (trimmed(d, k, end) == k || ((mark == '.' || mark == ')') && number != 1)) { return false }
+    let indent = l.ink_col - l.col
+    let wide = k - l.ink
+    l.go(k)
+    let m = l
+    m.ink_col = 0
+    m.look(d)
+    let blanks = m.ink_col - l.col
+    let need = indent + wide + 1
+    if m.ink >= end || blanks > 4 { if blanks > 0 { l.skip(d, 1) } } else {
+        need = indent + wide + blanks
+        l.at = m.ink
+        l.col = m.ink_col
+    }
+    l.ink_col = 0
+    if c < p.frames.len() && p.frames[c].item && p.frames[c].mark == mark {
+        // One more item of the same list.
+        if p.leaf != .None { p.close(d) }
+        p.close_frames(c + 1, false)
+        let f = p.frames[c]
+        if p.gap || f.gap { p.page.nodes[f.list].tight = false }
+        if !f.ended { p.page.nodes.push(Node { kind: .ItemEnd }) }
+        p.frames[c] = Frame { item: true, need, mark, list: f.list }
+    } else {
+        p.settle(d, c)
+        p.note(c)
+        p.frames.push(Frame { item: true, need, mark, list: p.page.nodes.len() })
+        p.page.nodes.push(Node { kind: .List, mark, more: number })
+    }
+    let task: u8 = 0
+    if p.gfm {
+        l.look(d)
+        let i = l.ink
+        if l.ink_col - l.col < 4 && i + 3 < end && d[i] == '[' && d[i + 2] == ']' && blank_at(d, i + 3, end) {
+            task = match d[i + 1] { ' ' => 1, 'x' | 'X' => 2, _ => 0 }
+            if task > 0 { l.go(i + 3); l.ink_col = 0; l.look(d); l.go(l.ink) }
+        }
+    }
+    p.page.nodes.push(Node { kind: .Item, mark: task })
+    true
+}
+
+/// Makes a table of the last line of the open paragraph, if this line is the one below the head of a table.
+priv fn Parser.table(mut p: Parser, d: [u8], from: u64, end: u64) -> bool {
+    let sides: Vec<Side> = []
+    let cells = Cells.new(from, end)
+    while cells.next(d) {
+        let (a, b) = (cells.from, cells.to)
+        if a == b { return false }
+        let (left, right) = (d[a] == ':', d[b - 1] == ':')
+        if left { a += 1 }
+        if right && b > a { b -= 1 }
+        if a >= b { return false }
+        for k in a..b { if d[k] != '-' { return false } }
+        sides.push(if left && right { .Middle } else if left { .Left } else if right { .Right } else { .None })
+    }
+    if sides.is_empty() { return false }
+    let whole = if p.node.split { p.page.spans[p.page.spans.len() - 1] } else { Span { from: p.node.from, to: p.node.to, pad: 0 } }
+    let last = trimmed(d, whole.from, whole.to)
+    let head = last
+    while head > whole.from && d[head - 1] != '\n' { head -= 1 }
+    if count_cells(d, head, last) != sides.len() { p.no_table = true; return false }
+    // What stands above the head stays a paragraph.
+    if p.node.split {
+        let n = p.page.spans.len() - 1
+        if head == whole.from {
+            let _ = p.page.spans.pop() ?? whole
+            p.node.to -= 1
+        } else { p.page.spans[n].to = head }
+        if p.node.from == p.node.to { p.leaf = .None }
+    } else if head == whole.from { p.leaf = .None } else { p.node.to = head }
+    if p.leaf == .Paragraph {
+        p.close(d)
+        p.note(p.frames.len())
+    }
+    p.leaf = .Table
+    p.columns = sides.len()
+    p.missing = 0
+    p.page.nodes.push(Node { kind: .Table, more: p.page.sides.len(), from: sides.len() })
+    p.page.sides.append_copy(sides)
+    p.page.nodes.push(Node { kind: .Row, from: head, to: last })
+    true
+}
+
+/// A new block starts in the frames before `c`.
+priv fn Parser.note(mut p: Parser, c: u64) {
+    if c == 0 || !p.frames[c - 1].item { return }
+    let f = p.frames[c - 1]
+    if f.filled && (p.gap || f.gap) { p.page.nodes[f.list].tight = false }
+    p.frames[c - 1].filled = true
+    p.frames[c - 1].gap = false
+}
+
+/// Opens a block that takes lines.
+priv fn Parser.start(mut p: Parser, d: [u8], c: u64, leaf: Leaf, node: Node) {
+    p.settle(d, c)
+    p.note(c)
+    p.leaf = leaf
+    p.node = node
+}
+
+/// Closes the open block and all frames from `c` on.
+priv fn Parser.settle(mut p: Parser, d: [u8], c: u64) {
+    if p.leaf != .None { p.close(d) }
+    p.close_frames(c, false)
+}
+
+/// With `list`, the list of the first of them stays open for one more item.
+priv fn Parser.close_frames(mut p: Parser, c: u64, list: bool) {
+    while p.frames.len() > c {
+        let f = p.frames[p.frames.len() - 1]
+        if f.item {
+            if !f.ended { p.page.nodes.push(Node { kind: .ItemEnd }) }
+            if list && p.frames.len() == c + 1 { p.frames[c].ended = true; return }
+            p.page.nodes.push(Node { kind: .ListEnd, mark: f.mark })
+        } else {
+            p.page.nodes.push(Node { kind: .QuoteEnd })
+            let _ = p.quotes.pop() ?? 0
+        }
+        p.frames.truncate(p.frames.len() - 1)
+    }
+}
+
+/// Closes the block that takes lines.
+priv fn Parser.close(mut p: Parser, d: [u8]) {
+    let leaf = p.leaf
+    p.leaf = .None
+    if leaf == .Table { p.page.nodes.push(Node { kind: .TableEnd }); return }
+    if leaf == .Indented {
+        // Without the blank lines at its end.
+        p.node = p.kept
+        p.page.spans.truncate(p.kept_spans)
+        if p.node.split { p.page.spans[p.kept_spans - 1].to = p.kept_to }
+    }
+    // Definitions alone make no block here, though they count where lists ask for blank lines between blocks.
+    if leaf == .Paragraph && !p.has_text(d) { return }
+    p.page.nodes.push(p.node)
+}
+
+/// Takes the definitions off the start of the open paragraph, and says whether anything is left.
+priv fn Parser.has_text(mut p: Parser, d: [u8]) -> bool {
+    let first = if p.node.split { p.page.spans[p.node.from].from } else { p.node.from }
+    if d[first] != '[' { return true }
+    let copy = std.bytes.Bytes.new()
+    if p.node.split { for s in p.page.spans[p.node.from..p.node.to] { copy.push_bytes(d[s.from..s.to]) } }
+    let text: [u8] = if p.node.split { copy.view_of() } else { d[p.node.from..p.node.to] }
+    let end = trimmed(text, 0, text.len())
+    let done: u64 = 0
+    while done < end && text[done] == '[' {
+        let next = definition(text[0..end], done, mut p.page.targets)
+        if next == done { break }
+        done = next
+    }
+    if done >= end {
+        p.node.split = false
+        p.node.to = p.node.from
+        return false
+    }
+    if !p.node.split { p.node.from += done; return true }
+    while done > 0 {
+        let s = p.page.spans[p.node.from]
+        if done >= s.to - s.from { p.node.from += 1; done -= s.to - s.from } else { p.page.spans[p.node.from].from += done; done = 0 }
+    }
+    true
+}
+
+/// Adds what is left of a line to the open paragraph.
+@inline
+priv fn Parser.add_text(mut p: Parser, mut l: Line) {
+    l.at = l.ink
+    l.torn = false
+    p.add(l)
+}
+
+/// Adds what is left of a line to the open block. Lines that follow each other in the text stay one piece.
+priv fn Parser.add(mut p: Parser, l: Line) {
+    // Of a tab that was read in part, the rest counts as blanks.
+    let from = if l.torn { l.at + 1 } else { l.at }
+    let pad = if l.torn { 4 - l.col % 4 } else { 0 }
+    let to = p.at
+    if !p.node.split {
+        if p.node.from == p.node.to && pad == 0 { p.node.from = from; p.node.to = to; return }
+        if p.node.to == from && pad == 0 { p.node.to = to; return }
+        let n = p.page.spans.len()
+        if p.node.from < p.node.to { p.page.spans.push(Span { from: p.node.from, to: p.node.to, pad: 0 }) }
+        p.node.split = true
+        p.node.from = n
+        p.page.spans.push(Span { from, to, pad })
+        p.node.to = p.page.spans.len()
+        return
+    }
+    let n = p.page.spans.len() - 1
+    if p.page.spans[n].to == from && pad == 0 { p.page.spans[n].to = to; return }
+    p.page.spans.push(Span { from, to, pad })
+    p.node.to = n + 2
+}
+
+/// Remembers indented code as it is now.
+priv fn Parser.keep(mut p: Parser) {
+    p.kept = p.node
+    p.kept_spans = p.page.spans.len()
+    if p.node.split { p.kept_to = p.page.spans[p.kept_spans - 1].to }
+}
+
+/// Goes through the cells of a table's row. `from..to` is one of them, without the blanks around it.
+@derive(Copy)
+pub struct Cells { from: u64, to: u64, priv at: u64, priv end: u64 }
+
+pub fn Cells.new(from: u64, end: u64) -> Cells { Cells { from, to: from, at: from, end: end } }
+
+pub fn Cells.next(mut c: Cells, d: [u8]) -> bool {
+    if c.at < c.end && c.at == c.from && c.from == c.to && d[c.at] == '|' { c.at += 1 }
+    let from = c.at
+    while from < c.end && blank_at(d, from, c.end) { from += 1 }
+    if from >= c.end { return false }
+    let k = from
+    loop {
+        k = std.bytes.find_byte(d, k, c.end, '|')
+        if k >= c.end || k == from || d[k - 1] != '\\' { break }
+        k += 1
+    }
+    k = std.num.min<u64>(k, c.end)
+    c.from = from
+    c.to = trimmed(d, from, k)
+    c.at = std.num.min<u64>(k + 1, c.end)
+    true
+}
+
+/// How many cells a row has. A bar alone makes none.
+pub fn count_cells(d: [u8], from: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    let c = Cells.new(from, end)
+    while c.next(d) { n += 1 }
+    n
+}
