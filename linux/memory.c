@@ -213,6 +213,12 @@ int posix_memalign(void **out, word align, word n) {
 }
 word malloc_usable_size(void *p) { return p ? ((struct head *)p - 1)->size : 0; }
 
+/* The names under which musl itself allocates, for example when the program ends. Without them it starts its own. */
+void *__libc_malloc(word n) { return malloc(n); }
+void *__libc_calloc(word a, word b) { return calloc(a, b); }
+void *__libc_realloc(void *p, word n) { return realloc(p, n); }
+void __libc_free(void *p) { free(p); }
+
 /* Copying. Short texts are most of the calls: everything is read before anything is written, and the first and last
  * piece overlap in the middle, so a few cases cover all lengths. */
 #define L32(p) _mm256_loadu_si256((const __m256i *)(p))
