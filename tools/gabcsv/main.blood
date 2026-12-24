@@ -178,64 +178,92 @@ priv fn push_whole(mut out: std.bytes.Bytes, d: [u8], fields: [Span]) {
     out.push_byte('\n')
 }
 
-/// The number of a column in every row, and how many fields were empty or something else.
-struct Found { values: Vec<f64>, empty: u64, other: u64, bad: Option<Bad> }
+/// The numbers of a column in some rows, as `ordered` has them and in order, and how many fields were empty or something else.
+priv struct Found { keys: Vec<u64>, sum: Sum, empty: u64, other: u64, bad: Option<Bad> }
+
+/// Neumaier's sum keeps what a plain one rounds away.
+@derive(Copy)
+priv struct Sum { all: f64, lost: f64 }
+
+priv fn Sum.add(mut s: Sum, x: f64) {
+    let y = s.all + x
+    s.lost += if s.all.abs() >= x.abs() { (s.all - y) + x } else { (x - y) + s.all }
+    s.all = y
+}
 
 pub fn stats(t: Table, column: u64) -> str needs { std.tasks.Tasks } fails { Bad } {
     let d = t.text
     let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
-        let r = Found { values: [], empty: 0, other: 0, bad: .None }
+        let r = Found { keys: [], sum: Sum { all: 0.0, lost: 0.0 }, empty: 0, other: 0, bad: .None }
         let rows = Rows.new(p.0, p.1, t.sep, t.wide)
         while rows.next(d) {
             let f = rows.fields[column]
             let x = if is_plain(d, f) { number(d[f.from..f.to]) } else { number(value(d, f)) }
-            if x is .Some(y) { r.values.push(y) } else if f.from == f.to || (f.to - f.from == 2 && d[f.from] == '"') { r.empty += 1 } else { r.other += 1 }
+            if x is .Some(y) {
+                r.keys.push(ordered(y))
+                r.sum.add(y)
+            } else if f.from == f.to || (f.to - f.from == 2 && d[f.from] == '"') { r.empty += 1 } else { r.other += 1 }
         }
+        std.slice.sort_u64(mut r.keys)
         r.bad = move rows.bad
         r
     }
-    let v: Vec<f64> = []
-    let (empty, other): (u64, u64) = (0, 0)
+    let sum = Sum { all: 0.0, lost: 0.0 }
+    let (count, empty, other): (u64, u64, u64) = (0, 0, 0)
+    let (low, high): (u64, u64) = (std.u64.MAX, 0)
     for p in parts {
         if p.bad is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
-        v.append_copy(p.values)
+        sum.add(p.sum.all)
+        sum.add(p.sum.lost)
+        count += p.keys.len()
         empty += p.empty
         other += p.other
+        if p.keys.is_empty() { continue }
+        low = std.num.min<u64>(low, p.keys[0])
+        high = std.num.max<u64>(high, p.keys[p.keys.len() - 1])
     }
-    report(move v, empty, other)
-}
-
-/// The numbers summed up.
-pub fn report(move v: Vec<f64>, empty: u64, other: u64) -> str {
-    let out = ""
-    if !v.is_empty() {
-        // Neumaier's sum keeps what a plain one rounds away.
-        let sum: f64 = 0.0
-        let lost: f64 = 0.0
-        for x in v {
-            let y = sum + x
-            lost += if sum.abs() >= x.abs() { (sum - y) + x } else { (x - y) + sum }
-            sum = y
+    let out = "count   ${count}\n"
+    if count > 0 {
+        let total = if sum.all - sum.all == 0.0 { sum.all + sum.lost } else { sum.all }
+        let mean = total / count.to_f64()
+        let spreads = std.tasks.par_map_dynamic(parts, 1) { p =>
+            let all: f64 = 0.0
+            for k in p.keys { all += (unordered(k) - mean) * (unordered(k) - mean) }
+            all
         }
-        sum += lost
-        let n = v.len().to_f64()
-        let mean = sum / n
         let spread: f64 = 0.0
-        for x in v { spread += (x - mean) * (x - mean) }
-        std.slice.sort_f64_stable(mut v)
-        let half = v.len() / 2
-        let middle = if v.len() % 2 == 1 { v[half] } else { (v[half - 1] + v[half]) / 2.0 }
-        out.push("count   ${v.len()}\n")
-        for (name, x) in [("sum", sum), ("min", v[0]), ("max", v[v.len() - 1]), ("mean", mean), ("median", middle), ("stddev", (spread / n).sqrt())] {
+        for x in spreads { spread += x }
+        let median = unordered(nth(parts, count / 2, low, high))
+        if count % 2 == 0 { median = (unordered(nth(parts, count / 2 - 1, low, high)) + median) / 2.0 }
+        for (name, x) in [("sum", total), ("min", unordered(low)), ("max", unordered(high)), ("mean", mean), ("median", median), ("stddev", (spread / count.to_f64()).sqrt())] {
             out.push(name)
             for _i in name.len()..8 { out.push(" ") }
             std.text.push_f64_shortest_compact(mut out, x)
             out.push("\n")
         }
-    } else { out.push("count   0\n") }
+    }
     if empty > 0 { out.push("empty   ${empty}\n") }
     if other > 0 { out.push("other   ${other}\n") }
     out
+}
+
+/// The key with `n` others before it when all parts are put in order: the least that has more than `n` keys up to it.
+priv fn nth(parts: Vec<Found>, n: u64, least: u64, most: u64) -> u64 {
+    let (low, high) = (least, most)
+    while low < high {
+        let middle = low + (high - low) / 2
+        let upto: u64 = 0
+        for p in parts {
+            let (from, to): (u64, u64) = (0, p.keys.len())
+            while from < to {
+                let m = (from + to) / 2
+                if p.keys[m] <= middle { from = m + 1 } else { to = m }
+            }
+            upto += from
+        }
+        if upto > n { high = middle } else { low = middle + 1 }
+    }
+    low
 }
 
 priv fn columns_of(t: Table, list: str) -> Vec<u64> fails { Complaint, Bad } {

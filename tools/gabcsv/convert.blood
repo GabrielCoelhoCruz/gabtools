@@ -9,12 +9,42 @@ pub fn convert(t: Table, to: u8) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks
     let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
         let out = std.bytes.Bytes.with_capacity(p.1 - p.0 + 64)
         let rows = Rows.new(p.0, p.1, t.sep, t.wide)
-        while rows.next(d) { push_converted(mut out, d, rows.fields, to) }
+        if is_simple(d[p.0..p.1], to) {
+            // Every separator is one, so the text can be copied whole.
+            while rows.next(d) {}
+            out.push_bytes(d[p.0..p.1])
+            if d[p.1 - 1] != '\n' { out.push_byte('\n') }
+            let n = out.len()
+            swap(mut out.slice_mut(0, n), t.sep, to)
+        } else { while rows.next(d) { push_converted(mut out, d, rows.fields, to) } }
         Part { out, bad: move rows.bad }
     }
     let all: Vec<std.bytes.Bytes> = [first]
     all.append_move(joined(move parts)?)
     all
+}
+
+/// Whether rows hold no quotes, carriage returns, empty lines or the byte `c`.
+priv fn is_simple(d: [u8], c: u8) -> bool {
+    if d[0] == '\n' { return false }
+    let special: [u8; 3] = ['"', '\r', c]
+    for b in special { if std.bytes.find_byte(d, 0, d.len(), b) < d.len() { return false } }
+    std.bytes.find(d, 0, d.len(), "\n\n") >= d.len()
+}
+
+@overflow(wrap)
+priv fn swap(mut d: [u8], a: u8, b: u8) {
+    let i: u64 = 0
+    let (old, new) = (std.simd.u8x32.splat(a), std.simd.u8x32.splat(b))
+    while i + 32 <= d.len() {
+        let v = std.simd.u8x32.load(d, i)
+        std.simd.u8x32.store(std.simd.u8x32.select(v == old, new, v), mut d, i)
+        i += 32
+    }
+    while i < d.len() {
+        if d[i] == a { d[i] = b }
+        i += 1
+    }
 }
 
 priv fn push_converted(mut out: std.bytes.Bytes, d: [u8], fields: [Span], to: u8) {
@@ -118,6 +148,9 @@ priv fn ordered(x: f64) -> u64 {
     let bits = (if x == 0.0 { 0.0 } else { x }).to_bits()
     if bits >> 63 == 1 { ~bits } else { bits | 1u64 << 63 }
 }
+
+/// The double that `ordered` made this of.
+priv fn unordered(k: u64) -> f64 { std.f64.from_bits(if k >> 63 == 1 { k ^ 1u64 << 63 } else { ~k }) }
 
 priv fn compare(d: [u8], a: Row, b: Row, numbers: bool) -> Ordering {
     if a.head != b.head || numbers { return a.head.cmp(b.head) }
@@ -231,10 +264,73 @@ priv fn objects(d: [u8]) -> Vec<u64> fails { std.json.Bad } {
     out
 }
 
+priv fn skip_blank(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && (d[at] == ' ' || d[at] == '\n' || d[at] == '\r' || d[at] == '\t') { at += 1 }
+    at
+}
+
+/// Where the values from `from` to `to` start, and where they stop. In a list there is a comma between them.
+priv fn starts_in(d: [u8], from: u64, to: u64, listed: bool) -> (Vec<u64>, u64) fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let at = from
+    while at < to {
+        out.push(at)
+        at = skip_blank(d, at + std.json.Cursor.new(d[at..]).raw()?.len())
+        if !listed { continue }
+        if at >= d.len() || d[at] != ',' { break }
+        at = skip_blank(d, at + 1)
+    }
+    (move out, at)
+}
+
+/// What `objects` gives, found by all processors. `None` says that the text has to be read in one go.
+///
+/// The text is cut where it looks as it does before the second object, up to its first key. That may be inside of a
+/// text. But the part before a cut starts at an object and is read object by object. If it doesn't stop just at the
+/// cut, the cut was wrong, and nothing of this is used.
+priv fn objects_apart(d: [u8]) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let count = lines.share(d.len())
+    let first = skip_blank(d, 0)
+    if count < 2 || first >= d.len() { return .None }
+    let listed = d[first] == '['
+    if listed { first = skip_blank(d, first + 1) }
+    if first >= d.len() || d[first] != '{' { return .None }
+    let size = try std.json.Cursor.new(d[first..]).raw()
+    let end = if size is .Ok(v) { first + v.len() } else { return .None }
+    let second = skip_blank(d, end)
+    if listed && second < d.len() && d[second] == ',' { second = skip_blank(d, second + 1) }
+    let known = std.num.min<u64>(std.bytes.find_byte(d, second, d.len(), ':'), second + 40)
+    if known >= d.len() { return .None }
+    let mark = d[end..known]
+    let from: Vec<u64> = [first]
+    for k in 1..count {
+        let near = first + k * ((d.len() - first) / count + 1)
+        if near <= from[from.len() - 1] { continue }
+        let hit = std.bytes.find(d, std.num.min<u64>(near, d.len()), d.len(), mark)
+        if hit >= d.len() { break }
+        from.push(hit + (second - end))
+    }
+    from.push(d.len())
+    let numbers: Vec<u64> = [i for i in 0..from.len() - 1]
+    let parts = std.tasks.par_map_dynamic(numbers, 1) { i =>
+        let got: Option<(Vec<u64>, u64)> = try starts_in(d, from[i], from[i + 1], listed)
+        got
+    }
+    let out: Vec<u64> = []
+    for i in 0..parts.len() {
+        let .Some(p) = parts[i] else { return .None }
+        out.append_copy(p.0)
+        let last = i + 1 == parts.len()
+        if last && listed { if p.1 >= d.len() || d[p.1] != ']' || skip_blank(d, p.1 + 1) < d.len() { return .None } } else if p.1 != from[i + 1] { return .None }
+    }
+    .Some(out)
+}
+
 /// A table from JSON objects. The columns are all keys in the order in which they first occur, a missing one is empty.
 pub fn from_json(d: [u8], sep: u8) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad } {
     try {
-        let all = objects(d)?
+        let all = objects_apart(d) ?? objects(d)?
         let size = std.num.max<u64>(all.len() / (std.tasks.Tasks.width() * 4) + 1, 256)
         let pieces: Vec<u64> = [i for i in 0..(all.len() + size - 1) / size]
         let found = std.tasks.par_map_dynamic(pieces, 1) { i => keys_in(d, all[i * size..std.num.min<u64>((i + 1) * size, all.len())]) }
