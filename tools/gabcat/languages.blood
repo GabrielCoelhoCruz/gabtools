@@ -1,0 +1,274 @@
+/// The languages: how their files are called, their words, and what else is special in them.
+namespace gabcat
+
+// What a language has.
+/// `//` and `/*` comments, `/*` inside of each other, `#`, `--`.
+pub const SLASH: u64 = 1
+pub const STARS: u64 = 1 << 1
+pub const NESTS: u64 = 1 << 2
+pub const HASH: u64 = 1 << 3
+pub const DASHES: u64 = 1 << 4
+/// `'` stands around one character, as in C. Else it may start a text, with backslashes or without.
+pub const CHARS: u64 = 1 << 5
+pub const SINGLE: u64 = 1 << 6
+pub const SINGLE_RAW: u64 = 1 << 7
+/// Both kinds of quotes may go over several lines. A backslash means nothing between double ones.
+pub const LINES: u64 = 1 << 8
+pub const DOUBLE_RAW: u64 = 1 << 9
+/// `"""`, and `'''` where `'` starts a text.
+pub const TRIPLE: u64 = 1 << 10
+/// r"..." and r#"..."#, and R"x(...)x".
+pub const RUST_RAW: u64 = 1 << 11
+pub const CPP_RAW: u64 = 1 << 12
+/// `...` without backslashes.
+pub const TICK_RAW: u64 = 1 << 13
+/// The rest of a line behind two backslashes is a text.
+pub const ZIG_LINES: u64 = 1 << 14
+/// Lines that start with `#` speak to the preprocessor. `#[...]`. `@word`.
+pub const DIRECTIVES: u64 = 1 << 15
+pub const ATTRIBUTES: u64 = 1 << 16
+pub const AT: u64 = 1 << 17
+/// Words with a capital are types, words before `(` are called, and `word!` too.
+pub const CAPITALS: u64 = 1 << 18
+pub const CALLS: u64 = 1 << 19
+pub const BANG: u64 = 1 << 20
+/// Capitals make no other word.
+pub const FOLD: u64 = 1 << 21
+/// 1'000'000
+pub const NUMBER_TICKS: u64 = 1 << 22
+/// Keywords count only as the first word of a line.
+pub const FIRST: u64 = 1 << 23
+/// A word made of more than digits and dots is no number.
+pub const WHOLE: u64 = 1 << 24
+/// What stands before `:`, or before `=`, is a key.
+pub const COLON_KEYS: u64 = 1 << 25
+pub const EQUAL_KEYS: u64 = 1 << 26
+pub const DATES: u64 = 1 << 27
+// Rules of one language or two.
+pub const SHELL: u64 = 1 << 28
+pub const DOLLAR: u64 = 1 << 29
+pub const MAKE: u64 = 1 << 30
+pub const PYTHON: u64 = 1 << 31
+pub const SCRIPT: u64 = 1 << 32
+pub const TAGS: u64 = 1 << 33
+pub const CSS: u64 = 1 << 34
+
+/// Which function reads a language: `code`, `markup`, or one that goes line by line.
+@derive(Copy, Eq)
+pub enum Reader { Code, Markup, Yaml, Ini, Diff, Markdown }
+
+/// `ends` are file endings, `names` whole names of files, `runs` programs behind `#!`. `also` are bytes that belong to a
+/// word besides letters, digits and `_`. `marks` are bytes at which something other than a word may start.
+pub struct Language {
+    name: str
+    ends: str = ""
+    names: str = ""
+    runs: str = ""
+    reader: Reader = .Code
+    has: u64 = 0
+    also: str = ""
+    marks: str = ""
+    words: str = ""
+    types: str = ""
+    constants: str = ""
+}
+
+const C_WORDS: str = "auto break case const constexpr continue default do else enum extern for goto if inline register restrict return sizeof static static_assert struct switch thread_local typedef typeof union volatile while alignas alignof _Alignas _Alignof _Atomic _Generic _Noreturn _Static_assert _Thread_local"
+const C_TYPES: str = "bool char double float int long short signed unsigned void _Bool _Complex size_t ssize_t ptrdiff_t intptr_t uintptr_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t wchar_t char16_t char32_t"
+const SCRIPT_WORDS: str = "as async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield"
+const SCRIPT_CONSTANTS: str = "true false null undefined NaN Infinity"
+const TYPED_WORDS: str = "abstract accessor asserts declare enum implements infer interface is keyof module namespace override private protected public readonly satisfies type unique using"
+const TYPED_TYPES: str = "any bigint boolean never number object string symbol unknown"
+const SCRIPT_HAS: u64 = SLASH | STARS | SINGLE | SCRIPT | AT | CAPITALS | CALLS
+
+pub const LANGUAGES: [Language; 25] = [
+    Language { name: "C", ends: "c h", has: SLASH | STARS | CHARS | DIRECTIVES | CAPITALS | CALLS | NUMBER_TICKS, marks: "/#\"'", words: C_WORDS, types: C_TYPES, constants: "true false NULL nullptr" }
+    Language { name: "C++", ends: "cpp cc cxx hpp hh hxx ino", has: SLASH | STARS | CHARS | DIRECTIVES | CAPITALS | CALLS | NUMBER_TICKS | CPP_RAW, marks: "/#\"'", words: "${C_WORDS} and catch class co_await co_return co_yield concept const_cast consteval constinit decltype delete dynamic_cast explicit export final friend mutable namespace new noexcept not operator or override private protected public reinterpret_cast requires static_cast template this throw try typeid typename using virtual xor", types: "${C_TYPES} char8_t", constants: "true false NULL nullptr" }
+    Language { name: "Rust", ends: "rs", has: SLASH | STARS | NESTS | CHARS | LINES | RUST_RAW | ATTRIBUTES | CAPITALS | CALLS | BANG, marks: "/#\"'", words: "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self static struct super trait type union unsafe use where while yield", types: "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize", constants: "true false" }
+    Language { name: "Zig", ends: "zig zon", has: SLASH | CHARS | ZIG_LINES | AT | CAPITALS | CALLS, marks: "/\"'\\", words: "addrspace align allowzero and anyframe asm async await break callconv catch comptime const continue defer else enum errdefer error export extern fn for if inline linksection noalias noinline nosuspend opaque or orelse packed pub resume return struct suspend switch test threadlocal try union unreachable usingnamespace var volatile while", types: "anyerror anyopaque anytype bool comptime_float comptime_int f16 f32 f64 f80 f128 i8 i16 i32 i64 i128 isize noreturn type u8 u16 u32 u64 u128 usize void", constants: "true false null undefined" }
+    Language { name: "Go", ends: "go", has: SLASH | STARS | CHARS | TICK_RAW | CAPITALS | CALLS, marks: "/\"'`", words: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var", types: "any bool byte comparable complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr", constants: "true false nil iota" }
+    Language { name: "Java", ends: "java", has: SLASH | STARS | CHARS | TRIPLE | AT | CAPITALS | CALLS, marks: "/\"'", words: "abstract assert break case catch class const continue default do else enum exports extends final finally for goto if implements import instanceof interface module native new package permits private protected public record requires return sealed static strictfp super switch synchronized this throw throws transient try var volatile while yield", types: "boolean byte char double float int long short void", constants: "true false null" }
+    Language { name: "Blood", ends: "blood", has: SLASH | CHARS | LINES | TRIPLE | RUST_RAW | AT | CAPITALS | CALLS, marks: "/\"'", words: "break bundle catch const continue defer dyn else ensures enum errdefer extern fail fails fn for fork from if impl in is layer let linear loop match move mut namespace needs priv provide pub requires return scope service shareable struct test trait try type view where while assert", types: "bool buf f16 f32 f64 i8 i16 i32 i64 i128 simd str u8 u16 u32 u64 u128", constants: "true false" }
+    Language { name: "JavaScript", ends: "js mjs cjs jsx", runs: "node deno bun", has: SCRIPT_HAS | TAGS, also: "$", marks: "/\"'`{}<", words: SCRIPT_WORDS, constants: SCRIPT_CONSTANTS }
+    Language { name: "TypeScript", ends: "ts mts cts", has: SCRIPT_HAS, also: "$", marks: "/\"'`{}", words: "${SCRIPT_WORDS} ${TYPED_WORDS}", types: TYPED_TYPES, constants: SCRIPT_CONSTANTS }
+    Language { name: "TSX", ends: "tsx", has: SCRIPT_HAS | TAGS, also: "$", marks: "/\"'`{}<", words: "${SCRIPT_WORDS} ${TYPED_WORDS}", types: TYPED_TYPES, constants: SCRIPT_CONSTANTS }
+    Language { name: "Python", ends: "py pyi pyw", names: "SConstruct SConscript", runs: "python pypy uv", has: HASH | SINGLE | TRIPLE | AT | CAPITALS | CALLS | PYTHON, marks: "#\"'", words: "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case", constants: "True False None" }
+    Language { name: "Shell", ends: "sh bash zsh ksh dash", names: ".bashrc .zshrc .zshenv .zprofile .profile .bash_profile .bash_aliases PKGBUILD", runs: "sh bash zsh ksh dash ash", has: HASH | SINGLE_RAW | LINES | WHOLE | CALLS | SHELL | DOLLAR, also: "-./", marks: "#\"'$<\\", words: "if then elif else fi for while until do done case esac in function select time return break continue exit local export declare readonly typeset unset shift trap set eval exec source alias" }
+    Language { name: "SQL", ends: "sql", has: STARS | DASHES | SINGLE_RAW | DOUBLE_RAW | LINES | FOLD | CALLS, marks: "/-\"'", words: "add all alter and any as asc begin between by cascade case cast check collate column commit conflict constraint create cross current database default delete desc distinct do drop each else end escape except exists explain for foreign from full function generated grant group having if ignore in index inner insert instead intersect into is isnull join key language lateral left like limit materialized natural not notnull offset on only or order outer over partition pragma primary procedure recursive references rename replace returning returns revoke right rollback row rows savepoint schema select set table temp temporary then to transaction trigger truncate union unique update using vacuum values view when where window with without", types: "bigint bigserial blob boolean bytea char date decimal double float int integer interval json jsonb numeric precision real serial smallint text time timestamp timestamptz uuid varchar", constants: "true false null" }
+    Language { name: "JSON", ends: "json jsonc json5 jsonl ndjson geojson webmanifest", names: ".babelrc .eslintrc .prettierrc", has: SLASH | STARS | COLON_KEYS, marks: "/\"", constants: "true false null" }
+    Language { name: "YAML", ends: "yaml yml", names: ".clang-format .clang-tidy", reader: .Yaml }
+    Language { name: "TOML", ends: "toml", names: "Cargo.lock uv.lock poetry.lock", has: HASH | SINGLE_RAW | TRIPLE | EQUAL_KEYS | DATES, also: "-", marks: "#\"'[", constants: "true false inf nan" }
+    Language { name: "INI", ends: "ini cfg conf properties env desktop service editorconfig", names: ".editorconfig .gitconfig .gitmodules .npmrc .env", reader: .Ini }
+    Language { name: "Markdown", ends: "md markdown mdx", reader: .Markdown }
+    Language { name: "HTML", ends: "html htm xhtml vue svelte", reader: .Markup }
+    Language { name: "XML", ends: "xml svg plist xsd xsl xslt rss atom csproj", reader: .Markup }
+    Language { name: "CSS", ends: "css scss less", has: STARS | SINGLE | AT | CALLS | COLON_KEYS | CSS, also: "-", marks: "/\"'#", constants: "inherit initial unset revert none auto" }
+    Language { name: "Dockerfile", ends: "dockerfile", names: "Dockerfile Containerfile", has: HASH | SINGLE | WHOLE | DOLLAR | FOLD | FIRST, also: "-./", marks: "#\"'$\\", words: "add arg as cmd copy entrypoint env expose from healthcheck label maintainer onbuild run shell stopsignal user volume workdir" }
+    Language { name: "Makefile", ends: "mk mak", names: "Makefile makefile GNUmakefile", runs: "make", has: HASH | SINGLE | WHOLE | DOLLAR | FIRST | MAKE, also: "-./%", marks: "#\"'$\\", words: "define else endef endif export ifdef ifeq ifndef ifneq include override private sinclude undefine unexport vpath" }
+    Language { name: "Diff", ends: "diff patch", reader: .Diff }
+    // Also what `-l text` asks for.
+    Language { name: "Text", ends: "txt text log" }
+]
+
+/// The place of the language called `name`, or of the one whose files end in it.
+pub fn language_called(name: str) -> Option<u64> {
+    let want = std.text.lower(name)
+    for i in 0..LANGUAGES.len() { if std.text.lower(LANGUAGES[i].name) == want { return .Some(i) } }
+    for i in 0..LANGUAGES.len() { if holds(LANGUAGES[i].ends, want) || holds(LANGUAGES[i].runs, want) { return .Some(i) } }
+    .None
+}
+
+/// Whether a list of words with blanks between them has this one.
+priv fn holds(list: str, word: [u8]) -> bool {
+    let d: [u8] = list
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), ' ')
+        if std.bytes.eq(d[at..end], word) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// The language of a file by its name, else by its first line.
+pub fn language_of(path: str, text: [u8]) -> Option<u64> {
+    let d: [u8] = path
+    let name = if std.bytes.rfind_byte(d, '/') is .Some(i) { d[i + 1..] } else { d }
+    if name.len() > 0 {
+        for i in 0..LANGUAGES.len() { if holds(LANGUAGES[i].names, name) { return .Some(i) } }
+        if std.bytes.rfind_byte(name, '.') is .Some(dot) {
+            let end = std.text.lower(std.text.from_utf8_lossy(name[dot + 1..]))
+            for i in 0..LANGUAGES.len() { if holds(LANGUAGES[i].ends, end) { return .Some(i) } }
+            // Dockerfile.test
+            if dot > 0 { for i in 0..LANGUAGES.len() { if holds(LANGUAGES[i].names, name[..std.bytes.find_byte(name, 0, name.len(), '.')]) { return .Some(i) } } }
+        }
+    }
+    let near = std.num.min<u64>(text.len(), 256)
+    by_first_line(text[..std.bytes.find_byte(text, 0, near, '\n')])
+}
+
+priv fn by_first_line(line: [u8]) -> Option<u64> {
+    if std.bytes.starts_with(line, "#!") {
+        // The program, or the one that `env` is asked to start.
+        for w in std.text.split_whitespace(std.text.from_utf8_lossy(line[2..])) {
+            let d: [u8] = w
+            let name = if std.bytes.rfind_byte(d, '/') is .Some(i) { d[i + 1..] } else { d }
+            if std.bytes.eq(name, "env") || name.len() == 0 || name[0] == '-' || std.bytes.find_byte(name, 0, name.len(), '=') < name.len() { continue }
+            // python3.13
+            let end = name.len()
+            while end > 0 && (name[end - 1] == '.' || (name[end - 1] >= '0' && name[end - 1] <= '9')) { end -= 1 }
+            for i in 0..LANGUAGES.len() { if holds(LANGUAGES[i].runs, name[..end]) { return .Some(i) } }
+            return .None
+        }
+        return .None
+    }
+    let start = std.text.lower(std.text.from_utf8_lossy(line))
+    if start.starts_with("<?xml") { return language_called("xml") }
+    if start.starts_with("<!doctype html") || start.starts_with("<html") { return language_called("html") }
+    if start.starts_with("diff --git ") { return language_called("diff") }
+    .None
+}
+
+/// All languages and what their files are called.
+pub fn list_languages() -> str {
+    let out = ""
+    for l in LANGUAGES {
+        out.push(l.name)
+        for _k in l.name.len()..12 { out.push(" ") }
+        let first = true
+        for e in l.ends.split(" ") {
+            out.push(if first { "." } else { " ." })
+            out.push(e)
+            first = false
+        }
+        if l.names != "" { out.push(" ${l.names}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// A word and its kind, 16 bytes of it with zeros behind.
+@derive(Copy)
+priv struct Known { a: u64, b: u64, kind: u64 }
+
+/// The rules of a language, ready for use.
+pub struct Rules {
+    pub has: u64
+    pub reader: Reader
+    pub html: bool
+    /// Which bytes belong to words, and which are marks: a bit for the high four bits of a byte, by its low four.
+    pub letters: simd<u8, 16>
+    pub marks: simd<u8, 16>
+    /// The words by their hash, one more than their place, 0 for none.
+    priv places: [u8; 1024]
+    priv known: Vec<Known>
+}
+
+/// The bit that `letters` and `marks` have for a byte's high four bits. From 128 on there is none.
+pub const HIGH: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
+
+priv fn table_of(bytes: str) -> simd<u8, 16> {
+    let low: [u8; 16] = [0; 16]
+    for k in 0..bytes.len() { low[(bytes.byte(k) & 15).to_u64()] |= HIGH[(bytes.byte(k) >> 4).to_u64()] }
+    std.simd.u8x16.from_array(low)
+}
+
+@inline
+@overflow(wrap)
+priv fn place_of(a: u64, b: u64) -> u64 { ((a ^ (b * 0x9e37_79b9_7f4a_7c15)) * 0xd6e8_feb8_6659_fd93) >> 54 }
+
+pub fn Rules.new(l: Language) -> Rules {
+    let r = Rules {
+        has: l.has, reader: l.reader, html: l.name == "HTML", places: [0; 1024], known: []
+        letters: table_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_${l.also}"), marks: table_of(l.marks)
+    }
+    r.learn(l.words, WORD)
+    r.learn(l.types, TYPE)
+    r.learn(l.constants, CONSTANT)
+    r
+}
+
+priv fn Rules.learn(mut r: Rules, list: str, kind: u64) {
+    let d: [u8] = list
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), ' ')
+        let (a, b) = sixteen(d, at, end, r.has & FOLD != 0)
+        r.known.push(Known { a, b, kind })
+        let k = place_of(a, b)
+        while r.places[k] != 0 { k = (k + 1) & 1023 }
+        r.places[k] = r.known.len().to_u8()
+        at = end + 1
+    }
+}
+
+/// A word of up to 16 bytes as two numbers.
+@inline
+priv fn sixteen(d: [u8], from: u64, to: u64, fold: bool) -> (u64, u64) {
+    let n = to - from
+    let (a, b): (u64, u64) = (0, 0)
+    if from + 16 <= d.len() {
+        a = std.bytes.load_u64_le(d, from)
+        if n < 8 { a &= (1u64 << (n * 8)) - 1 } else if n > 8 { b = std.bytes.load_u64_le(d, from + 8) & (std.u64.MAX >> (128 - n * 8)) }
+    } else {
+        for k in 0..n { if k < 8 { a |= d[from + k].to_u64() << (k * 8) } else { b |= d[from + k].to_u64() << (k * 8 - 64) } }
+    }
+    if fold { (a | 0x2020_2020_2020_2020, b | 0x2020_2020_2020_2020) } else { (a, b) }
+}
+
+/// No known word.
+pub const NONE: u64 = 99
+
+/// What kind of word `d[from..to]` is.
+@inline
+pub fn Rules.kind_of(r: Rules, d: [u8], from: u64, to: u64) -> u64 {
+    if to - from > 16 { return NONE }
+    let (a, b) = sixteen(d, from, to, r.has & FOLD != 0)
+    let k = place_of(a, b)
+    while r.places[k] != 0 {
+        let w = r.known[r.places[k].to_u64() - 1]
+        if w.a == a && w.b == b { return w.kind }
+        k = (k + 1) & 1023
+    }
+    NONE
+}

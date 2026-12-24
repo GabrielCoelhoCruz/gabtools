@@ -1,0 +1,279 @@
+/// Reading pages, and the languages that go line by line.
+namespace gabcat
+
+/// Between the tags of a page.
+pub fn markup(mut o: Out, d: [u8], from: u64, to: u64, r: Rules, mut s: State) -> u64 {
+    if !(s.mode is .Markup) { return resume(mut o, d, from, to, r, mut s) }
+    let at = std.bytes.find_byte2(d, from, to, '<', '&')
+    if at == to { return to }
+    let next = byte_at(d, at + 1)
+    if d[at] == '&' {
+        let end = at + 1
+        while end < to && end < at + 12 && (is_letter(d[end]) || d[end] == '#') { end += 1 }
+        if end == at + 1 || byte_at(d, end) != ';' { return at + 1 }
+        o.token(d, at, end + 1, CONSTANT)
+        return end + 1
+    }
+    if next == '/' || is_letter(next) || next >= 128 {
+        s.mode = .Tag
+        return at
+    }
+    if next != '!' && next != '?' { return at + 1 }
+    s.depth = if has(d, at, "<!--") { 1 } else if has(d, at, "<![CDATA[") { 2 } else if next == '?' { 3 } else { 4 }
+    until(mut o, d, at, at + (if s.depth == 1 { 4 } else { 2 }), to, r, mut s)
+}
+
+/// Goes on up to the end of a line, or further if a long token is open.
+pub fn lines_of(mut o: Out, d: [u8], from: u64, to: u64, r: Rules, mut s: State) -> u64 {
+    if !(s.mode is .Line | .Block | .Fence) { return resume(mut o, d, from, to, r, mut s) }
+    let end = line_end(d, from, to)
+    let last = if end > from && d[end - 1] == '\r' { end - 1 } else { end }
+    let next = std.num.min<u64>(end + 1, to)
+    match r.reader {
+        .Yaml => if yaml(mut o, d, from, last, to, mut s) is .Some(at) { return at }
+        .Ini => ini(mut o, d, from, last)
+        .Diff => diff(mut o, d, from, last)
+        _ => if markdown(mut o, d, from, last, to, r, mut s) is .Some(at) { return at }
+    }
+    next
+}
+
+priv fn paint(mut o: Out, d: [u8], from: u64, to: u64, kind: u64) { if from < to { o.token(d, from, to, kind) } }
+
+priv fn trim_end(d: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    while end > from && is_blank(d[end - 1]) { end -= 1 }
+    end
+}
+
+/// Whether all of `d[from..to]` is a number or a date.
+priv fn is_number(d: [u8], from: u64, to: u64) -> bool {
+    let i = if from < to && (d[from] == '-' || d[from] == '+') { from + 1 } else { from }
+    if i >= to || !is_digit(d[i]) { return false }
+    if d[i] == '0' && i + 2 < to && (d[i + 1] == 'x' || d[i + 1] == 'o') {
+        for k in i + 2..to { if !is_hex(d[k]) { return false } }
+        return true
+    }
+    let (points, signs): (u64, u64) = (0, 0)
+    for k in i..to {
+        let c = d[k]
+        if c == '.' { points += 1 } else if c == '-' || c == ':' { signs += 1 } else if !is_digit(c) && c != '_' && !(is_digit(d[k - 1]) && one_of(c, "eETZ")) && !(c == '+' && k > i && one_of(d[k - 1], "eE0123456789")) { return false }
+    }
+    points < 2 && (signs != 1 || d[to - 1] != '-')
+}
+
+priv fn is_constant(d: [u8], from: u64, to: u64) -> bool {
+    if to - from > 5 { return false }
+    if to == from + 1 && d[from] == '~' { return true }
+    let word = std.text.lower(std.text.from_utf8_lossy(d[from..to]))
+    word == "true" || word == "false" || word == "null" || word == "yes" || word == "no" || word == "on" || word == "off"
+}
+
+priv fn value(mut o: Out, d: [u8], from: u64, to: u64) {
+    if is_number(d, from, to) { o.token(d, from, to, NUMBER) } else if is_constant(d, from, to) { o.token(d, from, to, CONSTANT) }
+}
+
+/// One line of YAML. If a text goes on behind the line, this gives where it came to.
+priv fn yaml(mut o: Out, d: [u8], from: u64, end: u64, to: u64, mut s: State) -> Option<u64> {
+    let at = from
+    // A text that ended may have left us inside of a line.
+    let whole = from == 0 || d[from - 1] == '\n'
+    if whole { while at < end && d[at] == ' ' { at += 1 } }
+    if s.mode is .Block {
+        if at == end { return .None }
+        if at - from >= s.depth {
+            o.token(d, at, end, TEXT)
+            return .None
+        }
+        s.mode = .Line
+        s.depth = 0
+    }
+    if whole && at == from && (has(d, from, "---") || has(d, from, "...")) && (from + 3 == end || is_blank(d[from + 3])) {
+        o.token(d, from, from + 3, META)
+        at += 3
+    }
+    if whole && at == from && at < end && d[at] == '%' { o.token(d, at, end, META); return .None }
+    let node = at - from
+    // How many brackets are open, and whether something that can be a key may start here.
+    let deep: u64 = 0
+    while at < end {
+        let c = d[at]
+        let next = if at + 1 < end { d[at + 1] } else { ' ' }
+        if is_blank(c) || c == ',' { at += 1; continue }
+        if (c == '-' || c == '?') && is_blank(next) && deep == 0 {
+            node = at - from
+            at += 1
+            continue
+        }
+        if c == '[' || c == '{' { deep += 1; at += 1; continue }
+        if c == ']' || c == '}' { deep = if deep > 0 { deep - 1 } else { 0 }; at += 1; continue }
+        if c == '#' && (at == from || is_blank(d[at - 1])) { o.token(d, at, end, COMMENT); return .None }
+        if c == '"' || c == '\'' {
+            let sort = c.to_u64() | RUNS_ON | (if c == '"' { HIDES } else { 0 })
+            let (stop, open) = quoted_end(d, at + 1, to, sort)
+            let colon = skip_blanks(d, stop, std.num.max<u64>(end, stop))
+            let is_key = !open && colon < end && d[colon] == ':'
+            o.block(d, at, stop, if is_key { KEY } else { TEXT })
+            if open { s.mode = .Quoted; s.depth = sort; return .Some(to) }
+            if stop > end { return .Some(stop) }
+            if is_key { node = at - from; stop = colon + 1 }
+            at = stop
+            continue
+        }
+        if (c == '|' || c == '>') && deep == 0 {
+            let i = at + 1
+            while i < end && (is_digit(d[i]) || d[i] == '-' || d[i] == '+') { i += 1 }
+            let after = skip_blanks(d, i, end)
+            if after == end || (d[after] == '#' && after > i) {
+                o.token(d, at, i, META)
+                paint(mut o, d, after, end, COMMENT)
+                s.mode = .Block
+                s.depth = node + 1
+                return .None
+            }
+        }
+        if (c == '&' || c == '*' || c == '!') && !is_blank(next) {
+            let start = at
+            while at < end && !is_blank(d[at]) && !one_of(d[at], ",[]{}") { at += 1 }
+            o.token(d, start, at, META)
+            continue
+        }
+        if c == ':' && is_blank(next) { at += 1; continue }
+        // A word, up to what ends it.
+        let start = at
+        let is_key = false
+        while at < end {
+            let x = d[at]
+            if x == ':' && (at + 1 == end || is_blank(d[at + 1]) || (deep > 0 && one_of(d[at + 1], ",[]{}"))) { is_key = true; break }
+            if (x == '#' && at > start && is_blank(d[at - 1])) || (deep > 0 && one_of(x, ",[]{}")) { break }
+            at += 1
+        }
+        let stop = trim_end(d, start, at)
+        if is_key {
+            paint(mut o, d, start, stop, KEY)
+            node = start - from
+            at += 1
+        } else { value(mut o, d, start, stop) }
+        if at == start { at += 1 }
+    }
+    .None
+}
+
+priv fn ini(mut o: Out, d: [u8], from: u64, end: u64) {
+    let at = skip_blanks(d, from, end)
+    if at == end { return }
+    if one_of(d[at], ";#!") { o.token(d, at, end, COMMENT); return }
+    if d[at] == '[' {
+        let close = std.bytes.find_byte(d, at, end, ']')
+        o.token(d, at, std.num.min<u64>(close + 1, end), HEAD)
+        return
+    }
+    let sign = std.bytes.find_byte(d, at, end, '=')
+    if sign == end { sign = std.bytes.find_byte(d, at, end, ':') }
+    paint(mut o, d, at, trim_end(d, at, sign), KEY)
+    if sign == end { return }
+    let start = skip_blanks(d, sign + 1, end)
+    let stop = trim_end(d, start, end)
+    if start == stop { return }
+    if d[start] == '"' || d[start] == '\'' {
+        let (close, _open) = quoted_end(d, start + 1, stop, d[start].to_u64() | HIDES)
+        o.token(d, start, close, TEXT)
+        return
+    }
+    value(mut o, d, start, stop)
+}
+
+priv fn diff(mut o: Out, d: [u8], from: u64, end: u64) {
+    if from == end { return }
+    let c = d[from]
+    // A line that was taken out and started with `-- ` looks the same as the name of a file, but for the line after it.
+    let next = std.num.min<u64>(std.bytes.find_byte(d, end, d.len(), '\n') + 1, d.len())
+    let names = (has(d, from, "--- ") && has(d, next, "+++ ")) || (has(d, from, "+++ ") && follows_name(d, from))
+    let kind = if names || has(d, from, "diff ") || has(d, from, "index ") || has(d, from, "Index: ") { HEAD } else if c == '+' || c == '>' { ADDED } else if c == '-' || c == '<' { REMOVED } else if c == '@' || is_digit(c) { META } else { return }
+    o.token(d, from, end, kind)
+}
+
+/// Whether the line before `at` starts with `--- `.
+priv fn follows_name(d: [u8], at: u64) -> bool {
+    if at < 5 { return false }
+    let i = at - 1
+    while i > 0 && d[i - 1] != '\n' { i -= 1 }
+    has(d, i, "--- ")
+}
+
+/// One line of Markdown. A comment may go on behind the line, then this gives where it came to.
+priv fn markdown(mut o: Out, d: [u8], from: u64, end: u64, to: u64, r: Rules, mut s: State) -> Option<u64> {
+    let at = skip_blanks(d, from, end)
+    if at == end { return .None }
+    let c = d[at]
+    let run: u64 = 0
+    while at + run < end && d[at + run] == c { run += 1 }
+    if s.mode is .Fence {
+        if c.to_u64() == s.at && run >= s.depth && skip_blanks(d, at + run, end) == end {
+            o.token(d, at, end, META)
+            s.mode = .Line
+            s.depth = 0
+        } else { o.token(d, at, end, TEXT) }
+        return .None
+    }
+    if run >= 3 && (c == '~' || (c == '`' && std.bytes.find_byte(d, at + run, end, '`') == end)) {
+        o.token(d, at, end, META)
+        s.mode = .Fence
+        s.at = c.to_u64()
+        s.depth = run
+        return .None
+    }
+    // A text may have ended in the middle of this line.
+    if from == 0 || d[from - 1] == '\n' {
+        if c == '#' && run <= 6 && (at + run == end || is_blank(d[at + run])) { o.token(d, at, end, HEAD); return .None }
+        if c == '>' { o.token(d, at, end, COMMENT); return .None }
+        if one_of(c, "-*+") && at + 1 < end && is_blank(d[at + 1]) {
+            o.token(d, at, at + 1, WORD)
+            at += 1
+        } else if is_digit(c) {
+            let i = at
+            while i < end && is_digit(d[i]) { i += 1 }
+            if i + 1 < end && (d[i] == '.' || d[i] == ')') && is_blank(d[i + 1]) {
+                o.token(d, at, i + 1, WORD)
+                at = i + 1
+            }
+        }
+    }
+    while at < end {
+        let x = d[at]
+        if x == '\\' { at += 2; continue }
+        if x == '`' {
+            let i = at
+            while i < end && d[i] == '`' { i += 1 }
+            let size = i - at
+            // Up to just as many.
+            let far = std.num.min<u64>(end, i + NEAR)
+            let close = i
+            let found = false
+            while close < far && !found {
+                close = std.bytes.find_byte(d, close, far, '`')
+                let k = close
+                while k < far && d[k] == '`' { k += 1 }
+                found = k > close && k - close == size
+                close = k
+            }
+            if found { o.token(d, at, close, TEXT); at = close } else { at = i }
+            continue
+        }
+        if x == ']' && at + 1 < end && d[at + 1] == '(' {
+            let close = std.bytes.find_byte(d, at, std.num.min<u64>(end, at + NEAR), ')')
+            if byte_at(d, close) == ')' { paint(mut o, d, at + 2, close, KEY); at = close }
+        }
+        if x == '<' {
+            if has(d, at, "<!--") {
+                s.depth = 5
+                let stop = until(mut o, d, at, at + 4, to, r, mut s)
+                return .Some(stop)
+            }
+            let close = std.bytes.find_byte(d, at, std.num.min<u64>(end, at + NEAR), '>')
+            if byte_at(d, close) == '>' && close > at + 1 && std.bytes.find(d, at, close, "://") < close { o.token(d, at + 1, close, KEY); at = close }
+        }
+        at += 1
+    }
+    .None
+}
