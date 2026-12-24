@@ -77,6 +77,12 @@ priv fn run_script(mut sh: Shell, from: u64, file: bool) -> bool needs { World }
     }
     loop {
         let read = try next_commands(mut sh, mut p)
+        if read is .Err(e) {
+            // The check should have found it.
+            complain(mut sh, TERMINAL, "line ${e.line}: ${e.why}. What stands before it was run")
+            sh.status = 2
+            return true
+        }
         let .Ok(list) = read else { return false }
         if list.is_empty() { return false }
         let nest = sh.nest
