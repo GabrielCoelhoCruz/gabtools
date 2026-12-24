@@ -549,12 +549,16 @@ priv fn run_words(mut sh: Shell, code: Code, sets: Vec<Set>, move argv: Vec<str>
         sh.vars[set.slot].exported = true
         put_text(mut sh, set.slot, text, fds)?
     }
-    let done: Result<(), Stop> = if function > 0 { try call(mut sh, code, code.bodies[function - 1], move argv, fds, tested) } else { try run_builtin(mut sh, code, builtin ?? .Colon, argv, fds) }
+    let done: Result<(), Stop> = if function > 0 { try call(mut sh, function - 1, move argv, fds, tested) } else { try run_builtin(mut sh, code, builtin ?? .Colon, argv, fds) }
     if sh.locals.len() > mark { end_locals(mut sh, mark) }
     done?
 }
 
-priv fn call(mut sh: Shell, code: Code, body: Command, move argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    let ready = if sh.functions[function].ready.try_pop() is .Some(x) { x } else { build(mut sh, function) catch { Syntax { why, .. } => {
+        complain(mut sh, fds, why)
+        fail Stop.Exit { code: 2 }
+    } } }
     argv[0] = sh.args[0].clone()
     let args = std.mem.replace(mut sh.args, move argv)
     let loops = sh.loops
@@ -563,7 +567,8 @@ priv fn call(mut sh: Shell, code: Code, body: Command, move argv: Vec<str>, fds:
     sh.frame = sh.locals.len()
     sh.loops = 0
     sh.calls += 1
-    let done = try run_command(mut sh, code, body, fds, tested, false)
+    let done = try run_command(mut sh, ready.code, ready.body, fds, tested, false)
+    sh.functions[function].ready.push(move ready)
     end_locals(mut sh, sh.frame)
     sh.calls -= 1
     sh.nest = nest

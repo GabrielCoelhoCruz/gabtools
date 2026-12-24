@@ -267,8 +267,7 @@ priv fn notice(mut sh: Shell, code: Code, fds: Fds) needs { World } fails { Stop
 
 /// Runs the action of a trap. It was read once already, but variables may have been put into it since.
 priv fn run_text(mut sh: Shell, code: Code, text: str, fds: Fds) needs { World } fails { Stop } {
-    let own = Code { bodies: [], heres: [] }
-    let read = try parse(text, true, mut sh.names, mut own)
+    let read = try parse_late(text, mut sh.names)
     fit(mut sh)
     match read {
         .Ok(list) => run_list(mut sh, code, list, fds, false)?

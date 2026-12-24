@@ -93,9 +93,8 @@ priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, line: u64) fails { Synt
         p.refused.push((literal(words[0]) ?? "", line))
         return ()
     }
-    // Of these any use is fine.
-    if b == .Echo || b == .Colon || b == .Bracket || b == .Test || b == .True || b == .False { return () }
-    if b == .Return && p.functions == 0 && !p.late { fail Syntax { line, why: "`return` only works in a function" } }
+    if harmless(b) { return () }
+    if b == .Return && p.within == 0 && !p.late { fail Syntax { line, why: "`return` only works in a function" } }
     let argv: Vec<str> = []
     let all = true
     for w in words {
@@ -110,8 +109,7 @@ priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, line: u64) fails { Synt
     }
     if b == .Trap && argv.len() > 2 && argv[1] != "-" && words[1] is .Text { plain: true, .. } {
         let at: u64 = if argv[1] == "--" { 2 } else { 1 }
-        let own = Code { bodies: [], heres: [] }
-        let read = try parse(argv[at], true, mut p.names, mut own)
+        let read = try parse_late(argv[at], mut p.names)
         if read is .Err(e) { fail Syntax { line, why: "trap: ${e.why}" } }
     }
 }

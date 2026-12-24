@@ -53,7 +53,7 @@ pub struct Var {
     fixed: bool
     /// The subshell that has put the old value aside already.
     level: u64
-    /// The place of the function in the code, plus one.
+    /// The number of the function, plus one.
     function: u64
     n: i64
     text: str
@@ -83,6 +83,9 @@ pub struct Shell {
     names: Map<str, bool>
     /// By the number of the name.
     vars: Vec<Var>
+    /// The text of all scripts so far, and where its functions are.
+    src: Vec<u8>
+    functions: Vec<Function>
     args: Vec<str>
     status: u8
     folder: str
