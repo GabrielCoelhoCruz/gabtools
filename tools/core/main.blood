@@ -131,6 +131,13 @@ pub fn tail_start(d: [u8], n: u64) -> u64 {
     if n == 0 || d.len() == 0 { return d.len() }
     let left = n
     let i = d.len() - 1
+    // 32 bytes at a time while the line isn't among them.
+    while i >= 32 {
+        let ends = (std.simd.u8x32.load(d, i - 32) == std.simd.u8x32.splat('\n')).bitmask().popcount().to_u64()
+        if ends >= left { break }
+        left -= ends
+        i -= 32
+    }
     while i > 0 {
         i -= 1
         if d[i] == '\n' {
@@ -416,9 +423,15 @@ priv fn count_file(path: str, words_too: bool, lines_too: bool) -> (u64, u64, u6
 
 /// Reads a file from its end.
 priv fn tail_file(path: str, n: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let size = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size == 0 {
+        // Empty, or something like a pipe or a file in /proc that doesn't say how much it holds.
+        let text = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut text)? > 0 {}
+        return say(text.view_range(tail_start(text.view_of(), n), text.len()))?
+    }
     let piece: u64 = 65_536
     loop {
         let from = if size > piece { size - piece } else { 0 }
