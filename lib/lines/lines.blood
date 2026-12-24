@@ -18,6 +18,25 @@ pub fn open(path: str) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { 
     std.ReadMap.from_bytes(move text)
 }
 
+/// All of standard input. If it is a large file, `open` says how. It is left at its end, as if it had been read.
+pub fn input() -> std.ReadMap needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let mapped = try {
+        let fd = std.os.from_raw(0)
+        defer { let _ = std.os.into_raw(move fd) }
+        let about = std.sys.stat_meta(fd.fstat()?)
+        if about.kind is .File && about.len >= LARGE && fd.lseek(0, std.os.SEEK_CUR)? == 0 {
+            let all = std.os.mmap_ro_fd(fd.borrow(), about.len)?
+            let _ = fd.lseek(about.len.to_i64(), std.os.SEEK_SET) ?? 0
+            all
+        } else { std.ReadMap.empty() }
+    } catch { std.os.Errno { .. } => std.ReadMap.empty() }
+    if mapped.len() > 0 { return mapped }
+    close(move mapped)
+    let text = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut text)? > 0 {}
+    std.ReadMap.from_bytes(move text)
+}
+
 /// Lets go of a file. Nothing was written, so nothing can be lost.
 pub fn close(move m: std.ReadMap) needs { std.os.Libc } { std.ReadMap.close(move m) ?? () }
 
