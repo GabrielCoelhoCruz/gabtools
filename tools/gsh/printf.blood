@@ -1,0 +1,263 @@
+// printf
+namespace gsh
+
+/// One `%...` of a format: flags, width and precision (-1 is none, -2 is taken from an argument), and the letter.
+struct Spec { minus: bool, plus: bool, space: bool, zero: bool, sharp: bool, width: i64, precision: i64, letter: u8, end: u64 }
+
+priv fn spec_at(d: [u8], from: u64) -> Spec {
+    let s = Spec { minus: false, plus: false, space: false, zero: false, sharp: false, width: -1, precision: -1, letter: 0, end: from }
+    let i = from
+    while i < d.len() {
+        match d[i] {
+            '-' => s.minus = true
+            '+' => s.plus = true
+            ' ' => s.space = true
+            '0' => s.zero = true
+            '#' => s.sharp = true
+            _ => break
+        }
+        i += 1
+    }
+    if i < d.len() && d[i] == '*' {
+        s.width = -2
+        i += 1
+    } else { while i < d.len() && is_digit(d[i]) && s.width < 100_000 {
+        s.width = std.num.max(s.width, 0) * 10 + (d[i] - '0').to_i64()
+        i += 1
+    } }
+    if i < d.len() && d[i] == '.' {
+        i += 1
+        s.precision = 0
+        if i < d.len() && d[i] == '*' {
+            s.precision = -2
+            i += 1
+        } else { while i < d.len() && is_digit(d[i]) && s.precision < 100_000 {
+            s.precision = s.precision * 10 + (d[i] - '0').to_i64()
+            i += 1
+        } }
+    }
+    while i < d.len() && (d[i] == 'l' || d[i] == 'h' || d[i] == 'j' || d[i] == 'z' || d[i] == 't' || d[i] == 'L') { i += 1 }
+    if i < d.len() { s.letter = d[i] }
+    s.end = i + 1
+    s
+}
+
+priv fn is_float(c: u8) -> bool { c == 'f' || c == 'F' || c == 'e' || c == 'E' || c == 'g' || c == 'G' || c == 'a' || c == 'A' }
+
+/// What is wrong with a format, or nothing.
+priv fn bad_format(format: str) -> Option<str> {
+    let d: [u8] = format
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' {
+            i += 2
+            continue
+        }
+        if d[i] == '%' {
+            let s = spec_at(d, i + 1)
+            let c = s.letter
+            if c != '%' && c != 's' && c != 'b' && c != 'q' && c != 'c' && c != 'd' && c != 'i' && c != 'u' && c != 'o' && c != 'x' && c != 'X' && !is_float(c) { return .Some("printf: `%${if c == 0 { "" } else { std.text.from_utf8_lossy([c]) }}` isn't supported") }
+            i = s.end
+        } else { i += 1 }
+    }
+    .None
+}
+
+/// Puts blanks on the side that is short. Widths count bytes, as in bash.
+priv fn pad(mut out: std.bytes.Bytes, text: [u8], s: Spec) {
+    let gap = if s.width > text.len().to_i64() { s.width - text.len().to_i64() } else { 0 }
+    if !s.minus { for _i in 0..gap { out.push_byte(' ') } }
+    out.push_bytes(text)
+    if s.minus { for _i in 0..gap { out.push_byte(' ') } }
+}
+
+priv fn digits_of(n: u64, base: u64, upper: bool) -> str {
+    if n == 0 { return "0" }
+    let back: Vec<u8> = []
+    let left = n
+    while left > 0 {
+        let v = (left % base).to_u8()
+        back.push(if v < 10 { '0' + v } else if upper { 'A' + (v - 10) } else { 'a' + (v - 10) })
+        left /= base
+    }
+    back.reverse()
+    std.text.from_utf8_lossy(back)
+}
+
+priv fn whole_number(mut out: std.bytes.Bytes, n: i64, s: Spec) {
+    let signed = s.letter == 'd' || s.letter == 'i'
+    let negative = signed && n < 0
+    let size = if negative { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() }
+    let digits = if s.letter == 'o' { digits_of(size, 8, false) } else if s.letter == 'x' || s.letter == 'X' { digits_of(size, 16, s.letter == 'X') } else { "${size}" }
+    if s.precision == 0 && size == 0 { digits = "" }
+    let sign: str = if negative { "-" } else if signed && s.plus { "+" } else if signed && s.space { " " } else if s.sharp && size != 0 && s.letter == 'x' { "0x" } else if s.sharp && size != 0 && s.letter == 'X' { "0X" } else { "" }
+    if s.sharp && s.letter == 'o' && !digits.starts_with("0") { digits = "0${digits}" }
+    let least = if s.precision >= 0 { s.precision } else if s.zero && !s.minus { s.width - sign.len().to_i64() } else { 0 }
+    let zeros: str = if least > digits.len().to_i64() { std.text.repeat("0", (least - digits.len().to_i64()).to_u64()) } else { "" }
+    pad(mut out, "${sign}${zeros}${digits}", s)
+}
+
+/// An argument as a number, and whether it was one all through.
+priv fn number_word(text: str, signed: bool) -> (i64, bool) {
+    let d: [u8] = text
+    if d.len() == 0 { return (0, true) }
+    if d[0] == '\'' || d[0] == '"' {
+        for c in text[1..].chars() { return (c.to_i64(), true) }
+        return (0, true)
+    }
+    let i: u64 = 0
+    while i < d.len() && is_blank(d[i..i + 1]) { i += 1 }
+    let negative = i < d.len() && d[i] == '-'
+    if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+    let base: u32 = 10
+    if i + 1 < d.len() && d[i] == '0' {
+        if (d[i + 1] == 'x' || d[i + 1] == 'X') && i + 2 < d.len() && digit_in(d[i + 2], 16) is .Some(_) {
+            base = 16
+            i += 2
+        } else { base = 8 }
+    }
+    let from = i
+    let n: u64 = 0
+    let fits = true
+    while i < d.len() {
+        let .Some(v) = digit_in(d[i], base) else { break }
+        if n > (std.u64.MAX - v.to_u64()) / base.to_u64() { fits = false } else { n = n * base.to_u64() + v.to_u64() }
+        i += 1
+    }
+    // Too large a number becomes the largest one, which bash doesn't count as a failure.
+    let limit: u64 = 1u64 << 63
+    if !signed && !fits { return (-1, true) }
+    if !fits || (negative && n > limit) || (signed && !negative && n >= limit) { return (if negative { std.i64.MIN } else { std.i64.MAX }, true) }
+    (if negative { 0i64.wrapping_sub(n.to_i64()) } else { n.to_i64() }, i == d.len() && i > from)
+}
+
+/// A text the way %q writes it.
+priv fn quoted(text: str) -> str {
+    if text == "" { return "''" }
+    let d: [u8] = text
+    for c in d { if c < 32 || c == 127 {
+        let out = std.bytes.Bytes.new()
+        out.push_str("$$'")
+        for x in d { match x {
+            '\n' => out.push_str("\\n")
+            '\t' => out.push_str("\\t")
+            '\r' => out.push_str("\\r")
+            7 => out.push_str("\\a")
+            8 => out.push_str("\\b")
+            27 => out.push_str("\\E")
+            12 => out.push_str("\\f")
+            11 => out.push_str("\\v")
+            '\'' => out.push_str("\\'")
+            '\\' => out.push_str("\\\\")
+            _ => if x < 32 || x == 127 {
+                let o = digits_of(x.to_u64(), 8, false)
+                out.push_str("\\${std.text.repeat("0", 3 - o.len())}${o}")
+            } else { out.push_byte(x) }
+        } }
+        out.push_byte('\'')
+        return std.text.from_utf8_lossy(out)
+    } }
+    let out = std.bytes.Bytes.new()
+    for i in 0..d.len() {
+        if " '\"\\|&;()<>!{}*[]?^$$`,".contains(std.text.from_utf8_lossy([if d[i] < 128 { d[i] } else { 'a' }])) || (i == 0 && (d[i] == '#' || d[i] == '~')) { out.push_byte('\\') }
+        out.push_byte(d[i])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+@inline(never)
+priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
+    let into: Option<str> = if argv[1] == "-v" { .Some(argv[2].clone()) } else { .None }
+    let k: u64 = if argv[1] == "-v" { 3 } else { 1 }
+    if argv[k] == "--" && k + 1 < argv.len() { k += 1 }
+    let format: [u8] = argv[k]
+    let next = k + 1
+    let status: u8 = 0
+    let out = std.bytes.Bytes.new()
+    let ended = false
+    loop {
+        let before = next
+        let i: u64 = 0
+        while i < format.len() && !ended {
+            if format[i] == '\\' {
+                i = escape(format, i + 1, .Format, mut out)
+                continue
+            }
+            if format[i] != '%' {
+                out.push_byte(format[i])
+                i += 1
+                continue
+            }
+            let s = spec_at(format, i + 1)
+            i = s.end
+            if s.letter == '%' {
+                out.push_byte('%')
+                continue
+            }
+            if s.width == -2 {
+                s.width = if next < argv.len() { number_word(argv[next], true).0 } else { 0 }
+                next += 1
+                if s.width < 0 {
+                    s.minus = true
+                    s.width = 0i64.wrapping_sub(s.width)
+                }
+            }
+            if s.precision == -2 {
+                s.precision = if next < argv.len() { std.num.max(number_word(argv[next], true).0, -1) } else { 0 }
+                next += 1
+            }
+            if s.width > 1_000_000 || s.precision > 1_000_000 {
+                complain(mut sh, fds, "printf: a width is too large")
+                return 1
+            }
+            let given: str = if next < argv.len() { argv[next].clone() } else { "" }
+            next += 1
+            match s.letter {
+                's' => pad(mut out, first_bytes(given, s.precision), s)
+                'q' => pad(mut out, first_bytes(quoted(given), s.precision), s)
+                'c' => pad(mut out, first_bytes(given, 1), s)
+                'b' => {
+                    let (text, stops) = unescape(given, .Argument)
+                    pad(mut out, first_bytes(text, s.precision), s)
+                    ended = stops
+                }
+                _ => if is_float(s.letter) { if !print_float(mut sh, mut out, s, given, fds) { status = 1 } } else {
+                    let (n, fine) = number_word(given, s.letter == 'd' || s.letter == 'i')
+                    if !fine {
+                        complain(mut sh, fds, "printf: ${given}: no number")
+                        status = 1
+                    }
+                    whole_number(mut out, n, s)
+                }
+            }
+        }
+        // The format starts over while there are arguments left.
+        if ended || next >= argv.len() || next == before { break }
+    }
+    if into is .Some(name) {
+        if !put_named(mut sh, code, name, text_of(out), fds)? {
+            complain(mut sh, fds, "printf: `${name}` is no name")
+            return 2
+        }
+        return status
+    }
+    if emit(mut sh, fds.write, out) { status } else { 1 }
+}
+
+priv fn first_bytes(d: [u8], n: i64) -> [u8] { if n >= 0 && n.to_u64() < d.len() { d[0..n.to_u64()] } else { d } }
+
+/// bash works with C's long double, which Blood doesn't have, and rounds differently for it. The program printf uses
+/// the same type, so it writes these.
+priv fn print_float(mut sh: Shell, mut out: std.bytes.Bytes, s: Spec, given: str, fds: Fds) -> bool needs { World } {
+    let format = "%${if s.minus { "-" } else { "" }}${if s.plus { "+" } else { "" }}${if s.space { " " } else { "" }}${if s.zero { "0" } else { "" }}${if s.sharp { "#" } else { "" }}${if s.width >= 0 { "${s.width}" } else { "" }}${if s.precision >= 0 { ".${s.precision}" } else { "" }}${std.text.from_utf8_lossy([s.letter])}"
+    let file = scratch()
+    let pid = start(mut sh, ["printf", format, if given == "" { "0" } else { given.clone() }], [], Fds { read: fds.read, write: file, errors: fds.errors })
+    if pid < 0 {
+        let _ = Os.close(file)
+        return false
+    }
+    let status = reap(pid)
+    out.push_bytes(read_back(file).view_of())
+    let _ = Os.close(file)
+    status == 0
+}

@@ -1,0 +1,581 @@
+// What the shell holds while it runs: variables, what a subshell has to put back, and output that stays in memory.
+namespace gsh
+
+pub extern service Os {
+    fn pipe(mut fds: std.sys.PipePair) -> i32 = "pipe";
+    fn read(fd: i32, mut into: [u8]) -> i64 = "read";
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write";
+    fn close(fd: i32) -> i32 = "close";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    fn fork() -> i32 = "fork";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn access(@ptr path: [u8], how: i32) -> i32 = "access";
+    fn chdir(@ptr path: [u8]) -> i32 = "chdir";
+    fn getcwd(@ptr mut into: [u8], size: u64) -> u64 = "getcwd";
+    fn getuid() -> u32 = "getuid";
+    fn geteuid() -> u32 = "geteuid";
+    /// Fills in the X's of a path that ends with a zero byte.
+    fn mkstemp(@ptr mut path: [u8]) -> i32 = "mkstemp";
+    @target(os = "linux") fn memfd_create(@ptr name: [u8], flags: u32) -> i32 = "memfd_create";
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink";
+    fn close_in(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
+    fn poll(@ptr mut fds: [i32], n: u64, wait: i32) -> i32 = "poll";
+    fn lseek(fd: i32, by: i64, from: i32) -> i64 = "lseek";
+    fn sigwait(set: std.sys.SigSet, mut got: std.sys.SpawnStatus) -> i32 = "sigwait";
+    fn regcomp(@ptr mut re: [u64], @ptr pattern: [u8], flags: i32) -> i32 = "regcomp";
+    fn regexec(@ptr re: [u64], @ptr text: [u8], n: u64, @ptr mut at: [i32], flags: i32) -> i32 = "regexec";
+    fn setlocale(kind: i32, @ptr name: [u8]) -> u64 = "setlocale";
+    fn regfree(@ptr mut re: [u64]) = "regfree";
+}
+
+pub bundle World = { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process }
+
+/// Why a list of commands ended early.
+@derive(Copy)
+pub enum Stop { Exit { code: u8 }, Break { levels: u64 }, Continue { levels: u64 }, Return { code: u8 } }
+
+@derive(Copy, Eq)
+pub struct Fds { read: i32, write: i32, errors: i32 }
+
+/// Output that `$( )` collects without a file, and the input of a `read` that has its text already.
+const MEMORY: i32 = -2
+const HERE: i32 = -3
+
+const TERMINAL: Fds = Fds { read: 0, write: 1, errors: 2 }
+
+@derive(Copy, Eq)
+pub enum Kind { Unset, Text, Number, List, Table }
+
+/// A variable, and the function of the same name. A number keeps no text until somebody asks for it.
+pub struct Var {
+    kind: Kind
+    exported: bool
+    fixed: bool
+    /// The subshell that has put the old value aside already.
+    level: u64
+    /// The place of the function in the code, plus one.
+    function: u64
+    n: i64
+    text: str
+    /// Sorted by `at`.
+    items: Vec<Cell>
+    /// One table or none.
+    table: Vec<Map<str, str>>
+}
+
+pub struct Cell { at: i64, text: str }
+
+/// One element: of a list or of a table.
+pub enum Spot { At { n: i64 }, Key { text: str } }
+
+struct Aside { slot: u64, var: Var }
+
+/// Text of a file, taken before it was needed. The file's own place is behind it until `settle`.
+struct Ahead { fd: i32, text: std.bytes.Bytes, at: u64 }
+
+@derive(Copy)
+struct Job { pid: i32, code: i32 }
+
+/// Signal 0 is EXIT.
+struct Trap { signal: i32, action: str }
+
+pub struct Shell {
+    names: Map<str, bool>
+    /// By the number of the name.
+    vars: Vec<Var>
+    args: Vec<str>
+    status: u8
+    folder: str
+    /// set -e, -u, -f and -o pipefail
+    careful: bool
+    strict: bool
+    literal: bool
+    pipefail: bool
+    loops: u64
+    calls: u64
+    deep: u64
+    /// How many lists of commands run inside of each other.
+    nest: u64
+    /// How many subshells this one is in that are no process of their own, and what they and functions changed.
+    level: u64
+    journal: Vec<Aside>
+    locals: Vec<Aside>
+    /// The program a pipe's stage left running, or 0.
+    started: i32
+    /// Where programs were found, by PATH and name.
+    found: Map<str, str>
+    /// The environment of programs, until an exported variable changes.
+    env: Vec<str>
+    env_old: bool
+    memory: std.bytes.Bytes
+    /// The file that took over from `memory` when a program had to write to it, or -1.
+    spill: i32
+    /// A pipe that commands behind the shell hold open while they may still write to a `$( )`.
+    alive: std.sys.PipePair
+    ahead: Ahead
+    here: Ahead
+    /// The numbers of the expansions in the sums that are being worked out.
+    atoms: Vec<i64>
+    ifs: str
+    usual: bool
+    jobs: Vec<Job>
+    last: i32
+    traps: Vec<Trap>
+    /// Whether signals are held back to be looked at between commands, which, and the set from before.
+    guarded: bool
+    held: u64
+    mask: std.sys.SigSet
+    /// Where `getopts` is in a word such as -abc.
+    letter: u64
+    child: bool
+    ignored: u64
+    /// Where the locals of the running function start.
+    frame: u64
+    /// Whether a `$( )` ran since this was last false. Its status counts if nothing else ran.
+    ran: bool
+    /// Whether the script asks for PIPESTATUS, and its number.
+    pipes: bool
+    pipe_slot: u64
+    pid: i32
+    /// The level of the process itself.
+    base: u64
+    /// The status the shell ended with while its EXIT trap runs, or -1.
+    leaving: i32
+    /// Whether C was told that texts are UTF-8.
+    wide: bool
+}
+
+// The first names, in the order `new_shell` gives them.
+const IFS: u64 = 0
+const OPTIND: u64 = 1
+const HOME: u64 = 2
+const PWD: u64 = 3
+const OLDPWD: u64 = 4
+const PATH: u64 = 5
+const OPTARG: u64 = 6
+const OPTERR: u64 = 7
+const REPLY: u64 = 8
+const REMATCH: u64 = 9
+const FIRST: [str; 10] = ["IFS", "OPTIND", "HOME", "PWD", "OLDPWD", "PATH", "OPTARG", "OPTERR", "REPLY", "BASH_REMATCH"]
+
+priv fn new_var() -> Var { Var { kind: .Unset, exported: false, fixed: false, level: 0, function: 0, n: 0, text: "", items: [], table: [] } }
+
+/// Every name has a variable, used or not.
+@inline
+priv fn fit(mut sh: Shell) { while sh.vars.len() < sh.names.len() { sh.vars.push(new_var()) } }
+
+/// The number of a name that only exists now.
+priv fn slot_now(mut sh: Shell, name: str) -> u64 {
+    let slot = slot_of(mut sh.names, name)
+    fit(mut sh)
+    slot
+}
+
+priv fn name_of(sh: Shell, slot: u64) -> str { sh.names.keys_view()[slot].clone() }
+
+// Bytes that are no UTF-8 are kept as the last characters there are, which no text uses, and written as they were.
+
+priv fn text_of(d: [u8]) -> str {
+    let fine: Option<str> = try std.bytes.to_str(d)
+    if fine is .Some(s) { return s }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let n = std.num.min(char_len(d[i]), d.len() - i)
+        if std.bytes.is_valid_utf8(d[i..i + n]) {
+            out.push_bytes(d[i..i + n])
+            i += n
+        } else {
+            let _ = out.push_scalar(0x10ff00 + d[i].to_u32())
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_foreign(d: [u8], i: u64) -> bool { i + 3 < d.len() && d[i] == 0xf4 && d[i + 1] == 0x8f && d[i + 2] >= 0xbe }
+
+priv fn has_foreign(d: [u8]) -> bool {
+    let i = std.bytes.find_byte(d, 0, d.len(), 0xf4)
+    while i < d.len() {
+        if is_foreign(d, i) { return true }
+        i = std.bytes.find_byte(d, i + 1, d.len(), 0xf4)
+    }
+    false
+}
+
+priv fn put(fd: i32, d: [u8]) -> bool needs { Os } {
+    if has_foreign(d) {
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < d.len() {
+            if is_foreign(d, i) {
+                out.push_byte((128 + (d[i + 2].to_u64() - 0xbe) * 64 + (d[i + 3].to_u64() - 128)).to_u8())
+                i += 4
+            } else {
+                out.push_byte(d[i])
+                i += 1
+            }
+        }
+        return put_raw(fd, out)
+    }
+    put_raw(fd, d)
+}
+
+priv fn put_raw(fd: i32, d: [u8]) -> bool needs { Os } {
+    let at: u64 = 0
+    while at < d.len() {
+        let n = Os.write(fd, d[at..d.len()])
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Writes a builtin's output.
+priv fn emit(mut sh: Shell, fd: i32, text: [u8]) -> bool needs { Os } {
+    if fd != MEMORY { return put(fd, text) }
+    if sh.spill >= 0 { return put(sh.spill, text) }
+    sh.memory.push_bytes(text)
+    true
+}
+
+/// A real file in place of the shell's memory, for programs to write to.
+priv fn solid(mut sh: Shell, fd: i32) -> i32 needs { Os } {
+    if fd != MEMORY { return fd }
+    if sh.spill < 0 {
+        sh.spill = scratch()
+        let text = std.mem.replace(mut sh.memory, std.bytes.Bytes.new())
+        let _ = put(sh.spill, text)
+    }
+    sh.spill
+}
+
+/// A file without a name, for text that is read again. A pipe could fill up with nobody reading.
+priv fn scratch() -> i32 needs { Os } {
+    if std.os.linux() { return Os.memfd_create("gsh\u{0}", 1) }
+    let path = std.bytes.Bytes.new()
+    path.push_str("/tmp/gsh.XXXXXXXX")
+    path.push_byte(0)
+    let n = path.len()
+    let fd = Os.mkstemp(mut path.slice_mut(0, n))
+    if fd >= 0 { let _ = Os.unlink(path.view_of()) }
+    fd
+}
+
+/// Everything in a file, from its start.
+priv fn read_back(file: i32) -> std.bytes.Bytes needs { Os } {
+    let text = std.bytes.Bytes.new()
+    let size = std.num.max(Os.lseek(file, 0, 2), 0).to_u64()
+    let _ = Os.lseek(file, 0, 0)
+    text.resize(size, 0)
+    let at: u64 = 0
+    while at < size {
+        let n = Os.read(file, mut text.slice_mut(at, size))
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    text.truncate(at)
+    text
+}
+
+priv fn complain(mut sh: Shell, fds: Fds, text: str) needs { Os } { let _ = emit(mut sh, fds.errors, "gsh: ${text}\n") }
+
+/// Puts a file's place back to where `read` stopped, for whoever reads it next.
+@inline
+priv fn settle(mut sh: Shell) needs { Os } { if sh.ahead.fd >= 0 { settle_now(mut sh) } }
+
+priv fn settle_now(mut sh: Shell) needs { Os } {
+    let left = sh.ahead.text.len() - sh.ahead.at
+    if left > 0 { let _ = Os.lseek(sh.ahead.fd, 0 - left.to_i64(), 1) }
+    sh.ahead.fd = -1
+    sh.ahead.text.clear()
+    sh.ahead.at = 0
+}
+
+// Variables
+
+/// The text of a variable, which for a list is its first element.
+priv fn read_slot(sh: Shell, slot: u64) -> Option<str> {
+    match sh.vars[slot].kind {
+        .Text => .Some(sh.vars[slot].text.clone())
+        .Number => .Some("${sh.vars[slot].n}")
+        .Unset => .None
+        .List => read_spot(sh, slot, .At { n: 0 })
+        .Table => read_spot(sh, slot, .Key { text: "0" })
+    }
+}
+
+/// Before a subshell that is no process changes a variable, the old one is put aside.
+@inline
+priv fn touch(mut sh: Shell, slot: u64) { if sh.vars[slot].level != sh.level { touch_now(mut sh, slot) } }
+
+priv fn touch_now(mut sh: Shell, slot: u64) {
+    sh.journal.push(Aside { slot, var: sh.vars[slot].clone() })
+    sh.vars[slot].level = sh.level
+}
+
+/// What has to happen when some variables change.
+priv fn changed(mut sh: Shell, slot: u64) {
+    if sh.vars[slot].exported { sh.env_old = true }
+    if slot == OPTIND { sh.letter = 0 }
+    if slot == IFS {
+        sh.ifs = read_slot(sh, IFS) ?? " \t\n"
+        sh.usual = sh.ifs == " \t\n"
+    }
+}
+
+/// Readies a variable for a new value.
+@inline
+priv fn open_var(mut sh: Shell, slot: u64, fds: Fds) needs { World } fails { Stop } {
+    if sh.vars[slot].fixed {
+        complain(mut sh, fds, "${name_of(sh, slot)} is read-only")
+        fail Stop.Exit { code: 1 }
+    }
+    touch(mut sh, slot)
+}
+
+priv fn put_text(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { World } fails { Stop } {
+    let kind = sh.vars[slot].kind
+    if kind == .List { return put_spot(mut sh, slot, .At { n: 0 }, text, false, fds)? }
+    if kind == .Table { return put_spot(mut sh, slot, .Key { text: "0" }, text, false, fds)? }
+    open_var(mut sh, slot, fds)?
+    sh.vars[slot].text = move text
+    sh.vars[slot].kind = .Text
+    if slot <= OPTIND || sh.vars[slot].exported { changed(mut sh, slot) }
+}
+
+@inline
+priv fn put_number(mut sh: Shell, slot: u64, n: i64, fds: Fds) needs { World } fails { Stop } {
+    let kind = sh.vars[slot].kind
+    if kind == .List || kind == .Table { return put_text(mut sh, slot, "${n}", fds)? }
+    open_var(mut sh, slot, fds)?
+    sh.vars[slot].n = n
+    sh.vars[slot].kind = .Number
+    if slot <= OPTIND || sh.vars[slot].exported { changed(mut sh, slot) }
+}
+
+/// Adds to the end of a text.
+priv fn add_text(mut sh: Shell, slot: u64, more: str, fds: Fds) needs { World } fails { Stop } {
+    if sh.vars[slot].kind != .Text { return put_text(mut sh, slot, "${read_slot(sh, slot) ?? ""}${more}", fds)? }
+    open_var(mut sh, slot, fds)?
+    sh.vars[slot].text.push(more)
+    if slot <= OPTIND || sh.vars[slot].exported { changed(mut sh, slot) }
+}
+
+/// Where an element is or would be in a sorted list.
+priv fn place_in(items: Vec<Cell>, n: i64) -> u64 {
+    let i = n.to_u64()
+    // Most lists have no gaps.
+    if n >= 0 && i < items.len() && items[i].at == n { return i }
+    if items.is_empty() || items[items.len() - 1].at < n { return items.len() }
+    let low: u64 = 0
+    let high = items.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if items[mid].at < n { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Which element a `[ ]` means.
+priv fn spot_of(mut sh: Shell, code: Code, slot: u64, sub: Subscript, fds: Fds) -> Spot needs { World } fails { Stop } {
+    if sh.vars[slot].kind == .Table { return .Key { text: expand_one(mut sh, code, sub.key, fds)? } }
+    if sub.sum.is_empty() {
+        wrong(mut sh, fds, "the [ ] of ${name_of(sh, slot)} is no sum, and it's no table (declare -A)")?
+    }
+    let n = work_out(mut sh, code, sub.sum[0], fds)?
+    if n < 0 {
+        let items: view Vec<Cell> = sh.vars[slot].items
+        n += if items.is_empty() { 0 } else { items[items.len() - 1].at + 1 }
+        if n < 0 { wrong(mut sh, fds, "${name_of(sh, slot)} has no such element")? }
+    }
+    .At { n }
+}
+
+priv fn read_spot(sh: Shell, slot: u64, spot: Spot) -> Option<str> {
+    match spot {
+        .Key { text } => if sh.vars[slot].table.is_empty() { .None } else { sh.vars[slot].table[0].get_cloned_str(text) }
+        .At { n } => {
+            if sh.vars[slot].kind != .List { return if n == 0 { read_slot(sh, slot) } else { .None } }
+            let i = place_in(sh.vars[slot].items, n)
+            if i < sh.vars[slot].items.len() && sh.vars[slot].items[i].at == n { .Some(sh.vars[slot].items[i].text.clone()) } else { .None }
+        }
+    }
+}
+
+/// Makes a list of a variable that is none yet.
+priv fn make_list(mut sh: Shell, slot: u64) {
+    if sh.vars[slot].kind == .List { return }
+    let first = read_slot(sh, slot)
+    sh.vars[slot].kind = .List
+    sh.vars[slot].items = []
+    if first is .Some(x) { sh.vars[slot].items.push(Cell { at: 0, text: x }) }
+}
+
+priv fn put_spot(mut sh: Shell, slot: u64, spot: Spot, move text: str, add: bool, fds: Fds) needs { World } fails { Stop } {
+    open_var(mut sh, slot, fds)?
+    match spot {
+        .Key { text: key } => {
+            if add { text = "${sh.vars[slot].table[0].get_cloned_str(key) ?? ""}${text}" }
+            sh.vars[slot].table[0].insert(key.clone(), text)
+        }
+        .At { n } => {
+            make_list(mut sh, slot)
+            let i = place_in(sh.vars[slot].items, n)
+            if i < sh.vars[slot].items.len() && sh.vars[slot].items[i].at == n {
+                if add { sh.vars[slot].items[i].text.push(text) } else { sh.vars[slot].items[i].text = text }
+            } else if i == sh.vars[slot].items.len() { sh.vars[slot].items.push(Cell { at: n, text }) } else { let _ = try sh.vars[slot].items.insert(i, Cell { at: n, text }) }
+        }
+    }
+}
+
+/// The keys of a table in the order bash has them, which is that of its 1024 or more chains by hash, newest first.
+priv fn table_keys(t: Map<str, str>) -> Vec<str> {
+    let chains: u64 = 1024
+    let order: Vec<(u64, str)> = []
+    for k in t.keys_view() {
+        if order.len() >= chains * 2 {
+            // It grows to four times as many, walking the old ones.
+            order = chained(order, chains)
+            chains *= 4
+        }
+        order.push((hash_of(k), k.clone()))
+    }
+    let out: Vec<str> = []
+    for (_h, k) in chained(order, chains) { out.push(k.clone()) }
+    out
+}
+
+priv fn chained(order: Vec<(u64, str)>, chains: u64) -> Vec<(u64, str)> {
+    let rows: Vec<(u64, u64)> = []
+    for i in 0..order.len() { rows.push((order[i].0 % chains, order.len() - i)) }
+    rows.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<(u64, str)> = []
+    for (_c, back) in rows { out.push(order[order.len() - back].clone()) }
+    out
+}
+
+priv fn hash_of(d: [u8]) -> u64 {
+    let h: u64 = 2166136261
+    for c in d { h = ((h * 16777619) & 0xffff_ffff) ^ c.to_u64() }
+    h
+}
+
+/// The elements of a list or a table, or its keys.
+priv fn elements(sh: Shell, slot: u64, keys: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    match sh.vars[slot].kind {
+        .List => for c in sh.vars[slot].items { out.push(if keys { "${c.at}" } else { c.text.clone() }) }
+        .Table => for k in table_keys(sh.vars[slot].table[0]) { out.push(if keys { k.clone() } else { sh.vars[slot].table[0].get_cloned_str(k) ?? "" }) }
+        .Unset => ()
+        _ => out.push(if keys { "0" } else { read_slot(sh, slot) ?? "" })
+    }
+    out
+}
+
+/// Gives a variable a whole new list.
+priv fn put_list(mut sh: Shell, slot: u64, move texts: Vec<str>, fds: Fds) needs { World } fails { Stop } {
+    open_var(mut sh, slot, fds)?
+    let items: Vec<Cell> = Vec.with_capacity(texts.len())
+    for t in texts { items.push(Cell { at: items.len().to_i64(), text: t.clone() }) }
+    sh.vars[slot].items = items
+    sh.vars[slot].kind = .List
+}
+
+priv fn drop_var(mut sh: Shell, slot: u64, fds: Fds) needs { World } fails { Stop } {
+    open_var(mut sh, slot, fds)?
+    let was = sh.vars[slot].exported
+    let function = sh.vars[slot].function
+    sh.vars[slot] = new_var()
+    sh.vars[slot].function = function
+    sh.vars[slot].level = sh.level
+    if was { sh.env_old = true }
+    if slot <= OPTIND { changed(mut sh, slot) }
+}
+
+/// Puts a variable aside until the function or command ends, and leaves a new one that is still exported if it was.
+priv fn make_local(mut sh: Shell, slot: u64) {
+    let new = new_var()
+    new.exported = sh.vars[slot].exported
+    new.function = sh.vars[slot].function
+    new.level = sh.level
+    if new.exported { sh.env_old = true }
+    sh.locals.push(Aside { slot, var: std.mem.replace(mut sh.vars[slot], new) })
+}
+
+/// Stands for a local that `unset` ended before its function did.
+const GONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// `unset` for a variable that is local to a function further out: the one from before comes back.
+priv fn unset_outer(mut sh: Shell, slot: u64) -> bool {
+    if is_local(sh, slot) { return false }
+    let i = sh.locals.len()
+    while i > 0 {
+        i -= 1
+        if sh.locals[i].slot != slot { continue }
+        touch(mut sh, slot)
+        let old = sh.locals[i].var.clone()
+        put_back(mut sh, Aside { slot, var: old })
+        sh.vars[slot].level = sh.level
+        // A subshell inside of this process must not change what the function puts back.
+        if sh.level == sh.base { sh.locals[i].slot = GONE }
+        return true
+    }
+    false
+}
+
+priv fn end_locals(mut sh: Shell, mark: u64) { while sh.locals.len() > mark { if sh.locals.try_pop() is .Some(a) && a.slot != GONE {
+    let function = sh.vars[a.slot].function
+    put_back(mut sh, a)
+    sh.vars[a.slot].function = function
+} } }
+
+priv fn put_back(mut sh: Shell, a: Aside) {
+    if sh.vars[a.slot].exported || a.var.exported { sh.env_old = true }
+    sh.vars[a.slot] = a.var.clone()
+    if a.slot <= OPTIND { changed(mut sh, a.slot) }
+}
+
+/// What a subshell can change besides variables.
+struct Rest { args: Vec<str>, status: u8, folder: str, careful: bool, strict: bool, literal: bool, pipefail: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, nest: u64 }
+
+priv fn enter_subshell(mut sh: Shell) -> Rest needs { World } {
+    let r = Rest { args: sh.args.clone(), status: sh.status, folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, literal: sh.literal, pipefail: sh.pipefail, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), nest: sh.nest }
+    if sh.traps.len() > 0 {
+        r.traps = sh.traps.clone()
+        // Only what is ignored stays so.
+        sh.traps.retain { t => t.action == "" && t.signal != 0 }
+    }
+    sh.level += 1
+    sh.loops = 0
+    r
+}
+
+/// Undoes what a subshell did.
+priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
+    while sh.journal.len() > r.journal { if sh.journal.try_pop() is .Some(a) { put_back(mut sh, a) } }
+    sh.level -= 1
+    sh.nest = r.nest
+    if r.folder != sh.folder { let _ = enter(r.folder) }
+    let traps = sh.traps.len() > 0 || r.traps.len() > 0
+    sh.args = move r.args
+    sh.folder = move r.folder
+    sh.jobs = move r.jobs
+    sh.traps = move r.traps
+    sh.careful = r.careful
+    sh.strict = r.strict
+    sh.literal = r.literal
+    sh.pipefail = r.pipefail
+    sh.loops = r.loops
+    sh.last = r.last
+    sh.letter = r.letter
+    if traps { guard(mut sh) }
+}
+
+priv fn enter(folder: str) -> bool needs { Os } {
+    let path = std.bytes.Bytes.new()
+    path.push_str(folder)
+    path.push_byte(0)
+    Os.chdir(path.view_of()) == 0
+}

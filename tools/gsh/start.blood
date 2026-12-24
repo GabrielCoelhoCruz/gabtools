@@ -1,0 +1,295 @@
+// Programs, copies of the shell and signals.
+namespace gsh
+
+/// Starts a program and gives its number, or minus the status if there is none.
+@inline(never)
+priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32 needs { World } {
+    let fds = Fds { read: outer.read, write: solid(mut sh, outer.write), errors: solid(mut sh, outer.errors) }
+    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else { find_program(mut sh, argv[0]) }
+    let .Some(path) = program else {
+        complain(mut sh, fds, "${argv[0]}: no such command")
+        return -127
+    }
+    for a in argv { if has_foreign(a) {
+        complain(mut sh, fds, "${argv[0]}: an argument is no UTF-8, which isn't supported")
+        return -126
+    } }
+    fresh_env(mut sh)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let acts = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let from: [i32; 3] = [fds.read, fds.write, fds.errors]
+    let same = fds == TERMINAL && std.os.linux()
+    if !same {
+        let _ = std.sys.ProcSys.actions_init(mut acts)
+        // A file that is needed after its number was given away has to step aside first.
+        let clash = !std.os.linux() || (from[1] == 0 && from[0] != 0) || (from[2] == 0 && from[0] != 0) || (from[2] == 1 && from[1] != 1)
+        for i: i32 in 0..3 { if clash { let _ = std.sys.ProcSys.actions_dup(mut acts, from[i.to_u64()], 200 + i) } }
+        for i: i32 in 0..3 { if clash { let _ = std.sys.ProcSys.actions_dup(mut acts, 200 + i, i) } else if from[i.to_u64()] != i { let _ = std.sys.ProcSys.actions_dup(mut acts, from[i.to_u64()], i) } }
+        for i: i32 in 0..3 { if clash { let _ = Os.close_in(mut acts, 200 + i) } }
+    }
+    let plain = std.os.linux() && !sh.guarded
+    if !plain {
+        // 8 gives the program the signals this shell holds back, 0x4000 keeps other files from it on macOS. On Linux
+        // every file is opened so that it doesn't reach programs.
+        let _ = std.sys.ProcSys.attrs_init(mut attrs)
+        if sh.guarded { let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut sh.mask) }
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, (if sh.guarded { 8 } else { 0 }) + (if std.os.linux() { 0 } else { 0x4000 }))
+    }
+    let env: Vec<str> = []
+    if given.len() > 0 {
+        for e in sh.env {
+            let replaced = false
+            for g in given { if std.bytes.starts_with(e, g[0..std.bytes.find_byte(g, 0, g.len(), '=') + 1]) { replaced = true } }
+            if !replaced { env.push(e.clone()) }
+        }
+        for g in given { env.push(g.clone()) }
+    }
+    let code = try { std.sys.ProcSys.spawn_attrs(mut pid, path, if same { .None } else { .Some(acts) }, if plain { .None } else { .Some(attrs) }, argv, if given.is_empty() { sh.env } else { env })? } catch { std.os.Errno { code } => code }
+    if !same { let _ = std.sys.ProcSys.actions_destroy(mut acts) }
+    if !plain { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    if code == 0 { return pid.value }
+    complain(mut sh, fds, "${argv[0]}: ${why_not(code)}")
+    if code == 2 { -127 } else { -126 }
+}
+
+priv fn why_not(code: i32) -> str { if code == 2 { "no such file" } else if code == 13 { "no permission to run it" } else { "cannot run it (error ${code})" } }
+
+priv fn fresh_env(mut sh: Shell) {
+    if !sh.env_old { return }
+    let env: Vec<str> = []
+    for i in 0..sh.vars.len() {
+        let kind = sh.vars[i].kind
+        if sh.vars[i].exported && (kind == .Text || kind == .Number) { env.push("${name_of(sh, i)}=${read_slot(sh, i) ?? ""}") }
+    }
+    sh.env = env
+    sh.env_old = false
+}
+
+priv fn find_program(mut sh: Shell, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name == "" { return .None }
+    let path = read_slot(sh, PATH) ?? "/usr/bin:/bin"
+    let key = "${path}\n${name}"
+    if sh.found.get_cloned_str(key) is .Some(full) { return .Some(full) }
+    for dir in path.split(":") {
+        let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && s.kind is .File && s.mode & 0o111 != 0 {
+            // A relative folder means another place after cd.
+            if full.starts_with("/") { sh.found.insert(key, full.clone()) }
+            return .Some(full)
+        }
+    }
+    .None
+}
+
+/// Becomes a program, or gives the status if that doesn't work.
+@inline(never)
+priv fn become_program(mut sh: Shell, argv: Vec<str>, outer: Fds) -> u8 needs { World } {
+    // A subshell without a process of its own can't end the shell.
+    if sh.level != sh.base {
+        let pid = start(mut sh, argv, [], outer)
+        return if pid < 0 { (0 - pid).to_u8() } else { reap(pid) }
+    }
+    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else { find_program(mut sh, argv[0]) }
+    let .Some(path) = program else {
+        complain(mut sh, outer, "${argv[0]}: no such command")
+        return 127
+    }
+    fresh_env(mut sh)
+    let from: [i32; 3] = [outer.read, solid(mut sh, outer.write), solid(mut sh, outer.errors)]
+    for i: i32 in 0..3 { let _ = Os.dup2(from[i.to_u64()], 200 + i) }
+    for i: i32 in 0..3 { let _ = Os.dup2(200 + i, i) }
+    for i: i32 in 0..3 { let _ = Os.close(200 + i) }
+    unguard(mut sh)
+    let code = try { std.sys.ProcSys.execve(path, argv, sh.env)? } catch { std.os.Errno { code } => code }
+    complain(mut sh, TERMINAL, "${argv[0]}: ${why_not(code)}")
+    if code == 2 { 127 } else { 126 }
+}
+
+/// Waits for a process, whatever signals say.
+priv fn reap(pid: i32) -> u8 needs { World } {
+    let s = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let r: Option<i32> = try std.sys.ProcSys.wait(pid, mut s, 0)
+        if r is .Some(p) && p == pid { return status_of(s.value) }
+        if (try std.sys.ProcSys.send_signal(pid, 0)) is .Err(_) { return 127 }
+    }
+}
+
+priv fn status_of(value: i32) -> u8 {
+    let signal = value & 127
+    if signal == 0 { ((value >> 8) & 255).to_u8() } else { (128 + signal).to_u8() }
+}
+
+/// A copy of the shell starts here.
+priv fn become_child(mut sh: Shell) needs { World } {
+    sh.child = true
+    sh.level += 1
+    sh.base = sh.level
+    sh.loops = 0
+    sh.jobs = []
+    sh.traps.retain { t => t.action == "" && t.signal != 0 }
+    unguard(mut sh)
+    sh.leaving = -1
+}
+
+priv fn end_child(mut sh: Shell, code: Code, done: Result<(), Stop>, fds: Fds) needs { World } {
+    let status = finish(mut sh, code, done, fds)
+    settle(mut sh)
+    std.sys.ProcSys._exit(status.to_i32())
+}
+
+/// `wait`: for one of the shell's own jobs. A signal with a trap ends it early.
+priv fn wait_job(mut sh: Shell, i: u64) -> u8 needs { World } {
+    if sh.jobs[i].code >= 0 { return sh.jobs[i].code.to_u8() }
+    let pid = sh.jobs[i].pid
+    if !sh.guarded {
+        let status = reap(pid)
+        sh.jobs[i].code = status.to_i32()
+        return status
+    }
+    let s = std.sys.SpawnStatus { value: 0 }
+    let none: [i32; 2] = [0; 2]
+    loop {
+        let r: Option<i32> = try std.sys.ProcSys.wait(pid, mut s, 1)
+        if r is .Some(p) && p == pid {
+            sh.jobs[i].code = status_of(s.value).to_i32()
+            return status_of(s.value)
+        }
+        if r is .None { return 127 }
+        let signal = pending(sh)
+        if signal > 0 { return (128 + signal).to_u8() }
+        let _ = Os.poll(mut none, 0, 5)
+    }
+}
+
+// Signals. One with a trap is held back by the system, and the shell asks for it between commands.
+
+const SIGNALS: [str; 32] = ["EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "7", "FPE", "KILL", "10", "SEGV", "12", "PIPE", "ALRM", "TERM", "", "", "", "", "", "TTIN", "TTOU", "", "", "", "", "", "WINCH", "", "", ""]
+
+/// The number of a signal by its name or number. USR1, USR2 and the like have other numbers on each system.
+priv fn signal_named(text: str) -> Option<i32> {
+    let name = if text.starts_with("SIG") { text[3..].clone() } else { text.clone() }
+    let linux = std.os.linux()
+    match name {
+        "USR1" => return .Some(if linux { 10 } else { 30 })
+        "USR2" => return .Some(if linux { 12 } else { 31 })
+        "CHLD" => return .Some(if linux { 17 } else { 20 })
+        "CONT" => return .Some(if linux { 18 } else { 19 })
+        "STOP" => return .Some(if linux { 19 } else { 17 })
+        "TSTP" => return .Some(if linux { 20 } else { 18 })
+        _ => ()
+    }
+    if plain_number(name) is .Some(n) { return if n >= 0 && n < 32 { .Some(n.to_i32()) } else { .None } }
+    for i in 0..SIGNALS.len() { if SIGNALS[i] == name && name != "" { return .Some(i.to_i32()) } }
+    .None
+}
+
+priv fn bit(signal: i32) -> u64 { 1u64 << (signal - 1).to_u64() }
+
+priv fn set_mask(mut set: std.sys.SigSet, mut old: std.sys.SigSet) needs { World } { let _ = std.sys.ProcSys.sigmask(if std.os.linux() { 2 } else { 3 }, mut set, mut old) }
+
+/// Brings what the system does with signals in line with the traps.
+priv fn guard(mut sh: Shell) needs { World } {
+    let held: u64 = 0
+    let ignored: u64 = 0
+    for t in sh.traps {
+        if t.signal == 0 {
+            // These end the shell, but its EXIT trap comes first.
+            if sh.level == sh.base { held |= bit(1) | bit(2) | bit(15) }
+        } else if t.action == "" { ignored |= bit(t.signal) } else { held |= bit(t.signal) }
+    }
+    // Only the process itself gets signals, so a subshell inside of it leaves the others alone.
+    if sh.level != sh.base { held |= sh.held }
+    held &= ~ignored
+    for s: i32 in 1..32 {
+        if (ignored ^ sh.ignored) & bit(s) != 0 { let _ = std.sys.ProcSys.signal(s, if ignored & bit(s) != 0 { 1 } else { 0 }) }
+    }
+    sh.ignored = ignored
+    if held == sh.held { return }
+    let old = std.sys.SigSet { words: [0; 16] }
+    if sh.held == 0 {
+        let none = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.sigmask(if std.os.linux() { 0 } else { 1 }, mut none, mut sh.mask)
+    }
+    let set = sh.mask
+    set.words[0] = set.words[0] | held
+    set_mask(mut set, mut old)
+    sh.held = held
+    sh.guarded = held != 0
+}
+
+/// Lets all signals through again.
+priv fn unguard(mut sh: Shell) needs { World } {
+    if !sh.guarded { return }
+    let old = std.sys.SigSet { words: [0; 16] }
+    set_mask(mut sh.mask, mut old)
+    sh.held = 0
+    sh.guarded = false
+}
+
+/// A held signal that has come, or 0.
+priv fn pending(sh: Shell) -> i32 needs { World } {
+    let set = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.sigpending(mut set)
+    let come = set.words[0] & sh.held
+    if come == 0 { return 0 }
+    for s: i32 in 1..32 { if come & bit(s) != 0 { return s } }
+    0
+}
+
+/// Runs the traps of the signals that have come.
+@inline(never)
+priv fn notice(mut sh: Shell, code: Code, fds: Fds) needs { World } fails { Stop } {
+    if sh.level != sh.base { return () }
+    loop {
+        let signal = pending(sh)
+        if signal == 0 { return () }
+        let one = std.sys.SigSet { words: [0; 16] }
+        one.words[0] = bit(signal)
+        let got = std.sys.SpawnStatus { value: 0 }
+        let _ = Os.sigwait(one, mut got)
+        let action: Option<str> = .None
+        for t in sh.traps { if t.signal == signal { action = .Some(t.action.clone()) } }
+        let .Some(text) = action else {
+            run_exit_trap(mut sh, code, fds)
+            settle(mut sh)
+            let _ = std.sys.ProcSys.signal(signal, 0)
+            unguard(mut sh)
+            let _ = std.sys.ProcSys.kill(sh.pid, signal)
+            fail Stop.Exit { code: (128 + signal).to_u8() }
+        }
+        let status = sh.status
+        run_text(mut sh, code, text, fds)?
+        sh.status = status
+    }
+}
+
+/// Runs the action of a trap. It was read once already, but variables may have been put into it since.
+priv fn run_text(mut sh: Shell, code: Code, text: str, fds: Fds) needs { World } fails { Stop } {
+    let own = Code { bodies: [], heres: [] }
+    let read = try parse(text, true, mut sh.names, mut own)
+    fit(mut sh)
+    match read {
+        .Ok(list) => run_list(mut sh, code, list, fds, false)?
+        .Err(e) => {
+            complain(mut sh, fds, "trap: ${e.why}")
+            fail Stop.Exit { code: 2 }
+        }
+    }
+}
+
+@inline(never)
+priv fn run_exit_trap(mut sh: Shell, code: Code, fds: Fds) needs { World } {
+    let action = ""
+    for t in sh.traps { if t.signal == 0 { action = t.action.clone() } }
+    sh.traps.retain { t => t.signal != 0 }
+    if action == "" { return }
+    let status = sh.status
+    let was = sh.leaving
+    sh.leaving = status.to_i32()
+    sh.loops = 0
+    let done = try run_text(mut sh, code, action, fds)
+    sh.status = if done is .Err(.Exit { code }) { code } else { status }
+    sh.leaving = was
+}
