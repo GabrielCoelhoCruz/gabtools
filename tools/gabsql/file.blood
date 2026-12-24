@@ -1,0 +1,198 @@
+/// The file: its lock, its header, and the pages that a write-ahead log holds instead of it.
+namespace gabsql
+
+/// Why the tool gives up.
+pub struct Stop { why: str }
+
+fn stop(why: str) -> Stop { Stop { why: why.clone() } }
+
+fn broken(what: str) -> Stop { Stop { why: "the database is damaged: ${what}" } }
+
+/// Where bytes lie: in the file, in its log, in a worker's memory for one row, in its memory for longer, or in memory
+/// that all share.
+@derive(Copy, Eq)
+pub enum Place { Main, Log, Heap, Kept, Shared }
+
+pub struct File {
+    main: [u8]
+    log: [u8]
+    /// For each page where the log has it, plus one. Empty without a log.
+    logged: Vec<u64>
+    size: u64
+    usable: u64
+    pages: u64
+}
+
+/// What changes when somebody writes to the file.
+@derive(Copy, Eq)
+pub struct Stamp { size: u64, time: std.time.Timestamp, count: u32 }
+
+pub fn stamp_of(fd: std.os.Fd) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = std.sys.Fs.stat_fd(fd)?
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 24, 4, mut head)?
+    Stamp { size: s.len, time: s.modified, count: if head.len() == 4 { std.bytes.load_u32_be(head, 0) } else { 0 } }
+}
+
+const PENDING: u64 = 0x4000_0000
+
+/// Takes the lock that SQLite's readers take. While it is held, nobody writes to the file itself.
+/// Where the file system knows no locks, `Stamp` still shows a change.
+pub fn lock(fd: std.os.Fd) needs { std.sys.Fs } fails { Stop } {
+    if !shared(fd, PENDING, 1)? { fail stop("another program is writing to the database. Try again") }
+    let got = shared(fd, PENDING + 2, 510)?
+    let _ = try std.sys.Fs.lock(fd, .RangeUnlock { start: PENDING, len: 1 })
+    if !got { fail stop("another program is writing to the database. Try again") }
+}
+
+/// Keeps others from copying the log back into the file, as a reader that doesn't use the log would.
+pub fn lock_log(index: std.os.Fd) needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    for _i in 0..200 {
+        if shared(index, 123, 1)? { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail stop("another program is busy with the database's log. Try again")
+}
+
+/// False if somebody else holds the bytes for himself.
+priv fn shared(fd: std.os.Fd, start: u64, len: u64) -> bool needs { std.sys.Fs } fails { Stop } {
+    let r = try std.sys.Fs.lock(fd, .RangeShared { start, len })
+    if r is .Err(e) { return !would_wait(e) }
+    true
+}
+
+priv fn would_wait(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.WouldBlock }
+
+/// A journal that nobody works with belongs to a write that was cut off. The file is wrong until SQLite takes that back.
+pub fn check_journal(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { Stop } {
+    let name = "${path}-journal"
+    let first = std.bytes.Bytes.new()
+    let journal = std.sys.Fs.open(name, .Read) catch { std.sys.IoError { .. } => return }
+    defer std.sys.Fs.close_quiet(move journal)
+    let _ = std.sys.Fs.read_at(journal, 0, 1, mut first) catch { std.sys.IoError { .. } => 0 }
+    if first.len() == 0 || first.byte(0) == 0 { return }
+    let held = try std.sys.Fs.lock(fd, .RangeTestExclusive { start: PENDING + 1, len: 1 })
+    if held is .Err(e) { if would_wait(e) { return } }
+    fail stop("a write to the database was cut off (${name}). Open it once with sqlite3 to take that back")
+}
+
+/// The log as it is now. A writer that starts it anew meanwhile changes its head.
+pub fn read_log(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Stop } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { kind, .. } => {
+        if kind is std.sys.IoKind.NotFound { return std.bytes.Bytes.new() }
+        fail stop("cannot read ${path}")
+    } }
+    defer std.sys.Fs.close_quiet(move fd)
+    for _i in 0..20 {
+        let all = std.bytes.Bytes.new()
+        let again = std.bytes.Bytes.new()
+        let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => { fail stop("cannot read ${path}") } }
+        let _ = std.sys.Fs.read_at(fd, 0, size, mut all) catch { std.sys.IoError { .. } => { fail stop("cannot read ${path}") } }
+        let _ = std.sys.Fs.read_at(fd, 0, 32, mut again) catch { std.sys.IoError { .. } => { fail stop("cannot read ${path}") } }
+        if std.bytes.eq(again, all.view_range(0, std.num.min<u64>(all.len(), 32))) { return all }
+    }
+    fail stop("the database's log keeps changing. Try again")
+}
+
+/// Goes on with the checksum of a log over some whole pairs of words.
+@overflow(wrap)
+priv fn add_up(d: [u8], from: u64, to: u64, big: bool, start: (u32, u32)) -> (u32, u32) {
+    let (a, b) = start
+    let at = from
+    while at + 8 <= to {
+        let (x, y) = if big { (std.bytes.load_u32_be(d, at), std.bytes.load_u32_be(d, at + 4)) } else { (std.bytes.load_u32_le(d, at), std.bytes.load_u32_le(d, at + 4)) }
+        a = a + x + b
+        b = b + y + a
+        at += 8
+    }
+    (a, b)
+}
+
+pub fn is_page_size(n: u64) -> bool { n >= 512 && n <= 65_536 && n & (n - 1) == 0 }
+
+/// Where the last complete transaction in a log ends, which pages it holds, and how large the database is after it.
+struct Log { places: Vec<u64>, pages: u64, size: u64 }
+
+priv fn frames(d: [u8]) -> Log fails { Stop } {
+    let none = Log { places: [], pages: 0, size: 0 }
+    if d.len() < 32 { return none }
+    let magic = std.bytes.load_u32_be(d, 0)
+    if magic & 0xffff_fffe != 0x377f_0682 { return none }
+    let big = magic & 1 == 1
+    let size = std.bytes.load_u32_be(d, 8).to_u64()
+    let sum = add_up(d, 0, 24, big, (0, 0))
+    if !is_page_size(size) || sum.0 != std.bytes.load_u32_be(d, 24) || sum.1 != std.bytes.load_u32_be(d, 28) { return none }
+    if std.bytes.load_u32_be(d, 4) != 3_007_000 { fail stop("the database's log has a newer format") }
+    let salt = std.bytes.load_u64_be(d, 16)
+    let places: Vec<u64> = []
+    let waiting: Vec<(u64, u64)> = []
+    let pages: u64 = 0
+    let at: u64 = 32
+    while at + 24 + size <= d.len() {
+        let page = std.bytes.load_u32_be(d, at).to_u64()
+        if page == 0 || std.bytes.load_u64_be(d, at + 8) != salt { break }
+        sum = add_up(d, at, at + 8, big, sum)
+        sum = add_up(d, at + 24, at + 24 + size, big, sum)
+        if sum.0 != std.bytes.load_u32_be(d, at + 16) || sum.1 != std.bytes.load_u32_be(d, at + 20) { break }
+        waiting.push((page, at + 24))
+        let commit = std.bytes.load_u32_be(d, at + 4).to_u64()
+        if commit > 0 {
+            pages = commit
+            for (p, place) in waiting {
+                // A page beyond the end that the transaction left can't be asked for.
+                if p > pages { continue }
+                while places.len() <= p { places.push(0) }
+                places[p] = place + 1
+            }
+            waiting.clear()
+        }
+        at += 24 + size
+    }
+    Log { places, pages, size }
+}
+
+pub fn File.open(main: [u8], log: [u8]) -> File fails { Stop } {
+    let l = frames(log)?
+    let f = File { main, log, logged: move l.places, size: 0, usable: 0, pages: l.pages }
+    if f.pages == 0 { f.logged = [] }
+    if main.len() == 0 && f.pages == 0 { return f }
+    let at = if f.logged.len() > 1 && f.logged[1] > 0 { f.logged[1] - 1 } else { std.u64.MAX }
+    let head: [u8] = if at != std.u64.MAX { log[at..at + 100] } else if main.len() >= 100 { main[..100] } else { fail stop("the file is no SQLite database") }
+    if !std.bytes.starts_with(head, "SQLite format 3\0") { fail stop("the file is no SQLite database, or it is encrypted") }
+    f.size = std.bytes.load_u16_be(head, 16).to_u64()
+    if f.size == 1 { f.size = 65_536 }
+    if !is_page_size(f.size) || f.size < 480 + head[20].to_u64() || (f.pages > 0 && l.size != f.size) { fail broken("its page size is wrong") }
+    if head[19] > 2 { fail stop("the database has a newer format") }
+    if head[21] != 64 || head[22] != 32 || head[23] != 32 { fail broken("its header is wrong") }
+    f.usable = f.size - head[20].to_u64()
+    if std.bytes.load_u32_be(head, 44) > 4 { fail stop("the database has a newer schema format") }
+    let letters = std.bytes.load_u32_be(head, 56)
+    if letters == 2 || letters == 3 { fail stop("the database holds text in UTF-16, which isn't supported") }
+    if letters > 3 { fail broken("its text encoding is unknown") }
+    if f.pages == 0 {
+        let said = std.bytes.load_u32_be(head, 28).to_u64()
+        let there = main.len() / f.size
+        f.pages = if said > 0 && std.bytes.load_u32_be(head, 24) == std.bytes.load_u32_be(head, 92) { said } else { there }
+        if f.pages > there { fail broken("it is shorter than its header says") }
+    }
+    f
+}
+
+/// Whether the header says that the database uses a log.
+pub fn uses_log(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 18, 2, mut head)?
+    // A new database can have all of its pages in the log.
+    head.len() < 2 || head.byte(1) == 2
+}
+
+/// Where a page starts.
+@inline
+pub fn File.find(f: File, n: u64) -> (Place, u64) fails { Stop } {
+    if n < f.logged.len() { if f.logged[n] > 0 { return (.Log, f.logged[n] - 1) } }
+    if n == 0 || n > f.pages || n * f.size > f.main.len() { fail broken("there is no page ${n}") }
+    (.Main, (n - 1) * f.size)
+}
+
+@inline
+pub fn File.bytes(f: File, p: Place) -> [u8] from { f } { if p is .Main { f.main } else { f.log } }

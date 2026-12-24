@@ -1,0 +1,176 @@
+/// Values, and how they compare.
+namespace gabsql
+
+@derive(Copy, Eq)
+pub enum Kind { Null, Int, Real, Text, Blob }
+
+/// A value. A number is in `bits`. For a text or blob, `bits` says where in its place it starts.
+@derive(Copy)
+pub struct Val { kind: Kind, place: Place, part: u16, len: u32, bits: u64 }
+
+const NULL: Val = Val { kind: .Null, place: .Main, part: 0, len: 0, bits: 0 }
+
+@inline
+fn int(x: i64) -> Val { Val { kind: .Int, place: .Main, part: 0, len: 0, bits: x.to_u64() } }
+
+/// SQL knows no number that is none.
+@inline
+fn real(x: f64) -> Val { if x != x { NULL } else { Val { kind: .Real, place: .Main, part: 0, len: 0, bits: x.to_bits() } } }
+
+@inline
+fn truth(b: bool) -> Val { int(if b { 1 } else { 0 }) }
+
+@inline
+fn Val.i(v: Val) -> i64 { v.bits.to_i64() }
+
+@inline
+fn Val.f(v: Val) -> f64 { std.f64.from_bits(v.bits) }
+
+@inline
+fn Val.is_null(v: Val) -> bool { v.kind is .Null }
+
+@inline
+fn Val.is_number(v: Val) -> bool { v.kind is .Int | .Real }
+
+/// A number as a double.
+@inline
+fn Val.size(v: Val) -> f64 { if v.kind is .Int { v.i().to_f64() } else { v.f() } }
+
+/// What a column wants its values to be.
+@derive(Copy, Eq)
+pub enum Aff { None, Blob, Text, Numeric, Integer, Real, Mixed }
+
+@inline
+fn Aff.is_numeric(a: Aff) -> bool { a is .Numeric | .Integer | .Real }
+
+@derive(Copy, Eq)
+pub enum Coll { Binary, NoCase, RTrim }
+
+@inline
+fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+fn same_word(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if low(a.byte(i)) != low(b.byte(i)) { return false } }
+    true
+}
+
+@inline(never)
+priv fn compare_folded(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let (x, y) = (low(a[i]), low(b[i]))
+        if x != y { return x.cmp(y) }
+    }
+    a.len().cmp(b.len())
+}
+
+fn trimmed(d: [u8]) -> [u8] from { d } {
+    let n = d.len()
+    while n > 0 && d[n - 1] == ' ' { n -= 1 }
+    d[..n]
+}
+
+@inline
+fn compare_text(a: [u8], b: [u8], c: Coll) -> Ordering {
+    match c {
+        .Binary => std.bytes.cmp(a, b)
+        .NoCase => compare_folded(a, b)
+        .RTrim => std.bytes.cmp(trimmed(a), trimmed(b))
+    }
+}
+
+fn compare_int_real(i: i64, r: f64) -> Ordering {
+    if r < -9_223_372_036_854_775_808.0 { return .Greater }
+    if r >= 9_223_372_036_854_775_808.0 { return .Less }
+    let y = r.to_i64()
+    if i != y { return i.cmp(y) }
+    let x = i.to_f64()
+    if x < r { .Less } else if x > r { .Greater } else { .Equal }
+}
+
+@inline
+fn compare_numbers(a: Val, b: Val) -> Ordering {
+    if a.kind is .Int {
+        if b.kind is .Int { return a.i().cmp(b.i()) }
+        return compare_int_real(a.i(), b.f())
+    }
+    if b.kind is .Int { return compare_int_real(b.i(), a.f()).reverse() }
+    let (x, y) = (a.f(), b.f())
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+/// NULL, then numbers, then text, then blobs.
+@inline
+fn rank(k: Kind) -> u8 { match k { .Null => 0, .Int | .Real => 1, .Text => 2, .Blob => 3 } }
+
+/// A number that orders as the values do, as far as 64 bits go. For equal ones, `compare` decides.
+fn head_of(v: Val, d: [u8], c: Coll) -> u64 {
+    match v.kind {
+        .Null => 0
+        .Int | .Real => {
+            let x = v.size()
+            let bits = (if x == 0.0 { 0.0 } else { x }).to_bits()
+            1u64 << 62 | (if bits >> 63 == 1 { ~bits } else { bits | 1u64 << 63 }) >> 2
+        }
+        _ => {
+            let t = if c is .RTrim && v.kind is .Text { trimmed(d) } else { d }
+            let x: u64 = 0
+            if t.len() >= 8 { x = std.bytes.load_u64_be(t, 0) } else { for i in 0u64..8 { x = x << 8 | (if i < t.len() { t[i].to_u64() } else { 0 }) } }
+            if c is .NoCase && v.kind is .Text {
+                let y: u64 = 0
+                for i in 0u64..8 { y = y << 8 | low((x >> (56 - i * 8)).to_u8()).to_u64() }
+                x = y
+            }
+            (if v.kind is .Text { 2u64 << 62 } else { 3u64 << 62 }) | x >> 2
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0xff51_afd7_ed55_8ccd
+    y ^ y >> 32
+}
+
+/// Values that compare as equal have the same hash.
+@inline
+fn hash_of(h: u64, v: Val, d: [u8], c: Coll) -> u64 {
+    match v.kind {
+        .Null => mix(h, 0x9e37_79b9)
+        .Int => {
+            let i = v.i()
+            // Up to 2^53 a double holds all of it, and only those meet an equal double.
+            if i > -9_007_199_254_740_992 && i < 9_007_199_254_740_992 { mix(h, i.to_u64()) } else { mix(h, i.to_f64().to_bits()) }
+        }
+        .Real => {
+            let x = v.f()
+            let i = x.to_i64()
+            if i > -9_007_199_254_740_992 && i < 9_007_199_254_740_992 && i.to_f64() == x { mix(h, i.to_u64()) } else { mix(h, x.to_bits()) }
+        }
+        _ => hash_bytes(mix(h, rank(v.kind).to_u64()), d, if v.kind is .Text { c } else { .Binary })
+    }
+}
+
+@overflow(wrap)
+priv fn hash_bytes(start: u64, d: [u8], c: Coll) -> u64 {
+    let h = start
+    if c is .NoCase {
+        for b in d { h = (h ^ low(b).to_u64()) * 0x100_0000_01b3 }
+        return mix(h, d.len())
+    }
+    let t = if c is .RTrim { trimmed(d) } else { d }
+    let at: u64 = 0
+    while at + 8 <= t.len() {
+        h = mix(h, std.bytes.load_u64_le(t, at))
+        at += 8
+    }
+    let rest: u64 = t.len() - at
+    let x: u64 = 0
+    while at < t.len() {
+        x = x << 8 | t[at].to_u64()
+        at += 1
+    }
+    mix(h, x ^ rest << 56)
+}

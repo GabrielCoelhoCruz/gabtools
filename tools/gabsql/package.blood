@@ -1,0 +1,6 @@
+Package {
+    name: "gabsql"
+    version: "0.1.0"
+    entry: "gabsql.main"
+    ffi: Ffi { symbols: [] }
+}

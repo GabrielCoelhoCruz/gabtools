@@ -1,0 +1,580 @@
+/// Finds out what the names in a query mean, and which registers their values go to.
+namespace gabsql
+
+pub struct Binder {
+    file: File
+    schema: Vec<Entry>
+    q: Query
+    tables: Vec<Table>
+    /// The selects around the one at hand, the innermost last.
+    around: Vec<u32>
+    /// Selects in the order in which they can run.
+    ready: Vec<u32>
+    views: u64
+    now: bool
+}
+
+
+/// What a comparison turns its sides into.
+priv fn turn_of(a: Aff, b: Aff) -> Aff fails { Stop } {
+    if a is .Mixed || b is .Mixed { fail stop("a column of a UNION whose parts have different types can't be compared") }
+    if a.is_numeric() || b.is_numeric() { return if !(a is .None) && !(b is .None) || a.is_numeric() || b.is_numeric() { .Numeric } else { .None } }
+    if a is .None && b is .Text { return .Text }
+    if b is .None && a is .Text { return .Text }
+    .None
+}
+
+priv fn Binder.table(mut b: Binder, name: str) -> u32 fails { Stop } {
+    let master = same_word(name, "sqlite_schema") || same_word(name, "sqlite_master")
+    let wanted = if master { "sqlite_schema" } else { name.clone() }
+    for i in 0..b.tables.len() { if same_word(b.tables[i].name, wanted) { return i.to_u32() } }
+    if master {
+        let t = read_table(b.file, mut b.q, b.schema, Entry { kind: "table", name: "sqlite_schema", table: "", root: 1, sql: "" })?
+        b.tables.push(move t)
+        return (b.tables.len() - 1).to_u32()
+    }
+    for i in 0..b.schema.len() {
+        if b.schema[i].kind != "table" || !same_word(b.schema[i].name, name) { continue }
+        let t = read_table(b.file, mut b.q, b.schema, b.schema[i])?
+        for c in t.columns { if c.made { fail stop("${name} has a generated column, which isn't supported") } }
+        b.tables.push(move t)
+        return (b.tables.len() - 1).to_u32()
+    }
+    fail stop("there is no table ${name}")
+}
+
+/// The select of a view, if there is one with this name.
+priv fn Binder.view(mut b: Binder, name: str) -> u32 fails { Stop } {
+    let sql = ""
+    for e in b.schema { if e.kind == "view" && same_word(e.name, name) { sql = e.sql.clone() } }
+    if sql == "" { return NONE }
+    b.views += 1
+    if b.views > 200 { fail stop("the views refer to each other too deeply") }
+    let from = b.q.src.len()
+    b.q.src.push_str(sql)
+    let p = Parser.new(b.q, from)?
+    p.need(b.q, "create")?
+    let _ = p.takes(b.q, "temp") || p.takes(b.q, "temporary")
+    p.need(b.q, "view")?
+    if p.sees(b.q, "if") { p.at += 3 }
+    p.at += 1
+    if p.takes_sign('.') { p.at += 1 }
+    let names: Vec<u32> = []
+    if p.takes_sign('(') { names = p.name_list(mut b.q)? }
+    p.need(b.q, "as")?
+    let s = p.select(mut b.q)?
+    b.q.selects[s].names = names
+    s
+}
+
+/// Binds a select and everything in it.
+pub fn Binder.select(mut b: Binder, s: u32) fails { Stop } {
+    if b.q.selects[s].arms.len() > 0 { b.compound(s)? } else {
+        for i in 0..b.q.selects[s].sources.len() { b.source(s, i)? }
+        b.around.push(s)
+        b.joins(s)?
+        b.stars(s)?
+        for i in 0..b.q.selects[s].items.len() { b.expression(b.q.selects[s].items[i].node, true)? }
+        if b.q.selects[s].filter != NONE { b.expression(b.q.selects[s].filter, false)? }
+        for i in 0..b.q.selects[s].groups.len() {
+            let n = b.item_for(s, b.q.selects[s].groups[i], "GROUP BY")?
+            b.q.selects[s].groups[i] = n
+            b.expression(n, false)?
+        }
+        b.q.selects[s].grouped = !b.q.selects[s].groups.is_empty()
+        if b.q.selects[s].having != NONE { b.expression(b.q.selects[s].having, true)? }
+        b.name_outs(s)?
+        for i in 0..b.q.selects[s].order.len() {
+            let n = b.item_for(s, b.q.selects[s].order[i].node, "ORDER BY")?
+            b.q.selects[s].order[i].node = n
+            b.expression(n, true)?
+        }
+        if !b.q.selects[s].totals.is_empty() { b.q.selects[s].grouped = true }
+        if b.q.selects[s].having != NONE && !b.q.selects[s].grouped { fail stop("HAVING needs a GROUP BY") }
+        if b.q.selects[s].grouped { b.stand_ins(s)? }
+        let _ = try b.around.pop()
+    }
+    // LIMIT can't see the columns.
+    let hidden = std.mem.take(mut b.around)
+    for n in [b.q.selects[s].limit, b.q.selects[s].offset] { if n != NONE { b.expression(n, false)? } }
+    b.around = hidden
+    b.ready.push(s)
+}
+
+priv fn Binder.compound(mut b: Binder, s: u32) fails { Stop } {
+    let count = b.q.selects[s].arms.len()
+    for i in 0..count {
+        let arm = b.q.selects[s].arms[i].1
+        b.select(arm)?
+        if b.q.selects[arm].outer { b.q.selects[s].outer = true }
+        if b.q.selects[arm].outs.len() != b.q.selects[b.q.selects[s].arms[0].1].outs.len() { fail stop("the parts of a UNION have different numbers of columns") }
+    }
+    let first = b.q.selects[s].arms[0].1
+    let outs: Vec<Out> = []
+    for k in 0..b.q.selects[first].outs.len() {
+        let o = b.q.selects[first].outs[k]
+        let x = Out { name: o.name.clone(), node: NONE, aff: o.aff, coll: o.coll, force: o.force }
+        for i in 1..count {
+            let y = b.q.selects[b.q.selects[s].arms[i].1].outs[k]
+            if y.aff != x.aff { x.aff = .Mixed }
+            if x.force == 0 && y.force > 0 { x.coll = y.coll; x.force = y.force }
+        }
+        outs.push(x)
+    }
+    b.q.selects[s].outs = outs
+    b.rename(s)?
+    for i in 0..b.q.selects[s].order.len() {
+        let n = b.q.selects[s].order[i].node
+        let x = b.q.nodes[n]
+        let y = if x.op is .Collate { b.q.nodes[x.a] } else { x }
+        let k = position(b.q, y, "ORDER BY", b.q.selects[s].outs.len())?
+        if k == NONE && y.op is .Column && y.a == NONE {
+            for a in b.q.selects[s].arms { if k == NONE { for j in 0..b.q.selects[a.1].outs.len() { if k == NONE && same_word(b.q.selects[a.1].outs[j].name, b.q.names[y.b]) { k = j.to_u32() } } } }
+        }
+        if k == NONE { fail stop("ORDER BY behind a UNION takes only columns of the result") }
+        b.q.selects[s].order[i].out = k
+        b.q.nodes[n].coll = if x.op is .Collate { x.coll } else { b.q.selects[s].outs[k].coll }
+    }
+}
+
+/// The place that an integer like the 2 in ORDER BY 2 stands for.
+priv fn position(q: Query, x: Node, what: str, count: u64) -> u32 fails { Stop } {
+    if !(x.op is .Const) || !(x.val.kind is .Int) || x.val.i().abs() > 0x7fff_ffff { return NONE }
+    if x.val.i() < 1 || x.val.i() > count.to_i64() { fail stop("${what} ${x.val.i()}: there are ${count} columns") }
+    (x.val.bits - 1).to_u32()
+}
+
+/// Names and numbers of result columns stand for these columns.
+priv fn Binder.item_for(b: Binder, s: u32, n: u32, what: str) -> u32 fails { Stop } {
+    let x = b.q.nodes[n]
+    if x.bound { return n }
+    let k = position(b.q, x, what, b.q.selects[s].items.len())?
+    if k != NONE { return b.q.selects[s].items[k].node }
+    if x.op is .Neg && b.q.nodes[x.a].op is .Const && b.q.nodes[x.a].val.kind is .Int { fail stop("${what} takes no negative number") }
+    if x.op is .Column && x.a == NONE {
+        // In ORDER BY the result comes first, in GROUP BY the tables.
+        if what == "GROUP BY" { if b.lookup(s, NONE, x.b)?.0 != NONE { return n } }
+        for i in b.q.selects[s].items { if i.name != NONE && same_word(b.q.names[i.name], b.q.names[x.b]) { return i.node } }
+    }
+    n
+}
+
+priv fn Binder.source(mut b: Binder, s: u32, i: u64) fails { Stop } {
+    let (name, select) = (b.q.selects[s].sources[i].name, b.q.selects[s].sources[i].select)
+    if select == NONE {
+        let word = b.q.names[name].clone()
+        let view = b.view(word)?
+        if view == NONE {
+            let t = b.table(word)?
+            b.q.selects[s].sources[i].table = t
+            b.q.selects[s].sources[i].regs = Vec.filled<u32>(b.tables[t].columns.len(), NONE)
+            return
+        }
+        select = view
+        b.q.selects[s].sources[i].select = view
+        // A view sees nothing of what is around it.
+        let hidden = std.mem.take(mut b.around)
+        b.select(select)?
+        b.around = hidden
+    } else { b.select(select)? }
+    if b.q.selects[select].outer { fail stop("a select in FROM can't use columns from around it") }
+    b.q.selects[s].sources[i].regs = Vec.filled<u32>(b.q.selects[select].outs.len(), NONE)
+}
+
+/// The column of a source with this name.
+priv fn Binder.column_in(b: Binder, x: Source, name: str) -> u32 {
+    if x.table != NONE { return b.tables[x.table].find(name) }
+    let outs: [Out] = b.q.selects[x.select].outs
+    for i in 0..outs.len() { if same_word(outs[i].name, name) { return i.to_u32() } }
+    NONE
+}
+
+priv fn is_row_name(name: str) -> bool { same_word(name, "rowid") || same_word(name, "_rowid_") || same_word(name, "oid") }
+
+const ROW: u32 = 0xffff_fffe
+
+/// The source and the column that a name means in one select. `ROW` is the rowid.
+priv fn Binder.lookup(b: Binder, s: u32, table: u32, name: u32) -> (u32, u32) fails { Stop } {
+    let found: (u32, u32) = (NONE, NONE)
+    let word = b.q.names[name]
+    let sources: [Source] = b.q.selects[s].sources
+    for i in 0..sources.len() {
+        let x = sources[i]
+        let mine = if x.alias != NONE { x.alias } else { x.name }
+        if table != NONE && (mine == NONE || !same_word(b.q.names[mine], b.q.names[table])) { continue }
+        let k = b.column_in(x, word)
+        if k == NONE || (table == NONE && x.hidden.contains(k)) { continue }
+        if found.0 != NONE { fail stop("${word} could be a column of more than one table") }
+        found = (i.to_u32(), k)
+    }
+    if found.0 != NONE || !is_row_name(word) { return found }
+    for i in 0..sources.len() {
+        let x = sources[i]
+        let mine = if x.alias != NONE { x.alias } else { x.name }
+        if table != NONE && (mine == NONE || !same_word(b.q.names[mine], b.q.names[table])) { continue }
+        if x.table == NONE { if table != NONE { fail stop("a select has no ${word}") }; continue }
+        if !b.tables[x.table].rowid { continue }
+        if found.0 != NONE { fail stop("${word} could be a column of more than one table") }
+        found = (i.to_u32(), ROW)
+    }
+    found
+}
+
+/// The register of a column. A column that nobody asks for has none.
+priv fn Binder.register(mut b: Binder, s: u32, i: u32, column: u32) -> u32 {
+    let t = b.q.selects[s].sources[i].table
+    let row = column == ROW || (t != NONE && b.tables[t].id == column)
+    let had = if row { b.q.selects[s].sources[i].row } else { b.q.selects[s].sources[i].regs[column] }
+    if had != NONE { return had }
+    b.q.owners.push((s, i))
+    let r = (b.q.owners.len() - 1).to_u32()
+    if row { b.q.selects[s].sources[i].row = r } else { b.q.selects[s].sources[i].regs[column] = r }
+    r
+}
+
+/// Makes a node the value of a column.
+priv fn Binder.point(mut b: Binder, n: u32, s: u32, i: u32, column: u32) {
+    let r = b.register(s, i, column)
+    let x = b.q.selects[s].sources[i]
+    let (aff, coll, force) = if column == ROW { (Aff.Integer, Coll.Binary, 0u8) } else if x.table != NONE { let c = b.tables[x.table].columns[column]; (c.aff, c.coll, 1u8) } else { let o = b.q.selects[x.select].outs[column]; (o.aff, o.coll, if o.force > 0 { 1u8 } else { 0u8 }) }
+    b.q.nodes[n].op = .Reg
+    b.q.nodes[n].a = r
+    b.q.nodes[n].aff = aff
+    b.q.nodes[n].coll = coll
+    b.q.nodes[n].force = force
+    b.q.nodes[n].bound = true
+}
+
+priv fn Binder.column_name(b: Binder, s: u32, i: u32, column: u32) -> str {
+    let x = b.q.selects[s].sources[i]
+    if x.table != NONE { b.tables[x.table].columns[column].name.clone() } else { b.q.selects[x.select].outs[column].name.clone() }
+}
+
+/// USING and NATURAL as conditions.
+priv fn Binder.joins(mut b: Binder, s: u32) fails { Stop } {
+    for i in 0..b.q.selects[s].sources.len() {
+        let names: Vec<str> = []
+        if b.q.selects[s].sources[i].natural {
+            for k in 0..b.q.selects[s].sources[i].regs.len() {
+                let name = b.column_name(s, i.to_u32(), k.to_u32())
+                for j in 0..i { if b.column_in(b.q.selects[s].sources[j], name) != NONE && !names.contains(name) { names.push(name.clone()) } }
+            }
+        }
+        for u in b.q.selects[s].sources[i].using { names.push(b.q.names[u].clone()) }
+        for name in names {
+            let there = b.column_in(b.q.selects[s].sources[i], name)
+            let (from, column) = (NONE, NONE)
+            for j in 0..i {
+                let k = b.column_in(b.q.selects[s].sources[j], name)
+                if k == NONE || b.q.selects[s].sources[j].hidden.contains(k) { continue }
+                if from != NONE { fail stop("${name} could be a column of more than one table") }
+                from = j.to_u32()
+                column = k
+            }
+            if there == NONE || from == NONE { fail stop("USING: both sides need a column ${name}") }
+            let l = b.q.add(Node { op: .Column })
+            let r = b.q.add(Node { op: .Column })
+            b.point(l, s, from, column)
+            b.point(r, s, i.to_u32(), there)
+            let same = b.q.two(.Same, l, r)
+            let on = b.q.selects[s].sources[i].on
+            b.q.selects[s].sources[i].on = if on == NONE { same } else { b.q.two(.And, on, same) }
+            b.q.selects[s].sources[i].hidden.push(there)
+        }
+        if b.q.selects[s].sources[i].on != NONE { b.expression(b.q.selects[s].sources[i].on, false)? }
+    }
+}
+
+/// Puts columns in the place of `*`.
+priv fn Binder.stars(mut b: Binder, s: u32) fails { Stop } {
+    let old = std.mem.take(mut b.q.selects[s].items)
+    let all: Vec<Item> = []
+    for x in move old {
+        if !x.star { all.push(x); continue }
+        let found = false
+        for i in 0..b.q.selects[s].sources.len() {
+            let y = b.q.selects[s].sources[i]
+            let mine = if y.alias != NONE { y.alias } else { y.name }
+            if x.table != NONE && (mine == NONE || !same_word(b.q.names[mine], b.q.names[x.table])) { continue }
+            found = true
+            for k in 0..b.q.selects[s].sources[i].regs.len() {
+                if x.table == NONE && b.q.selects[s].sources[i].hidden.contains(k.to_u32()) { continue }
+                let n = b.q.add(Node { op: .Column })
+                b.point(n, s, i.to_u32(), k.to_u32())
+                let word = b.column_name(s, i.to_u32(), k.to_u32())
+                all.push(Item { node: n, name: b.q.name(word), star: true, table: NONE })
+            }
+        }
+        if !found { fail stop(if x.table == NONE { "* needs a table" } else { "there is no table ${b.q.names[x.table]}" }) }
+    }
+    b.q.selects[s].items = all
+}
+
+priv fn Binder.name_outs(mut b: Binder, s: u32) fails { Stop } {
+    let outs: Vec<Out> = []
+    for x in b.q.selects[s].items {
+        let y = b.q.nodes[x.node]
+        let z = y
+        while z.op is .Collate { z = b.q.nodes[z.a] }
+        let name = if x.name != NONE { b.q.names[x.name].clone() } else if z.op is .Reg {
+            // The column's own name, however the query writes it.
+            let (t, i) = b.q.owners[z.a]
+            let source = b.q.selects[t].sources[i]
+            if source.row == z.a && (source.table == NONE || b.tables[source.table].id == NONE || is_row_name(b.q.names[z.b])) { b.q.names[z.b].clone() } else if source.row == z.a { b.tables[source.table].columns[b.tables[source.table].id].name.clone() } else {
+                let k = source.regs.find_index({ r => r == z.a }) ?? 0
+                b.column_name(t, i, k.to_u32())
+            }
+        } else { std.text.from_utf8_lossy(b.q.src.view_range(y.from, y.to)) }
+        outs.push(Out { name, node: x.node, aff: y.aff, coll: y.coll, force: y.force })
+    }
+    b.q.selects[s].outs = outs
+    b.rename(s)?
+}
+
+/// `WITH name(a, b)` and `CREATE VIEW name(a, b)` name the columns.
+priv fn Binder.rename(mut b: Binder, s: u32) fails { Stop } {
+    let n = b.q.selects[s].names.len()
+    if n == 0 { return }
+    if n != b.q.selects[s].outs.len() { fail stop("a select has ${b.q.selects[s].outs.len()} columns, and ${n} names for them") }
+    for i in 0..n { b.q.selects[s].outs[i].name = b.q.names[b.q.selects[s].names[i]].clone() }
+}
+
+/// Binds an expression. `totals` says whether it may have `sum` and the like.
+priv fn Binder.expression(mut b: Binder, n: u32, totals: bool) fails { Stop } {
+    if b.q.nodes[n].bound {
+        // An alias for a sum is no way to use one in WHERE.
+        if !totals && b.has_total(n) { fail stop("sums over rows can't stand in WHERE, ON or GROUP BY") }
+        return
+    }
+    let x = b.q.nodes[n]
+    b.q.nodes[n].bound = true
+    match x.op {
+        .Const | .Null | .Reg => return
+        .Column => { b.column(n, x, totals)?; return }
+        .Total => { b.total(n, x, totals)?; return }
+        .Select | .Exists => {
+            b.inner(x.a)?
+            if x.op is .Select {
+                if b.q.selects[x.a].outs.len() != 1 { fail stop("a select in the place of a value has more than one column") }
+                b.q.nodes[n].aff = b.q.selects[x.a].outs[0].aff
+            }
+            return
+        }
+        _ => {}
+    }
+    if x.op is .Is | .IsNot {
+        // IS TRUE asks for the truth of the left side.
+        let y = b.q.nodes[x.b]
+        if y.op is .Column && y.a == NONE && y.c == 0 && !b.is_column(y.b)? && (same_word(b.q.names[y.b], "true") || same_word(b.q.names[y.b], "false")) {
+            let a = b.q.two(.Not, x.a, NONE)
+            if same_word(b.q.names[y.b], "true") { a = b.q.two(.Not, a, NONE) }
+            b.q.nodes[n].a = a
+            x.a = a
+            b.q.nodes[x.b] = Node { op: .Const, val: int(1), bound: true }
+        }
+    }
+    for k in [x.a, x.b, x.c] { if k != NONE { b.expression(k, totals)? } }
+    for i in x.first..x.first + x.count { b.expression(b.q.kids[i], totals)? }
+    if x.op is .InSelect {
+        b.inner(x.first)?
+        if b.q.selects[x.first].outs.len() != 1 { fail stop("the select behind IN has more than one column") }
+    }
+    // A COLLATE inside shows through whatever is around it.
+    if !(x.op is .Collate) {
+        for k in [x.a, x.b, x.c] { if k != NONE { b.show_through(n, k) } }
+        for i in x.first..x.first + x.count { b.show_through(n, b.q.kids[i]) }
+    }
+    match x.op {
+        .Collate => b.q.nodes[n].aff = b.q.nodes[x.a].aff
+        .Plus => { if b.q.nodes[n].force == 0 { b.q.nodes[n].coll = b.q.nodes[x.a].coll; b.q.nodes[n].force = b.q.nodes[x.a].force } }
+        .Cast => { if b.q.nodes[n].force == 0 { b.q.nodes[n].coll = b.q.nodes[x.a].coll; b.q.nodes[n].force = b.q.nodes[x.a].force } }
+        .Less | .AtMost | .More | .AtLeast | .Same | .Differs | .Is | .IsNot => b.comparison(n, x.a, x.b)?
+        .In => {
+            let l = b.q.nodes[x.a]
+            b.q.nodes[n].turn = turn_of(l.aff, .None)?
+            b.q.nodes[n].val.len = l.coll_code()
+        }
+        .InSelect => {
+            let l = b.q.nodes[x.a]
+            let (aff, coll) = (b.q.selects[x.first].outs[0].aff, b.q.selects[x.first].outs[0].coll)
+            b.q.nodes[n].turn = turn_of(l.aff, aff)?
+            b.q.nodes[n].val.len = if l.force > 0 { l.coll_code() } else { code_of(coll) }
+        }
+        .Call => b.call(n, x)?
+        _ => {}
+    }
+}
+
+/// How a comparison compares text is kept in its unused value, as its own `coll` is what shows through.
+fn code_of(c: Coll) -> u32 { match c { .Binary => 0, .NoCase => 1, .RTrim => 2 } }
+
+fn Node.coll_code(x: Node) -> u32 { if x.force > 0 { code_of(x.coll) } else { 0 } }
+
+@inline
+fn Node.by(x: Node) -> Coll { if x.val.len == 0 { .Binary } else if x.val.len == 1 { .NoCase } else { .RTrim } }
+
+priv fn Binder.show_through(mut b: Binder, n: u32, k: u32) {
+    if b.q.nodes[n].force == 0 && b.q.nodes[k].force == 2 {
+        b.q.nodes[n].force = 2
+        b.q.nodes[n].coll = b.q.nodes[k].coll
+    }
+}
+
+priv fn Binder.comparison(mut b: Binder, n: u32, l: u32, r: u32) fails { Stop } {
+    let (x, y) = (b.q.nodes[l], b.q.nodes[r])
+    b.q.nodes[n].turn = turn_of(x.aff, y.aff)?
+    b.q.nodes[n].val.len = if x.force == 2 || (x.force == 1 && y.force < 2) { x.coll_code() } else { y.coll_code() }
+}
+
+priv fn Binder.call(mut b: Binder, n: u32, x: Node) fails { Stop } {
+    if x.fun is .Min | .Max | .NullIf {
+        for i in 0..x.count { let y = b.q.nodes[b.q.kids[x.first + i]]; if y.force > 0 { b.q.nodes[n].val.len = code_of(y.coll); break } }
+    }
+    if x.fun.is_date() {
+        // What the calendar functions can't do has to show before any row is read.
+        let words: Vec<str> = []
+        for i in 0..x.count {
+            let y = b.q.nodes[b.q.kids[x.first + i]]
+            let first = if x.fun is .StrfTime { 1u32 } else { 0u32 }
+            if i == first { words.push("") ; continue }
+            if !(y.op is .Const) || !(y.val.kind is .Text) { fail stop("the calendar functions take only texts as they are for what changes a time") }
+            words.push(std.text.from_utf8_lossy(b.q.text.view_range(y.val.bits, y.val.bits + y.val.len.to_u64())))
+        }
+        check_calendar(x.fun, words)?
+        b.now = true
+    }
+}
+
+priv fn Binder.has_total(b: Binder, n: u32) -> bool {
+    let x = b.q.nodes[n]
+    if x.op is .Total { return true }
+    if x.op is .Select | .Exists | .Reg | .Const | .Null { return false }
+    for k in [x.a, x.b, x.c] { if k != NONE && b.has_total(k) { return true } }
+    for i in x.first..x.first + x.count { if b.has_total(b.q.kids[i]) { return true } }
+    false
+}
+
+/// A select inside of an expression.
+priv fn Binder.inner(mut b: Binder, s: u32) fails { Stop } { b.select(s)? }
+
+priv fn Binder.is_column(b: Binder, name: u32) -> bool fails { Stop } {
+    for s in b.around { if b.lookup(s, NONE, name)?.0 != NONE { return true } }
+    false
+}
+
+priv fn Binder.column(mut b: Binder, n: u32, x: Node, totals: bool) fails { Stop } {
+    let k = b.around.len()
+    while k > 0 {
+        k -= 1
+        let s = b.around[k]
+        let (i, column) = b.lookup(s, x.a, x.b)?
+        if i != NONE {
+            b.point(n, s, i, column)
+            for j in k + 1..b.around.len() { b.q.selects[b.around[j]].outer = true }
+            return
+        }
+        if x.a != NONE { continue }
+        for y in b.q.selects[s].items {
+            if y.star || y.name == NONE || !same_word(b.q.names[y.name], b.q.names[x.b]) { continue }
+            if k + 1 != b.around.len() { fail stop("${b.q.names[x.b]} is a result of the query around this one, which can't be used here") }
+            b.expression(y.node, totals)?
+            let twin = b.q.nodes[y.node]
+            if twin.op is .Column || y.node == n { fail stop("${b.q.names[x.b]} stands for itself") }
+            b.q.nodes[n] = twin
+            return
+        }
+    }
+    let word = b.q.names[x.b].clone()
+    if x.a == NONE && x.c == 0 && (same_word(word, "true") || same_word(word, "false")) {
+        b.q.nodes[n] = Node { op: .Const, val: int(if same_word(word, "true") { 1 } else { 0 }), bound: true, from: x.from, to: x.to }
+        return
+    }
+    fail stop(if x.a == NONE { "there is no column ${word}" } else { "there is no column ${b.q.names[x.a]}.${word}" })
+}
+
+priv fn Binder.total(mut b: Binder, n: u32, x: Node, totals: bool) fails { Stop } {
+    if !totals || b.around.is_empty() { fail stop("sums over rows can't stand in WHERE, ON or GROUP BY, nor inside of each other") }
+    let s = b.around[b.around.len() - 1]
+    let t = Total { fun: x.fun, arg: NONE, distinct: x.c == 1 && !(x.fun is .Least | .Most), filter: x.b, sep: NULL, reg: 0, coll: .Binary }
+    if x.count > 0 {
+        t.arg = b.q.kids[x.first]
+        b.expression(t.arg, false)?
+        let a = b.q.nodes[t.arg]
+        if a.force > 0 { t.coll = a.coll }
+        if !(a.op is .Const) && !b.touches(t.arg, s) && b.around.len() > 1 { fail stop("a sum over rows of the query around this one isn't supported") }
+    }
+    if x.fun is .Group {
+        t.sep = b.q.keep(",", .Text)
+        if x.count == 2 {
+            if t.distinct { fail stop("DISTINCT takes one value") }
+            let y = b.q.nodes[b.q.kids[x.first + 1]]
+            if !(y.op is .Const) || !(y.val.kind is .Text) { fail stop("group_concat takes only a text as it is between the values") }
+            t.sep = y.val
+        }
+    }
+    if t.filter != NONE { b.expression(t.filter, false)? }
+    b.q.owners.push((s, NONE))
+    t.reg = (b.q.owners.len() - 1).to_u32()
+    b.q.selects[s].totals.push(t)
+    b.q.nodes[n].a = t.reg
+    b.q.nodes[n].b = NONE
+    b.q.nodes[n].c = NONE
+    b.q.nodes[n].count = 0
+    // Everything under it belongs to the rows and not to the groups.
+}
+
+/// Whether an expression uses a column of this select, or no column at all.
+priv fn Binder.touches(b: Binder, n: u32, s: u32) -> bool {
+    let regs: Vec<u32> = []
+    regs_in(b.q, n, mut regs)
+    if regs.is_empty() { return true }
+    for r in regs { if b.q.owners[r].0 == s { return true } }
+    false
+}
+
+/// All registers that an expression reads, also inside of selects in it.
+fn regs_in(q: Query, n: u32, mut out: Vec<u32>) {
+    if n == NONE { return }
+    let x = q.nodes[n]
+    match x.op {
+        .Reg | .Total => { out.push(x.a); return }
+        .Const | .Null | .Column => return
+        .Select | .Exists => { regs_of_select(q, x.a, mut out); return }
+        .InSelect => { regs_in(q, x.a, mut out); regs_of_select(q, x.first, mut out); return }
+        _ => {}
+    }
+    for k in [x.a, x.b, x.c] { regs_in(q, k, mut out) }
+    for i in x.first..x.first + x.count { regs_in(q, q.kids[i], mut out) }
+}
+
+fn regs_of_select(q: Query, s: u32, mut out: Vec<u32>) {
+    let x = q.selects[s]
+    if !x.outer { return }
+    for a in x.arms { regs_of_select(q, a.1, mut out) }
+    for i in x.items { regs_in(q, i.node, mut out) }
+    for y in x.sources { regs_in(q, y.on, mut out) }
+    for g in x.groups { regs_in(q, g, mut out) }
+    for t in x.totals { regs_in(q, t.arg, mut out); regs_in(q, t.filter, mut out) }
+    if x.arms.is_empty() { for t in x.order { regs_in(q, t.node, mut out) } }
+    regs_in(q, x.filter, mut out)
+    regs_in(q, x.having, mut out)
+}
+
+/// Which registers a group has to remember a row's values of.
+priv fn Binder.stand_ins(mut b: Binder, s: u32) fails { Stop } {
+    let regs: Vec<u32> = []
+    for i in b.q.selects[s].items { regs_in(b.q, i.node, mut regs) }
+    regs_in(b.q, b.q.selects[s].having, mut regs)
+    for t in b.q.selects[s].order { regs_in(b.q, t.node, mut regs) }
+    let keys: Vec<u32> = []
+    for g in b.q.selects[s].groups { if b.q.nodes[g].op is .Reg { keys.push(b.q.nodes[g].a) } }
+    let ends: u64 = 0
+    for t in b.q.selects[s].totals { if t.fun is .Least | .Most { ends += 1 } }
+    let out: Vec<u32> = []
+    for r in regs {
+        if b.q.owners[r].0 != s || b.q.owners[r].1 == NONE || out.contains(r) { continue }
+        if ends > 1 && !keys.contains(r) { fail stop("with more than one min or max, a column outside of them and of GROUP BY could come from either row") }
+        out.push(r)
+    }
+    b.q.selects[s].bare = out
+}

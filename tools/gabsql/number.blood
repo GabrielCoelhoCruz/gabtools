@@ -1,0 +1,282 @@
+/// Numbers and text: reading one from the other as SQLite does.
+namespace gabsql
+
+const TENS: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+/// 10^-351, 10^-324 and so on to 10^324: the first 128 bits of each.
+priv const POWERS: [u64; 26] = [
+    0x8049a4ac0c5811ae, 0xcf42894a5dce35ea, 0xa76c582338ed2621, 0x873e4f75e2224e68,
+    0xda7f5bf590966848, 0xb080392cc4349dec, 0x8e938662882af53e, 0xe65829b3046b0afa,
+    0xba121a4650e4ddeb, 0x964e858c91ba2655, 0xf2d56790ab41c2a2, 0xc428d05aa4751e4c,
+    0x9e74d1b791e07e48, 0x8000000000000000, 0xcecb8f27f4200f3a, 0xa70c3c40a64e6c51,
+    0x86f0ac99b4e8dafd, 0xda01ee641a708de9, 0xb01ae745b101e9e4, 0x8e41ade9fbebc27d,
+    0xe5d3ef282a242e81, 0xb9a74a0637ce2ee1, 0x95f83d0a1fb69cd9, 0xf24a01a73cf2dccf,
+    0xc3b8358109e84f07, 0x9e19db92b4e31ba9,
+]
+
+priv const POWERS_LOW: [u64; 26] = [
+    0x205b896d777d6278, 0x52064cac828675b9, 0xaf2af2b80af6f24e, 0x5a7744a6e804a291,
+    0xaf39a475506a899e, 0xbd8d794d96aacfb3, 0x547eb47b7282ee9c, 0x0cb4a5a3112a5112,
+    0x92f34d62616ce413, 0x3a6a07f8d510f86f, 0xfae27299423fb9c3, 0xaa97e14c3c26b886,
+    0x775ea264cf55347d, 0x0000000000000000, 0x0000000000000000, 0x999090b65f67d924,
+    0x69a028bb3ded71a3, 0xe80e6f4820cc9495, 0x5ec05dcff72e7f8f, 0x14588f13be847307,
+    0x8f1668c8a86da5fa, 0x6d953e2bd7173692, 0x4abdaf101564f98e, 0xbc633b39673c8cec,
+    0x0a862f80ec4700c8, 0x6c07a2c26a8346d1,
+]
+
+priv const FIVES: [u64; 27] = [
+    1, 5, 25, 125, 625, 3125, 15625,
+    78125, 390625, 1953125, 9765625, 48828125, 244140625, 1220703125,
+    6103515625, 30517578125, 152587890625, 762939453125, 3814697265625, 19073486328125, 95367431640625,
+    476837158203125, 2384185791015625, 11920928955078125, 59604644775390625, 298023223876953125, 1490116119384765625,
+]
+
+@overflow(wrap)
+priv fn log2_ten(p: i64) -> i64 { (p * 1_741_647) >> 19 }
+
+/// The first 128 bits of 10^p.
+priv fn power_of_ten(p: i64) -> (u64, u64) {
+    let k = ((p + 351) / 27).to_u64()
+    let r = ((p + 351) % 27).to_u64()
+    let (h, l) = (POWERS[k], POWERS_LOW[k])
+    if r == 0 { return (h, l) }
+    let f = FIVES[r]
+    let low = l.mul_hi(f)
+    let (middle, carry) = h.wrapping_mul(f).carrying_add(low, false)
+    let top = h.mul_hi(f) + (if carry { 1 } else { 0 })
+    let zeros = top.leading_zeros()
+    if zeros == 0 { return (top, middle) }
+    (top << zeros | middle >> (64 - zeros), middle << zeros | l.wrapping_mul(f) >> (64 - zeros))
+}
+
+/// x * 10^s as a whole number, and whether the part behind it is a half or more. It must be below 2^64. `rough` leaves
+/// out the lower half of the power, as newer versions of SQLite do.
+priv fn scaled(x: f64, s: i64, rough: bool) -> (u64, bool) {
+    let bits = x.to_bits()
+    let power = (bits >> 52 & 0x7ff).to_i64()
+    let m = bits & 0xf_ffff_ffff_ffff
+    if power == 0 { power = 1 } else { m |= 1u64 << 52 }
+    let zeros = m.leading_zeros()
+    m = m << zeros
+    let top = power - 1012 - zeros.to_i64()
+    let (h, l) = power_of_ten(s)
+    let (low, carry) = m.wrapping_mul(h).carrying_add(if rough { 0 } else { m.mul_hi(l) }, false)
+    let high = m.mul_hi(h) + (if carry { 1 } else { 0 })
+    let shift = 62 - log2_ten(s) - top
+    if shift < 0 { return (high << 1 | low >> 63, low >> 62 & 1 == 1) }
+    if shift == 0 { return (high, low >> 63 == 1) }
+    if shift > 63 { return (0, false) }
+    let n = shift.to_u64()
+    (high >> n, high >> (n - 1) & 1 == 1)
+}
+
+/// The exponent of two of a number.
+priv fn top_bit(x: f64) -> i64 {
+    let bits = x.to_bits()
+    let power = (bits >> 52 & 0x7ff).to_i64()
+    if power > 0 { power - 1023 } else { 63 - (bits & 0xf_ffff_ffff_ffff).leading_zeros().to_i64() - 1074 }
+}
+
+/// How many decimal digits a number has.
+fn width_of(n: u64) -> u64 {
+    let k: u64 = 1
+    let limit: u64 = 10
+    while n >= limit && k < 20 {
+        k += 1
+        if k == 20 { break }
+        limit *= 10
+    }
+    k
+}
+
+priv fn ten_to(n: u64) -> u64 {
+    let x: u64 = 1
+    for _i in 0..n { x *= 10 }
+    x
+}
+
+/// The 18 or 19 digits that SQLite starts from, and how many of them stand behind the point.
+priv fn long_decimal(x: f64, digits: u64) -> (u64, i64) {
+    let s = 17 - ((top_bit(x) * 315_653) >> 20)
+    let (n, up) = scaled(x, s, digits == 17)
+    if digits == 17 { return (if up { n + 1 } else { n }, s) }
+    if n < 922_337_203_685_477_478 { (scaled(x, s + 1, false).0, s + 1) } else { (n, s) }
+}
+
+/// Rounds as SQLite does: from the digits it would print, with a half going up.
+fn rounded(x: f64, places: i64, digits: u64) -> f64 {
+    if x < -4_503_599_627_370_496.0 || x > 4_503_599_627_370_496.0 || x == 0.0 { return x }
+    if places == 0 { return (if x < 0.0 { x - 0.5 } else { x + 0.5 }).to_i64().to_f64() }
+    let (n, s) = long_decimal(x.abs(), digits)
+    if s <= places { return x }
+    if s - places > 19 { return 0.0 }
+    let unit = ten_to((s - places).to_u64())
+    let y = read_real(n / unit + (if n % unit >= unit / 2 { 1 } else { 0 }), -places)
+    if x < 0.0 { -y } else { y }
+}
+
+/// A positive number as digits and an exponent, rounded to 15 or 17 digits the way SQLite does it: older versions
+/// round to 15, newer ones to 17 and take a shorter form that reads as the same number. Both round digits that are
+/// themselves rounded, which shows in the last place, so this does it too.
+fn decimal(x: f64, digits: u64) -> (u64, i64) {
+    let (n, s) = long_decimal(x, digits)
+    if digits == 15 {
+        let unit = ten_to(width_of(n) - 15)
+        return ((n + unit / 2) / unit, width_of(unit).to_i64() - 1 - s)
+    }
+    let wide = width_of(n)
+    let first = n / ten_to(wide - 16)
+    let e = wide.to_i64() - s
+    if first % 100 == 99 { if reads_as(first / 100 + 1, e - 14, x) { return (first / 100 + 1, e - 14) } } else if first % 1000 == 0 || s <= 0 {
+        if reads_as(first / 1000, e - 13, x) { return (first / 1000, e - 13) }
+    }
+    let unit = ten_to(wide - 17)
+    ((n + unit / 2) / unit, e - 17)
+}
+
+priv fn reads_as(m: u64, e: i64, x: f64) -> bool {
+    if e >= 0 && e <= 22 { return m.to_f64() * TENS[e.to_u64()] == x }
+    if e < 0 && e >= -22 { return m.to_f64() / TENS[(-e).to_u64()] == x }
+    let y: Option<f64> = try std.num.parse_f64("${m}e${e}")
+    y is .Some(z) && z == x
+}
+
+/// A number with a fraction as text, always with a point.
+fn push_real(mut out: std.bytes.Bytes, x: f64, digits: u64) {
+    if x < 0.0 { out.push_byte('-') }
+    let a = x.abs()
+    if a == std.f64.INFINITY { out.push_str("Inf"); return }
+    if a < 1e13 {
+        // Most numbers in tables have a few decimals. Then the division shows that those are all.
+        for k in 0u64..7 {
+            let y = a * TENS[k]
+            if y >= 1e13 { break }
+            let n = y.to_u64()
+            if n.to_f64() != y || y / TENS[k] != a { continue }
+            // Below that, SQLite writes an exponent.
+            if n > 0 && a < 0.0001 { break }
+            let unit = FIVES[k] << k
+            out.push_u64(n / unit)
+            push_part(mut out, n % unit, k)
+            return
+        }
+    }
+    let (m, e) = decimal(a, digits)
+    while m > 0 && m % 10 == 0 {
+        m /= 10
+        e += 1
+    }
+    let n = width_of(m)
+    let power = e + n.to_i64() - 1
+    if power < -4 || power >= digits.to_i64() {
+        let unit = ten_to(n - 1)
+        out.push_u64(m / unit)
+        push_part(mut out, m % unit, n - 1)
+        out.push_str(if power < 0 { "e-" } else { "e+" })
+        if power.abs() < 10 { out.push_byte('0') }
+        out.push_i64(power.abs())
+    } else if e >= 0 {
+        out.push_u64(m * ten_to(e.to_u64()))
+        out.push_str(".0")
+    } else if power < 0 {
+        out.push_byte('0')
+        push_part(mut out, m, (-e).to_u64())
+    } else {
+        let unit = ten_to((-e).to_u64())
+        out.push_u64(m / unit)
+        push_part(mut out, m % unit, (-e).to_u64())
+    }
+}
+
+/// The digits behind the point.
+priv fn push_part(mut out: std.bytes.Bytes, part: u64, wide: u64) {
+    out.push_byte('.')
+    if part == 0 { out.push_byte('0'); return }
+    let n = part
+    let k = wide
+    while n % 10 == 0 {
+        n /= 10
+        k -= 1
+    }
+    for _i in width_of(n)..k { out.push_byte('0') }
+    out.push_u64(n)
+}
+
+@inline
+fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+@inline
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// What a text says as a number. `whole`: all of it is one. `real`: it has a point or an exponent.
+@derive(Copy)
+struct Said { whole: bool, real: bool, int: i64, large: bool, num: f64 }
+
+/// Reads the number a text starts with. Without one it is 0. `large` says that the integer has no room in 64 bits.
+fn said(d: [u8]) -> Said {
+    let at: u64 = 0
+    while at < d.len() && is_blank(d[at]) { at += 1 }
+    let minus = at < d.len() && d[at] == '-'
+    if at < d.len() && (minus || d[at] == '+') { at += 1 }
+    let start = at
+    let n: u64 = 0
+    let kept: u64 = 0
+    let scale: i64 = 0
+    while at < d.len() && is_digit(d[at]) {
+        if kept < 19 { n = n * 10 + (d[at] - '0').to_u64() } else { scale += 1 }
+        if n > 0 { kept += 1 }
+        at += 1
+    }
+    let r = Said { whole: false, real: false, int: 0, large: false, num: 0.0 }
+    let digits = at - start
+    r.large = kept > 19 || n > (if minus { 1u64 << 63 } else { (1u64 << 63) - 1 })
+    r.int = if r.large { if minus { std.i64.MIN } else { std.i64.MAX } } else { (if minus { 0u64.wrapping_sub(n) } else { n }).to_i64() }
+    let ok = true
+    if at < d.len() && d[at] == '.' {
+        at += 1
+        r.real = true
+        while at < d.len() && is_digit(d[at]) {
+            if kept < 19 {
+                n = n * 10 + (d[at] - '0').to_u64()
+                scale -= 1
+            }
+            if n > 0 { kept += 1 }
+            digits += 1
+            at += 1
+        }
+    }
+    let point = r.real
+    let power: i64 = 0
+    if digits > 0 && at < d.len() && (d[at] == 'e' || d[at] == 'E') {
+        let k = at + 1
+        let down = k < d.len() && d[k] == '-'
+        if k < d.len() && (down || d[k] == '+') { k += 1 }
+        if k < d.len() && is_digit(d[k]) {
+            while k < d.len() && is_digit(d[k]) {
+                power = std.num.min<i64>(power * 10 + (d[k] - '0').to_i64(), 99_999)
+                k += 1
+            }
+            if down { power = -power }
+            r.real = true
+            at = k
+        } else { ok = false }
+    }
+    let end = at
+    while at < d.len() && is_blank(d[at]) { at += 1 }
+    r.whole = digits > 0 && ok && at == d.len()
+    if digits == 0 { r.real = false; return r }
+    // `12e` alone is no number, but its start is an integer. `1.e` starts with a real one.
+    if !ok { r.real = point }
+    let e = scale + power
+    let x = if n == 0 { 0.0 } else if kept <= 19 && n <= 9_007_199_254_740_992 && e >= -22 && e <= 22 {
+        if e < 0 { n.to_f64() / TENS[(-e).to_u64()] } else { n.to_f64() * TENS[e.to_u64()] }
+    } else { read_real(n, e) }
+    let _ = end
+    r.num = if minus { -x } else { x }
+    r
+}
+
+priv fn read_real(n: u64, e: i64) -> f64 {
+    let y: Option<f64> = try std.num.parse_f64("${n}e${e}")
+    y ?? (if e > 0 { std.f64.INFINITY } else { 0.0 })
+}

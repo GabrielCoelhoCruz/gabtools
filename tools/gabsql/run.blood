@@ -1,0 +1,486 @@
+/// Runs a select: its rows, their groups, and what comes of both.
+namespace gabsql
+
+@derive(Copy, Eq)
+enum Goal { Print, Rows, Groups }
+
+/// Where the rows of a join go.
+pub struct Sink {
+    goal: Goal
+    vals: Vec<Val> = []
+    count: u64 = 0
+    /// No more rows than this are wanted.
+    most: u64 = std.u64.MAX
+    full: bool = false
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    groups: Option<Groups> = .None
+    keys: Vec<Val> = []
+    by: Vec<Coll> = []
+    /// For each source of a LEFT JOIN, whether its row was found.
+    hits: Vec<bool> = []
+    /// Rows that DISTINCT has seen.
+    seen: Finder = Finder.new()
+    /// Only so many of the first rows are wanted, and what the last of them starts with.
+    best: u64 = std.u64.MAX
+    bound: u64 = std.u64.MAX
+    sorting: Sorting = Sorting { from: 0, terms: [], by: [] }
+}
+
+/// A row is complete.
+fn row(c: Ctx, mut w: Worker, mut s: Sink, id: u32) fails { Stop } {
+    match s.goal {
+        .Print => {
+            let outs: [u32] = c.plans[id].outs
+            begin_row(mut s.out, c.format)
+            for i in 0..outs.len() {
+                let v = eval(c, mut w, outs[i])?
+                push_value(c, w, mut s.out, i, v)
+            }
+            end_row(mut s.out, c.format)
+            s.count += 1
+        }
+        .Groups => {
+            let g = std.mem.take(mut s.groups)
+            let .Some(x) = g else { return }
+            let y = x
+            let done = try y.take(c, mut w, id, mut s.keys, s.by)
+            s.groups = .Some(y)
+            if done is .Err(e) { fail Stop { why: e.why.clone() } }
+        }
+        .Rows => emit(c, mut w, mut s, id, [])?
+    }
+}
+
+/// Works out what a row shows and what it is sorted by, and keeps it. Groups are sorted by their keys if by nothing else.
+fn emit(c: Ctx, mut w: Worker, mut s: Sink, id: u32, keys: [Val]) fails { Stop } {
+    let p = c.plans[id]
+    let mark = s.vals.len()
+    if s.best != std.u64.MAX {
+        // Most rows of a long table aren't among the first. The start of their first key shows it.
+        let v = eval(c, mut w, p.terms[0].node)?
+        if s.count >= s.best && head_by(c, w, v, p.terms[0], s.sorting.by[0]) > s.bound { return }
+    }
+    for n in p.outs {
+        let v = eval(c, mut w, n)?
+        s.vals.push(w.keep(v))
+    }
+    if c.q.selects[p.select].distinct {
+        let wide = p.outs.len()
+        let h: u64 = 0
+        for k in 0..wide { h = hash_val(c, w, h, s.vals[mark + k], s.by[k]) }
+        let at = s.seen.start(h)
+        loop {
+            let k = s.seen.next(h, mut at)
+            if k == 0 { break }
+            let same = true
+            let there = (k - 1).to_u64() * (s.vals.len() / (s.count + 1))
+            for j in 0..wide { if !(compare(c, w, s.vals[mark + j], s.vals[there + j], s.by[j]) is .Equal) { same = false; break } }
+            if same { s.vals.truncate(mark); return }
+        }
+        s.seen.add(h)
+    }
+    for t in p.terms {
+        let v = eval(c, mut w, t.node)?
+        s.vals.push(w.keep(v))
+    }
+    for v in keys { s.vals.push(v) }
+    s.count += 1
+    if s.count >= s.most { s.full = true }
+    if s.best != std.u64.MAX && s.count >= s.best * 2 + 1000 { s.prune(c, w) }
+}
+
+/// Leaves only the first rows.
+fn Sink.prune(mut s: Sink, c: Ctx, w: Worker) {
+    if s.count <= s.best || s.best == 0 { return }
+    let wide = s.vals.len() / s.count
+    let blocks: Vec<Vec<Val>> = [std.mem.take(mut s.vals)]
+    let r = Rows.new(wide, 0, move blocks, [s.count])
+    r.sort(c, w, s.sorting)
+    r.cut(0, s.best)
+    s.bound = r.entry(c, w, s.sorting, r.picked[r.count - 1]).head
+    // The order in which they were read has to stay.
+    std.slice.sort_u64(mut r.picked)
+    for i in r.picked { for k in 0..wide { s.vals.push(r.value(i, k)) } }
+    s.count = r.count
+}
+
+fn colls_of(q: Query, nodes: [u32]) -> Vec<Coll> { [q.nodes[n].coll for n in nodes] }
+
+/// LIMIT and OFFSET as numbers.
+fn cut_of(c: Ctx, mut w: Worker, s: u32) -> (u64, u64) fails { Stop } {
+    let x = c.q.selects[s]
+    let (skip, most) = (0u64, std.u64.MAX)
+    if x.limit != NONE { let n = whole_number(c, mut w, x.limit)?; if n >= 0 { most = n.to_u64() } }
+    if x.offset != NONE { let n = whole_number(c, mut w, x.offset)?; if n > 0 { skip = n.to_u64() } }
+    (skip, most)
+}
+
+priv fn whole_number(c: Ctx, mut w: Worker, n: u32) -> i64 fails { Stop } {
+    let v = eval(c, mut w, n)?
+    if v.kind is .Text { v = to_number(v, text(c, w, v)) }
+    if v.kind is .Real { v = whole_real(v.f()) }
+    if !(v.kind is .Int) { fail stop("LIMIT and OFFSET take whole numbers") }
+    v.i()
+}
+
+/// A sink for the rows of a select, as far as one worker sees them.
+fn sink_for(c: Ctx, id: u32, exact: bool, all_late: bool, need: u64) -> Sink {
+    let x = c.q.selects[c.plans[id].select]
+    let extra = c.plans[id].select != id
+    if x.grouped && !extra { return Sink { goal: .Groups, groups: .Some(Groups.new(c, id, exact, all_late)), by: colls_of(c.q, x.groups) } }
+    let s = Sink { goal: .Rows, by: colls_of(c.q, c.plans[id].outs) }
+    if extra { return s }
+    if c.plans[id].natural { s.most = need } else if !x.distinct && need < 100_000 {
+        s.best = need
+        s.sorting = sorting_of(c, id)
+        // Among the first none there is none.
+        if need == 0 { s.full = true; s.best = std.u64.MAX }
+    }
+    s
+}
+
+/// How the rows of a select are sorted.
+fn sorting_of(c: Ctx, id: u32) -> Sorting {
+    let p = c.plans[id]
+    let x = c.q.selects[p.select]
+    if !p.terms.is_empty() || !x.grouped { return Sorting { from: p.outs.len(), terms: p.terms.clone(), by: [c.q.nodes[t.node].coll for t in p.terms] } }
+    Sorting { from: p.outs.len(), terms: [Term { node: g, desc: false, last: false, out: NONE } for g in x.groups], by: colls_of(c.q, x.groups) }
+}
+
+/// The groups as rows.
+fn finish_groups(c: Ctx, mut w: Worker, g: Groups, id: u32, mut s: Sink) fails { Stop } {
+    let x = c.q.selects[c.plans[id].select]
+    let mark = w.heap.len()
+    for k in 0..g.count {
+        for j in 0..x.bare.len() { w.regs[x.bare[j]] = g.bare[k * x.bare.len() + j] }
+        for i in 0..g.totals { w.regs[x.totals[i].reg] = g.total(mut w, x.totals[i], k * g.totals + i)? }
+        let wide = if c.plans[id].terms.is_empty() { g.wide } else { 0 }
+        if x.having == NONE || holds(c, mut w, x.having)? { emit(c, mut w, mut s, id, g.keys.view_of()[k * wide..(k + 1) * wide])? }
+        w.heap.truncate(mark)
+    }
+}
+
+/// Without GROUP BY there is a group even if there is no row.
+fn Groups.at_least_one(mut g: Groups, c: Ctx, id: u32) {
+    if g.wide > 0 || g.count > 0 { return }
+    let _ = g.add(0)
+    for _r in c.q.selects[c.plans[id].select].bare { g.bare.push(NULL) }
+}
+
+/// The colls and terms for the end of a UNION and the like.
+fn compound_sorting(c: Ctx, s: u32) -> Sorting {
+    let x = c.q.selects[s]
+    if !x.order.is_empty() { return Sorting { from: 0, terms: x.order.clone(), by: [c.q.nodes[t.node].coll for t in x.order] } }
+    // UNION sorts, though nobody may count on it.
+    if x.arms.all({ a => a.0 is .All }) { return Sorting { from: 0, terms: [], by: [] } }
+    Sorting { from: 0, terms: [Term { node: NONE, desc: false, last: false, out: k.to_u32() } for k in 0..x.outs.len()], by: [o.coll for o in x.outs] }
+}
+
+/// Puts the values to sort by behind those shown, so that all rows are sorted alike.
+fn with_keys(r: Rows, x: Sorting) -> Rows {
+    let vals: Vec<Val> = []
+    for id in r.picked {
+        for k in 0..r.shown { vals.push(r.value(id, k)) }
+        for t in x.terms { vals.push(r.value(id, t.out.to_u64())) }
+    }
+    Rows.new(r.shown + x.terms.len(), r.shown, [vals], [r.picked.len()])
+}
+
+/// Adds the rows of the next part of a UNION and the like.
+fn Rows.and(mut r: Rows, c: Ctx, w: Worker, move o: Rows, how: How, by: Vec<Coll>) {
+    let from = r.picked.len()
+    let shift = r.blocks.len()
+    let wide = r.shown
+    // Both have to be of the same width.
+    if r.wide != wide { r = with_keys(r, Sorting { from: 0, terms: [], by: [] }); shift = 1 }
+    let second = if o.wide != wide { with_keys(o, Sorting { from: 0, terms: [], by: [] }) } else { o }
+    for id in second.picked { r.picked.push(id + (shift << 32)) }
+    r.blocks.append_move(move second.blocks)
+    r.count = r.picked.len()
+    if !(how is .All) { r.only(c, w, by, how, from) }
+}
+
+/// Runs a select inside of an expression, for the row at hand. Its values stay in `kept`, which the caller lets go.
+fn run_inside(c: Ctx, mut w: Worker, s: u32, need: u64) -> Rows fails { Stop } {
+    let (skip, most) = cut_of(c, mut w, s)?
+    let x = c.q.selects[s]
+    if x.arms.len() > 0 {
+        let by: Vec<Coll> = [o.coll for o in x.outs]
+        let all = run_inside(c, mut w, x.arms[0].1, std.u64.MAX)?
+        for i in 1..x.arms.len() {
+            let next = run_inside(c, mut w, x.arms[i].1, std.u64.MAX)?
+            all.and(c, w, move next, x.arms[i].0, by)
+        }
+        let sorting = compound_sorting(c, s)
+        if !sorting.terms.is_empty() { all = with_keys(all, sorting); sorting.from = all.shown; all.sort(c, w, sorting) }
+        all.cut(skip, std.num.min<u64>(most, need))
+        return all
+    }
+    let wanted = std.num.min<u64>(most, need)
+    let end = if wanted > std.u64.MAX - skip { std.u64.MAX } else { wanted + skip }
+    let k = sink_for(c, s, true, false, end)
+    if end == 0 { k.full = true }
+    let start = true
+    for n in c.plans[s].first { if start && !holds(c, mut w, n)? { start = false } }
+    if start && !k.full { join(c, mut w, mut k, s, 0)? }
+    if x.grouped {
+        let g = std.mem.take(mut k.groups)
+        k = Sink { goal: .Rows, by: colls_of(c.q, c.plans[s].outs) }
+        if g is .Some(y) {
+            let z = y
+            z.at_least_one(c, s)
+            finish_groups(c, mut w, z, s, mut k)?
+        }
+    }
+    let sorting = sorting_of(c, s)
+    let shown = c.plans[s].outs.len()
+    let wide = shown + sorting.terms.len()
+    let r = Rows.new(wide, shown, [std.mem.take(mut k.vals)], [k.count])
+    if !c.plans[s].natural || x.grouped { r.sort(c, w, sorting) }
+    r.cut(skip, wanted)
+    r
+}
+
+/// The value at a place in the order of the rows.
+@inline
+fn Rows.at(r: Rows, i: u64) -> u64 { r.picked[i] }
+
+// From here on, all processors work side by side.
+
+/// What a worker made of some of the rows.
+struct Piece { vals: Vec<Val>, count: u64, kept: std.bytes.Bytes, groups: Option<Groups>, why: str }
+
+/// Lets values point to where all workers find them.
+fn settle(mut c: Ctx, mut vals: Vec<Val>, part: u16) { for v in mut vals { if v.place is .Kept { v.place = .Shared; v.part = part } } }
+
+fn share_text(mut c: Ctx, move kept: std.bytes.Bytes) -> u16 fails { Stop } {
+    if c.texts.len() > 60_000 { fail stop("the query makes too many parts") }
+    c.texts.push(move kept)
+    (c.texts.len() - 1).to_u16()
+}
+
+priv fn settle_piece(mut c: Ctx, mut p: Piece) fails { Stop } {
+    if p.why != "" { fail Stop { why: p.why.clone() } }
+    if p.kept.len() == 0 { return }
+    let part = share_text(mut c, std.mem.take(mut p.kept))?
+    settle(mut c, mut p.vals, part)
+    let had = std.mem.take(mut p.groups)
+    if had is .Some(y) {
+        let g = y
+        settle(mut c, mut g.keys, part)
+        settle(mut c, mut g.bare, part)
+        for a in mut g.accs { if a.best.place is .Kept { a.best.place = .Shared; a.best.part = part } }
+        for i in 0..g.totals {
+            settle(mut c, mut g.late[i].vals, part)
+            settle(mut c, mut g.had[i].vals, part)
+        }
+        p.groups = .Some(g)
+    }
+}
+
+/// How the first source of a plan is cut into pieces for the workers.
+pub struct Cuts { steps: Vec<Step>, rows: u64, count: u64, ranged: bool }
+
+/// Finds out what there is to read. Few pages, or a single row, make one piece.
+fn cuts_of(mut c: Ctx, mut w: Worker, id: u32, workers: u64, fine: bool) -> Cuts fails { Stop } {
+    let one = Cuts { steps: [], rows: 0, count: 1, ranged: false }
+    if c.plans[id].order.is_empty() { return one }
+    let units: u64 = 0
+    let cuts = Cuts { steps: [], rows: 0, count: 1, ranged: false }
+    let kind = c.plans[id].ways[0].kind
+    if kind is .Rows {
+        cuts.rows = c.stores[c.plans[id].ways[0].store].count
+        units = cuts.rows / 200
+    } else {
+        if kind is .Row | .Index {
+            let r = range_of(c, mut w, c.plans[id].ways[0])?
+            if r.empty || (kind is .Row && r.lo == r.hi) { w.probe.clear(); return one }
+            add_steps(c, mut w, c.plans[id].ways[0], r)?
+            cuts.steps = std.mem.take(mut w.steps)
+            cuts.ranged = true
+            if c.plans[id].back { cuts.steps.reverse() }
+            w.probe.clear()
+            // Each entry leads to a page of its own, so there is more to do for each.
+            units = cuts.steps.len() * (if c.plans[id].ways[0].covers || kind is .Row { 1 } else { 20 })
+        } else { units = c.plans[id].steps[0].len() }
+        units = units * c.file.size / 4096
+    }
+    let most = if cuts.steps.is_empty() && !(kind is .Rows) { c.plans[id].steps[0].len() } else if kind is .Rows { cuts.rows } else { cuts.steps.len() }
+    if units < 32 || workers < 2 { cuts.count = 1 } else { cuts.count = std.num.min<u64>(if fine { units / 64 + workers } else { std.num.min<u64>(units / 8, workers * 6) }, most) }
+    cuts
+}
+
+/// Does one piece of the work.
+fn run_piece(c: Ctx, mut w: Worker, mut s: Sink, id: u32, cuts: Cuts, k: u64) fails { Stop } {
+    let p = c.plans[id]
+    if p.order.is_empty() || (cuts.rows == 0 && cuts.steps.is_empty() && (p.steps[0].is_empty())) { join(c, mut w, mut s, id, 0)?; return }
+    if p.ways[0].kind is .Rows { visit_rows(c, mut w, mut s, id, 0, cuts.rows * k / cuts.count, cuts.rows * (k + 1) / cuts.count)?; return }
+    let r = if cuts.ranged { range_of(c, mut w, p.ways[0])? } else { EVERYTHING }
+    let steps: [Step] = if cuts.ranged { cuts.steps } else { p.steps[0] }
+    for i in steps.len() * k / cuts.count..steps.len() * (k + 1) / cuts.count {
+        visit(c, mut w, mut s, id, 0, steps[i], r)?
+        if s.full { break }
+    }
+    w.probe.clear()
+}
+
+/// Runs some pieces of a plan, each into a sink of its own.
+priv fn run_pieces(mut c: Ctx, id: u32, cuts: Cuts, from: u64, to: u64, all_late: bool, need: u64) -> Vec<Piece> needs { std.tasks.Tasks } fails { Stop } {
+    let numbers: Vec<u64> = [k for k in from..to]
+    let work: Ctx = c
+    let pieces = std.tasks.par_map_dynamic(numbers, 1) { k =>
+        let w = Worker.new(work)
+        let s = sink_for(work, id, cuts.count == 1, all_late, need)
+        let done = try run_piece(work, mut w, mut s, id, cuts, k)
+        s.prune(work, w)
+        Piece { vals: std.mem.take(mut s.vals), count: s.count, kept: std.mem.take(mut w.kept), groups: std.mem.take(mut s.groups), why: if done is .Err(e) { e.why.clone() } else { "" } }
+    }
+    for p in mut pieces { settle_piece(mut c, mut p)? }
+    pieces
+}
+
+/// Runs a select on all processors.
+fn gather(mut c: Ctx, s: u32, need: u64) -> Rows needs { std.tasks.Tasks } fails { Stop } {
+    let w = Worker.new(c)
+    let (skip, most) = cut_of(c, mut w, s)?
+    let wanted = std.num.min<u64>(most, need)
+    if c.q.selects[s].arms.len() > 0 {
+        let by: Vec<Coll> = [o.coll for o in c.q.selects[s].outs]
+        let all = gather(mut c, c.q.selects[s].arms[0].1, std.u64.MAX)?
+        for i in 1..c.q.selects[s].arms.len() {
+            let next = gather(mut c, c.q.selects[s].arms[i].1, std.u64.MAX)?
+            all.and(c, w, move next, c.q.selects[s].arms[i].0, by)
+        }
+        let sorting = compound_sorting(c, s)
+        if !sorting.terms.is_empty() { all = with_keys(all, sorting); sorting.from = all.shown; all.sort_wide(c, w, sorting) }
+        all.cut(skip, wanted)
+        return all
+    }
+    let end = if wanted > std.u64.MAX - skip { std.u64.MAX } else { wanted + skip }
+    let shown = c.plans[s].outs.len()
+    let start = end > 0 || c.q.selects[s].grouped
+    for i in 0..c.plans[s].first.len() { if start && !holds(c, mut w, c.plans[s].first[i])? { start = false } }
+    let sorting = sorting_of(c, s)
+    let wide = shown + sorting.terms.len()
+    let blocks: Vec<Vec<Val>> = []
+    let counts: Vec<u64> = []
+    if c.q.selects[s].grouped {
+        let pieces: Vec<Piece> = []
+        if start {
+            let cuts = cuts_of(mut c, mut w, s, std.tasks.Tasks.width(), false)?
+            pieces = run_pieces(mut c, s, cuts, 0, cuts.count, false, std.u64.MAX)?
+        }
+        for x in put_together(mut c, s, move pieces)? { counts.push(x.count); blocks.push(x.vals.clone()) }
+    } else if start {
+        let cuts = cuts_of(mut c, mut w, s, std.tasks.Tasks.width(), false)?
+        let (at, had): (u64, u64) = (0, 0)
+        // With a LIMIT the first pages may be enough.
+        let some: u64 = if c.plans[s].natural && end < 100_000 && cuts.count > 1 { cuts.count = std.num.max<u64>(cuts.count, std.num.min<u64>(cuts.count * 8, if cuts.rows > 0 { cuts.rows } else { std.num.max<u64>(cuts.steps.len(), c.plans[s].steps[0].len()) })); 1 } else { cuts.count }
+        while at < cuts.count && had < end {
+            let to = std.num.min<u64>(at + some, cuts.count)
+            for p in run_pieces(mut c, s, cuts, at, to, false, end)? { counts.push(p.count); had += p.count; blocks.push(p.vals.clone()) }
+            at = to
+            some *= 4
+        }
+    }
+    let r = Rows.new(wide, shown, move blocks, counts)
+    if c.q.selects[s].distinct { r.only(c, w, colls_of(c.q, c.plans[s].outs), .Union, 0) }
+    if !c.plans[s].natural || c.q.selects[s].grouped { r.sort_wide(c, w, sorting) }
+    r.cut(skip, wanted)
+    r
+}
+
+/// Makes one set of groups of those of all workers, and rows of the groups.
+priv fn put_together(mut c: Ctx, s: u32, move pieces: Vec<Piece>) -> Vec<Piece> needs { std.tasks.Tasks } fails { Stop } {
+    let parts = pieces
+    let by = colls_of(c.q, c.q.selects[s].groups)
+    for round in 0u64..2 {
+        let count: u64 = 0
+        let again = false
+        for p in parts { if p.groups is .Some(g) { count += g.count; if g.again { again = true } } }
+        let shares: u64 = if parts.len() < 2 || c.q.selects[s].groups.is_empty() { 1 } else { std.tasks.Tasks.width() }
+        let numbers: Vec<u64> = [k for k in 0..shares]
+        let work: Ctx = c
+        let done: Vec<Piece> = []
+        if !again {
+            done = std.tasks.par_map_dynamic(numbers, 1) { k =>
+                let w = Worker.new(work)
+                let g = Groups.new(work, s, true, false)
+                if parts.len() == 1 { if parts[0].groups is .Some(x) { g = x.clone() } } else { for p in parts { if p.groups is .Some(x) { g.merge(work, mut w, s, x, by, k, shares) } } }
+                if g.again { return_again() } else {
+                    g.at_least_one(work, s)
+                    let out = Sink { goal: .Rows, by: colls_of(work.q, work.plans[s].outs) }
+                    let done = try finish_groups(work, mut w, g, s, mut out)
+                    Piece { vals: std.mem.take(mut out.vals), count: out.count, kept: std.mem.take(mut w.kept), groups: .None, why: if done is .Err(e) { e.why.clone() } else { "" } }
+                }
+            }
+            for d in done { if d.why == AGAIN { again = true } }
+        }
+        if !again || round == 1 {
+            for d in mut done { settle_piece(mut c, mut d)? }
+            return done
+        }
+        // Rarely: integers before real numbers, or sums beyond 64 bits.
+        let w = Worker.new(c)
+        let cuts = cuts_of(mut c, mut w, s, std.tasks.Tasks.width(), false)?
+        parts = run_pieces(mut c, s, cuts, 0, cuts.count, true, std.u64.MAX)?
+    }
+    []
+}
+
+const AGAIN: str = "again"
+
+priv fn return_again() -> Piece { Piece { vals: [], count: 0, kept: std.bytes.Bytes.new(), groups: .None, why: AGAIN } }
+
+/// Makes a store of rows.
+fn store_of(r: Rows) -> Store {
+    let vals = Vec.with_capacity<Val>(r.picked.len() * r.shown)
+    for id in r.picked { for k in 0..r.shown { vals.push(r.value(id, k)) } }
+    Store { wide: r.shown, count: r.picked.len(), vals, heads: [], next: [], has_null: false }
+}
+
+/// Runs everything that the query at the top needs, and plans it.
+pub fn prepare(mut c: Ctx, ready: Vec<u32>, top: u32) needs { std.tasks.Tasks } fails { Stop } {
+    for _i in 0..c.q.selects.len() { c.plans.push(Plan {}) }
+    let arms: Vec<u32> = []
+    for s in c.q.selects { for a in s.arms { arms.push(a.1) } }
+    for s in ready {
+        let extra: Vec<(u64, u32, Aff, Coll)> = []
+        let p = make_plan(mut c, s, mut extra)?
+        for (k, id, turn, by) in extra {
+            let w = Worker.new(c)
+            let cuts = cuts_of(mut c, mut w, id, std.tasks.Tasks.width(), false)?
+            let blocks: Vec<Vec<Val>> = []
+            let counts: Vec<u64> = []
+            for x in run_pieces(mut c, id, cuts, 0, cuts.count, false, std.u64.MAX)? { counts.push(x.count); blocks.push(x.vals.clone()) }
+            let wide = c.plans[id].outs.len()
+            let store = store_of(Rows.new(wide, wide, move blocks, counts))
+            store.make_heads(c, mut w, turn, by)
+            c.stores.push(move store)
+            p.ways[k].store = (c.stores.len() - 1).to_u32()
+        }
+        c.plans[s] = p
+        if s == top || c.q.selects[s].outer || arms.contains(s) { continue }
+        let (need, find, turn, by): (u64, bool, Aff, Coll) = (std.u64.MAX, false, .None, .Binary)
+        for n in c.q.nodes {
+            if n.op is .Select | .Exists && n.a == s { need = 1 }
+            if n.op is .InSelect && n.first == s { find = true; turn = n.turn; by = n.by() }
+        }
+        let rows = gather(mut c, s, need)?
+        let store = store_of(rows)
+        if find {
+            // Kept as the comparison wants them.
+            let w = Worker.new(c)
+            for i in 0..store.vals.len() {
+                let x = turned(c, mut w, store.vals[i], turn)
+                store.vals[i] = w.keep(x)
+                w.heap.clear()
+            }
+            let part = share_text(mut c, std.mem.take(mut w.kept))?
+            settle(mut c, mut store.vals, part)
+            store.make_heads(c, mut w, .None, by)
+        }
+        c.stores.push(move store)
+        c.plans[s].store = (c.stores.len() - 1).to_u32()
+    }
+}

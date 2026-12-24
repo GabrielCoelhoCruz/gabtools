@@ -1,0 +1,733 @@
+/// Works out expressions for the row at hand.
+namespace gabsql
+
+/// Everything that is settled before rows are read. All workers share it.
+pub struct Ctx {
+    file: File
+    q: Query
+    tables: Vec<Table>
+    plans: Vec<Plan>
+    texts: Vec<std.bytes.Bytes>
+    stores: Vec<Store>
+    digits: u64
+    now: i64
+    format: Format
+    /// For JSON, what stands before each value.
+    keys: Vec<std.bytes.Bytes>
+}
+
+/// What one worker works with. A value of the row at hand has its text in `heap`, one that stays in `kept`.
+pub struct Worker {
+    regs: Vec<Val>
+    heap: std.bytes.Bytes
+    kept: std.bytes.Bytes
+    spare: std.bytes.Bytes
+    probe: Vec<Val>
+    steps: Vec<Step>
+}
+
+fn Worker.new(c: Ctx) -> Worker { Worker { regs: Vec.filled<Val>(c.q.owners.len(), NULL), heap: std.bytes.Bytes.new(), kept: std.bytes.Bytes.new(), spare: std.bytes.Bytes.new(), probe: [], steps: [] } }
+
+/// The bytes of a text or blob.
+@inline
+fn text(c: Ctx, w: Worker, v: Val) -> [u8] from { c, w } {
+    let end = v.bits + v.len.to_u64()
+    match v.place {
+        .Main => if v.len == 0 { c.file.main[..0] } else { c.file.main[v.bits..end] }
+        .Log => c.file.log[v.bits..end]
+        .Heap => w.heap.view_range(v.bits, end)
+        .Kept => w.kept.view_range(v.bits, end)
+        .Shared => c.texts[v.part].view_range(v.bits, end)
+    }
+}
+
+/// Makes a value stay when the row is gone.
+@inline
+fn Worker.keep(mut w: Worker, v: Val) -> Val {
+    if !(v.place is .Heap) || !(v.kind is .Text | .Blob) { return v }
+    let at = w.kept.len()
+    w.kept.push_bytes(w.heap.view_range(v.bits, v.bits + v.len.to_u64()))
+    Val { kind: v.kind, place: .Kept, part: 0, len: v.len, bits: at }
+}
+
+/// What was written to a buffer, as a text in the heap. The buffer goes back to be used again.
+priv fn Worker.put(mut w: Worker, move out: std.bytes.Bytes, kind: Kind) -> Val {
+    let at = w.heap.len()
+    w.heap.push_bytes(out)
+    let v = Val { kind, place: .Heap, part: 0, len: out.len().to_u32(), bits: at }
+    w.spare = out
+    v
+}
+
+priv fn Worker.buffer(mut w: Worker) -> std.bytes.Bytes {
+    let out = std.mem.take(mut w.spare)
+    out.clear()
+    out
+}
+
+/// A value as text: numbers are written out, blobs count as text.
+fn as_text(c: Ctx, mut w: Worker, v: Val) -> Val {
+    match v.kind {
+        .Null => v
+        .Text => v
+        .Blob => { let t = v; t.kind = .Text; t }
+        _ => {
+            let at = w.heap.len()
+            push_number(mut w.heap, v, c.digits)
+            Val { kind: .Text, place: .Heap, part: 0, len: (w.heap.len() - at).to_u32(), bits: at }
+        }
+    }
+}
+
+/// Turns one side of a comparison into what the other wants.
+@inline
+fn turned(c: Ctx, mut w: Worker, v: Val, turn: Aff) -> Val {
+    match turn {
+        .Numeric => if v.kind is .Text { to_number(v, text(c, w, v)) } else { v }
+        .Text => if v.is_number() { as_text(c, mut w, v) } else { v }
+        _ => v
+    }
+}
+
+@inline
+fn compare(c: Ctx, w: Worker, a: Val, b: Val, by: Coll) -> Ordering {
+    if a.is_number() && b.is_number() { return compare_numbers(a, b) }
+    let (x, y) = (rank(a.kind), rank(b.kind))
+    if x != y { return x.cmp(y) }
+    if x == 0 { return .Equal }
+    compare_text(text(c, w, a), text(c, w, b), if a.kind is .Text { by } else { .Binary })
+}
+
+/// The value of an expression, turned into what a comparison wants.
+fn eval_as(c: Ctx, mut w: Worker, n: u32, turn: Aff) -> Val fails { Stop } {
+    let v = eval(c, mut w, n)?
+    turned(c, mut w, v, turn)
+}
+
+/// Whether a condition holds. NULL doesn't.
+@inline
+fn holds(c: Ctx, mut w: Worker, n: u32) -> bool fails { Stop } {
+    let v = eval(c, mut w, n)?
+    if v.kind is .Int { v.bits != 0 } else { is_true(c, w, v) is .Some(true) }
+}
+
+/// None for NULL.
+fn is_true(c: Ctx, w: Worker, v: Val) -> Option<bool> {
+    match v.kind {
+        .Null => .None
+        .Int => .Some(v.bits != 0)
+        .Real => .Some(v.f() != 0.0)
+        _ => { let x = number_in(v, text(c, w, v)); .Some(x.size() != 0.0) }
+    }
+}
+
+priv fn number_of(c: Ctx, w: Worker, v: Val) -> Val { if v.kind is .Text | .Blob { number_in(v, text(c, w, v)) } else { v } }
+
+priv fn int_of(c: Ctx, w: Worker, v: Val) -> i64 {
+    match v.kind { .Null => 0, .Int => v.i(), .Real => v.f().to_i64(), _ => said(text(c, w, v)).int }
+}
+
+fn eval(c: Ctx, mut w: Worker, n: u32) -> Val fails { Stop } {
+    let x = c.q.nodes[n]
+    match x.op {
+        .Const => x.val
+        .Reg | .Total => w.regs[x.a]
+        .Null | .Column => NULL
+        .Less | .AtMost | .More | .AtLeast | .Same | .Differs => {
+            let a = eval(c, mut w, x.a)?
+            let b = eval(c, mut w, x.b)?
+            if a.is_null() || b.is_null() { return NULL }
+            if !(x.turn is .None) {
+                a = turned(c, mut w, a, x.turn)
+                b = turned(c, mut w, b, x.turn)
+            }
+            let o = compare(c, w, a, b, x.by())
+            truth(match x.op { .Less => o is .Less, .AtMost => !(o is .Greater), .More => o is .Greater, .AtLeast => !(o is .Less), .Same => o is .Equal, _ => !(o is .Equal) })
+        }
+        .And => {
+            let a = is_true(c, w, eval(c, mut w, x.a)?)
+            if a is .Some(false) { return int(0) }
+            let b = is_true(c, w, eval(c, mut w, x.b)?)
+            if b is .Some(false) { int(0) } else if a is .None || b is .None { NULL } else { int(1) }
+        }
+        .Or => {
+            let a = is_true(c, w, eval(c, mut w, x.a)?)
+            if a is .Some(true) { return int(1) }
+            let b = is_true(c, w, eval(c, mut w, x.b)?)
+            if b is .Some(true) { int(1) } else if a is .None || b is .None { NULL } else { int(0) }
+        }
+        .Not => { let a = is_true(c, w, eval(c, mut w, x.a)?); if a is .Some(b) { truth(!b) } else { NULL } }
+        .IsNull => truth(eval(c, mut w, x.a)?.is_null())
+        .NotNull => truth(!eval(c, mut w, x.a)?.is_null())
+        .Collate => eval(c, mut w, x.a)?
+        .Plus => eval(c, mut w, x.a)?
+        _ => rare(c, mut w, x)?
+    }
+}
+
+@inline(never)
+priv fn rare(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
+    match x.op {
+        .Is | .IsNot => {
+            let a = eval(c, mut w, x.a)?
+            let b = eval(c, mut w, x.b)?
+            a = turned(c, mut w, a, x.turn)
+            b = turned(c, mut w, b, x.turn)
+            truth((compare(c, w, a, b, x.by()) is .Equal) == (x.op is .Is))
+        }
+        .Neg => {
+            let a = number_of(c, w, eval(c, mut w, x.a)?)
+            if a.kind is .Int { if a.i() == std.i64.MIN { real(9_223_372_036_854_775_808.0) } else { int(-a.i()) } } else if a.kind is .Real { real(-a.f()) } else { NULL }
+        }
+        .Flip => { let a = eval(c, mut w, x.a)?; if a.is_null() { NULL } else { int(~int_of(c, w, a)) } }
+        .Rem => {
+            let a = eval(c, mut w, x.a)?
+            let b = eval(c, mut w, x.b)?
+            if a.is_null() || b.is_null() { return NULL }
+            let whole = number_of(c, w, a).kind is .Int && number_of(c, w, b).kind is .Int
+            // Texts are cut to the integer they start with, so '1e3' is 1 here.
+            let (i, j) = (int_of(c, w, a), int_of(c, w, b))
+            if j == 0 { return NULL }
+            let r = if j == -1 { 0 } else { i % j }
+            if whole { int(r) } else { real(r.to_f64()) }
+        }
+        .Add | .Sub | .Mul | .Div => {
+            let a = number_of(c, w, eval(c, mut w, x.a)?)
+            let b = number_of(c, w, eval(c, mut w, x.b)?)
+            arithmetic(x.op, a, b)
+        }
+        .BitAnd | .BitOr | .Left | .Right => {
+            let a = eval(c, mut w, x.a)?
+            let b = eval(c, mut w, x.b)?
+            if a.is_null() || b.is_null() { return NULL }
+            let (i, j) = (int_of(c, w, a), int_of(c, w, b))
+            int(match x.op { .BitAnd => i & j, .BitOr => i | j, .Left => shifted(i, j), _ => shifted(i, if j == std.i64.MIN { std.i64.MAX } else { -j }) })
+        }
+        .Join => {
+            let a = eval(c, mut w, x.a)?
+            let b = eval(c, mut w, x.b)?
+            if a.is_null() || b.is_null() { return NULL }
+            a = as_text(c, mut w, a)
+            b = as_text(c, mut w, b)
+            let out = w.buffer()
+            out.push_bytes(text(c, w, a))
+            out.push_bytes(text(c, w, b))
+            w.put(move out, .Text)
+        }
+        .Like | .Glob => {
+            let a = eval(c, mut w, x.a)?
+            let b = eval(c, mut w, x.b)?
+            let escape: u32 = 0x11_0000
+            if x.c != NONE {
+                let e = eval(c, mut w, x.c)?
+                if e.is_null() { return NULL }
+                e = as_text(c, mut w, e)
+                let d = text(c, w, e)
+                if d.len() == 0 || letter(d, 0).1 != d.len() { fail stop("ESCAPE takes one character") }
+                escape = letter(d, 0).0
+            }
+            if a.is_null() || b.is_null() { return NULL }
+            a = as_text(c, mut w, a)
+            b = as_text(c, mut w, b)
+            let (d, p) = (to_zero(text(c, w, a)), to_zero(text(c, w, b)))
+            truth(if x.op is .Like { like(d, p, escape) } else { glob(d, p) })
+        }
+        .In => {
+            let a = eval_as(c, mut w, x.a, x.turn)?
+            if a.is_null() { return if x.count == 0 { int(0) } else { NULL } }
+            let null = false
+            for i in x.first..x.first + x.count {
+                let b = eval_as(c, mut w, c.q.kids[i], x.turn)?
+                if b.is_null() { null = true } else if compare(c, w, a, b, x.by()) is .Equal { return int(1) }
+            }
+            if null { NULL } else { int(0) }
+        }
+        .InSelect => in_select(c, mut w, x)?
+        .Case => {
+            let i = x.first
+            while i < x.first + x.count {
+                if holds(c, mut w, c.q.kids[i])? { return eval(c, mut w, c.q.kids[i + 1])? }
+                i += 2
+            }
+            if x.b == NONE { NULL } else { eval(c, mut w, x.b)? }
+        }
+        .Cast => {
+            let a = eval(c, mut w, x.a)?
+            if a.is_null() { return a }
+            if x.aff is .Text { return as_text(c, mut w, a) }
+            if x.aff is .Blob {
+                let t = as_text(c, mut w, a)
+                t.kind = .Blob
+                return t
+            }
+            cast(a, if a.kind is .Text | .Blob { text(c, w, a) } else { "" }, x.aff)
+        }
+        .Select | .Exists => {
+            let s = c.plans[x.a].store
+            if s != NONE { return if x.op is .Exists { truth(c.stores[s].count > 0) } else if c.stores[s].count > 0 { c.stores[s].vals[0] } else { NULL } }
+            let kept = w.kept.len()
+            let rows = run_inside(c, mut w, x.a, 1)?
+            let v = if x.op is .Exists { truth(rows.count > 0) } else if rows.count > 0 { rows.value(rows.at(0), 0) } else { NULL }
+            v = w.lower(v)
+            w.kept.truncate(kept)
+            v
+        }
+        _ => call(c, mut w, x)?
+    }
+}
+
+/// Moves a value from what is kept to the heap, before the former is let go.
+fn Worker.lower(mut w: Worker, v: Val) -> Val {
+    if !(v.place is .Kept) || !(v.kind is .Text | .Blob) { return v }
+    let at = w.heap.len()
+    w.heap.push_bytes(w.kept.view_range(v.bits, v.bits + v.len.to_u64()))
+    Val { kind: v.kind, place: .Heap, part: 0, len: v.len, bits: at }
+}
+
+priv fn in_select(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
+    let a = eval_as(c, mut w, x.a, x.turn)?
+    let s = c.plans[x.first].store
+    if s != NONE {
+        if c.stores[s].count == 0 { return int(0) }
+        if a.is_null() { return NULL }
+        if c.stores[s].find(c, w, a, x.by()) { return int(1) }
+        return if c.stores[s].has_null { NULL } else { int(0) }
+    }
+    let kept = w.kept.len()
+    let rows = run_inside(c, mut w, x.first, std.u64.MAX)?
+    let (found, null) = (false, false)
+    for i in 0..rows.count {
+        let b = turned(c, mut w, rows.value(rows.at(i), 0), x.turn)
+        if b.is_null() { null = true } else if !a.is_null() && compare(c, w, a, b, x.by()) is .Equal { found = true; break }
+    }
+    w.kept.truncate(kept)
+    if found { int(1) } else if rows.count > 0 && (null || a.is_null()) { NULL } else { int(0) }
+}
+
+@overflow(wrap)
+priv fn shifted(i: i64, by: i64) -> i64 {
+    if by >= 0 { if by > 63 { 0 } else { i << by } } else if by < -63 { if i < 0 { -1 } else { 0 } } else { i >> (0 - by) }
+}
+
+fn arithmetic(op: Op, a: Val, b: Val) -> Val {
+    if a.is_null() || b.is_null() { return NULL }
+    if a.kind is .Int && b.kind is .Int {
+        let (i, j) = (a.i(), b.i())
+        if op is .Div {
+            if j == 0 { return NULL }
+            if j != -1 || i != std.i64.MIN { return int(i / j) }
+        } else {
+            let r: Option<i64> = match op { .Add => try i.checked_add(j), .Sub => try i.checked_sub(j), _ => try i.checked_mul(j) }
+            if r is .Some(k) { return int(k) }
+        }
+    }
+    let (p, q) = (a.size(), b.size())
+    match op {
+        .Add => real(p + q)
+        .Sub => real(p - q)
+        .Mul => real(p * q)
+        _ => if q == 0.0 { NULL } else { real(p / q) }
+    }
+}
+
+/// The character at a place, and where the next one starts. Bytes that are no UTF-8 count as SQLite counts them.
+@inline
+fn letter(d: [u8], at: u64) -> (u32, u64) {
+    let b = d[at].to_u32()
+    if b < 0xc0 { return (b, at + 1) }
+    let x = if b < 0xe0 { b & 0x1f } else if b < 0xf0 { b & 0x0f } else if b < 0xf8 { b & 7 } else if b < 0xfc { b & 3 } else if b < 0xfe { b & 1 } else { 0 }
+    let i = at + 1
+    while i < d.len() && d[i] & 0xc0 == 0x80 {
+        x = x << 6 | (d[i] & 0x3f).to_u32()
+        i += 1
+    }
+    if x < 0x80 || x & 0xffff_f800 == 0xd800 || x & 0xffff_fffe == 0xfffe { x = 0xfffd }
+    (x, i)
+}
+
+/// Where the next character starts, as length and substr count them.
+@inline
+fn next_letter(d: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if d[at] >= 0xc0 { while i < d.len() && d[i] & 0xc0 == 0x80 { i += 1 } }
+    i
+}
+
+@inline
+priv fn fold(x: u32) -> u32 { if x >= 'A' && x <= 'Z' { x + 32 } else { x } }
+
+/// LIKE and GLOB see a text only up to a zero byte.
+@inline
+priv fn to_zero(d: [u8]) -> [u8] from { d } { d[..std.bytes.find_byte(d, 0, d.len(), 0)] }
+
+/// `%` is any text, `_` any character, and letters of ASCII match in both cases. Where a match fails, it goes on from
+/// the last `%`, so no pattern takes long.
+fn like(d: [u8], p: [u8], escape: u32) -> bool {
+    let (i, k): (u64, u64) = (0, 0)
+    let (back_i, back_k) = (0u64, std.u64.MAX)
+    loop {
+        let ok = true
+        if k < p.len() {
+            let (x, next) = letter(p, k)
+            if x == '%' && x != escape {
+                back_k = next
+                back_i = i
+                k = next
+                if k == p.len() { return true }
+                continue
+            }
+            if i < d.len() {
+                let literal = false
+                if x == escape {
+                    if next >= p.len() { return false }
+                    let (x2, after) = letter(p, next)
+                    x = x2
+                    next = after
+                    literal = true
+                }
+                let (y, after) = letter(d, i)
+                if (x == '_' && !literal) || x == y || fold(x) == fold(y) {
+                    i = after
+                    k = next
+                    continue
+                }
+            } else { return false }
+            ok = false
+        } else if i < d.len() { ok = false }
+        if ok { return true }
+        if back_k == std.u64.MAX { return false }
+        // Goes to the next place where the first letter behind the % could be.
+        let (first, _n) = letter(p, back_k)
+        back_i = next_letter(d, back_i)
+        if first < 0x80 && first != '_' && first != escape {
+            let (a, b) = (low(first.to_u8()), if first >= 'a' && first <= 'z' { first.to_u8() - 32 } else { first.to_u8() })
+            back_i = std.bytes.find_byte2(d, back_i, d.len(), a, b)
+        }
+        if back_i >= d.len() { return false }
+        i = back_i
+        k = back_k
+    }
+}
+
+/// `*` is any text, `?` any character and `[...]` one of some.
+fn glob(d: [u8], p: [u8]) -> bool {
+    let (i, k): (u64, u64) = (0, 0)
+    let (back_i, back_k) = (0u64, std.u64.MAX)
+    loop {
+        let ok = i == d.len() && k == p.len()
+        if ok { return true }
+        if k < p.len() {
+            if p[k] == '*' {
+                k += 1
+                back_k = k
+                back_i = i
+                if k == p.len() { return true }
+                continue
+            }
+            if i < d.len() {
+                let (y, after) = letter(d, i)
+                if p[k] == '[' {
+                    let (yes, next) = one_of(p, k + 1, y)
+                    // Without its ], the pattern matches nothing.
+                    if next == 0 { return false }
+                    if yes { i = after; k = next; continue }
+                } else {
+                    let (x, next) = letter(p, k)
+                    if x == '?' || x == y { i = after; k = next; continue }
+                }
+            }
+        }
+        if back_k == std.u64.MAX || back_i >= d.len() { return false }
+        back_i = next_letter(d, back_i)
+        i = back_i
+        k = back_k
+    }
+}
+
+/// Whether a character is among those in `[...]`, and where that ends.
+priv fn one_of(p: [u8], from: u64, y: u32) -> (bool, u64) {
+    let k = from
+    let not = k < p.len() && p[k] == '^'
+    if not { k += 1 }
+    let found = false
+    let before: u32 = 0
+    let first = true
+    loop {
+        if k >= p.len() { return (false, 0) }
+        let (x, next) = letter(p, k)
+        if x == ']' && !first { return (found != not, next) }
+        if x == '-' && !first && next < p.len() && p[next] != ']' && before > 0 {
+            let (z, after) = letter(p, next)
+            if y >= before && y <= z { found = true }
+            before = 0
+            k = after
+        } else {
+            if x == y { found = true }
+            before = x
+            k = next
+        }
+        first = false
+    }
+}
+
+const SPACE: [u8; 1] = [32]
+
+priv fn call(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
+    let kid = x.first
+    if x.fun is .Coalesce {
+        for i in 0..x.count { let v = eval(c, mut w, c.q.kids[kid + i])?; if !v.is_null() { return v } }
+        return NULL
+    }
+    if x.fun is .Iif { return if holds(c, mut w, c.q.kids[kid])? { eval(c, mut w, c.q.kids[kid + 1])? } else if x.count == 3 { eval(c, mut w, c.q.kids[kid + 2])? } else { NULL } }
+    if x.fun.is_date() { return calendar(c, mut w, x)? }
+    if x.fun is .Min | .Max {
+        let best = eval(c, mut w, c.q.kids[kid])?
+        for i in 1..x.count {
+            let v = eval(c, mut w, c.q.kids[kid + i])?
+            if best.is_null() || v.is_null() { best = NULL; continue }
+            let o = compare(c, w, v, best, x.by())
+            if x.fun is .Min && o is .Less || x.fun is .Max && !(o is .Less) { if !(o is .Equal) { best = v } }
+        }
+        return best
+    }
+    if x.fun is .Char | .Concat | .ConcatWs { return joined(c, mut w, x)? }
+    let a = eval(c, mut w, c.q.kids[kid])?
+    if x.fun is .TypeOf {
+        let out = w.buffer()
+        out.push_str(match a.kind { .Null => "null", .Int => "integer", .Real => "real", .Text => "text", .Blob => "blob" })
+        return w.put(move out, .Text)
+    }
+    if x.fun is .NullIf {
+        let b = eval(c, mut w, c.q.kids[kid + 1])?
+        return if compare(c, w, a, b, x.by()) is .Equal { NULL } else { a }
+    }
+    if a.is_null() && !(x.fun is .Hex) { return NULL }
+    match x.fun {
+        .Abs => {
+            if a.kind is .Int {
+                if a.i() == std.i64.MIN { fail stop("integer overflow") }
+                return int(a.i().abs())
+            }
+            real((if a.kind is .Real { a.f() } else { said(text(c, w, a)).num }).abs())
+        }
+        .Length => {
+            if a.kind is .Blob { return int(a.len.to_i64()) }
+            let t = as_text(c, mut w, a)
+            let d = text(c, w, t)
+            // A zero byte ends the text for this function.
+            let end = std.bytes.find_byte(d, 0, d.len(), 0)
+            if std.bytes.is_ascii(d[..end]) { return int(end.to_i64()) }
+            let (n, at): (i64, u64) = (0, 0)
+            while at < end {
+                at = next_letter(d, at)
+                n += 1
+            }
+            int(n)
+        }
+        .OctetLength => int((if a.kind is .Blob { a } else { as_text(c, mut w, a) }).len.to_i64())
+        .Lower | .Upper => {
+            let t = as_text(c, mut w, a)
+            let out = w.buffer()
+            let up = x.fun is .Upper
+            for b in text(c, w, t) { out.push_byte(if up { if b >= 'a' && b <= 'z' { b - 32 } else { b } } else { low(b) }) }
+            w.put(move out, .Text)
+        }
+        .Substr => substr(c, mut w, x, a)?
+        .Trim | .LTrim | .RTrim => {
+            let t = as_text(c, mut w, a)
+            let set = NULL
+            if x.count == 2 {
+                set = eval(c, mut w, c.q.kids[kid + 1])?
+                if set.is_null() { return NULL }
+                set = as_text(c, mut w, set)
+            }
+            let d = text(c, w, t)
+            let s: [u8] = if x.count == 2 { text(c, w, set) } else { SPACE }
+            let (from, to) = (0u64, d.len())
+            if !(x.fun is .RTrim) { while from < to { let n = starts_with_one(d[from..to], s); if n == 0 { break }; from += n } }
+            if !(x.fun is .LTrim) { while from < to { let n = ends_with_one(d[from..to], s); if n == 0 { break }; to -= n } }
+            t.bits += from
+            t.len = (to - from).to_u32()
+            t
+        }
+        .Replace => {
+            let b = eval(c, mut w, c.q.kids[kid + 1])?
+            if b.is_null() { return NULL }
+            b = as_text(c, mut w, b)
+            let r = eval(c, mut w, c.q.kids[kid + 2])?
+            if b.len == 0 { return as_text(c, mut w, a) }
+            if r.is_null() { return NULL }
+            r = as_text(c, mut w, r)
+            let t = as_text(c, mut w, a)
+            let out = w.buffer()
+            let (d, p, q) = (text(c, w, t), text(c, w, b), text(c, w, r))
+            let at: u64 = 0
+            while at + p.len() <= d.len() {
+                let k = std.bytes.find_byte(d, at, d.len(), p[0])
+                if k + p.len() > d.len() { break }
+                out.push_bytes(d[at..k])
+                if std.bytes.eq(d[k..k + p.len()], p) { out.push_bytes(q); at = k + p.len() } else { out.push_byte(d[k]); at = k + 1 }
+            }
+            out.push_bytes(d[at..])
+            w.put(move out, .Text)
+        }
+        .Instr => {
+            let b = eval(c, mut w, c.q.kids[kid + 1])?
+            if b.is_null() { return NULL }
+            let bytes = a.kind is .Blob && b.kind is .Blob
+            a = as_text(c, mut w, a)
+            b = as_text(c, mut w, b)
+            let (d, p) = (text(c, w, a), text(c, w, b))
+            if p.len() == 0 { return int(1) }
+            let (n, at): (i64, u64) = (1, 0)
+            while at + p.len() <= d.len() {
+                if d[at] == p[0] && std.bytes.eq(d[at..at + p.len()], p) { return int(n) }
+                at += 1
+                if !bytes { while at < d.len() && d[at] & 0xc0 == 0x80 { at += 1 } }
+                n += 1
+            }
+            int(0)
+        }
+        .Round => {
+            let places: i64 = 0
+            if x.count == 2 {
+                let p = eval(c, mut w, c.q.kids[kid + 1])?
+                if p.is_null() { return NULL }
+                places = std.num.clamp<i64>(int_of(c, w, p), 0, 30)
+            }
+            let r = if a.is_number() { a.size() } else { said(text(c, w, a)).num }
+            real(rounded(r, places, c.digits))
+        }
+        .Hex => {
+            if a.is_null() { return w.put(w.buffer(), .Text) }
+            let t = as_text(c, mut w, a)
+            let out = w.buffer()
+            for b in text(c, w, t) { for h in [b >> 4, b & 15] { out.push_byte(if h < 10 { '0' + h } else { 'A' + h - 10 }) } }
+            w.put(move out, .Text)
+        }
+        .Unicode => {
+            let t = as_text(c, mut w, a)
+            let d = text(c, w, t)
+            if d.len() == 0 || d[0] == 0 { NULL } else { int(letter(d, 0).0.to_i64()) }
+        }
+        .Sign => {
+            let v = if a.kind is .Text { to_number(a, text(c, w, a)) } else { a }
+            if !v.is_number() { return NULL }
+            int(if v.size() < 0.0 { -1 } else if v.size() > 0.0 { 1 } else { 0 })
+        }
+        _ => {
+            let v = if a.kind is .Text { to_number(a, text(c, w, a)) } else { a }
+            if !v.is_number() { return NULL }
+            if x.fun is .Sqrt { return real(v.size().sqrt()) }
+            if v.kind is .Int { return v }
+            real(match x.fun { .Ceil => v.f().ceil(), .Floor => v.f().floor(), _ => v.f().trunc() })
+        }
+    }
+}
+
+/// How long the character of `set` is that a text starts with.
+priv fn starts_with_one(d: [u8], set: [u8]) -> u64 {
+    let k: u64 = 0
+    while k < set.len() {
+        let next = next_letter(set, k)
+        if d.len() >= next - k && std.bytes.eq(d[..next - k], set[k..next]) { return next - k }
+        k = next
+    }
+    0
+}
+
+priv fn ends_with_one(d: [u8], set: [u8]) -> u64 {
+    let k: u64 = 0
+    while k < set.len() {
+        let next = next_letter(set, k)
+        if d.len() >= next - k && std.bytes.eq(d[d.len() - (next - k)..], set[k..next]) { return next - k }
+        k = next
+    }
+    0
+}
+
+priv fn substr(c: Ctx, mut w: Worker, x: Node, a: Val) -> Val fails { Stop } {
+    let from = eval(c, mut w, c.q.kids[x.first + 1])?
+    if from.is_null() { return NULL }
+    let start = int_of(c, w, from)
+    let count: i64 = 1_000_000_000
+    if x.count == 3 {
+        let n = eval(c, mut w, c.q.kids[x.first + 2])?
+        if n.is_null() { return NULL }
+        count = int_of(c, w, n)
+    }
+    let bytes = a.kind is .Blob
+    let t = if bytes { a } else { as_text(c, mut w, a) }
+    let d = text(c, w, t)
+    let plain = bytes || std.bytes.is_ascii(d)
+    let size: i64 = 0
+    if plain { size = d.len().to_i64() } else if start < 0 { let at: u64 = 0; while at < d.len() { at = next_letter(d, at); size += 1 } }
+    start = std.num.clamp<i64>(start, -4_000_000_000, 4_000_000_000)
+    let back = count < 0
+    count = std.num.min<i64>(std.num.clamp<i64>(count, -4_000_000_000, 4_000_000_000).abs(), 4_000_000_000)
+    if start < 0 {
+        start += size
+        if start < 0 {
+            if !back { count += start }
+            if count < 0 { count = 0 }
+            if back { count = 0 }
+            start = 0
+        }
+    } else if start > 0 { start -= 1 } else if count > 0 && !back { count -= 1 }
+    if back {
+        start -= count
+        if start < 0 {
+            count += start
+            start = 0
+        }
+    }
+    let (i, j): (u64, u64) = (0, 0)
+    if plain {
+        i = std.num.min<u64>(start.to_u64(), d.len())
+        j = std.num.min<u64>(i + count.to_u64(), d.len())
+    } else {
+        while i < d.len() && start > 0 { i = next_letter(d, i); start -= 1 }
+        j = i
+        while j < d.len() && count > 0 { j = next_letter(d, j); count -= 1 }
+    }
+    t.bits += i
+    t.len = (j - i).to_u32()
+    t
+}
+
+priv fn joined(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
+    let all: Vec<Val> = []
+    for i in 0..x.count {
+        let v = eval(c, mut w, c.q.kids[x.first + i])?
+        all.push(if x.fun is .Char { int(int_of(c, w, v)) } else { as_text(c, mut w, v) })
+    }
+    let out = w.buffer()
+    if x.fun is .Char {
+        for v in all { out.push_scalar(if v.i() < 0 || v.i() > 0x10_ffff || (v.i() >= 0xd800 && v.i() < 0xe000) { 0xfffd } else { v.i().to_u32() }) }
+        return w.put(move out, .Text)
+    }
+    let first: u64 = if x.fun is .ConcatWs { 1 } else { 0 }
+    if first == 1 && all[0].is_null() { w.spare = out; return NULL }
+    let any = false
+    for i in first..all.len() {
+        if all[i].is_null() { continue }
+        if any && first == 1 { out.push_bytes(text(c, w, all[0])) }
+        out.push_bytes(text(c, w, all[i]))
+        any = true
+    }
+    w.put(move out, .Text)
+}
+
+priv fn calendar(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
+    let first: u32 = if x.fun is .StrfTime { 1 } else { 0 }
+    let value = if x.count > first { eval(c, mut w, c.q.kids[x.first + first])? } else { Val { kind: .Int, place: .Main, part: 0, len: 1, bits: 0 } }
+    let changes: Vec<str> = []
+    for i in first + 1..std.num.max<u32>(x.count, first + 1) { changes.push(std.text.from_utf8_lossy(text(c, w, c.q.nodes[c.q.kids[x.first + i]].val))) }
+    let out = w.buffer()
+    let format: [u8] = if first == 1 { text(c, w, c.q.nodes[c.q.kids[x.first]].val) } else { "" }
+    let d: [u8] = if x.count <= first { "now" } else if value.kind is .Text | .Blob { text(c, w, value) } else { "" }
+    if x.count <= first { value.kind = .Text }
+    let v = tell_time(x.fun, value, d, changes, format, c.now, mut out)
+    if !(v.kind is .Text) { w.spare = out; return v }
+    w.put(move out, .Text)
+}

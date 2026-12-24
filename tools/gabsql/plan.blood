@@ -1,0 +1,475 @@
+/// Decides how to get at the rows: in which order to take tables, and which index leads to a row.
+namespace gabsql
+
+@derive(Copy, Eq)
+pub enum Route {
+    /// All of a table, from its first page to its last.
+    Table,
+    /// All of an index that holds every column asked for.
+    Cover,
+    /// A rowid, or a range of them.
+    Row,
+    /// The entries of an index that start with some values or lie in a range.
+    Index,
+    /// Rows made before.
+    Rows,
+    /// Rows made before, found by the hash of one value.
+    Hash,
+}
+
+/// How to get at the rows of one source.
+pub struct Way {
+    kind: Route
+    left: bool = false
+    root: u64 = 0
+    /// The columns of the index.
+    parts: Vec<Part> = []
+    /// What the first columns must be: nodes, and what to turn them into.
+    same: Vec<u32> = []
+    turns: Vec<Aff> = []
+    /// The range of the column behind them.
+    least: u32 = NONE
+    most: u32 = NONE
+    least_open: bool = false
+    most_open: bool = false
+    least_turn: Aff = .None
+    most_turn: Aff = .None
+    covers: bool = false
+    wants: Vec<Want> = []
+    index_wants: Vec<Want> = []
+    row: u32 = NONE
+    store: u32 = NONE
+    copies: Vec<(u64, u32)> = []
+    /// Every register of the source.
+    regs: Vec<u32> = []
+    by: Coll = .Binary
+    /// How many rows it probably gives.
+    guess: f64 = 1.0
+    unique: bool = false
+}
+
+@derive(Copy)
+pub struct Step { page: u32, cell: u32 }
+
+pub struct Plan {
+    select: u32 = NONE
+    order: Vec<u32> = []
+    ways: Vec<Way> = []
+    /// For each source, what makes a row of a LEFT JOIN a match, and what has to hold once its row is there.
+    ons: Vec<Vec<u32>> = []
+    checks: Vec<Vec<u32>> = []
+    /// What needs no row.
+    first: Vec<u32> = []
+    /// The pages of each source that is read as a whole.
+    steps: Vec<Vec<Step>> = []
+    outs: Vec<u32> = []
+    terms: Vec<Term> = []
+    /// Rows come in the order asked for.
+    natural: bool = false
+    /// Goes through the first source from its end.
+    back: bool = false
+    store: u32 = NONE
+    /// Sums whose result depends on the order of the rows.
+    strict: bool = false
+}
+
+/// A condition, and which sources it needs, a bit for each.
+@derive(Copy)
+struct Rule { node: u32, uses: u64 }
+
+fn uses_of(q: Query, s: u32, n: u32) -> u64 {
+    let regs: Vec<u32> = []
+    regs_in(q, n, mut regs)
+    let x: u64 = 0
+    for r in regs { if q.owners[r].0 == s && q.owners[r].1 != NONE { x |= 1u64 << q.owners[r].1.to_u64() } }
+    x
+}
+
+/// Takes the conditions between ANDs apart.
+fn rules_of(q: Query, s: u32, n: u32, mut out: Vec<Rule>) {
+    if n == NONE { return }
+    let x = q.nodes[n]
+    if x.op is .And { rules_of(q, s, x.a, mut out); rules_of(q, s, x.b, mut out) } else { out.push(Rule { node: n, uses: uses_of(q, s, n) }) }
+}
+
+/// The column that a register of a source holds.
+priv fn column_of(x: Source, r: u32) -> u32 { if x.row == r { ROW } else { (x.regs.find_index({ y => y == r }) ?? 0).to_u32() } }
+
+/// A comparison of a column with a value that is known before.
+@derive(Copy)
+struct Lead { column: u32, op: Op, value: u32, turn: Aff, by: Coll }
+
+priv fn lead_of(c: Ctx, s: u32, i: u32, r: Rule, placed: u64) -> Option<Lead> {
+    let x = c.q.nodes[r.node]
+    if !(x.op is .Same | .Less | .AtMost | .More | .AtLeast) || r.uses & 1u64 << i.to_u64() == 0 { return .None }
+    for (l, v, turned) in [(x.a, x.b, false), (x.b, x.a, true)] {
+        let y = c.q.nodes[l]
+        if !(y.op is .Reg) || c.q.owners[y.a].0 != s || c.q.owners[y.a].1 != i || uses_of(c.q, s, v) & ~placed != 0 { continue }
+        let op: Op = if turned { match x.op { .Less => .More, .AtMost => .AtLeast, .More => .Less, .AtLeast => .AtMost, _ => x.op } } else { x.op }
+        return .Some(Lead { column: column_of(c.q.selects[s].sources[i], y.a), op, value: v, turn: x.turn, by: x.by() })
+    }
+    .None
+}
+
+/// How many rows a tree probably holds, by its first pages.
+fn guess_rows(f: File, root: u64) -> f64 {
+    let rows: f64 = 1.0
+    let n = root
+    for _i in 0..DEEPEST {
+        let p: Option<Page> = try f.page(n)
+        let .Some(x) = p else { return rows }
+        rows *= std.num.max<u64>(x.cells + (if x.is_inner() { 1 } else { 0 }), 1).to_f64()
+        if !x.is_inner() { return rows }
+        let next: Option<u64> = try x.child(f.bytes(x.place), 0)
+        n = next ?? 0
+    }
+    rows
+}
+
+/// Ten times the logarithm to base 2, as SQLite's planner reckons with it.
+priv fn log_est(n: u64) -> u64 {
+    let tenths: [u64; 8] = [0, 2, 3, 5, 6, 7, 8, 9]
+    let x = n
+    let y: u64 = 40
+    if x < 2 { return 0 }
+    while x < 8 { y -= 10; x <<= 1 }
+    while x > 255 { y += 40; x >>= 4 }
+    while x > 15 { y += 10; x >>= 1 }
+    tenths[x & 7] + y - 10
+}
+
+/// Whether an index leads by this comparison in the order that the comparison means.
+priv fn leads(t: Table, p: Part, l: Lead) -> bool {
+    if p.column != l.column { return false }
+    let aff = t.columns[p.column].aff
+    if l.turn is .Text && !(aff is .Text) || l.turn is .Numeric && !aff.is_numeric() { return false }
+    // Between numbers, how text compares makes no difference, but a column may hold anything.
+    p.coll == l.by
+}
+
+/// The best way to one source once some others are there.
+priv fn way_to(c: Ctx, s: u32, i: u32, placed: u64, rules: Vec<Rule>, ons: Vec<Rule>) -> Way {
+    let x = c.q.selects[s].sources[i]
+    let mine: [Rule] = if x.left { ons } else { rules }
+    let regs: Vec<u32> = [r for r in x.regs if r != NONE]
+    if x.row != NONE { regs.push(x.row) }
+    if x.table == NONE {
+        let way = Way { kind: .Rows, left: x.left, store: c.plans[x.select].store, regs }
+        for k in 0..x.regs.len() { if x.regs[k] != NONE { way.copies.push((k, x.regs[k])) } }
+        way.guess = if way.store == NONE { 1000.0 } else { c.stores[way.store].count.to_f64() }
+        return way
+    }
+    let t = c.tables[x.table]
+    let all = guess_rows(c.file, t.root)
+    let way = Way { kind: .Table, left: x.left, root: t.root, regs, row: x.row, guess: all }
+    if !t.rowid {
+        way.kind = .Cover
+        way.covers = true
+        way.parts = t.key.clone()
+    }
+    let some: Vec<Lead> = []
+    for r in mine { if lead_of(c, s, i, r, placed) is .Some(l) { some.push(l) } }
+    // By rowid.
+    for l in some {
+        if l.column != ROW { continue }
+        if l.op is .Same {
+            way.kind = .Row
+            way.same = [l.value]
+            way.turns = [l.turn]
+            way.least = NONE
+            way.most = NONE
+            way.guess = 1.0
+            way.unique = true
+            break
+        }
+        way.kind = .Row
+        if l.op is .More | .AtLeast { if way.least == NONE { way.least = l.value; way.least_turn = l.turn; way.guess /= 4.0 } } else if way.most == NONE { way.most = l.value; way.most_turn = l.turn; way.guess /= 4.0 }
+    }
+    if !way.unique {
+        let k = if t.rowid { t.indexes.len() } else { 1 }
+        while k > 0 {
+            k -= 1
+            let parts: [Part] = if t.rowid { t.indexes[k].parts } else { t.key }
+            let y = Way { kind: .Index, left: x.left, root: if t.rowid { t.indexes[k].root } else { t.root }, regs: way.regs.clone(), row: x.row, parts: parts.to_vec(), covers: !t.rowid }
+            let guess: f64 = 10.0
+            let whole = false
+            for p in parts {
+                let found = false
+                for l in some { if !found && l.op is .Same && leads(t, p, l) {
+                    y.same.push(l.value)
+                    y.turns.push(l.turn)
+                    found = true
+                } }
+                if found { if y.same.len() > 1 && guess > 5.0 { guess -= 1.0 } else if y.same.len() > 5 { guess = 5.0 }; continue }
+                for l in some { if leads(t, p, l) {
+                    if l.op is .More | .AtLeast && y.least == NONE { y.least = l.value; y.least_open = l.op is .More; y.least_turn = l.turn }
+                    if l.op is .Less | .AtMost && y.most == NONE { y.most = l.value; y.most_open = l.op is .Less; y.most_turn = l.turn }
+                } }
+                break
+            }
+            whole = y.same.len() == parts.len() && (!t.rowid || t.indexes[k].unique)
+            if y.same.is_empty() && y.least == NONE && y.most == NONE { continue }
+            y.guess = if whole { 1.0 } else if y.same.is_empty() { all } else { std.num.min<f64>(guess, all) }
+            y.unique = whole
+            for n in [y.least, y.most] { if n != NONE { y.guess /= 4.0 } }
+            if y.guess < way.guess || way.kind is .Table | .Cover { way = y }
+        }
+    }
+    if way.kind is .Table {
+        // An index that holds all that is asked for is smaller to read. SQLite reads it then, too, and in its order.
+        let best = log_est(t.wide() * 4)
+        let k = t.indexes.len()
+        while k > 0 {
+            k -= 1
+            let size = log_est(t.indexes[k].wide * 4)
+            if size < best && covers(t, t.indexes[k].parts, x) {
+                best = size
+                way.kind = .Cover
+                way.root = t.indexes[k].root
+                way.parts = t.indexes[k].parts.clone()
+                way.covers = true
+            }
+        }
+    }
+    // For groups, SQLite prefers an index that has them in order to all but an equality.
+    let groups = c.q.selects[s].groups
+    if t.rowid && groups.len() > 0 && !way.unique && way.same.is_empty() && c.q.selects[s].sources.len() == 1 {
+        let columns: Vec<u32> = [column_of(x, c.q.nodes[g].a) for g in groups if c.q.nodes[g].op is .Reg]
+        for k in 0..t.indexes.len() {
+            let parts: [Part] = t.indexes[k].parts
+            if columns.len() < groups.len() || parts.len() < columns.len() || !covers(t, parts, x) { continue }
+            let ok = true
+            for j in 0..columns.len() { if !columns.contains(parts[j].column) || parts[j].coll != t.columns[parts[j].column].coll { ok = false } }
+            if ok { way = Way { kind: .Cover, left: x.left, root: t.indexes[k].root, regs: way.regs.clone(), row: x.row, parts: parts.to_vec(), covers: true, guess: all } }
+        }
+    }
+    if way.kind is .Index && t.rowid { way.covers = covers(t, way.parts, x) }
+    way
+}
+
+priv fn covers(t: Table, parts: [Part], x: Source) -> bool {
+    for k in 0..x.regs.len() { if x.regs[k] != NONE {
+        let there = false
+        for p in parts { if p.column.to_u64() == k { there = true } }
+        if !there { return false }
+    } }
+    let _ = t
+    true
+}
+
+/// Says which fields of which record go to which registers.
+priv fn fill_wants(mut c: Ctx, s: u32, i: u32, mut way: Way) {
+    if c.q.selects[s].sources[i].table == NONE { return }
+    if way.kind is .Index && !way.covers && way.row == NONE {
+        c.q.owners.push((s, i))
+        way.row = (c.q.owners.len() - 1).to_u32()
+        way.regs.push(way.row)
+    }
+    let x = c.q.selects[s].sources[i]
+    let t = c.tables[x.table]
+    let index = t.rowid && way.kind is .Index | .Cover
+    for k in 0..x.regs.len() {
+        if x.regs[k] == NONE { continue }
+        let y = t.columns[k]
+        let real = y.aff is .Real
+        let other = if real && y.other.kind is .Int { gabsql.real(y.other.i().to_f64()) } else { y.other }
+        let w = Want { field: t.field(k.to_u32()), reg: x.regs[k], real, other }
+        if index && way.covers {
+            for j in 0..way.parts.len() { if way.parts[j].column.to_u64() == k { w.field = j; break } }
+            way.index_wants.push(w)
+        } else { way.wants.push(w) }
+    }
+    if index && way.row != NONE { way.index_wants.push(Want { field: way.parts.len(), reg: way.row, real: false, other: NULL }) }
+    way.wants.sort_by { a, b => a.field.cmp(b.field) }
+    way.index_wants.sort_by { a, b => a.field.cmp(b.field) }
+    // The index of a table without rowids is the table.
+    if !t.rowid { way.index_wants = std.mem.take(mut way.wants) }
+}
+
+/// In which order to take the tables. LEFT and CROSS JOIN keep theirs.
+priv fn order_of(c: Ctx, s: u32, rules: Vec<Rule>) -> Vec<u32> {
+    let sources: [Source] = c.q.selects[s].sources
+    let given: Vec<u32> = [i.to_u32() for i in 0..sources.len()]
+    if sources.len() < 2 || sources.any({ x => x.left || x.fixed }) { return given }
+    let best: Vec<u32> = []
+    let least = std.f64.INFINITY
+    for start in given {
+        let order: Vec<u32> = []
+        let (placed, cost, rows): (u64, f64, f64) = (0, 0.0, 1.0)
+        for step in 0..given.len() {
+            let (next, price, more): (u32, f64, f64) = (NONE, std.f64.INFINITY, 1.0)
+            for i in given {
+                if order.contains(i) || (step == 0 && i != start) { continue }
+                let w = way_to(c, s, i, placed, rules, [])
+                let (each, gives) = price_of(c, s, i, w, placed, rules)
+                let p = if each < 0.0 { -each + rows } else { rows * each }
+                if p < price { next = i; price = p; more = gives }
+            }
+            order.push(next)
+            placed |= 1u64 << next.to_u64()
+            cost += price
+            rows = std.num.max<f64>(rows * more, 1.0)
+        }
+        if cost < least { least = cost; best = order }
+    }
+    best
+}
+
+/// What a source costs for each row before it, and how many rows it gives for one. Less than nothing is a cost that
+/// comes only once, as that of making a hash table.
+priv fn price_of(c: Ctx, s: u32, i: u32, w: Way, placed: u64, rules: Vec<Rule>) -> (f64, f64) {
+    let gives = w.guess
+    for r in rules { if r.uses == 1u64 << i.to_u64() && !(c.q.nodes[r.node].op is .Same | .Less | .More | .AtLeast | .AtMost && w.kind is .Index | .Row) { gives /= 4.0 } }
+    if w.kind is .Row | .Index { return (if w.kind is .Row && w.unique { 2.0 } else { 2.0 + w.guess * (if w.covers { 0.5 } else { 3.0 }) }, gives) }
+    if placed != 0 && hash_rule(c, s, i, placed, rules) is .Some(_) { return (-w.guess * 2.0, std.num.max<f64>(gives / std.num.max<f64>(w.guess, 1.0), 1.0)) }
+    (w.guess, gives)
+}
+
+/// An equality between something of this source alone and something known before.
+priv fn hash_rule(c: Ctx, s: u32, i: u32, placed: u64, rules: [Rule]) -> Option<(u32, u32, u32)> {
+    for r in rules {
+        let x = c.q.nodes[r.node]
+        if !(x.op is .Same) { continue }
+        for (l, v) in [(x.a, x.b), (x.b, x.a)] {
+            if uses_of(c.q, s, l) != 1u64 << i.to_u64() || uses_of(c.q, s, v) & ~placed != 0 || is_outer(c.q, s, l) { continue }
+            if uses_of(c.q, s, v) == 0 { continue }
+            return .Some((r.node, l, v))
+        }
+    }
+    .None
+}
+
+/// Whether an expression uses a query around this one.
+fn is_outer(q: Query, s: u32, n: u32) -> bool {
+    let regs: Vec<u32> = []
+    regs_in(q, n, mut regs)
+    regs.any { r => q.owners[r].0 != s }
+}
+
+/// Whether the result depends on the order in which rows are read.
+priv fn is_strict(q: Query, s: u32) -> bool {
+    let x = q.selects[s]
+    if x.limit != NONE && x.order.is_empty() { return true }
+    for t in x.totals {
+        if t.fun is .Group { return true }
+        if t.fun is .Sum | .SumReal | .Avg && !(q.nodes[t.arg].aff is .Integer) { return true }
+    }
+    let keys: Vec<u32> = [q.nodes[g].a for g in x.groups if q.nodes[g].op is .Reg]
+    x.bare.any { r => !keys.contains(r) }
+}
+
+/// Makes the plan of a select. `extra` gets the hash tables that have to be made first.
+fn make_plan(mut c: Ctx, s: u32, mut extra: Vec<(u64, u32, Aff, Coll)>) -> Plan fails { Stop } {
+    let p = Plan { select: s }
+    if c.q.selects[s].arms.len() > 0 { return p }
+    let count = c.q.selects[s].sources.len()
+    if count > 60 { fail stop("the query joins too many tables") }
+    let rules: Vec<Rule> = []
+    let ons: Vec<Vec<Rule>> = []
+    rules_of(c.q, s, c.q.selects[s].filter, mut rules)
+    for x in c.q.selects[s].sources {
+        let mine: Vec<Rule> = []
+        if x.left { rules_of(c.q, s, x.on, mut mine) } else { rules_of(c.q, s, x.on, mut rules) }
+        ons.push(mine)
+    }
+    p.order = order_of(c, s, rules)
+    p.outs = [o.node for o in c.q.selects[s].outs]
+    p.terms = c.q.selects[s].order.clone()
+    p.strict = is_strict(c.q, s)
+    p.natural = p.terms.is_empty()
+    let placed: u64 = 0
+    let done = Vec.filled<bool>(rules.len(), false)
+    for r in 0..rules.len() { if rules[r].uses == 0 { p.first.push(rules[r].node); done[r] = true } }
+    for i in p.order {
+        let way = way_to(c, s, i, placed, rules, ons[i])
+        let mine: Vec<Rule> = if way.left { ons[i].clone() } else { rules.clone() }
+        if placed != 0 && way.kind is .Table | .Cover | .Rows {
+            if hash_rule(c, s, i, placed, mine) is .Some((node, inner, value)) {
+                // Its rows go to a table of their own, with the value to look for in front.
+                let x = c.q.nodes[node]
+                let y = Plan { select: s, order: [i], ons: [[]], checks: [[]], outs: [inner] }
+                for r in mine { if r.uses == 1u64 << i.to_u64() && !is_outer(c.q, s, r.node) { y.checks[0].push(r.node) } }
+                for r in way.regs {
+                    way.copies.push((y.outs.len(), r))
+                    y.outs.push(c.q.add(Node { op: .Reg, a: r, bound: true }))
+                }
+                let old = Way { kind: way.kind, root: way.root, parts: way.parts.clone(), covers: way.covers, row: way.row, store: way.store, regs: way.regs.clone() }
+                if way.kind is .Rows { old.copies = [(k, x2) for (k, x2) in way.copies if k < c.q.selects[s].sources[i].regs.len() && c.q.selects[s].sources[i].regs[k] == x2] }
+                let copies: Vec<(u64, u32)> = []
+                for k in 0..way.regs.len() { copies.push((k + 1, way.regs[k])) }
+                fill_wants(mut c, s, i, mut old)
+                y.steps = [steps_of(c, old)?]
+                y.ways = [move old]
+                c.plans.push(move y)
+                way = Way { kind: .Hash, left: way.left, regs: way.regs.clone(), same: [value], turns: [x.turn], by: x.by(), copies, guess: way.guess }
+                extra.push((p.ways.len(), (c.plans.len() - 1).to_u32(), x.turn, x.by()))
+            }
+        }
+        if count == 1 { find_order(c, s, mut p, mut way) }
+        fill_wants(mut c, s, i, mut way)
+        placed |= 1u64 << i.to_u64()
+        let checks: Vec<u32> = []
+        for r in 0..rules.len() { if !done[r] && rules[r].uses & ~placed == 0 { checks.push(rules[r].node); done[r] = true } }
+        for r in ons[i] { if r.uses & ~placed != 0 { fail stop("ON uses a table that comes after it") } }
+        p.ons.push([r.node for r in ons[i]])
+        p.checks.push(checks)
+        let steps = steps_of(c, way)?
+        if p.back { steps.reverse() }
+        p.steps.push(move steps)
+        p.ways.push(move way)
+    }
+    p
+}
+
+/// All pages of a source that is read as a whole.
+fn steps_of(c: Ctx, way: Way) -> Vec<Step> fails { Stop } {
+    let out: Vec<Step> = []
+    let seen: u64 = 0
+    if way.kind is .Table { table_steps(c.file, way.root, std.i64.MIN, std.i64.MAX, 0, mut seen, mut out)? }
+    if way.kind is .Cover { all_steps(c.file, way.root, 0, mut seen, mut out)? }
+    out
+}
+
+/// Sees whether the rows come in the order that ORDER BY asks for.
+priv fn find_order(c: Ctx, s: u32, mut p: Plan, mut w: Way) {
+    let x = c.q.selects[s]
+    if x.order.is_empty() { return }
+    if x.grouped || x.distinct || p.order.len() != 1 { return }
+    let source = x.sources[p.order[0]]
+    if source.table == NONE { return }
+    let t = c.tables[source.table]
+    let first = c.q.nodes[x.order[0].node]
+    let down = x.order[0].desc
+    if !x.order.all({ o => o.last == o.desc && o.desc == down && c.q.nodes[o.node].op is .Reg && c.q.owners[c.q.nodes[o.node].a] == (s, p.order[0]) }) { return }
+    if w.kind is .Table | .Row {
+        // By rowid, which no two rows share.
+        if source.row != NONE && first.a == source.row { p.natural = true; p.back = down; return }
+    }
+    if !(w.kind is .Table | .Cover | .Index) || (w.kind is .Table && (x.limit == NONE || !t.rowid)) { return }
+    let k = if w.kind is .Table { t.indexes.len() } else { 1 }
+    while k > 0 {
+        k -= 1
+        let parts: [Part] = if w.kind is .Table { t.indexes[k].parts } else { w.parts }
+        // Columns that have one value only say nothing about the order.
+        let at = w.same.len()
+        let (ok, flip) = (true, false)
+        for i in 0..x.order.len() {
+            let node = c.q.nodes[x.order[i].node]
+            let column = column_of(source, node.a)
+            if at + i == parts.len() && t.rowid { if column != ROW || flip { ok = false }; if i + 1 < x.order.len() { ok = ok && column == ROW }; break }
+            if at + i >= parts.len() || parts[at + i].column != column || parts[at + i].coll != node.coll { ok = false; break }
+            if i == 0 { flip = parts[at].down }
+            if parts[at + i].down != flip { ok = false; break }
+        }
+        if !ok { continue }
+        if w.kind is .Table {
+            let way = Way { kind: .Cover, root: t.indexes[k].root, parts: parts.to_vec(), regs: w.regs.clone(), row: w.row, guess: w.guess }
+            way.covers = covers(t, parts, source)
+            if !way.covers { way.kind = .Index }
+            w = way
+        }
+        p.natural = true
+        p.back = down != flip
+        return
+    }
+}

@@ -1,0 +1,821 @@
+/// Reads SQL into a tree. What it doesn't know, it refuses.
+namespace gabsql
+
+const NONE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq)
+enum Sort { Word, Quoted, Text, Blob, Number, Sign, End }
+
+/// One word or sign. `sign` tells signs apart: its one or two bytes as a number.
+@derive(Copy)
+struct Token { sort: Sort, from: u64, to: u64, sign: u32 }
+
+@derive(Copy, Eq)
+pub enum Op {
+    Const, Column, Reg, Null, Neg, Plus, Not, Flip, Collate
+    Add, Sub, Mul, Div, Rem, Join, BitAnd, BitOr, Left, Right
+    Less, AtMost, More, AtLeast, Same, Differs, Is, IsNot
+    And, Or, IsNull, NotNull, Like, Glob, In, InSelect, Case, Cast, Call, Total, Select, Exists
+}
+
+/// A piece of an expression. What `a`, `b` and `c` are depends on `op`: other nodes, a name, a register or a select.
+@derive(Copy)
+pub struct Node {
+    op: Op
+    a: u32 = NONE
+    b: u32 = NONE
+    c: u32 = NONE
+    /// Where its list starts in `kids`, and how long it is. For IN with a select, `first` is that.
+    first: u32 = 0
+    count: u32 = 0
+    val: Val = NULL
+    fun: Fun = .None
+    aff: Aff = .None
+    /// What to compare by, and how strongly: 0 not said, 1 a column's, 2 written with COLLATE.
+    coll: Coll = .Binary
+    force: u8 = 0
+    /// What to turn both sides of a comparison into.
+    turn: Aff = .None
+    bound: bool = false
+    from: u64 = 0
+    to: u64 = 0
+}
+
+pub struct Item { node: u32, name: u32, star: bool, table: u32 }
+
+@derive(Copy)
+pub struct Term { node: u32, desc: bool, last: bool, out: u32 }
+
+@derive(Copy, Eq)
+pub enum How { All, Union, Except, Intersect }
+
+/// `FROM` and what binding makes of it.
+pub struct Source {
+    name: u32
+    alias: u32
+    select: u32
+    left: bool = false
+    fixed: bool = false
+    natural: bool = false
+    on: u32 = NONE
+    using: Vec<u32> = []
+    /// Its table, unless it is a select.
+    table: u32 = NONE
+    /// The register of each column that is asked for, and of the rowid.
+    regs: Vec<u32> = []
+    row: u32 = NONE
+    /// Columns that `*` leaves out, because a USING before them shows them.
+    hidden: Vec<u32> = []
+}
+
+pub struct Select {
+    items: Vec<Item> = []
+    sources: Vec<Source> = []
+    filter: u32 = NONE
+    groups: Vec<u32> = []
+    having: u32 = NONE
+    distinct: bool = false
+    arms: Vec<(How, u32)> = []
+    order: Vec<Term> = []
+    limit: u32 = NONE
+    offset: u32 = NONE
+    names: Vec<u32> = []
+    // What binding finds out.
+    outs: Vec<Out> = []
+    totals: Vec<Total> = []
+    grouped: bool = false
+    /// It uses columns of a query around it.
+    outer: bool = false
+    from: u64 = 0
+    /// Registers that hold the row that stands for a group.
+    bare: Vec<u32> = []
+}
+
+/// A column of a result.
+pub struct Out { name: str, node: u32, aff: Aff, coll: Coll, force: u8 }
+
+/// `sum(x)` and the like.
+@derive(Copy)
+pub struct Total { fun: Fun, arg: u32, distinct: bool, filter: u32, sep: Val, reg: u32, coll: Coll }
+
+struct Common { name: u32, names: Vec<u32>, from: u64, to: u64, known: u64 }
+
+pub struct Query {
+    src: std.bytes.Bytes
+    /// Text that is there before any row is read.
+    text: std.bytes.Bytes
+    nodes: Vec<Node>
+    kids: Vec<u32>
+    names: Vec<str>
+    selects: Vec<Select>
+    /// For each register, the select and the source it belongs to.
+    owners: Vec<(u32, u32)>
+}
+
+pub fn Query.new() -> Query { Query { src: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(), nodes: [], kids: [], names: [], selects: [], owners: [] } }
+
+fn Query.add(mut q: Query, n: Node) -> u32 {
+    q.nodes.push(n)
+    (q.nodes.len() - 1).to_u32()
+}
+
+fn Query.name(mut q: Query, s: str) -> u32 {
+    q.names.push(s.clone())
+    (q.names.len() - 1).to_u32()
+}
+
+fn Query.keep(mut q: Query, d: [u8], kind: Kind) -> Val {
+    let at = q.text.len()
+    q.text.push_bytes(d)
+    Val { kind, place: .Shared, part: 0, len: d.len().to_u32(), bits: at }
+}
+
+fn Query.list(mut q: Query, all: Vec<u32>) -> (u32, u32) {
+    let at = q.kids.len().to_u32()
+    q.kids.append_copy(all)
+    (at, all.len().to_u32())
+}
+
+struct Parser { tokens: Vec<Token>, at: u64, common: Vec<Common>, known: u64, deep: u64 }
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+
+const PAIRS: [str; 9] = ["<=", ">=", "<>", "!=", "==", "||", "<<", ">>", "->"]
+
+fn tokens(d: [u8], start: u64) -> Vec<Token> fails { Stop } {
+    let out: Vec<Token> = []
+    let at = start
+    while at < d.len() {
+        let b = d[at]
+        let from = at
+        if is_blank(b) { at += 1; continue }
+        if b == '-' && at + 1 < d.len() && d[at + 1] == '-' { at = std.bytes.find_byte(d, at, d.len(), '\n'); continue }
+        if b == '/' && at + 1 < d.len() && d[at + 1] == '*' {
+            at += 2
+            while at + 1 < d.len() && !(d[at] == '*' && d[at + 1] == '/') { at += 1 }
+            at = std.num.min<u64>(at + 2, d.len())
+            continue
+        }
+        let sort = Sort.Sign
+        let sign: u32 = 0
+        if (b == 'x' || b == 'X') && at + 1 < d.len() && d[at + 1] == '\'' {
+            sort = .Blob
+            at = after_quote(d, at + 1, '\'')?
+        } else if is_letter(b) {
+            sort = .Word
+            while at < d.len() && (is_letter(d[at]) || is_digit(d[at]) || d[at] == '$') { at += 1 }
+        } else if is_digit(b) || (b == '.' && at + 1 < d.len() && is_digit(d[at + 1])) {
+            sort = .Number
+            at = after_number(d, at)
+            if at < d.len() && (is_letter(d[at]) || is_digit(d[at])) { fail stop("this is no number: ${std.text.from_utf8_lossy(d[from..at + 1])}") }
+        } else if b == '\'' { sort = .Text; at = after_quote(d, at, '\'')? } else if b == '"' || b == '`' { sort = .Quoted; at = after_quote(d, at, b)? } else if b == '[' {
+            sort = .Quoted
+            at = std.bytes.find_byte(d, at, d.len(), ']') + 1
+            if at > d.len() { fail stop("a [ has no end") }
+        } else {
+            sign = b.to_u32()
+            at += 1
+            if at < d.len() {
+                for p in PAIRS { if p.byte(0) == b && p.byte(1) == d[at] {
+                    sign = sign << 8 | d[at].to_u32()
+                    at += 1
+                    break
+                } }
+            }
+            if b == '?' || b == ':' || b == '@' || b == '$' || b == '#' { fail stop("values from outside, as ${std.text.from_utf8_lossy([b])}, aren't supported") }
+        }
+        out.push(Token { sort, from, to: at, sign })
+    }
+    out.push(Token { sort: .End, from: d.len(), to: d.len(), sign: 0 })
+    out
+}
+
+priv fn after_quote(d: [u8], from: u64, q: u8) -> u64 fails { Stop } {
+    let at = from + 1
+    loop {
+        at = std.bytes.find_byte(d, at, d.len(), q)
+        if at >= d.len() { fail stop("a quote has no end") }
+        if at + 1 >= d.len() || d[at + 1] != q { return at + 1 }
+        at += 2
+    }
+}
+
+priv fn after_number(d: [u8], from: u64) -> u64 {
+    let at = from
+    if d[at] == '0' && at + 2 < d.len() && low(d[at + 1]) == 'x' {
+        at += 2
+        while at < d.len() && hex_digit(d[at]) < 16 { at += 1 }
+        return at
+    }
+    while at < d.len() && is_digit(d[at]) { at += 1 }
+    if at < d.len() && d[at] == '.' {
+        at += 1
+        while at < d.len() && is_digit(d[at]) { at += 1 }
+    }
+    if at < d.len() && low(d[at]) == 'e' {
+        let k = at + 1
+        if k < d.len() && (d[k] == '-' || d[k] == '+') { k += 1 }
+        if k < d.len() && is_digit(d[k]) {
+            at = k
+            while at < d.len() && is_digit(d[at]) { at += 1 }
+        }
+    }
+    at
+}
+
+fn hex_digit(b: u8) -> u8 { if is_digit(b) { b - '0' } else if low(b) >= 'a' && low(b) <= 'f' { low(b) - 'a' + 10 } else { 16 } }
+
+/// A name or text without its quotes.
+fn unquoted(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let q = d[0]
+    let at: u64 = 1
+    while at + 1 < d.len() {
+        out.push(d[at])
+        at += if d[at] == q && q != '[' { 2 } else { 1 }
+    }
+    out
+}
+
+/// Words that can't be names here, because something else is meant.
+const RESERVED: [str; 44] = ["select", "from", "where", "group", "having", "order", "limit", "offset", "union", "except", "intersect", "join", "inner", "left", "right", "full", "outer", "cross", "natural", "on", "using", "as", "and", "or", "not", "in", "is", "like", "glob", "between", "case", "when", "then", "else", "collate", "isnull", "notnull", "null", "exists", "distinct", "match", "regexp", "escape", "window"]
+
+fn Parser.new(q: Query, from: u64) -> Parser fails { Stop } { Parser { tokens: tokens(q.src, from)?, at: 0, common: [], known: 0, deep: 0 } }
+
+fn Parser.peek(p: Parser) -> Token { p.tokens[p.at] }
+
+fn Parser.text(p: Parser, q: Query) -> str { std.text.from_utf8_lossy(q.src.view_range(p.peek().from, p.peek().to)) }
+
+/// Whether the next token is this word.
+fn Parser.sees(p: Parser, q: Query, word: str) -> bool { p.sees_at(q, 0, word) }
+
+fn Parser.sees_at(p: Parser, q: Query, ahead: u64, word: str) -> bool {
+    if p.at + ahead >= p.tokens.len() { return false }
+    let t = p.tokens[p.at + ahead]
+    if !(t.sort is .Word) || t.to - t.from != word.len() { return false }
+    let d = q.src.view_range(t.from, t.to)
+    for i in 0..word.len() { if low(d[i]) != word.byte(i) { return false } }
+    true
+}
+
+fn Parser.takes(mut p: Parser, q: Query, word: str) -> bool {
+    let yes = p.sees(q, word)
+    if yes { p.at += 1 }
+    yes
+}
+
+fn Parser.sign(p: Parser) -> u32 { if p.peek().sort is .Sign { p.peek().sign } else { 0 } }
+
+fn Parser.takes_sign(mut p: Parser, s: u8) -> bool {
+    let yes = p.sign() == s.to_u32()
+    if yes { p.at += 1 }
+    yes
+}
+
+fn Parser.odd(p: Parser, q: Query) -> Stop {
+    if p.peek().sort is .End { return stop("the query ends too early") }
+    stop("didn't expect ${p.text(q)} there")
+}
+
+fn Parser.need(mut p: Parser, q: Query, word: str) fails { Stop } { if !p.takes(q, word) { fail p.odd(q) } }
+
+fn Parser.need_sign(mut p: Parser, q: Query, s: u8) fails { Stop } { if !p.takes_sign(s) { fail p.odd(q) } }
+
+fn Parser.is_name(p: Parser, q: Query) -> bool {
+    let t = p.peek()
+    if t.sort is .Quoted { return true }
+    if !(t.sort is .Word) { return false }
+    for w in RESERVED { if p.sees(q, w) { return false } }
+    true
+}
+
+fn Parser.name_text(mut p: Parser, q: Query) -> str fails { Stop } {
+    let t = p.peek()
+    if !p.is_name(q) { fail p.odd(q) }
+    p.at += 1
+    let d = q.src.view_range(t.from, t.to)
+    std.text.from_utf8_lossy(if t.sort is .Quoted { unquoted(d) } else { d.to_vec() })
+}
+
+fn Parser.name(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let s = p.name_text(q)?
+    q.name(s)
+}
+
+fn Parser.enter(mut p: Parser) fails { Stop } {
+    p.deep += 1
+    if p.deep > 200 { fail stop("the query is nested too deeply") }
+}
+
+/// A whole select with what may stand before and behind it.
+fn Parser.select(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    p.enter()?
+    let had = (p.common.len(), p.known)
+    if p.takes(q, "with") {
+        let _ = p.takes(q, "recursive")
+        loop {
+            let c = Common { name: p.name(mut q)?, names: [], from: 0, to: 0, known: p.common.len() }
+            if p.takes_sign('(') { c.names = p.name_list(mut q)? }
+            p.need(q, "as")?
+            if p.takes(q, "not") { p.need(q, "materialized")? } else { let _ = p.takes(q, "materialized") }
+            p.need_sign(q, '(')?
+            c.from = p.at
+            // Read it now to find its end and what is wrong with it.
+            let _ = p.select(mut q)?
+            c.to = p.at
+            p.need_sign(q, ')')?
+            p.common.push(c)
+            p.known = p.common.len()
+            if !p.takes_sign(',') { break }
+        }
+        if !p.sees(q, "select") { fail stop("only SELECT is supported") }
+    }
+    let first = p.core(mut q)?
+    let id = first
+    while p.sees(q, "union") || p.sees(q, "except") || p.sees(q, "intersect") {
+        if id == first {
+            q.selects.push(Select { arms: [(.All, first)] })
+            id = (q.selects.len() - 1).to_u32()
+        }
+        let how = if p.takes(q, "except") { How.Except } else if p.takes(q, "intersect") { How.Intersect } else { p.at += 1; if p.takes(q, "all") { How.All } else { How.Union } }
+        let next = p.core(mut q)?
+        q.selects[id].arms.push((how, next))
+    }
+    if p.takes(q, "order") {
+        p.need(q, "by")?
+        loop {
+            let t = Term { node: p.expression(mut q)?, desc: false, last: false, out: NONE }
+            if p.takes(q, "desc") { t.desc = true } else { let _ = p.takes(q, "asc") }
+            t.last = t.desc
+            if p.takes(q, "nulls") {
+                t.last = p.takes(q, "last")
+                if !t.last { p.need(q, "first")? }
+            }
+            q.selects[id].order.push(t)
+            if !p.takes_sign(',') { break }
+        }
+    }
+    if p.takes(q, "limit") {
+        let a = p.expression(mut q)?
+        q.selects[id].limit = a
+        if p.takes(q, "offset") { let b = p.expression(mut q)?; q.selects[id].offset = b } else if p.takes_sign(',') {
+            // LIMIT offset, count.
+            let b = p.expression(mut q)?
+            q.selects[id].offset = a
+            q.selects[id].limit = b
+        }
+    }
+    p.common.truncate(had.0)
+    p.known = had.1
+    p.deep -= 1
+    id
+}
+
+fn Parser.name_list(mut p: Parser, mut q: Query) -> Vec<u32> fails { Stop } {
+    let out: Vec<u32> = []
+    loop {
+        out.push(p.name(mut q)?)
+        if !p.takes_sign(',') { break }
+    }
+    p.need_sign(q, ')')?
+    out
+}
+
+priv fn Parser.core(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    if p.sees(q, "values") { fail stop("VALUES isn't supported") }
+    p.need(q, "select")?
+    let s = Select { from: p.peek().from }
+    if p.takes(q, "distinct") { s.distinct = true } else { let _ = p.takes(q, "all") }
+    loop {
+        s.items.push(p.item(mut q)?)
+        if !p.takes_sign(',') { break }
+    }
+    if p.takes(q, "from") { p.sources(mut q, mut s)? }
+    if p.takes(q, "where") { s.filter = p.expression(mut q)? }
+    if p.takes(q, "group") {
+        p.need(q, "by")?
+        loop {
+            s.groups.push(p.expression(mut q)?)
+            if !p.takes_sign(',') { break }
+        }
+    }
+    if p.takes(q, "having") { s.having = p.expression(mut q)? }
+    if p.sees(q, "window") { fail stop("window functions aren't supported") }
+    q.selects.push(move s)
+    (q.selects.len() - 1).to_u32()
+}
+
+priv fn Parser.item(mut p: Parser, mut q: Query) -> Item fails { Stop } {
+    let star: u8 = '*'
+    if p.takes_sign(star) { return Item { node: NONE, name: NONE, star: true, table: NONE } }
+    if p.is_name(q) && p.at + 2 < p.tokens.len() && p.tokens[p.at + 1].sign == '.' && p.tokens[p.at + 2].sign == '*' {
+        let table = p.name(mut q)?
+        p.at += 2
+        return Item { node: NONE, name: NONE, star: true, table }
+    }
+    let node = p.expression(mut q)?
+    Item { node, name: p.alias(mut q)?, star: false, table: NONE }
+}
+
+/// `AS name` or just a name.
+priv fn Parser.alias(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    if p.takes(q, "as") {
+        if p.peek().sort is .Text {
+            let t = p.peek()
+            p.at += 1
+            let s = std.text.from_utf8_lossy(unquoted(q.src.view_range(t.from, t.to)))
+            return q.name(s)
+        }
+        return p.name(mut q)?
+    }
+    if p.is_name(q) { p.name(mut q)? } else { NONE }
+}
+
+priv fn Parser.sources(mut p: Parser, mut q: Query, mut s: Select) fails { Stop } {
+    let x = p.source(mut q)?
+    s.sources.push(move x)
+    loop {
+        let (left, fixed, natural) = (false, false, false)
+        let comma = p.takes_sign(',')
+        if !comma {
+            natural = p.takes(q, "natural")
+            if p.sees(q, "right") || p.sees(q, "full") { fail stop("RIGHT JOIN and FULL JOIN aren't supported") }
+            if p.takes(q, "left") { left = true; let _ = p.takes(q, "outer") } else if p.takes(q, "cross") { fixed = true } else { let _ = p.takes(q, "inner") }
+            if !p.takes(q, "join") {
+                if left || fixed || natural { fail p.odd(q) }
+                return
+            }
+        }
+        let x = p.source(mut q)?
+        x.left = left
+        x.fixed = fixed
+        x.natural = natural
+        if !comma {
+            if p.takes(q, "on") { x.on = p.expression(mut q)? } else if p.takes(q, "using") { p.need_sign(q, '(')?; x.using = p.name_list(mut q)? }
+        }
+        s.sources.push(move x)
+    }
+}
+
+priv fn Parser.source(mut p: Parser, mut q: Query) -> Source fails { Stop } {
+    if p.takes_sign('(') {
+        if !p.sees(q, "select") && !p.sees(q, "with") { fail stop("joins in parentheses aren't supported") }
+        let select = p.select(mut q)?
+        p.need_sign(q, ')')?
+        return Source { name: NONE, alias: p.alias(mut q)?, select }
+    }
+    let name = p.name(mut q)?
+    if p.takes_sign('.') {
+        if !same_word(q.names[name], "main") { fail stop("there is no database ${q.names[name]}") }
+        name = p.name(mut q)?
+    } else {
+        let k = p.known
+        while k > 0 {
+            k -= 1
+            if !same_word(q.names[p.common[k].name], q.names[name]) { continue }
+            // Reads it again, so that each use has columns of its own.
+            let back = (p.at, p.known)
+            p.at = p.common[k].from
+            p.known = p.common[k].known
+            let select = p.select(mut q)?
+            p.at = back.0
+            p.known = back.1
+            q.selects[select].names = p.common[k].names.clone()
+            let alias = p.alias(mut q)?
+            return Source { name, alias, select }
+        }
+    }
+    if p.takes_sign('(') { fail stop("${q.names[name]}(...) as a table isn't supported") }
+    let alias = p.alias(mut q)?
+    if p.sees(q, "indexed") || p.sees(q, "not") { fail stop("INDEXED BY isn't supported") }
+    Source { name, alias, select: NONE }
+}
+
+fn Parser.expression(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    p.enter()?
+    let from = p.peek().from
+    let x = p.either(mut q)?
+    if q.nodes[x].to == 0 {
+        q.nodes[x].from = from
+        q.nodes[x].to = p.tokens[p.at - 1].to
+    }
+    p.deep -= 1
+    x
+}
+
+fn Query.two(mut q: Query, op: Op, a: u32, b: u32) -> u32 { q.add(Node { op, a, b }) }
+
+priv fn Parser.either(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let x = p.both(mut q)?
+    while p.takes(q, "or") { let y = p.both(mut q)?; x = q.two(.Or, x, y) }
+    x
+}
+
+priv fn Parser.both(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let x = p.negated(mut q)?
+    while p.takes(q, "and") { let y = p.negated(mut q)?; x = q.two(.And, x, y) }
+    x
+}
+
+priv fn Parser.negated(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    if p.sees(q, "not") && !p.sees_at(q, 1, "exists") {
+        p.enter()?
+        p.at += 1
+        let x = p.negated(mut q)?
+        p.deep -= 1
+        return q.two(.Not, x, NONE)
+    }
+    p.equal(mut q)?
+}
+
+/// `=`, `IS`, `IN`, `LIKE`, `BETWEEN` and the like, from left to right.
+priv fn Parser.equal(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let x = p.ordered(mut q)?
+    loop {
+        let s = p.sign()
+        if s == '=' || s == 0x3d3d { p.at += 1; let y = p.ordered(mut q)?; x = q.two(.Same, x, y); continue }
+        if s == 0x3c3e || s == 0x213d { p.at += 1; let y = p.ordered(mut q)?; x = q.two(.Differs, x, y); continue }
+        if p.takes(q, "isnull") { x = q.two(.IsNull, x, NONE); continue }
+        if p.takes(q, "notnull") { x = q.two(.NotNull, x, NONE); continue }
+        if p.takes(q, "is") {
+            let not = p.takes(q, "not")
+            if p.takes(q, "distinct") { p.need(q, "from")?; not = !not }
+            if p.takes(q, "null") { x = q.two(if not { .NotNull } else { .IsNull }, x, NONE); continue }
+            let y = p.ordered(mut q)?
+            x = q.two(if not { .IsNot } else { .Is }, x, y)
+            continue
+        }
+        let not = false
+        if p.sees(q, "not") {
+            if p.sees_at(q, 1, "null") { p.at += 2; x = q.two(.NotNull, x, NONE); continue }
+            not = true
+            p.at += 1
+        }
+        if p.takes(q, "in") { x = p.in_list(mut q, x)? } else if p.takes(q, "between") {
+            let a = p.ordered(mut q)?
+            p.need(q, "and")?
+            let b = p.ordered(mut q)?
+            let (l, r) = (q.two(.AtLeast, x, a), q.two(.AtMost, x, b))
+            x = q.two(.And, l, r)
+        } else if p.sees(q, "like") || p.sees(q, "glob") {
+            let op = if p.takes(q, "like") { Op.Like } else { p.at += 1; Op.Glob }
+            let y = p.ordered(mut q)?
+            let c = NONE
+            if op is .Like && p.takes(q, "escape") { c = p.ordered(mut q)? }
+            x = q.add(Node { op, a: x, b: y, c })
+        } else if p.sees(q, "match") || p.sees(q, "regexp") { fail stop("MATCH and REGEXP aren't supported") } else {
+            if not { fail p.odd(q) }
+            return x
+        }
+        if not { x = q.two(.Not, x, NONE) }
+    }
+}
+
+priv fn Parser.in_list(mut p: Parser, mut q: Query, x: u32) -> u32 fails { Stop } {
+    if !p.takes_sign('(') { fail stop("IN wants a list or a select in parentheses") }
+    if p.sees(q, "select") || p.sees(q, "with") {
+        let s = p.select(mut q)?
+        p.need_sign(q, ')')?
+        return q.add(Node { op: .InSelect, a: x, first: s })
+    }
+    let all: Vec<u32> = []
+    if !p.takes_sign(')') { all = p.expressions(mut q)? }
+    let (first, count) = q.list(all)
+    q.add(Node { op: .In, a: x, first, count })
+}
+
+/// Expressions with commas between them, up to the closing parenthesis.
+priv fn Parser.expressions(mut p: Parser, mut q: Query) -> Vec<u32> fails { Stop } {
+    let all: Vec<u32> = []
+    loop {
+        all.push(p.expression(mut q)?)
+        if !p.takes_sign(',') { break }
+    }
+    if p.sees(q, "order") { fail stop("ORDER BY inside of a function isn't supported") }
+    p.need_sign(q, ')')?
+    all
+}
+
+/// Goes through the levels of signs that stand between two expressions.
+priv fn Parser.level(mut p: Parser, mut q: Query, k: u8) -> u32 fails { Stop } {
+    if k == 5 { return p.collated(mut q)? }
+    let x = p.level(mut q, k + 1)?
+    loop {
+        let s = p.sign()
+        let op: Op = match k {
+            0 => if s == '<' { .Less } else if s == 0x3c3d { .AtMost } else if s == '>' { .More } else if s == 0x3e3d { .AtLeast } else { return x }
+            1 => if s == '&' { .BitAnd } else if s == '|' { .BitOr } else if s == 0x3c3c { .Left } else if s == 0x3e3e { .Right } else { return x }
+            2 => if s == '+' { .Add } else if s == '-' { .Sub } else { return x }
+            3 => if s == '*' { .Mul } else if s == '/' { .Div } else if s == '%' { .Rem } else { return x }
+            _ => if s == 0x7c7c { .Join } else if s == 0x2d3e { fail stop("-> isn't supported") } else { return x }
+        }
+        p.at += 1
+        let y = p.level(mut q, k + 1)?
+        x = q.two(op, x, y)
+    }
+}
+
+priv fn Parser.ordered(mut p: Parser, mut q: Query) -> u32 fails { Stop } { p.level(mut q, 0)? }
+
+priv fn Parser.collated(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let x = p.signed(mut q)?
+    while p.takes(q, "collate") {
+        let name = p.name_text(q)?
+        let .Some(coll) = coll_of(name) else { fail stop("there is no collation ${name}") }
+        x = q.add(Node { op: .Collate, a: x, coll, force: 2 })
+    }
+    x
+}
+
+fn coll_of(name: str) -> Option<Coll> {
+    if same_word(name, "binary") { return .Some(.Binary) }
+    if same_word(name, "nocase") { return .Some(.NoCase) }
+    if same_word(name, "rtrim") { return .Some(.RTrim) }
+    .None
+}
+
+priv fn Parser.signed(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let op: Op = if p.takes_sign('-') { .Neg } else if p.takes_sign('+') { .Plus } else if p.takes_sign('~') { .Flip } else { return p.primary(mut q)? }
+    let t = p.peek()
+    if op is .Neg && t.sort is .Number && std.bytes.eq(q.src.view_range(t.from, t.to), "9223372036854775808") {
+        p.at += 1
+        return q.add(Node { op: .Const, val: int(std.i64.MIN) })
+    }
+    p.enter()?
+    let x = p.signed(mut q)?
+    p.deep -= 1
+    q.two(op, x, NONE)
+}
+
+/// A number as it is written in a query.
+fn number_literal(d: [u8]) -> Val fails { Stop } {
+    if d.len() > 2 && d[0] == '0' && low(d[1]) == 'x' {
+        let n: u64 = 0
+        let at: u64 = 2
+        while at < d.len() && d[at] == '0' { at += 1 }
+        if d.len() - at > 16 { fail stop("a hexadecimal number is too large") }
+        for b in d[at..] { n = n << 4 | hex_digit(b).to_u64() }
+        return int(n.to_i64())
+    }
+    let s = said(d)
+    if s.real || s.large { real(s.num) } else { int(s.int) }
+}
+
+fn blob_literal(mut q: Query, d: [u8]) -> Val fails { Stop } {
+    let all: Vec<u8> = []
+    let at: u64 = 2
+    while at + 1 < d.len() {
+        if hex_digit(d[at]) > 15 || hex_digit(d[at + 1]) > 15 { fail stop("a blob is wrong: ${std.text.from_utf8_lossy(d)}") }
+        all.push(hex_digit(d[at]) << 4 | hex_digit(d[at + 1]))
+        at += 2
+    }
+    if d.len() % 2 == 0 { fail stop("a blob is wrong: ${std.text.from_utf8_lossy(d)}") }
+    q.keep(all, .Blob)
+}
+
+priv fn Parser.primary(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let t = p.peek()
+    match t.sort {
+        .Number | .Text | .Blob => {
+            p.at += 1
+            let d = q.src.view_range(t.from, t.to).to_vec()
+            let val = if t.sort is .Number { number_literal(d)? } else if t.sort is .Text { q.keep(unquoted(d), .Text) } else { blob_literal(mut q, d)? }
+            return q.add(Node { op: .Const, val })
+        }
+        .Sign => {
+            if !p.takes_sign('(') { fail p.odd(q) }
+            if p.sees(q, "select") || p.sees(q, "with") {
+                let s = p.select(mut q)?
+                p.need_sign(q, ')')?
+                return q.two(.Select, s, NONE)
+            }
+            let x = p.expression(mut q)?
+            if p.sign() == ',' { fail stop("rows as values, like (1, 2), aren't supported") }
+            p.need_sign(q, ')')?
+            // The name of a column is written with its parentheses.
+            if q.nodes[x].to != 0 { q.nodes[x].to = 0 }
+            return x
+        }
+        .End => fail p.odd(q)
+        _ => {}
+    }
+    if p.takes(q, "null") { return q.add(Node { op: .Null }) }
+    if p.takes(q, "case") { return p.case(mut q)? }
+    let not = p.takes(q, "not")
+    if p.takes(q, "exists") {
+        p.need_sign(q, '(')?
+        let s = p.select(mut q)?
+        p.need_sign(q, ')')?
+        let x = q.two(.Exists, s, NONE)
+        return if not { q.two(.Not, x, NONE) } else { x }
+    }
+    let next = p.tokens[p.at + 1]
+    if t.sort is .Word && next.sort is .Sign && next.sign == '(' { return p.call(mut q)? }
+    let name = p.name(mut q)?
+    for w in ["current_date", "current_time", "current_timestamp", "raise"] { if t.sort is .Word && same_word(q.names[name], w) { fail stop("${w} isn't supported") } }
+    if !p.takes_sign('.') { return q.add(Node { op: .Column, a: NONE, b: name, c: if t.sort is .Quoted { 1 } else { 0 } }) }
+    let column = p.name(mut q)?
+    if p.takes_sign('.') {
+        if !same_word(q.names[name], "main") { fail stop("there is no database ${q.names[name]}") }
+        name = column
+        column = p.name(mut q)?
+    }
+    q.add(Node { op: .Column, a: name, b: column, c: 1 })
+}
+
+priv fn Parser.case(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let base = if p.sees(q, "when") { NONE } else { p.expression(mut q)? }
+    let all: Vec<u32> = []
+    while p.takes(q, "when") {
+        let x = p.expression(mut q)?
+        if base != NONE { x = q.two(.Same, base, x) }
+        all.push(x)
+        p.need(q, "then")?
+        all.push(p.expression(mut q)?)
+    }
+    if all.is_empty() { fail p.odd(q) }
+    let other = if p.takes(q, "else") { p.expression(mut q)? } else { NONE }
+    p.need(q, "end")?
+    let (first, count) = q.list(all)
+    q.add(Node { op: .Case, b: other, first, count })
+}
+
+/// The words of a type, up to a comma, a parenthesis or something that is no part of it.
+fn Parser.kind(mut p: Parser, q: Query) -> str {
+    let out = ""
+    while p.peek().sort is .Word | .Quoted | .Text {
+        for w in ["constraint", "primary", "not", "null", "unique", "check", "default", "collate", "references", "generated", "as"] { if p.sees(q, w) { return out } }
+        if out != "" { out.push(" ") }
+        out.push(p.text(q))
+        p.at += 1
+    }
+    if out != "" && p.sign() == '(' {
+        while !(p.peek().sort is .End) {
+            out.push(p.text(q))
+            p.at += 1
+            if p.tokens[p.at - 1].sign == ')' { break }
+        }
+    }
+    out
+}
+
+priv fn Parser.call(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
+    let name = p.text(q)
+    if same_word(name, "cast") {
+        p.at += 2
+        let x = p.expression(mut q)?
+        p.need(q, "as")?
+        let kind = p.kind(q)
+        p.need_sign(q, ')')?
+        return q.add(Node { op: .Cast, a: x, aff: aff_of(kind) })
+    }
+    p.at += 2
+    let distinct = p.takes(q, "distinct")
+    let star = p.takes_sign('*')
+    let all: Vec<u32> = []
+    if star { p.need_sign(q, ')')? } else if !p.takes_sign(')') { all = p.expressions(mut q)? }
+    let filter = NONE
+    if p.sees(q, "filter") && p.sees_at(q, 1, "where") == false && p.tokens[p.at + 1].sign == '(' {
+        p.at += 2
+        p.need(q, "where")?
+        filter = p.expression(mut q)?
+        p.need_sign(q, ')')?
+    }
+    if p.sees(q, "over") { fail stop("window functions aren't supported") }
+    let f = function_of(name, all.len(), star)?
+    if f.is_total() {
+        let (first, count) = q.list(all)
+        return q.add(Node { op: .Total, fun: f, b: filter, c: if distinct { 1 } else { 0 }, first, count })
+    }
+    if distinct || filter != NONE { fail stop("${name} is no function that sums up rows") }
+    let (first, count) = q.list(all)
+    q.add(Node { op: .Call, fun: f, first, count })
+}
+
+/// What a declared type wants its values to be.
+fn aff_of(kind: str) -> Aff {
+    let k = std.bytes.Bytes.new()
+    for i in 0..kind.len() { k.push_byte(low(kind.byte(i))) }
+    let s = std.text.from_utf8_lossy(k)
+    if s.contains("int") { return .Integer }
+    if s.contains("char") || s.contains("clob") || s.contains("text") { return .Text }
+    if s == "" || s.contains("blob") { return .Blob }
+    if s.contains("real") || s.contains("floa") || s.contains("doub") { return .Real }
+    .Numeric
+}
+
+/// The one query in a text.
+pub fn parse(mut q: Query, text: [u8]) -> u32 fails { Stop } {
+    q.src.push_bytes(text)
+    let p = Parser.new(q, 0)?
+    while p.takes_sign(';') {}
+    if p.peek().sort is .End { fail stop("there is no query. See gabsql --help") }
+    if !p.sees(q, "select") && !p.sees(q, "with") { fail stop("only SELECT is supported, and not ${p.text(q)}") }
+    let s = p.select(mut q)?
+    if p.takes_sign(';') {
+        while p.takes_sign(';') {}
+        if !(p.peek().sort is .End) { fail stop("one query at a time. There is more behind the first") }
+    }
+    if !(p.peek().sort is .End) { fail p.odd(q) }
+    s
+}
