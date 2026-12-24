@@ -31,7 +31,7 @@ priv fn said(script: str) -> str needs { std.sys.Env, World } {
     supply(mut sh, false)
     let p = new_parser()
     p.end = script.len()
-    let read = try next_line_of(mut sh, mut p)
+    let read = try next_commands(mut sh, mut p)
     let .Ok(list) = read else { return "refused" }
     let text = try capture(mut sh, p.code, list, TERMINAL)
     if text is .Ok(t) { t } else { "stopped" }

@@ -1,5 +1,5 @@
 // Reads a script twice. The first time only looks for what is wrong or not supported, before anything runs, and keeps
-// nothing but where functions are. The second time makes a tree of a line right before it runs, and of a function at its
+// nothing but where functions are. The second time makes a tree of a few lines right before they run, and of a function at its
 // first call. So a long script takes little memory, which costs more time than reading it.
 // Names become numbers here, so that a loop doesn't look them up again.
 namespace gsh
@@ -144,7 +144,7 @@ struct Parser {
     next: u64
     /// The first reading, which keeps no tree.
     check: bool
-    /// Stops after each line of the script.
+    /// Stops after a few lines of the script.
     lines: bool
     /// How many texts such as the inside of ` ` stand in the script's place.
     inside: u64
@@ -239,8 +239,11 @@ priv fn check_script(mut sh: Shell, from: u64) fails { Syntax } {
     let _ = got?
 }
 
-/// The commands of the next line that has any, or nothing at the end.
-priv fn next_line_of(mut sh: Shell, mut p: Parser) -> Vec<Item> fails { Syntax } {
+/// How many commands of a script are read before they run.
+const AT_ONCE: u64 = 32
+
+/// The commands of the next lines, or nothing at the end.
+priv fn next_commands(mut sh: Shell, mut p: Parser) -> Vec<Item> fails { Syntax } {
     p.code.heres.clear()
     share(mut sh, mut p)
     let got = try read_list(mut p)
@@ -434,7 +437,7 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
     p.depth += 1
     if p.depth > 500 { fail Syntax { line: p.line, why: "more than 500 commands inside of each other aren't supported" } }
     loop {
-        if p.lines && p.depth == 1 && link == .Always && out.len() > 0 {
+        if p.lines && p.depth == 1 && link == .Always && out.len() >= AT_ONCE {
             skip_blanks(mut p)
             if peek(p, 0) == '\n' {
                 skip_lines(mut p)?
