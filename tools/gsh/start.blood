@@ -131,6 +131,12 @@ priv fn become_child(mut sh: Shell) needs { World } {
     sh.traps.retain { t => t.action == "" && t.signal != 0 }
     unguard(mut sh)
     sh.leaving = -1
+    // Both would write to it.
+    if sh.peek.read >= 0 {
+        let _ = Os.close(sh.peek.read)
+        let _ = Os.close(sh.peek.write)
+        sh.peek = std.sys.PipePair { read: -1, write: -1 }
+    }
 }
 
 priv fn end_child(mut sh: Shell, code: Code, done: Result<(), Stop>, fds: Fds) needs { World } {

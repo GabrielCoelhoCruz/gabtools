@@ -588,29 +588,59 @@ priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs
 
 // read
 
-/// Fills `sh.ahead` from a file that can go back. False if there is nothing more, or if the file can't.
-priv fn read_ahead(mut sh: Shell, fd: i32) -> bool needs { Os } {
+/// `Bytes`: from this file the shell has to read one byte at a time, because what follows a line belongs to the next command.
+@derive(Copy, Eq)
+enum More { Some, End, Bytes }
+
+/// Fills `sh.ahead` from a pipe with a copy of what waits in it.
+@inline(never)
+priv fn look_ahead(mut sh: Shell, fd: i32) -> More needs { Os, std.sys.ProcSys } {
+    settle(mut sh)
+    if !std.os.linux() || sh.shared || sh.jobs.len() > 0 { return .Bytes }
+    if sh.peek.read < 0 && !open_pipe(mut sh.peek) { return .Bytes }
+    let n = Os.tee(fd, sh.peek.write, 65_536, 0)
+    if n <= 0 { return if n == 0 { .End } else { .Bytes } }
+    let size = n.to_u64()
+    sh.ahead.text.resize(size, 0)
+    let at: u64 = 0
+    while at < size {
+        let got = Os.read(sh.peek.read, mut sh.ahead.text.slice_mut(at, size))
+        if got <= 0 { break }
+        at += got.to_u64()
+    }
+    sh.ahead.fd = fd
+    sh.ahead.at = 0
+    sh.piped = true
+    .Some
+}
+
+/// Fills `sh.ahead` from a file that can go back or a pipe.
+priv fn read_ahead(mut sh: Shell, fd: i32) -> More needs { Os, std.sys.ProcSys } {
     if sh.ahead.fd != fd { settle(mut sh) }
-    if Os.lseek(fd, 0, 1) < 0 { return false }
+    if Os.lseek(fd, 0, 1) < 0 { return look_ahead(mut sh, fd) }
     let text = std.mem.replace(mut sh.ahead.text, std.bytes.Bytes.new())
     text.resize(16_384, 0)
     let n = Os.read(fd, mut text.slice_mut(0, 16_384))
     text.truncate(std.num.max(n, 0).to_u64())
     sh.ahead = Ahead { fd: if n > 0 { fd } else { -1 }, text: move text, at: 0 }
-    n > 0
+    if n > 0 { .Some } else { .End }
 }
 
-/// Reads a line, and where a \ made the next byte plain. From a pipe it takes a byte at a time, because what follows the
-/// line belongs to the next command.
-priv fn next_line(mut sh: Shell, fd: i32, raw: bool, mut line: std.bytes.Bytes, mut plain: Vec<u64>) -> bool needs { Os } {
+/// Reads a line, and where a \ made the next byte plain.
+priv fn next_line(mut sh: Shell, fd: i32, raw: bool, mut line: std.bytes.Bytes, mut plain: Vec<u64>) -> bool needs { Os, std.sys.ProcSys } {
     let one = std.bytes.Bytes.zeroed(1)
-    let seeks = fd == HERE || Os.lseek(fd, 0, 1) >= 0
+    let bytes = false
     let escaped = false
     loop {
         let c: u8 = 0
-        if seeks {
-            let left = if fd == HERE { sh.here.at < sh.here.text.len() } else { sh.ahead.fd == fd && sh.ahead.at < sh.ahead.text.len() }
-            if !left && (fd == HERE || !read_ahead(mut sh, fd)) { return false }
+        let left = if fd == HERE { sh.here.at < sh.here.text.len() } else { sh.ahead.fd == fd && sh.ahead.at < sh.ahead.text.len() }
+        if !left && !bytes {
+            if fd == HERE { return false }
+            let more = read_ahead(mut sh, fd)
+            if more == .End { return false }
+            bytes = more == .Bytes
+        }
+        if !bytes {
             if fd == HERE {
                 c = sh.here.text.view_of()[sh.here.at]
                 sh.here.at += 1

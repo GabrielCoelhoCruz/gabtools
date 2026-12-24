@@ -135,7 +135,7 @@ priv fn capture(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str nee
 /// The files of a command's redirections, to be closed after it.
 struct Opened { fds: Fds, files: Vec<i32> }
 
-/// `reads`: the command is `read`, which takes the text of a << from memory.
+/// `reads`: the command is `read`, which takes the text of a << from memory, or one that doesn't look at it.
 @inline(never)
 priv fn redirect(mut sh: Shell, code: Code, list: Vec<Redirect>, fds: Fds, reads: bool) -> Option<Opened> needs { World } fails { Stop } {
     let o = Opened { fds, files: [] }
@@ -528,7 +528,7 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: Vec<Set>, words: Vec<Word>, 
         builtin = builtin_named(argv[0])
         if sh.names.index_of_str_opt(argv[0]) is .Some(slot) { function = sh.vars[slot].function }
     }
-    let .Some(o) = redirect(mut sh, code, redirects, outer, function == 0 && builtin == .Some(.Read))? else {
+    let .Some(o) = redirect(mut sh, code, redirects, outer, function == 0 && builtin is .Some(b) && (b == .Read || harmless(b)))? else {
         sh.status = 1
         return ()
     }
@@ -714,6 +714,7 @@ priv fn run_stage(mut sh: Shell, code: Code, c: Command, fds: Fds, tested: bool)
 @inline(never)
 priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds) needs { World } fails { Stop } {
     settle(mut sh)
+    if stages.len() == 1 && outer.write != MEMORY && outer.errors != MEMORY && !sh.guarded && runs_behind(sh, stages[0]) { return start_behind(mut sh, code, stages[0], outer)? }
     let captured = outer.write == MEMORY
     let fds = Fds { read: outer.read, write: solid(mut sh, outer.write), errors: solid(mut sh, outer.errors) }
     // A `$( )` ends when nobody can write to it any more.
@@ -723,16 +724,67 @@ priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds) 
     if pid == 0 {
         if !holds && sh.alive.write >= 0 { let _ = Os.close(sh.alive.write) }
         become_child(mut sh)
+        sh.shared = true
         for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
         if fds.read == 0 { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
         let done: Result<(), Stop> = if stages.len() == 1 { try run_command(mut sh, code, stages[0], fds, false, false) } else { try run_pipe(mut sh, code, stages, fds, false) }
         end_child(mut sh, code, done, fds)
     }
+    add_job(mut sh, pid, fds)
+}
+
+/// Whether a command with & is a program and nothing in its words takes time or changes anything, so that the shell can
+/// start it without a copy of itself.
+priv fn runs_behind(sh: Shell, c: Command) -> bool {
+    if !(stage_of(sh, c) is .Program) || !c.redirects.is_empty() { return false }
+    let .Simple { sets, words, .. } = c.body else { return false }
+    if !sets.is_empty() { return false }
+    for w in words { match w {
+        .Text { .. } => ()
+        .Var { slot, .. } => if sh.strict && sh.vars[slot].kind != .Text && sh.vars[slot].kind != .Number { return false }
+        .Parts { .. } => return false
+    } }
+    true
+}
+
+@inline(never)
+priv fn start_behind(mut sh: Shell, code: Code, c: Command, outer: Fds) needs { World } fails { Stop } {
+    let .Simple { words, .. } = c.body else { return () }
+    let argv = expand(mut sh, code, words, outer)?
+    let fds = outer
+    if fds.read == 0 { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
+    // It ignores INT and QUIT. The shell doesn't, so meanwhile these two wait. `guarded` and `mask` give the program the
+    // set of signals from before.
+    let held = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.sigmask(if std.os.linux() { 0 } else { 1 }, mut held, mut sh.mask)
+    held = sh.mask
+    held.words[0] = held.words[0] | bit(2) | bit(3)
+    let old = std.sys.SigSet { words: [0; 16] }
+    set_mask(mut held, mut old)
+    let two = std.sys.ProcSys.signal(2, 1)
+    let three = std.sys.ProcSys.signal(3, 1)
+    sh.guarded = true
+    let pid = start(mut sh, argv, [], fds)
+    sh.guarded = false
+    let _ = std.sys.ProcSys.signal(2, two)
+    let _ = std.sys.ProcSys.signal(3, three)
+    set_mask(mut old, mut held)
+    if fds.read != outer.read { let _ = Os.close(fds.read) }
+    if pid < 0 {
+        // `wait $!` asks for its status, so there has to be a process that has it.
+        let status = 0 - pid
+        pid = Os.fork()
+        if pid == 0 { std.sys.ProcSys._exit(status) }
+    }
+    add_job(mut sh, pid, outer)
+}
+
+priv fn add_job(mut sh: Shell, pid: i32, fds: Fds) needs { Os } {
     sh.status = 0
     if pid < 0 {
         complain(mut sh, fds, "cannot start another process")
         sh.status = 1
-        return ()
+        return
     }
     sh.jobs.push(Job { pid, code: -1 })
     sh.last = pid

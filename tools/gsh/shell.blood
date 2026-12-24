@@ -17,6 +17,8 @@ pub extern service Os {
     /// Fills in the X's of a path that ends with a zero byte.
     fn mkstemp(@ptr mut path: [u8]) -> i32 = "mkstemp";
     @target(os = "linux") fn memfd_create(@ptr name: [u8], flags: u32) -> i32 = "memfd_create";
+    /// Copies what waits in a pipe to another one, and leaves it in the first.
+    @target(os = "linux") fn tee(from: i32, to: i32, most: u64, flags: u32) -> i64 = "tee";
     fn unlink(@ptr path: [u8]) -> i32 = "unlink";
     fn close_in(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
     fn poll(@ptr mut fds: [i32], n: u64, wait: i32) -> i32 = "poll";
@@ -67,7 +69,8 @@ pub enum Spot { At { n: i64 }, Key { text: str } }
 
 struct Aside { slot: u64, var: Var }
 
-/// Text of a file, taken before it was needed. The file's own place is behind it until `settle`.
+/// Text of a file or a pipe, seen before it was needed. Until `settle`, a file's own place is behind it, and a pipe still
+/// holds all of it.
 struct Ahead { fd: i32, text: std.bytes.Bytes, at: u64 }
 
 @derive(Copy)
@@ -112,6 +115,12 @@ pub struct Shell {
     spill: i32
     /// A pipe that commands behind the shell hold open while they may still write to a `$( )`.
     alive: std.sys.PipePair
+    /// The pipe through which the shell looks into others, or -1.
+    peek: std.sys.PipePair
+    /// Whether `ahead` is the text of a pipe.
+    piped: bool
+    /// Whether this is a command behind the shell, which may read from the same pipe at the same time.
+    shared: bool
     ahead: Ahead
     here: Ahead
     /// The numbers of the expansions in the sums that are being worked out.
@@ -288,7 +297,16 @@ priv fn settle(mut sh: Shell) needs { Os } { if sh.ahead.fd >= 0 { settle_now(mu
 
 priv fn settle_now(mut sh: Shell) needs { Os } {
     let left = sh.ahead.text.len() - sh.ahead.at
-    if left > 0 { let _ = Os.lseek(sh.ahead.fd, 0 - left.to_i64(), 1) }
+    if sh.piped {
+        // Only what was used leaves the pipe.
+        let gone: u64 = 0
+        while gone < sh.ahead.at {
+            let n = Os.read(sh.ahead.fd, mut sh.ahead.text.slice_mut(gone, sh.ahead.at))
+            if n <= 0 { break }
+            gone += n.to_u64()
+        }
+        sh.piped = false
+    } else if left > 0 { let _ = Os.lseek(sh.ahead.fd, 0 - left.to_i64(), 1) }
     sh.ahead.fd = -1
     sh.ahead.text.clear()
     sh.ahead.at = 0
