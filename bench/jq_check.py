@@ -35,6 +35,12 @@ FIXED = r"""
 .[0]?
 .[-1]?
 .[1.7]?
+.[-0.5,-1.5,-9.5]?
+getpath([-0.5])?
+del(.[-0.5]?)?
+del(.[-1.5]?)?
+(.[-1.5]? = 5)?
+has(-0.5,-1,1.5)?
 .[]?
 .. 
 [..]
@@ -512,7 +518,7 @@ def large():
     }
     out = []
     for text in lists.values():
-        for flags, f in [(["-c"], "."), ([], "."), (["-c"], ".[]"), (["-c"], ".[] | .id?"), (["-c"], "[.[] | .id?]"), (["-c"], "map(.id)"), (["-c"], ".[] | .id"), (["-c"], "length"), (["-ce"], ".[] | select(.id? == 5) | .n"), ([], "[.[] | select(.id? == 5)]"), (["-c"], "[.[] | empty]"), (["-c"], "map(.id?) | add"), (["-j"], ".[]"), (["-c"], ".[] | if .id? == 7000 then halt else .id? end"), (["-c"], ".[] | if .id? == 7000 then (1, error) else .id? end"), (["-ce"], "[.[] | if .id? == 7000 then halt else 1 end]"), (["-c"], ".[1]"), (["-c", "-s"], "length"), (["-c"], "[limit(3; .[])]"), (["--tab"], "map(.in?)")]: out.append((flags, f, text.encode()))
+        for flags, f in [(["-c"], "."), ([], "."), (["-c"], ".[]"), (["-c"], ".[] | .id?"), (["-c"], "[.[] | .id?]"), (["-c"], "map(.id)"), (["-c"], ".[] | .id"), (["-c"], "length"), (["-ce"], ".[] | select(.id? == 5) | .n"), ([], "[.[] | select(.id? == 5)]"), (["-c"], "[.[] | empty]"), (["-c"], "map(.id?) | add"), (["-c"], "map(.n?) | [.[:9][], (map(tostring) | sort | .[-3:][])]"), (["-c"], "map(.id?, nan, infinite) | [length, .[1] < 1, .[2]]"), (["-S"], "map(.in?) | .[:2]"), (["-c"], "map(.id) | length"), (["-j"], ".[]"), (["-c"], ".[] | if .id? == 7000 then halt else .id? end"), (["-c"], ".[] | if .id? == 7000 then (1, error) else .id? end"), (["-ce"], "[.[] | if .id? == 7000 then halt else 1 end]"), (["-c"], ".[1]"), (["-c", "-s"], "length"), (["-c"], "[limit(3; .[])]"), (["--tab"], "map(.in?)")]: out.append((flags, f, text.encode()))
     for text in lines.values():
         for flags, f in [(["-c"], "."), (["-c"], ".id?"), (["-c"], ".id"), (["-c", "-s"], "length, .[7]"), (["-c", "-s"], "map(.id?)"), (["-c", "-n"], "[inputs | .id?] | length"), (["-c", "-n"], "reduce inputs as $x (0; . + 1)"), (["-r"], ".s?"), (["-R"], "length"), (["-c"], "[., input] | length"), (["-ce"], "select(.id? == 5)")]: out.append((flags, f, text.encode()))
     return out

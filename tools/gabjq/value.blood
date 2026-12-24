@@ -32,11 +32,13 @@ pub struct Heap {
     deep: u64
     /// A value was too deep for them or to be written as text. Nothing that came of it may be shown.
     too_deep: bool
+    /// A number was written that isn't the same when read again: one that is infinite or none.
+    changed: bool
 }
 
 const NOTHING: Value = Value { kind: .Null, a: 0, b: 0 }
 
-pub fn Heap.new() -> Heap { Heap { text: std.bytes.Bytes.new(), cells: [], rows: [], objects: [], slots: [], stamp: 1, opened: std.u64.MAX, opened_as: NOTHING, deep: 0, too_deep: false } }
+pub fn Heap.new() -> Heap { Heap { text: std.bytes.Bytes.new(), cells: [], rows: [], objects: [], slots: [], stamp: 1, opened: std.u64.MAX, opened_as: NOTHING, deep: 0, too_deep: false, changed: false } }
 
 pub fn Heap.mark(h: Heap) -> Mark { Mark { text: h.text.len(), cells: h.cells.len(), rows: h.rows.len(), objects: h.objects.len(), slots: h.slots.len() } }
 

@@ -39,7 +39,7 @@ priv fn index(mut r: Run, doc: Doc, v: Value, key: Value) -> Value fails { Fault
     if is_text(key) && (is_object(v) || v.kind is .Null) { return if v.kind is .Null { NOTHING } else { member_named(mut r.h, doc, v, key) ?? NOTHING } }
     if is_number(key) && (is_list(v) || v.kind is .Null) {
         if v.kind is .Null { return NOTHING }
-        let i = std.f64.floor(to_f64(r.h, doc, key))
+        let i = std.f64.trunc(to_f64(r.h, doc, key))
         if i < 0.0 { i += size(v).to_f64() }
         return if i >= 0.0 && i < size(v).to_f64() { element(mut r.h, doc, v, i.to_u64()) } else { NOTHING }
     }
@@ -219,7 +219,10 @@ priv fn del_sorted(mut r: Run, doc: Doc, v: Value, paths: [Vec<Value>], depth: u
     let drop: Vec<bool> = Vec.filled<bool>(all.len(), false)
     for key in gone {
         if is_number(key) {
-            let at = std.f64.trunc(to_f64(r.h, doc, key))
+            let given = to_f64(r.h, doc, key)
+            let at = std.f64.trunc(given)
+            // jq reads -0.5 as 0 but deletes nothing there.
+            if at == 0.0 && given < 0.0 { continue }
             if at < 0.0 { at += all.len().to_f64() }
             if at >= 0.0 && at < all.len().to_f64() { drop[at.to_u64()] = true }
         } else if is_object(key) {
@@ -996,7 +999,7 @@ priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, cou
         .Has => {
             if is_object(v) && is_text(a) { return yes(member_named(mut r.h, doc, v, a) is .Some(_)) }
             if is_list(v) && is_number(a) {
-                let i = to_f64(r.h, doc, a)
+                let i = std.f64.trunc(to_f64(r.h, doc, a))
                 return yes(i >= 0.0 && i < size(v).to_f64())
             }
             if v.kind is .Null { return yes(false) }

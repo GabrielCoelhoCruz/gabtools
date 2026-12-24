@@ -18,7 +18,11 @@ pub fn write(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64, mut out: std
         .Null => out.push_str("null")
         .False => out.push_str("false")
         .True => out.push_str("true")
-        .Num => push_f64(mut out, std.f64.from_bits(v.b))
+        .Num => {
+            let x = std.f64.from_bits(v.b)
+            if x - x != 0.0 { h.changed = true }
+            push_f64(mut out, x)
+        }
         .Digits => out.push_bytes(h.text.view_range(v.b, v.b + v.a.to_u64()))
         .DocDigits => push_digits(mut out, bytes(h, doc, v))
         .Str | .DocStr => std.json.push_str_bytes_with(mut out, bytes(h, doc, v), std.json.PutStrOptions { escape_del: true, escape_non_ascii: s.ascii })

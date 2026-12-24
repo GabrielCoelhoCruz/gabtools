@@ -167,17 +167,24 @@ pub fn read_list(text: [u8], from: Vec<u64>, mut at: u64) -> Option<Read> needs 
 priv enum Shape {
     /// `.[] | f`: prints what `f` gives for each. Without `f` the element itself.
     Apart { f: u32 },
-    /// `[.[] | f]` or `.`
-    Listed { f: u32 },
+    /// `[.[] | f]` or `.`. `rest` is what the filter does with that list.
+    Listed { f: u32, rest: u32 },
+    /// `length`
+    Counted,
     Whole,
 }
 
 priv fn shape_of(p: Program, root: u32) -> Shape {
     match p.steps[root] {
-        .Here => .Listed { f: NONE }
+        .Here => .Listed { f: NONE, rest: NONE }
+        .Native { name: .Length, .. } => .Counted
         .Each { of, .. } => if p.steps[of] is .Here { .Apart { f: NONE } } else { .Whole }
-        .Pipe { left, right } => if shape_of(p, left) is .Apart { f: NONE } { .Apart { f: right } } else { .Whole }
-        .List { body } if body != NONE => if shape_of(p, body) is .Apart { f } { .Listed { f } } else { .Whole }
+        .Pipe { left, right } => match shape_of(p, left) {
+            .Apart { f } => if f == NONE { .Apart { f: right } } else { .Whole }
+            .Listed { f, rest } => if f != NONE && rest == NONE { .Listed { f, rest: right } } else { .Whole }
+            _ => .Whole
+        }
+        .List { body } if body != NONE => if shape_of(p, body) is .Apart { f } { .Listed { f, rest: NONE } } else { .Whole }
         _ => .Whole
     }
 }
@@ -187,27 +194,61 @@ priv fn shape_of(p: Program, root: u32) -> Shape {
 pub fn on_list(job: Job, text: [u8], mut at: u64) -> Option<Vec<Done>> needs { Maths, std.tasks.Tasks } {
     let .Some(from) = list_cuts(text, at) else { return .None }
     let shape = shape_of(job.program, job.root)
-    if shape is .Whole {
-        let .Some(all) = read_list(text, from, mut at) else { return .None }
-        let doc = Doc { text, parts: move all.parts }
-        let failed: Option<bool> = .None
-        let halted: Option<u8> = .None
-        let r = runner(job)
-        let v = list_of(mut r.h, doc, all.starts)
-        let _ = step(mut r, job, doc, v, mut failed, mut halted)
-        return .Some([done_of(mut r, failed, halted, .None)])
-    }
-    let (listed, f) = match shape { .Apart { f } => (false, f), .Listed { f } => (true, f), .Whole => (false, NONE) }
+    if shape is .Whole { return on_whole(job, text, from, mut at) }
+    let counted = shape is .Counted
+    let (listed, f, rest) = match shape { .Apart { f } => (false, f, NONE), .Listed { f, rest } => (true, f, rest), _ => (false, NONE, NONE) }
+    // What goes on to the rest of the filter is written as short as it can be.
+    let inner = Job { program: job.program.clone(), root: f, h: job.h.clone(), style: if rest == NONE { job.style } else { COMPACT }, raw: job.raw, now: job.now }
     let numbers: Vec<u64> = [i for i in 0..from.len()]
-    let pieces = std.tasks.par_map_dynamic(numbers, 1) { i => run_piece(job, text, from[i], if i + 1 < from.len() { from[i + 1] } else { text.len() }, listed, f) }
-    let stops: Vec<Option<u64>> = [p.1 for p in pieces]
+    let pieces = std.tasks.par_map_dynamic(numbers, 1) { i => run_piece(inner, text, from[i], if i + 1 < from.len() { from[i + 1] } else { text.len() }, listed, counted) }
+    let stops: Vec<Option<u64>> = [p.stop for p in pieces]
+    let start = at
     if !fits(text, from, stops, mut at) { return .None }
-    .Some(put_together(job, move pieces, listed))
+    if counted {
+        let r = runner(job)
+        let sum: u64 = 0
+        for p in pieces { sum += p.count }
+        let _ = run_step(mut r, job, Doc { text, parts: [[]] }, NONE, number(sum.to_f64()), mut .None, mut .None)
+        return .Some([done_of(mut r, .Some(false), .None, .None)])
+    }
+    let changed = pieces.any { p => p.changed }
+    let all = put_together(inner, move pieces, listed)
+    let end = all[all.len() - 1]
+    if rest == NONE || end.failed is .Some(true) || end.halted is .Some(_) { return .Some(all) }
+    if changed {
+        at = start
+        return on_whole(job, text, from, mut at)
+    }
+    // The rest gets the list as text. That is mostly much shorter than all that was read.
+    let made = std.bytes.Bytes.new()
+    for d in all { made.push_bytes(d.out) }
+    let after = Job { program: job.program.clone(), root: rest, h: job.h.clone(), style: job.style, raw: job.raw, now: job.now }
+    let from_start: u64 = 0
+    let last = run_all(after, made, 1, mut from_start)
+    let errors = ""
+    for d in all { errors.push(d.errors) }
+    last.errors = "${errors}${last.errors}"
+    .Some([last])
 }
 
-/// Runs a filter on the elements of a list between two places, each while it is read. Gives the place where it stopped,
-/// if all was in order. An error ends the filter, but the rest still has to be read.
-priv fn run_piece(job: Job, text: [u8], from: u64, to: u64, listed: bool, f: u32) -> (Done, Option<u64>) needs { Maths } {
+/// Reads all of a list, then runs the filter on it.
+priv fn on_whole(job: Job, text: [u8], from: Vec<u64>, mut at: u64) -> Option<Vec<Done>> needs { Maths, std.tasks.Tasks } {
+    let .Some(all) = read_list(text, from, mut at) else { return .None }
+    let doc = Doc { text, parts: move all.parts }
+    let failed: Option<bool> = .None
+    let halted: Option<u8> = .None
+    let r = runner(job)
+    let v = list_of(mut r.h, doc, all.starts)
+    let _ = step(mut r, job, doc, v, mut failed, mut halted)
+    .Some([done_of(mut r, failed, halted, .None)])
+}
+
+/// What came of a piece of a list. `stop` is the place where it ended, if all in it was in order.
+priv struct Ran { done: Done, stop: Option<u64>, count: u64, changed: bool }
+
+/// Runs a filter on the elements of a list between two places, each while it is read, or only counts them. An error ends
+/// the filter, but the rest still has to be read.
+priv fn run_piece(job: Job, text: [u8], from: u64, to: u64, listed: bool, counted: bool) -> Ran needs { Maths } {
     let r = runner(job)
     r.inside = listed
     let mark = r.h.mark()
@@ -215,29 +256,32 @@ priv fn run_piece(job: Job, text: [u8], from: u64, to: u64, listed: bool, f: u32
     let halted: Option<u8> = .None
     let at = from
     let good = (try std.bytes.validate_utf8(text[from..to])) is .Ok(_)
-    let running = true
+    let running = !counted
+    let count: u64 = 0
     let reader = Reader.new()
     let doc = Doc { text, parts: [[]] }
     while good && at < to {
         doc.parts[0].clear()
         if (try read_value(text, mut at, mut reader, mut doc.parts[0])) is .Err(_) { good = false; break }
+        count += 1
         if running {
-            running = run_step(mut r, job, doc, f, at_node(doc, 0), mut ended, mut halted) && !(ended is .Some(true))
+            running = run_step(mut r, job, doc, job.root, at_node(doc, 0), mut ended, mut halted) && !(ended is .Some(true))
             r.reset(mark)
         }
         at = skip_blank(text, at)
         if at >= text.len() || text[at] != ',' { break }
         at = skip_blank(text, at + 1)
     }
-    (done_of(mut r, ended, halted, .None), if good { .Some(at) } else { .None })
+    Ran { done: done_of(mut r, ended, halted, .None), stop: if good { .Some(at) } else { .None }, count, changed: r.h.changed }
 }
 
 /// What the pieces printed, one after the other, up to the first error or halt. The last says what it all came to.
-priv fn put_together(job: Job, move pieces: Vec<(Done, Option<u64>)>, listed: bool) -> Vec<Done> needs { Maths } {
+priv fn put_together(job: Job, move pieces: Vec<Ran>, listed: bool) -> Vec<Done> needs { Maths } {
     let out: Vec<Done> = []
     let end = done_of(mut runner(job), .Some(false), .None, .None)
     let first = true
-    for (d, _stop) in move pieces {
+    for p in move pieces {
+        let Ran { done: d, .. } = move p
         if listed && first && d.out.len() > 0 {
             // It starts with the comma that stands before every element.
             d.out.consume(1)
