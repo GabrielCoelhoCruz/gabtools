@@ -14,6 +14,21 @@ for d in (x for x in sys.argv[1:] if x != '--seed'):
     for word in ('import', 'TODO', 'fn [a-z]+\\(', '^#', 'zzzqqq'):
         want = sum(int(l.rsplit(b':', 1)[1]) for l in out('rg', '--no-config', '--no-ignore-global', '-c', '--with-filename', word, d).splitlines())
         got = re.search(rb'^(\d+) matching', out(B+'look', word, d), re.M); say(got and int(got[1]) == want, 'look', d, word, got and got[1], want)
+        # Names only, files chosen by name, and lines around matches: line numbers and marks as rg gives them.
+        for g in ([], ['-g', '*.md'], ['-g', '*.{json,md}'], ['-g', '!*.md']):
+            say(sorted(out(B+'look', '-l', *g, word, d).split()) == sorted(out('rg', '-l', *g, word, d).split()), 'look -l', g, d, word)
+        for o in (['-C1'], ['-A3'], ['-B2'], ['-A1', '-B4']):
+            want = {}
+            for l in out('rg', '-n', '--heading', '--color=never', '--sort=path', '-g', '*.md', *o, word, d).split(b'\n'):
+                m = re.match(rb'(\d+)([:-])', l)
+                if m: want[name].append(m[1] + m[2])
+                elif l and l != b'--': name = l; want[name] = []
+            got = {}
+            for l in out(B+'look', '-m', '999999', '-n', '999999', '-g', '*.md', *o, word, d).split(b'\n')[:-2]:
+                m = re.match(rb'  (\d+)([:-])', l)
+                if m: got[name].append(m[1] + m[2])
+                elif not l.startswith(b'  '): name = l; got[name] = []
+            say(got == want, 'look, lines around', o, d, word)
     for o in ([], ['-a']):
         want = sorted(out(FD, '--no-global-ignore-file', '-t', 'f', *(['-u'] if o else []), '.', d).splitlines()); got = sorted(out(B+'files', *o, '-n', '0', '*', d).splitlines())
         say(want == got, 'files', o, d, len(want), len(got), list(set(want) ^ set(got))[:4])

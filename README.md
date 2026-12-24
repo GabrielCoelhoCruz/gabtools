@@ -37,6 +37,8 @@ Small command line tools for working with coding agents, written in [Blood](http
 ```sh
 look useState src               # 5 lines a file, 60 in all, and the full count
 look src/app.ts:10-40 b.ts:7    # these lines
+look -l useState src            # only the names of all files with a match
+look -g '*.ts' -C2 useState src # only in these files, with two lines around
 ghlook 42                       # or a link; -R owner/repo
 procs :3000                     # who listens there
 onbox myserver -b dist -- make release
