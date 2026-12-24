@@ -19,6 +19,27 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
   sha256                   checksums, as shasum -a 256 prints them
   basename PATH [SUFFIX]   the last part of a path
   dirname PATH             a path without its last part
+
+  tr [-Ccds] SET1 [SET2]   changes, deletes or squeezes bytes
+  nl [-ba] [-w N] [-s TEXT] [-n ln|rn|rz] [-v N] [-i N]   numbers lines
+  base64 [-d] [-b N] [-i FILE] [-o FILE]
+  tee [-a] FILE...         standard input to the files and on
+  md5 [-qr] [-s TEXT]      as macOS prints it
+  sha1, sha384, sha512     checksums, as shasum prints them
+  b3                       BLAKE3 on all cores, as b3sum prints it
+
+  cp [-Rapfnv] FROM... TO  a copy takes its place only when it is complete;
+                           -R copies links, -r follows them, as on macOS
+  mv [-fnv] FROM... TO
+  rm [-rdfv] FILE...       never /, ., .. or the home folder
+  mkdir [-pv] [-m MODE], touch [-acmh] [-r FILE | -t TIME], chmod [-Rh] MODE
+  ln [-sfnv] FILE... NAME, readlink [-fn], realpath [-q], mktemp [-dqu] [-t NAME | -p FOLDER]
+
+  date [-u] [-r SECONDS|FILE] [-v SHIFT] [-j -f FORMAT TIME] [-I | -R | +FORMAT]
+  sleep TIME...            seconds, or with s, m, h or d
+  env [-i] [-u NAME] [NAME=VALUE]... [COMMAND], nice [-n N] COMMAND
+  timeout [-fp] [-s SIGNAL] [-k TIME] TIME COMMAND    status 124 when time is up
+  true, false
 "#
 
 pub struct Refused { why: str }
@@ -585,6 +606,8 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio, std.os.L
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let more = provide { Sys, std.os.Libc, std.tasks.PoolTasks } { run_more(std.os.args_bytes().view_of()) }
+    if more is .Some(status) { return status }
     let words = std.os.args()
     let tool: str = if words.is_empty() { "--help" } else { words[0].clone() }
     try {

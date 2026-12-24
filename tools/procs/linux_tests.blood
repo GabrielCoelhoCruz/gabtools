@@ -1,0 +1,32 @@
+namespace procs
+
+test "a process whose name has brackets and blanks" {
+    let d = "4711 (a) (b c) S 1 4711 4711 0 -1 4194304 59 0 1 0 250 50 7 7 20 0 1 0 410704928 2916352 353 18446744073709551615 9 9\n"
+    let .Some(p) = read_stat(d) else { fail NotFound {} }
+    assert p.pid == 4_711 && p.name == "a) (b c" && p.memory == 353 * 4_096 && p.cpu_ns == 3_000_000_000
+    for bad in ["", "1 (x", "1 (x) S 1 2", ") 1 ("] { assert read_stat(bad) is .None }
+}
+
+test "listening sockets of both kinds" {
+    let rest = "00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 855933687 1 0 100 0 0 10 0"
+    for (address, open) in [("0100007F", false), ("00000000", true), ("0A01A8C0", true), ("00000000000000000000000000000000", true), ("00000000000000000000000001000000", false), ("0000000000000000FFFF00000100007F", false), ("0000000000000000FFFF00000A01A8C0", true)] {
+        let .Some(e) = read_ear("   0: ${address}:0BB8 ${rest}") else { fail NotFound {} }
+        assert e.port == 3_000 && e.inode == 855_933_687 && e.open == open
+    }
+    assert read_ear("   0: 0100007F:0BB8 0100007F:0016 01 00000000:00000000 00:00000000 00000000  1000        0 12 1 0") is .None
+}
+
+test "the number of a socket" {
+    assert socket_number("socket:[855]") == 855 && socket_number("pipe:[855]") == 0 && socket_number("/dev/null") == 0 && socket_number("") == 0
+}
+
+test "a list is shared out without gaps" {
+    for n in [0u64, 1, 127, 128, 129, 1_000] {
+        let next: u64 = 0
+        for (from, to) in shares(n) {
+            assert from == next && to >= from
+            next = to
+        }
+        assert next == n
+    }
+}

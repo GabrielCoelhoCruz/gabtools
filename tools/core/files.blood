@@ -1,0 +1,374 @@
+/// `touch`, `mkdir`, `mktemp`, `ln`, `readlink`, `realpath` and `chmod`.
+namespace core
+
+const NOW: i64 = std.os.UTIME_NOW
+const KEEP: i64 = std.os.UTIME_OMIT
+
+/// `[[CC]YY]MMDDhhmm[.SS]` in local time.
+pub fn read_stamp(text: [u8], this_year: i32) -> Moment fails { Refused } {
+    let point = std.bytes.find_byte(text, 0, text.len(), '.')
+    let main = text[0..point]
+    let bad = "${show(text)} is no time like 202412312359.59"
+    if !(main.len() == 8 || main.len() == 10 || main.len() == 12) || (point < text.len() && text.len() != point + 3) { fail Refused { why: bad } }
+    for i in 0..text.len() { if i != point && (text[i] < '0' || text[i] > '9') { fail Refused { why: bad } } }
+    let two = main.len() - 8
+    let year = this_year
+    if two == 4 { year = (whole(main[0..4])?).to_i32() }
+    if two == 2 {
+        let y = (whole(main[0..2])?).to_i32()
+        year = if y < 69 { 2000 + y } else { 1900 + y }
+    }
+    let m = Moment { f: [0; 9], pad: 0, offset: 0, zone: 0 }
+    if point < text.len() { m.f[0] = (whole(text[point + 1..text.len()])?).to_i32() }
+    m.f[1] = (whole(main[two + 6..two + 8])?).to_i32()
+    m.f[2] = (whole(main[two + 4..two + 6])?).to_i32()
+    m.f[3] = (whole(main[two + 2..two + 4])?).to_i32()
+    m.f[4] = (whole(main[two..two + 2])?).to_i32() - 1
+    m.f[5] = year - 1900
+    m.f[8] = -1
+    if m.f[0] > 60 || m.f[1] > 59 || m.f[2] > 23 || m.f[3] < 1 || m.f[3] > 31 || m.f[4] < 0 || m.f[4] > 11 { fail Refused { why: bad } }
+    m
+}
+
+fn touch(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "achm", "rt", [])?
+    if g.rest.is_empty() { fail Refused { why: "touch [-acm] [-r FILE | -t TIME] FILE..." } }
+    // Access and change time, each in seconds and nanoseconds.
+    let times: [i64; 4] = [0, NOW, 0, NOW]
+    if value(g, 'r') is .Some(name) {
+        let s = look(HERE, name.view_of(), 0)
+        if s.code != 0 { fail Refused { why: "${show(name.view_of())}: ${reason(s.code)}" } }
+        times = [s.read.sec, s.read.nsec, s.changed.sec, s.changed.nsec]
+    }
+    if value(g, 't') is .Some(text) {
+        if has(g, 'r') { fail Refused { why: "-r and -t exclude each other" } }
+        let m = read_stamp(text.view_of(), local(now().sec).f[5] + 1900)?
+        let t = Sys.sys_mktime(mut m)
+        times = [t, 0, t, 0]
+    }
+    if has(g, 'a') && !has(g, 'm') { times[3] = KEEP }
+    if has(g, 'm') && !has(g, 'a') { times[1] = KEEP }
+    let itself = has(g, 'h')
+    for name in g.rest {
+        let path = c_text(name.view_of())
+        // Setting the time is the whole job for a file that exists, so that is tried first.
+        let code: i32 = try { Sys.sys_times(HERE, path.view_of(), times, if itself { NO_FOLLOW } else { 0 })? } catch { std.os.Errno { code } => code }
+        if code == std.os.ENOENT {
+            if has(g, 'c') || itself { continue }
+            code = try {
+                let fd = Sys.sys_open(HERE, path.view_of(), O_WRITE | O_CREATE | O_CLOEXEC, 0x1b6)?
+                close(fd)
+                if times[1] == NOW && times[3] == NOW { 0 } else { Sys.sys_times(HERE, path.view_of(), times, 0)? }
+            } catch { std.os.Errno { code } => code }
+        }
+        if code != 0 { complain(mut c, name.view_of(), reason(code)) }
+    }
+}
+
+fn make_folder(name: [u8], mode: u32) -> i32 needs { Sys, std.os.Libc } { try { Sys.sys_mkdir(HERE, c_text(name).view_of(), mode)? } catch { std.os.Errno { code } => code } }
+
+fn mkdir(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "pv", "m", [("parents", 'p'), ("mode", 'm'), ("verbose", 'v')])?
+    if g.rest.is_empty() { fail Refused { why: "mkdir [-pv] [-m MODE] FOLDER..." } }
+    let mode: u32 = 0x1ff
+    let exact = false
+    if value(g, 'm') is .Some(text) {
+        mode = read_mode(text.view_of(), 0x1ff, true, 0)?
+        exact = true
+    }
+    for name in g.rest {
+        let path = name.view_of()
+        let code = make_folder(path, mode)
+        let made: Vec<u64> = []
+        if code == 0 { made.push(path.len()) }
+        if has(g, 'p') && code != 0 {
+            // From the top down. What exists already is fine, as long as it is a folder in the end.
+            for k in 1..path.len() + 1 {
+                if k < path.len() && (path[k] != '/' || path[k - 1] == '/') { continue }
+                code = make_folder(path[0..k], if k == path.len() { mode } else { 0x1ff })
+                if code == 0 { made.push(k) }
+            }
+            if code != 0 && look(HERE, path, 0).kind == .Folder { code = 0 }
+        }
+        if code != 0 {
+            complain(mut c, path, reason(code))
+            continue
+        }
+        // The mask of the shell doesn't hold for a mode that was asked for.
+        if exact && made.len() > 0 { try { let _ = Sys.sys_chmod(HERE, c_text(path).view_of(), mode, 0)? } catch { std.os.Errno { code } => complain(mut c, path, reason(code)) } }
+        if has(g, 'v') { for k in made {
+            c.out.push_bytes(path[0..k])
+            c.out.push_byte('\n')
+        } }
+    }
+}
+
+fn mktemp(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "dqu", "pt", [("directory", 'd'), ("dry-run", 'u'), ("quiet", 'q'), ("tmpdir", 'p')])?
+    let folder = value(g, 'p') ?? (std.os.env_bytes("TMPDIR") ?? own("/tmp"))
+    if folder.len() == 0 { folder = own("/tmp") }
+    let shapes: Vec<std.bytes.Bytes> = []
+    if value(g, 't') is .Some(start) {
+        let name = own(start.view_of())
+        name.push_str(".XXXXXXXXXX")
+        shapes.push(within(folder.view_of(), name.view_of()))
+    } else if g.rest.is_empty() { shapes.push(within(folder.view_of(), "tmp.XXXXXXXXXX")) }
+    for name in g.rest { shapes.push(if has(g, 'p') { within(folder.view_of(), name.view_of()) } else { name.clone() }) }
+    for shape in shapes {
+        let text = shape.view_of()
+        let end = text.len()
+        while end > 0 && text[end - 1] == 'X' { end -= 1 }
+        // macOS would take the name as it is, which nobody means who asks for a new one.
+        if text.len() - end < 3 { fail Refused { why: "${show(text)} needs at least three X at its end" } }
+        let name = own(text[0..end])
+        let code: i32 = std.os.EEXIST
+        for _k in 0..100 {
+            if code != std.os.EEXIST { break }
+            name.truncate(end)
+            code = try {
+                push_random(mut name, text.len() - end)?
+                if has(g, 'u') { if look(HERE, name.view_of(), NO_FOLLOW).kind == .Missing { 0 } else { std.os.EEXIST } } else if has(g, 'd') { make_folder(name.view_of(), 0x1c0) } else {
+                    close(open(HERE, name.view_of(), O_WRITE | O_CREATE | O_NEW, 0x180)?)
+                    0
+                }
+            } catch { std.os.Errno { code } => code }
+        }
+        if code != 0 {
+            if has(g, 'q') { c.status = 1 } else { complain(mut c, name.view_of(), reason(code)) }
+            continue
+        }
+        c.out.push_bytes(name.view_of())
+        c.out.push_byte('\n')
+    }
+}
+
+/// A name beside `name` that nothing has yet, for what then takes its place in one step.
+fn beside(name: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let b = own(folder_part(name))
+    b.push_str(".core-")
+    push_random(mut b, 12)?
+    b
+}
+
+fn ln(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "fhnsv", "", [("symbolic", 's'), ("force", 'f'), ("no-dereference", 'n'), ("verbose", 'v')])?
+    let n = g.rest.len()
+    if n == 0 { fail Refused { why: "ln [-sfnv] FILE... [NAME or FOLDER]" } }
+    let last: [u8] = if n == 1 { "." } else { g.rest[n - 1].view_of() }
+    let keeps = has(g, 'h') || has(g, 'n')
+    let there = look(HERE, last, NO_FOLLOW)
+    let into = there.kind == .Folder || (there.kind == .Link && !keeps && look(HERE, last, 0).kind == .Folder)
+    if n > 2 && !into { fail Refused { why: "${show(last)} is no folder" } }
+    for i in 0..std.num.max<u64>(n, 2) - 1 {
+        let from = g.rest[i].view_of()
+        let name = if into { if n == 1 { own(last_part(from)) } else { within(last, last_part(from)) } } else { own(last) }
+        try { link_one(from, name.view_of(), has(g, 's'), has(g, 'f'))? } catch { std.os.Errno { code } => {
+            complain(mut c, name.view_of(), reason(code))
+            continue
+        } }
+        if has(g, 'v') {
+            c.out.push_bytes(name.view_of())
+            c.out.push_str(if has(g, 's') { " -> " } else { " => " })
+            c.out.push_bytes(from)
+            c.out.push_byte('\n')
+        }
+    }
+}
+
+/// With `over`, the new link is made beside the old name and then takes its place, so there is always one of the two.
+priv fn link_one(from: [u8], name: [u8], soft: bool, over: bool) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let old = look(HERE, name, NO_FOLLOW)
+    let first = own(name)
+    // A file linked to its own name would be lost.
+    if over && old.kind != .Missing && same_name(if soft { within(folder_part(name), from) } else { own(from) }, name) { fail std.os.Errno { code: std.os.EEXIST } }
+    if over && old.kind == .Folder { fail std.os.Errno { code: std.os.EISDIR } }
+    if over && old.kind != .Missing {
+        // Two names of one file: the system would leave both as they are.
+        if !soft && same(old, look(HERE, from, NO_FOLLOW)) { return }
+        first = beside(name)?
+    }
+    let to = c_text(first.view_of())
+    // A hard link to a link means the file behind it, as on macOS.
+    if soft { let _ = Sys.sys_symlink(c_text(from).view_of(), HERE, to.view_of())? } else {
+        if look(HERE, from, 0).kind == .Folder { fail std.os.Errno { code: std.os.EISDIR } }
+        let _ = Sys.sys_link(HERE, c_text(from).view_of(), HERE, to.view_of(), if std.os.linux() { 0x400 } else { 0x40 })?
+    }
+    if first.len() == name.len() && std.bytes.eq(first.view_of(), name) { return }
+    try { let _ = Sys.sys_rename(HERE, to.view_of(), HERE, c_text(name).view_of())? } catch { std.os.Errno { code } => {
+        let _ = try Sys.sys_unlink(HERE, to.view_of(), 0)
+        fail std.os.Errno { code }
+    } }
+}
+
+/// Whether two paths are one name in one folder.
+priv fn same_name(a: std.bytes.Bytes, b: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let (x, y) = (folder_part(a.view_of()), folder_part(b))
+    std.bytes.eq(last_part(a.view_of()), last_part(b)) && same(look(HERE, if x.len() == 0 { "." } else { x }, 0), look(HERE, if y.len() == 0 { "." } else { y }, 0))
+}
+
+fn readlink(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "fn", "", [("canonicalize", 'f'), ("no-newline", 'n')])?
+    if g.rest.is_empty() { fail Refused { why: "readlink [-fn] FILE..." } }
+    for name in g.rest {
+        let found: Option<std.bytes.Bytes> = if has(g, 'f') { real_or_last(name.view_of()) } else { try link_text(HERE, name.view_of()) }
+        let .Some(text) = found else {
+            // Without a message, as on macOS.
+            c.status = 1
+            continue
+        }
+        if has(g, 'f') && look(HERE, text.view_of(), 0).code != 0 { c.status = 1 }
+        c.out.push_bytes(text.view_of())
+        if !has(g, 'n') { c.out.push_byte('\n') }
+    }
+}
+
+/// The path without links. Where a link leads to a name that doesn't exist yet, that name.
+priv fn real_or_last(path: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    if real(path) is .Some(p) { return .Some(p) }
+    let at = own(path)
+    for _k in 0..40 {
+        let s = look(HERE, at.view_of(), NO_FOLLOW)
+        if s.kind == .Link {
+            let text = link_text(HERE, at.view_of()) ?? std.bytes.Bytes.new()
+            at = if text.len() > 0 && text.view_of()[0] == '/' { move text } else { within(folder_part(at.view_of()), text.view_of()) }
+            continue
+        }
+        if s.code != std.os.ENOENT || std.bytes.eq(at.view_of(), path) { return .None }
+        let folder = folder_part(at.view_of())
+        let .Some(above) = real(if folder.len() == 0 { "." } else { folder }) else { return .None }
+        return .Some(within(above.view_of(), last_part(at.view_of())))
+    }
+    .None
+}
+
+fn realpath(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "q", "", [("quiet", 'q')])?
+    if g.rest.is_empty() { g.rest.push(own(".")) }
+    for name in g.rest {
+        let .Some(path) = real(name.view_of()) else {
+            let code = look(HERE, name.view_of(), 0).code
+            if has(g, 'q') { c.status = 1 } else { complain(mut c, name.view_of(), reason(if code == 0 { std.os.EACCES } else { code })) }
+            continue
+        }
+        c.out.push_bytes(path.view_of())
+        c.out.push_byte('\n')
+    }
+}
+
+/// The permissions that `text`, `755` or `u+x,go-w`, makes of `was`.
+pub fn read_mode(text: [u8], was: u32, folder: bool, mask: u32) -> u32 fails { Refused } {
+    let bad = "${show(text)} is no mode like 755 or u+x,go-w"
+    if text.len() == 0 { fail Refused { why: bad } }
+    if text[0] >= '0' && text[0] <= '9' {
+        let mode: u32 = 0
+        if text.len() > 5 { fail Refused { why: bad } }
+        for b in text {
+            if b < '0' || b > '7' { fail Refused { why: bad } }
+            mode = mode * 8 + (b - '0').to_u32()
+        }
+        if mode > 0xfff { fail Refused { why: bad } }
+        return mode
+    }
+    let mode = was
+    let i: u64 = 0
+    loop {
+        let who: u32 = 0
+        while i < text.len() {
+            let bits: u32 = match text[i] { 'u' => 0x9c0, 'g' => 0x438, 'o' => 0x207, 'a' => 0xfff, _ => 0 }
+            if bits == 0 { break }
+            who |= bits
+            i += 1
+        }
+        let acts = false
+        while i < text.len() && text[i] != ',' {
+            let op = text[i]
+            if op != '+' && op != '-' && op != '=' { fail Refused { why: bad } }
+            acts = true
+            i += 1
+            let bits: u32 = 0
+            while i < text.len() && text[i] != ',' && text[i] != '+' && text[i] != '-' && text[i] != '=' {
+                bits |= match text[i] {
+                    'r' => 0x124
+                    'w' => 0x92
+                    'x' => 0x49
+                    'X' => if folder || was & 0x49 != 0 { 0x49 } else { 0 }
+                    's' => 0xc00
+                    't' => 0x200
+                    'u' => (mode >> 6 & 7) * 0x49
+                    'g' => (mode >> 3 & 7) * 0x49
+                    'o' => (mode & 7) * 0x49
+                    _ => fail Refused { why: bad }
+                }
+                i += 1
+            }
+            // Without a letter for whom, everyone is meant, but the mask of the shell holds.
+            let reach: u32 = if who != 0 { who } else { 0xfff }
+            bits &= if who != 0 { who } else { 0xfff & ~mask }
+            mode = match op {
+                '+' => mode | bits
+                '-' => mode & ~bits
+                _ => mode & ~reach | bits
+            }
+        }
+        if !acts { fail Refused { why: bad } }
+        if i >= text.len() { break }
+        i += 1
+    }
+    mode
+}
+
+fn chmod(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    // `-w` and `-x` are modes, not options.
+    let from: u64 = 0
+    while from < words.len() && words[from].len() > 1 && words[from].byte(0) == '-' && (words[from].byte(1) == 'R' || words[from].byte(1) == 'h' || words[from].byte(1) == '-' || words[from].byte(1) == 'v' || words[from].byte(1) == 'f') { from += 1 }
+    let g = given(words[0..from], "Rh", "", [("recursive", 'R')])?
+    if g.rest.len() > 0 || words.len() < from + 2 { fail Refused { why: "chmod [-Rh] MODE FILE..." } }
+    let text = words[from].view_of()
+    let mask = Sys.sys_umask(0)
+    let _ = Sys.sys_umask(mask)
+    let _ = read_mode(text, 0, false, mask)?
+    for name in words[from + 1..words.len()] { chmod_one(mut c, HERE, name.view_of(), name.view_of(), text, mask, has(g, 'R'), has(g, 'h'), true)? }
+}
+
+/// `top` is a name from the command line. Below it, links are left alone, so nothing outside the folder changes.
+priv fn chmod_one(mut c: Call, dir: i32, name: [u8], shown: [u8], text: [u8], mask: u32, deep: bool, itself: bool, top: bool) needs { Sys, std.os.Libc } fails { Refused } {
+    let s = look(dir, name, if top && !itself && !deep { 0 } else { NO_FOLLOW })
+    if s.code != 0 { return complain(mut c, shown, reason(s.code)) }
+    if s.kind == .Link && !itself { return }
+    let mode = read_mode(text, s.mode, s.kind == .Folder, mask)?
+    // A folder that is about to lose its rights is read before, one that gains them after.
+    let opens = mode & 0x140 == 0x140
+    if opens { set_mode(mut c, dir, name, shown, mode, s, itself) }
+    if deep && s.kind == .Folder {
+        let fd: i32 = try { std.os.DirFd.into_raw(open_folder(dir, name, !top)?) } catch { std.os.Errno { code } => {
+            complain(mut c, shown, reason(code))
+            -1
+        } }
+        if fd >= 0 {
+            for (child, _kind) in entries(fd, mut c, shown) { chmod_one(mut c, fd, child.view_of(), within(shown, child.view_of()).view_of(), text, mask, true, itself, false)? }
+            close(fd)
+        }
+    }
+    if !opens { set_mode(mut c, dir, name, shown, mode, s, itself) }
+}
+
+priv fn set_mode(mut c: Call, dir: i32, name: [u8], shown: [u8], mode: u32, was: Seen, itself: bool) needs { Sys, std.os.Libc } {
+    if mode == was.mode { return }
+    try { let _ = Sys.sys_chmod(dir, c_text(name).view_of(), mode, if itself { NO_FOLLOW } else { 0 })? } catch { std.os.Errno { code } => complain(mut c, shown, reason(code)) }
+}
+
+/// Opens a folder; with `strict` not through a link.
+fn open_folder(dir: i32, name: [u8], strict: bool) -> std.os.DirFd needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    std.os.DirFd.from_raw(open(dir, name, O_NONBLOCK | std.os.o_directory() | (if strict { std.os.o_nofollow() } else { 0 }), 0)?)
+}
+
+/// What is in an open folder, without `.` and `..`, and what each is as far as the folder says.
+fn entries(fd: i32, mut c: Call, shown: [u8]) -> Vec<(std.bytes.Bytes, u8)> needs { Sys, std.os.Libc } {
+    let out: Vec<(std.bytes.Bytes, u8)> = []
+    let dir = std.os.DirFd.from_raw(fd)
+    defer { let _ = std.os.DirFd.into_raw(move dir) }
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    try { while cursor.next(dir, mut buf, 32_768)? is .Some(e) { out.push((own(buf.view_range(e.name_off, e.name_off + e.name_len)), e.dtype)) } } catch { std.os.Errno { code } => complain(mut c, shown, reason(code)) }
+    out
+}

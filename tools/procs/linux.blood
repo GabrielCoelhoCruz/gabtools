@@ -1,0 +1,242 @@
+/// The same answers on Linux, read from `/proc`.
+///
+/// Every program can be seen there, those of other users too. Only whose sockets are whose stays hidden, so a port
+/// of another user is listed without its program.
+namespace procs
+
+@target(os: "linux", os: "macos")
+shareable extern service Files {
+    fn open(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "openat";
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn link(dir: i32, @ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+/// Fewer processes than this are read faster by one core alone.
+const MANY: u64 = 128
+
+const CLOEXEC: i32 = 0x8_0000
+
+/// Reads the start of a file, in one go. Files in `/proc` are made when they are read, so half of one is no use.
+priv fn start_of(path: str, mut into: [u8]) -> u64 needs { Files } {
+    let fd: i32 = try { Files.open(std.os.AT_FDCWD, "${path}\0", CLOEXEC)? } catch { std.os.Errno { .. } => return 0 }
+    let n: i64 = try { Files.read(fd, mut into)? } catch { std.os.Errno { .. } => 0 }
+    let _ = Files.close(fd)
+    n.to_u64()
+}
+
+/// The numbers among the names in a folder: processes in `/proc`, open files in `/proc/PID/fd`.
+priv fn numbers_in(path: str) -> Vec<u64> needs { Files, std.os.Libc } {
+    let out: Vec<u64> = []
+    let fd: i32 = try { Files.open(std.os.AT_FDCWD, "${path}\0", CLOEXEC | std.os.o_directory())? } catch { std.os.Errno { .. } => return out }
+    let dir = std.os.DirFd.from_raw(fd)
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        // A process that ended meanwhile has nothing more to list.
+        let .Some(e) = cursor.next(dir, mut buf, 32_768) ?? .None else { break }
+        let n: u64 = 0
+        let good = true
+        for b in buf.view_range(e.name_off, e.name_off + e.name_len) { if b >= '0' && b <= '9' && n < 1_000_000_000 { n = n * 10 + (b - '0').to_u64() } else { good = false } }
+        if good { out.push(n) }
+    }
+    dir.close_quiet()
+    out
+}
+
+/// What `/proc/PID/stat` tells. The name is in brackets and may hold brackets and blanks itself, so the last one counts.
+pub fn read_stat(d: [u8]) -> Option<Process> {
+    let open = std.bytes.find_byte(d, 0, d.len(), '(')
+    let .Some(shut) = std.bytes.rfind_byte(d, ')') else { return .None }
+    if open >= shut { return .None }
+    // The numbers after the name. The first is field 3, a letter.
+    let field: u64 = 3
+    let pid: u64 = 0
+    for b in d[0..open] { if b >= '0' && b <= '9' { pid = pid * 10 + (b - '0').to_u64() } }
+    let ticks: u64 = 0
+    let pages: u64 = 0
+    let n: u64 = 0
+    for i in shut + 2..d.len() {
+        if d[i] >= '0' && d[i] <= '9' { if n < 1_000_000_000_000_000_000 { n = n * 10 + (d[i] - '0').to_u64() } } else if d[i] == ' ' {
+            if field == 14 || field == 15 { ticks += n }
+            if field == 24 {
+                pages = n
+                break
+            }
+            field += 1
+            n = 0
+        }
+    }
+    if field < 24 { return .None }
+    let name = std.text.from_utf8_lossy(d[open + 1..shut])
+    // Linux tells times in hundredths of a second.
+    .Some(Process { pid, path: name.clone(), name: move name, memory: pages * 4_096, cpu_ns: ticks * 10_000_000 })
+}
+
+/// The program behind a process. Others' links can't be read, but the words they were started with can.
+priv fn named(move p: Process) -> Process needs { Files } {
+    let buf: [u8; 4096] = [0; 4096]
+    let sure = true
+    let n: u64 = try { Files.link(std.os.AT_FDCWD, "/proc/${p.pid}/exe\0", mut buf)?.to_u64() } catch { std.os.Errno { code } => {
+        // A thread of the kernel has no program, and only names of 15 bytes are cut.
+        if code == std.os.ENOENT || p.name.len() < 15 { return move p }
+        sure = false
+        let got = start_of("/proc/${p.pid}/cmdline", mut buf)
+        std.bytes.find_byte(buf, 0, got, 0)
+    } }
+    let path = std.text.from_utf8_lossy(buf[0..n])
+    // A program whose file was replaced since it started, as by an upgrade.
+    if path.ends_with(" (deleted)") { path = path[0..path.len() - 10].clone() }
+    let slash = if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 }
+    let name = path[slash..path.len()].clone()
+    // The words can be anything. They count only where they go on from the short name.
+    if name != "" && (sure || name.starts_with(p.name)) {
+        p.name = move name
+        p.path = move path
+    }
+    move p
+}
+
+priv fn read_process(pid: u64) -> Option<Process> needs { Files } {
+    let buf: [u8; 1024] = [0; 1024]
+    let n = start_of("/proc/${pid}/stat", mut buf)
+    let .Some(p) = read_stat(buf[0..n]) else { return .None }
+    .Some(named(move p))
+}
+
+/// Pieces of a list for the workers; a single one if it is short.
+priv fn shares(n: u64) -> Vec<(u64, u64)> {
+    let size: u64 = if n < MANY { std.num.max<u64>(n, 1) } else { 32 }
+    [(i * size, std.num.min<u64>((i + 1) * size, n)) for i in 0..(n + size - 1) / size]
+}
+
+fn linux_processes() -> Vec<Process> needs { Files, std.os.Libc, std.tasks.Tasks } {
+    let pids = numbers_in("/proc")
+    let parts = std.tasks.par_map_dynamic(shares(pids.len()), 1) { s =>
+        let some: Vec<Process> = []
+        // One that ended meanwhile is gone.
+        for i in s.0..s.1 { if read_process(pids[i]) is .Some(p) { some.push(p.clone()) } }
+        some
+    }
+    let out: Vec<Process> = []
+    for p in move parts { out.append_move(move p) }
+    out
+}
+
+/// A listening socket: its number in the system, its port, and whether other machines reach it.
+@derive(Copy)
+pub struct Ear { inode: u64, port: u64, open: bool }
+
+priv fn hex(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in d { n = n * 16 + (if b <= '9' { b - '0' } else { (b | 32) - 'a' + 10 }).to_u64() }
+    n
+}
+
+/// One line of `/proc/net/tcp` or `tcp6`. Nothing if the socket doesn't listen.
+pub fn read_ear(line: [u8]) -> Option<Ear> {
+    let words: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < line.len() && words.len() < 10 {
+        let end = std.bytes.find_byte(line, at, line.len(), ' ')
+        if end > at { words.push((at, end)) }
+        at = end + 1
+    }
+    if words.len() < 10 { return .None }
+    // 0A is LISTEN.
+    if !std.bytes.eq(line[words[3].0..words[3].1], "0A") { return .None }
+    let place = line[words[1].0..words[1].1]
+    let colon = std.bytes.find_byte(place, 0, place.len(), ':')
+    if colon + 5 != place.len() || !(colon == 8 || colon == 32) { return .None }
+    let address = place[0..colon]
+    // Each group of four bytes is turned round, so 127.0.0.1 is 0100007F. IPv6 has its own, and can hold one of IPv4.
+    let v4 = colon == 8 || std.bytes.eq(address[0..24], "0000000000000000FFFF0000")
+    let near = if v4 { std.bytes.eq(address[colon - 2..colon], "7F") } else { std.bytes.eq(address, "00000000000000000000000001000000") }
+    .Some(Ear { inode: std.num.parse_u64(std.text.from_utf8_lossy(line[words[9].0..words[9].1])) ?? 0, port: hex(place[colon + 1..place.len()]), open: !near })
+}
+
+/// Everything that listens on `port`, or on any for 0. The kernel lists the listening sockets first, so the
+/// connections, of which there can be very many, are never asked for.
+priv fn ears(path: str, port: u64, mut out: Vec<Ear>) needs { Files } {
+    let fd: i32 = try { Files.open(std.os.AT_FDCWD, "${path}\0", CLOEXEC)? } catch { std.os.Errno { .. } => return }
+    let buf = std.bytes.Bytes.zeroed(65_536)
+    let kept: u64 = 0
+    let head = true
+    loop {
+        let n: i64 = try { Files.read(fd, mut buf.slice_mut(kept, buf.len() - kept))? } catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { break }
+        let to = kept + n.to_u64()
+        let at: u64 = 0
+        let over = false
+        while !over {
+            let end = std.bytes.find_byte(buf.view_of(), at, to, '\n')
+            if end == to { break }
+            if head { head = false } else if read_ear(buf.view_range(at, end)) is .Some(e) { if port == 0 || e.port == port { out.push(e) } } else { over = true }
+            at = end + 1
+        }
+        if over { break }
+        // The rest of a line that isn't complete yet.
+        let rest = buf.view_range(at, to).to_vec()
+        kept = rest.len()
+        let front = buf.slice_mut(0, kept)
+        for i in 0..kept { front[i] = rest[i] }
+    }
+    let _ = Files.close(fd)
+}
+
+/// The number in `socket:[123]`, or 0.
+pub fn socket_number(link: [u8]) -> u64 {
+    if link.len() < 10 || !std.bytes.eq(link[0..8], "socket:[") { return 0 }
+    let n: u64 = 0
+    for b in link[8..link.len() - 1] { if b >= '0' && b <= '9' { n = n * 10 + (b - '0').to_u64() } }
+    n
+}
+
+fn linux_listeners(port: u64) -> Vec<Listener> needs { Files, std.os.Libc, std.tasks.Tasks } {
+    let found: Vec<Ear> = []
+    ears("/proc/net/tcp", port, mut found)
+    ears("/proc/net/tcp6", port, mut found)
+    let out: Vec<Listener> = []
+    if found.is_empty() { return out }
+    let places: Map<u64, u64> = Map.new()
+    for i in 0..found.len() { places.insert(found[i].inode, i) }
+    let pids = numbers_in("/proc")
+    // Which process has which of the sockets open.
+    let parts = std.tasks.par_map_dynamic(shares(pids.len()), 1) { s =>
+        let some: Vec<(u64, u64)> = []
+        let link: [u8; 64] = [0; 64]
+        for i in s.0..s.1 { for n in numbers_in("/proc/${pids[i]}/fd") {
+            let got: i64 = try { Files.link(std.os.AT_FDCWD, "/proc/${pids[i]}/fd/${n}\0", mut link)? } catch { std.os.Errno { .. } => 0 }
+            let socket = socket_number(link[0..got.to_u64()])
+            if socket > 0 { if places.get_cloned(socket) is .Some(k) { some.push((pids[i], k)) } }
+        } }
+        some
+    }
+    let owned: Vec<bool> = Vec.filled(found.len(), false)
+    for part in parts { for (pid, k) in part {
+        owned[k] = true
+        let e = found[k]
+        if !joined(mut out, pid, e) { out.push(Listener { port: e.port, pid, name: if read_process(pid) is .Some(p) { p.name.clone() } else { "?" }, open: e.open }) }
+    } }
+    if !owned.contains(false) { return out }
+    // Whose sockets those are is hidden, unless they were closed while we looked. So look once more.
+    let still: Vec<Ear> = []
+    ears("/proc/net/tcp", port, mut still)
+    ears("/proc/net/tcp6", port, mut still)
+    for e in still {
+        let .Some(k) = places.get_cloned(e.inode) else { continue }
+        if !owned[k] && !joined(mut out, 0, e) { out.push(Listener { port: e.port, pid: 0, name: "(another user's program)", open: e.open }) }
+    }
+    out
+}
+
+/// The same port of one process over IPv4 and IPv6, or open twice, is one line.
+priv fn joined(mut out: Vec<Listener>, pid: u64, e: Ear) -> bool {
+    for l in mut out {
+        if l.port == e.port && l.pid == pid {
+            l.open = l.open || e.open
+            return true
+        }
+    }
+    false
+}

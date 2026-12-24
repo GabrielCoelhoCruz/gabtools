@@ -1,0 +1,369 @@
+/// `date` and `sleep`, and the tools that start another command: `env`, `nice` and `timeout`.
+namespace core
+
+fn now() -> std.os.Timespec needs { Sys } {
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = Sys.sys_clock(0, mut t)
+    t
+}
+
+fn local(seconds: i64) -> Moment needs { Sys } {
+    let m = Moment { f: [0; 9], pad: 0, offset: 0, zone: 0 }
+    let _ = Sys.sys_localtime([seconds], mut m)
+    m
+}
+
+priv fn leap(year: i32) -> bool { (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 }
+
+/// Days in a month, counted from 0.
+pub fn month_days(month: i32, year: i32) -> i32 { match month { 1 => if leap(year) { 29 } else { 28 }, 3 | 5 | 8 | 10 => 30, _ => 31 } }
+
+/// `-1d`, `+2m`: how much, and of what.
+pub fn read_shift(text: [u8]) -> (i64, u8) fails { Refused } {
+    let n = text.len()
+    let bad = "-v takes a sign, a number and one of y, m, w, d, H, M, S, like -v-1d"
+    if n < 3 || n > 9 || (text[0] != '-' && text[0] != '+') || std.bytes.find_byte("ymwdHMS", 0, 7, text[n - 1]) == 7 { fail Refused { why: bad } }
+    let by = (whole(text[1..n - 1])?).to_i64()
+    (if text[0] == '-' { -by } else { by }, text[n - 1])
+}
+
+/// Moves a time. The 31st of January plus a month is the last day of February.
+pub fn shifted(m: Moment, by: i64, unit: u8) -> Moment {
+    let t = m
+    // The zone's rule for the new day decides about daylight saving.
+    t.f[8] = -1
+    match unit {
+        'y' | 'm' => {
+            let months = (t.f[5] + 1900).to_i64() * 12 + t.f[4].to_i64() + (if unit == 'y' { by * 12 } else { by })
+            t.f[5] = (months / 12 - 1900).to_i32()
+            t.f[4] = (months % 12).to_i32()
+            // A year after the 29th of February is the 1st of March, though.
+            if unit == 'm' { t.f[3] = std.num.min<i32>(t.f[3], month_days(t.f[4], t.f[5] + 1900)) }
+        }
+        'w' => t.f[3] += (by * 7).to_i32()
+        _ => t.f[3] += by.to_i32()
+    }
+    t
+}
+
+fn date(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let format = std.bytes.Bytes.new()
+    // `-I` takes its value only without a space.
+    let spelled: Vec<std.bytes.Bytes> = []
+    for w in words { spelled.push(if std.bytes.eq(w.view_of(), "-I") { own("-Idate") } else { w.clone() }) }
+    let g = given(spelled.view_of(), "jnRu", "Ifrv", [("utc", 'u')])?
+    if has(g, 'u') { set_variable("TZ", "UTC0") }
+    let at = now()
+    let words_left = g.rest.clone()
+    if value(g, 'r') is .Some(text) {
+        let parsed: Option<i64> = try std.num.parse_i64(show(text.view_of()))
+        if parsed is .Some(n) { at = std.os.Timespec { sec: n, nsec: 0 } } else {
+            let s = look(HERE, text.view_of(), 0)
+            if s.code != 0 { fail Refused { why: "${show(text.view_of())}: ${reason(s.code)}" } }
+            at = s.changed
+        }
+    }
+    if value(g, 'f') is .Some(shape) {
+        if !has(g, 'j') { fail Refused { why: "setting the clock isn't supported; -j -f only reads a time" } }
+        if words_left.is_empty() { fail Refused { why: "-f needs a time to read" } }
+        let text = c_text(words_left[0].view_of())
+        let m = local(at.sec)
+        let end = Sys.sys_strptime(text.view_of(), c_text(shape.view_of()).view_of(), mut m)
+        if end == 0 || end != Sys.sys_address(text.view_of(), 0, 0) + text.len() - 1 { fail Refused { why: "${show(words_left[0].view_of())} doesn't look like ${show(shape.view_of())}" } }
+        // `%s` and `%z` give an offset that the local time doesn't have to share.
+        if std.bytes.find(shape.view_of(), 0, shape.len(), "%z") < shape.len() || std.bytes.find(shape.view_of(), 0, shape.len(), "%Z") < shape.len() { fail Refused { why: "reading a zone isn't supported" } }
+        m.f[8] = -1
+        at = std.os.Timespec { sec: Sys.sys_mktime(mut m), nsec: 0 }
+        let left: Vec<std.bytes.Bytes> = []
+        for k in 1..words_left.len() { left.push(words_left[k].clone()) }
+        words_left = move left
+    }
+    for (letter, text) in g.given {
+        if letter != 'v' { continue }
+        let (by, unit) = read_shift(text.view_of())?
+        let seconds: i64 = match unit { 'H' => 3_600, 'M' => 60, 'S' => 1, _ => 0 }
+        if seconds > 0 { at.sec += by * seconds } else {
+            let m = shifted(local(at.sec), by, unit)
+            at.sec = Sys.sys_mktime(mut m)
+        }
+    }
+    if words_left.len() > 1 || (words_left.len() == 1 && (words_left[0].len() == 0 || words_left[0].byte(0) != '+')) { fail Refused { why: "date [-u] [-r SECONDS | FILE] [-v SHIFT] [-j -f FORMAT TIME] [+FORMAT]; setting the clock isn't supported" } }
+    let shapes: u64 = 0
+    if words_left.len() == 1 {
+        format.push_bytes(words_left[0].view_range(1, words_left[0].len()))
+        shapes += 1
+    }
+    if has(g, 'R') {
+        format.push_str("%a, %d %b %Y %H:%M:%S %z")
+        shapes += 1
+    }
+    let iso: str = if value(g, 'I') is .Some(word) { show(word.view_of()) } else { "" }
+    if iso != "" {
+        format.push_str(match iso { "date" => "%Y-%m-%d", "hours" => "%Y-%m-%dT%H%z", "minutes" => "%Y-%m-%dT%H:%M%z", "seconds" => "%Y-%m-%dT%H:%M:%S%z", _ => fail Refused { why: "-I takes date, hours, minutes or seconds" } })
+        shapes += 1
+    }
+    if shapes > 1 { fail Refused { why: "one format is enough" } }
+    if shapes == 0 { format.push_str("%a %b %e %H:%M:%S %Z %Y") }
+    let m = local(at.sec)
+    let ready = std.bytes.Bytes.with_capacity(format.len() + 16)
+    let f = format.view_of()
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] == '%' && i + 1 < f.len() {
+            if f[i + 1] == 'N' {
+                let digits = "${at.nsec}"
+                for _k in digits.len()..9 { ready.push_byte('0') }
+                ready.push_str(digits)
+            } else if f[i + 1] == 'k' || f[i + 1] == 'l' {
+                // The hour with a blank before it, which not every C library knows.
+                let hour = if f[i + 1] == 'k' { m.f[2] } else { (m.f[2] + 11) % 12 + 1 }
+                if hour < 10 { ready.push_byte(' ') }
+                ready.push_str("${hour}")
+            } else {
+                // GNU's `%-d` and the like work with some C libraries only, so with none here.
+                if std.bytes.find_byte("aAbBcCdDeFgGhHIjklmMnprRsStTuUvVwWxXyYzZ%", 0, 41, f[i + 1]) == 41 { fail Refused { why: "%${show(f[i + 1..i + 2])} isn't supported" } }
+                if std.os.linux() && f[i + 1] == 'v' { ready.push_str("%e-%b-%Y") } else { ready.push_bytes(f[i..i + 2]) }
+            }
+            i += 2
+            continue
+        }
+        if f[i] == '%' { ready.push_byte('%') }
+        ready.push_byte(f[i])
+        i += 1
+    }
+    // The colon in a zone like +01:00 is only in the ISO form. A last letter tells an empty answer from a failure.
+    ready.push_str("\n\0")
+    let room = f.len() * 64 + 256
+    let said = std.bytes.Bytes.zeroed(room)
+    let n = Sys.sys_strftime(mut said.slice_mut(0, room), ready.view_of(), m)
+    if n == 0 { fail Refused { why: "the C library doesn't know this format" } }
+    if iso != "" && iso != "date" {
+        c.out.push_bytes(said.view_range(0, n - 3))
+        c.out.push_byte(':')
+        c.out.push_bytes(said.view_range(n - 3, n))
+    } else { c.out.push_bytes(said.view_range(0, n)) }
+}
+
+/// A time like `1.5m`, in nanoseconds. Rounded up, so that nothing ends too early.
+pub fn read_time(text: [u8]) -> u64 fails { Refused } {
+    let bad = "${show(text)} is no time like 1.5, 10s, 5m, 2h or 1d"
+    let n = text.len()
+    let unit: u64 = if n == 0 { 0 } else { match text[n - 1] { 's' => 1, 'm' => 60, 'h' => 3_600, 'd' => 86_400, _ => 0 } }
+    if unit > 0 { n -= 1 } else { unit = 1 }
+    let point = std.bytes.find_byte(text, 0, n, '.')
+    let whole_part = if point == 0 { 0 } else { whole(text[0..point]) catch { Refused { .. } => fail Refused { why: bad } } }
+    if n == 0 || (n == 1 && point == 0) || whole_part > 100_000 * 86_400 / unit { fail Refused { why: bad } }
+    let sum = whole_part * unit * 1_000_000_000
+    let share: u64 = 1_000_000_000
+    let part: u64 = 0
+    for i in point + 1..n {
+        if text[i] < '0' || text[i] > '9' { fail Refused { why: bad } }
+        // Past the ninth digit there is less than a nanosecond.
+        if share > 1 { share /= 10; part += (text[i] - '0').to_u64() * share } else if text[i] != '0' && part % 10 < 9 { part |= 1 }
+    }
+    sum + part * unit
+}
+
+fn sleep(words: [std.bytes.Bytes]) needs { Sys } fails { Refused } {
+    if words.is_empty() { fail Refused { why: "sleep TIME..." } }
+    let sum: u64 = 0
+    for w in words { sum += read_time(w.view_of())? }
+    let want = std.os.Timespec { sec: (sum / 1_000_000_000).to_i64(), nsec: (sum % 1_000_000_000).to_i64() }
+    let left = want
+    while Sys.sys_nanosleep(want, mut left) != 0 { want = left }
+}
+
+/// Words as C wants them: `at` has the address of each and a 0 after the last. C still looks there when Blood can't
+/// see it, so whoever passes `at` on calls `stay` afterwards, which keeps the text until then.
+struct Words { at: Vec<u64>, text: std.bytes.Bytes }
+
+fn c_words(words: [std.bytes.Bytes]) -> Words needs { Sys } {
+    let text = std.bytes.Bytes.new()
+    for w in words {
+        text.push_bytes(w.view_of())
+        text.push_byte(0)
+    }
+    text.push_byte(0)
+    let next = Sys.sys_address(text.view_of(), 0, 0)
+    let at: Vec<u64> = []
+    for w in words {
+        at.push(next)
+        next += w.len() + 1
+    }
+    at.push(0)
+    Words { at, text }
+}
+
+@inline(never)
+fn stay(w: Words) -> bool { w.text.len().black_box() > 0 }
+
+priv fn set_variable(name: str, text: str) needs { Sys, std.os.Libc } { let _ = try Sys.sys_setenv(c_text(name).view_of(), c_text(text).view_of(), 1) }
+
+/// Becomes another command. Comes back only if that fails.
+priv fn become(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    flush(mut c)?
+    let argv = c_words(words)
+    let code: i32 = try { Sys.sys_execvp(c_text(words[0].view_of()).view_of(), argv.at.view_of())? } catch { std.os.Errno { code } => code }
+    let _ = stay(argv)
+    not_started(mut c, words[0].view_of(), code)
+}
+
+priv fn not_started(mut c: Call, name: [u8], code: i32) needs { Sys, std.os.Libc } {
+    complain(mut c, name, reason(code))
+    c.status = if code == std.os.ENOENT { 127 } else { 126 }
+}
+
+fn env(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "i0", "u", [("ignore-environment", 'i'), ("unset", 'u'), ("null", '0')])?
+    let all: Vec<std.bytes.Bytes> = std.os.environ_bytes()
+    let bare = has(g, 'i')
+    let from: u64 = 0
+    // A single `-` is the old way to write `-i`.
+    if g.rest.len() > 0 && std.bytes.eq(g.rest[0].view_of(), "-") {
+        bare = true
+        from = 1
+    }
+    if bare {
+        for v in all { let _ = Sys.sys_unsetenv(c_text(v.view_range(0, name_len(v))).view_of()) }
+        all.clear()
+    }
+    for (letter, name) in g.given {
+        if letter != 'u' { continue }
+        if name.len() == 0 || name_len(name) < name.len() { fail Refused { why: "-u takes the name of a variable" } }
+        let _ = Sys.sys_unsetenv(c_text(name.view_of()).view_of())
+        all.retain { v => !std.bytes.eq(v.view_range(0, name_len(v)), name.view_of()) }
+    }
+    while from < g.rest.len() && name_len(g.rest[from]) < g.rest[from].len() {
+        let v = g.rest[from].clone()
+        let end = name_len(v)
+        if end == 0 { fail Refused { why: "a variable needs a name" } }
+        let _ = try Sys.sys_setenv(c_text(v.view_range(0, end)).view_of(), c_text(v.view_range(end + 1, v.len())).view_of(), 1)
+        let k: u64 = 0
+        while k < all.len() && !std.bytes.eq(all[k].view_range(0, name_len(all[k])), v.view_range(0, end)) { k += 1 }
+        if k < all.len() { all[k] = move v } else { all.push(move v) }
+        from += 1
+    }
+    if from < g.rest.len() {
+        if has(g, '0') { fail Refused { why: "-0 is for printing, not for starting a command" } }
+        return become(mut c, g.rest.view_of()[from..g.rest.len()])?
+    }
+    for v in all {
+        c.out.push_bytes(v.view_of())
+        c.out.push_byte(if has(g, '0') { 0 } else { '\n' })
+    }
+}
+
+/// How long the name in `NAME=VALUE` is; all of it if there is no value.
+priv fn name_len(v: std.bytes.Bytes) -> u64 { std.bytes.find_byte(v.view_of(), 0, v.len(), '=') }
+
+fn nice(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "", "n", [("adjustment", 'n')])?
+    if g.rest.is_empty() { fail Refused { why: "nice [-n STEPS] COMMAND..." } }
+    let by: i32 = 10
+    if value(g, 'n') is .Some(text) {
+        let down = text.len() > 0 && text.byte(0) == '-'
+        let n = whole(text.view_range(if down { 1 } else { 0 }, text.len()))?
+        by = std.num.min<u64>(n, 40).to_i32()
+        if down { by = -by }
+    }
+    // Only root may go faster. The command runs all the same, as with the system's `nice`.
+    if Sys.sys_set_priority(0, 0, Sys.sys_priority(0, 0) + by) != 0 { std_error(c, "the priority stays as it is") }
+    become(mut c, g.rest.view_of())?
+}
+
+priv fn std_error(c: Call, why: str) needs { Sys, std.os.Libc } { let _ = try put(2, "core ${c.tool}: ${why}\n") }
+
+// `timeout`
+
+const SIG_CHILD: i32 = std.os.SIGCHLD
+const SIG_ALARM: i32 = 14
+const SIG_KILL: i32 = 9
+
+/// macOS throws a signal away that nobody handles, even one that is waited for. So there is a handler that does nothing.
+@c_fn("core_on_child", signal_safe: true)
+fn on_child(_sig: i32) {}
+
+/// The number of a signal like `TERM`, `SIGTERM` or `15`.
+pub fn read_signal(text: [u8]) -> i32 fails { Refused } {
+    let name = std.text.upper(show(text))
+    if name.starts_with("SIG") { name = name[3..name.len()].clone() }
+    for (known, n) in [("HUP", 1i32), ("INT", 2i32), ("QUIT", 3i32), ("ABRT", 6i32), ("KILL", 9i32), ("ALRM", 14i32), ("TERM", 15i32), ("USR1", std.os.SIGUSR1), ("USR2", std.os.SIGUSR2), ("CONT", std.os.SIGCONT), ("STOP", std.os.SIGSTOP), ("TSTP", std.os.SIGTSTP)] {
+        if name == known { return n }
+    }
+    let n = whole(text) catch { Refused { .. } => 0 }
+    if n < 1 || n > 31 { fail Refused { why: "${show(text)} is no signal" } }
+    n.to_i32()
+}
+
+priv fn bit(sig: i32) -> u64 { 1u64 << (sig - 1).to_u64() }
+
+priv fn signals(bits: u64) -> Signals {
+    let s = Signals { bits: [0; 16] }
+    s.bits[0] = bits
+    s
+}
+
+/// 0 sets no alarm.
+priv fn set_alarm(ns: u64) needs { Sys } {
+    let a = Alarm { again: [0, 0], first: [(ns / 1_000_000_000).to_i64(), ((ns % 1_000_000_000 + 999) / 1_000).to_i64()] }
+    if a.first[1] == 1_000_000 { a.first = [a.first[0] + 1, 0] }
+    let _ = Sys.sys_alarm(0, a, 0)
+}
+
+fn timeout(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "fp", "ks", [("foreground", 'f'), ("preserve-status", 'p'), ("kill-after", 'k'), ("signal", 's')])?
+    if g.rest.len() < 2 { fail Refused { why: "timeout [-fp] [-s SIGNAL] [-k TIME] TIME COMMAND..." } }
+    let sig: i32 = if value(g, 's') is .Some(text) { read_signal(text.view_of())? } else { 15 }
+    let kill_after: u64 = if value(g, 'k') is .Some(text) { read_time(text.view_of())? } else { 0 }
+    let limit = read_time(g.rest[0].view_of())?
+    // Everything that is waited for stays blocked, so nothing gets lost however early it comes.
+    let ours = bit(1) | bit(2) | bit(3) | bit(15) | bit(SIG_ALARM) | bit(SIG_CHILD)
+    let before = signals(0)
+    let _ = Sys.sys_mask(if std.os.linux() { 0 } else { 1 }, signals(ours), mut before)
+    let _ = Sys.sys_signal(SIG_CHILD, std.ffi.CFn.raw(Sys.sys_on_child()))
+    let attr = std.bytes.Bytes.zeroed(512)
+    let _ = Sys.sys_attr_new(mut attr.slice_mut(0, 512))
+    let _ = Sys.sys_attr_mask(mut attr.slice_mut(0, 512), before)
+    // 8: with the signals open that were. 2: in a group of its own, so that what it starts gets the signal too.
+    let own_group = !has(g, 'f')
+    let _ = Sys.sys_attr_flags(mut attr.slice_mut(0, 512), if own_group { 10 } else { 8 })
+    let argv = c_words(g.rest.view_of()[1..g.rest.len()])
+    let vars = c_words(std.os.environ_bytes().view_of())
+    let pid: i32 = 0
+    let code = Sys.sys_spawnp(mut pid, c_text(g.rest[1].view_of()).view_of(), 0, attr.view_of(), argv.at.view_of(), vars.at.view_of())
+    let _ = stay(argv)
+    let _ = stay(vars)
+    if code != 0 { return not_started(mut c, g.rest[1].view_of(), code) }
+    let to = if own_group { -pid } else { pid }
+    if limit > 0 { set_alarm(limit) }
+    let late = false
+    let status: i32 = 0
+    loop {
+        let got: i32 = 0
+        let _ = Sys.sys_sigwait(signals(ours), mut got)
+        if got == SIG_CHILD {
+            // 1 is WNOHANG: a child that only stopped sends the same signal.
+            if Sys.sys_waitpid(pid, mut status, 1) == pid { break }
+            continue
+        }
+        // The second alarm is the one of `-k`.
+        let send = if got != SIG_ALARM { got } else if late { SIG_KILL } else { sig }
+        if got == SIG_ALARM { late = true }
+        let _ = Sys.sys_kill(to, send)
+        if send != SIG_KILL { let _ = Sys.sys_kill(to, std.os.SIGCONT) }
+        if send != SIG_KILL && kill_after > 0 {
+            late = true
+            set_alarm(kill_after)
+        }
+    }
+    let died = status & 0x7f
+    let timed_out = late && !has(g, 'p') && died != SIG_KILL
+    if died != 0 && !timed_out {
+        // Ends the same way as the command, so that whoever waits sees the signal.
+        let _ = Sys.sys_signal(died, 0)
+        let old = signals(0)
+        let _ = Sys.sys_mask(if std.os.linux() { 1 } else { 2 }, signals(bit(died)), mut old)
+        let _ = Sys.sys_kill(Sys.sys_pid(), died)
+    }
+    c.status = if timed_out { 124 } else if died != 0 { (128 + died).to_u8() } else { (status >> 8 & 0xff).to_u8() }
+}

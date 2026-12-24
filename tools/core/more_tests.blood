@@ -1,0 +1,82 @@
+namespace core
+
+priv fn bytes(words: [str]) -> Vec<std.bytes.Bytes> { [own(w) for w in words] }
+
+priv fn tr_of(words: [str], text: str) -> str fails { Refused } {
+    let change = read_change(given(bytes(words).view_of(), "Ccdsu", "", [])?)?
+    let d = own(text)
+    let kept = std.bytes.Bytes.zeroed(text.len() + 32)
+    if change.deletes.len() > 0 {
+        let n = without(d.view_of(), change.gone, change.deletes, mut kept.slice_mut(0, kept.len()))
+        d = own(kept.view_range(0, n))
+    }
+    translate(mut d.slice_mut(0, d.len()), change.table, change.changes)
+    let last: u64 = 256
+    if change.squeezes { d.truncate(squeeze(mut d.slice_mut(0, d.len()), change.once, mut last)) }
+    show(d.view_of())
+}
+
+test "tr changes, deletes and squeezes, in long and short texts" {
+    let long = "The quick brown fox jumps over the lazy dog, twice as long as a register."
+    assert tr_of(["a-z", "A-Z"], long)? == std.text.upper(long)
+    assert tr_of(["-d", "a-z"], long)? == "T        ,      ."
+    assert tr_of(["-s", "l"], "hello all")? == "helo al" && tr_of(["-cd", "a-c"], "abxc\n")? == "abc"
+    assert tr_of(["abc", "[x*2]y"], "cab")? == "yxx" && tr_of(["\\141", "z"], "banana")? == "bznznz"
+}
+
+test "tr refuses what it would answer differently" {
+    for words in [["a", ""], ["a-z", "[:digit:]"], ["\\1-\\5", "x"]] { assert (try tr_of(words, "a")) is .Err(_) }
+    assert (try tr_of(["a"], "a")) is .Err(_)
+}
+
+test "options, long and short" {
+    let g = given(bytes(["-ab", "--mode=7", "-m", "8", "--", "-x"]).view_of(), "ab", "m", [("mode", 'm')])?
+    assert has(g, 'a') && has(g, 'b') && !has(g, 'x') && g.rest.len() == 1
+    assert show((value(g, 'm') ?? own("")).view_of()) == "8" && last_of(g, "ab") == 'b'
+    for bad in [["-z"], ["-m"], ["--nope"], ["--all=1"]] { assert (try given(bytes(bad).view_of(), "a", "m", [("all", 'a')])) is .Err(_) }
+}
+
+test "modes in numbers and letters" {
+    assert read_mode("755", 0, false, 0)? == 0x1ed && read_mode("u+x,go-r", 0x1a4, false, 0)? == 0x1c0
+    assert read_mode("+w", 0, false, 0x12)? == 0x80 && read_mode("a+X", 0x1a4, false, 0)? == 0x1a4 && read_mode("a+X", 0x1a4, true, 0)? == 0x1ed
+    for bad in ["", "8", "77777", "u", "u+q", "x+r", "u+x,"] { assert (try read_mode(bad, 0, false, 0)) is .Err(_) }
+}
+
+test "names that are never removed" {
+    for name in ["", "/", "//", ".", "..", "./", "a/..", "a/.", "a/../"] { assert never(name) is .Some(_) }
+    for name in ["a", "/a", ".a", "..a", "a/...", "a/"] { assert never(name) is .None }
+}
+
+test "the parts of a path" {
+    for (path, folder, name) in [("a", "", "a"), ("/a", "/", "a"), ("a/b/", "a/", "b"), ("/", "/", "/"), ("a//b", "a//", "b")] {
+        assert show(folder_part(path)) == folder && show(last_part(path)) == name
+    }
+    assert show(within("a/", "b").view_of()) == "a/b" && show(within("", "b").view_of()) == "b"
+}
+
+test "times to wait" {
+    assert read_time("1.5")? == 1_500_000_000 && read_time("2m")? == 120_000_000_000 && read_time(".5s")? == 500_000_000 && read_time("0")? == 0
+    for bad in ["", ".", "s", "-1", "1x", "1.2.3", "99999999999d"] { assert (try read_time(bad)) is .Err(_) }
+}
+
+test "signals by name and number" {
+    assert read_signal("TERM")? == 15 && read_signal("sigint")? == 2 && read_signal("9")? == 9
+    assert (try read_signal("0")) is .Err(_) && (try read_signal("NOPE")) is .Err(_)
+}
+
+test "moving a date by months" {
+    let m = Moment { f: [0, 0, 12, 31, 0, 124, 0, 0, 0], pad: 0, offset: 0, zone: 0 }
+    let next = shifted(m, 1, 'm')
+    assert next.f[3] == 29 && next.f[4] == 1 && next.f[5] == 124
+    let back = shifted(m, -1, 'm')
+    assert back.f[3] == 31 && back.f[4] == 11 && back.f[5] == 123
+    assert (try read_shift("1d")) is .Err(_) && read_shift("-2w")? == (-2i64, 'w')
+}
+
+test "BLAKE3 in branches equals BLAKE3 in one go" {
+    let d = std.bytes.Bytes.new()
+    for i in 0..12_289 { d.push_byte((i % 251).to_u8()) }
+    provide { std.tasks.Tasks.Deterministic } {
+        for n in [4_097u64, 8_192, 12_289] { assert in_branches(d.view_range(0, n), 2) == std.hash.blake3(d.view_range(0, n)) }
+    }
+}

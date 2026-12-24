@@ -1,4 +1,4 @@
-/// `procs`: which programs use the most memory or processor time, and who listens on which port. For macOS.
+/// `procs`: which programs use the most memory or processor time, and who listens on which port. For macOS and Linux.
 ///
 /// Programs of the same name are one line. `procs node` shows each process of that name, `procs :3000` who
 /// listens there and `procs :` every port. It only reads.
@@ -15,6 +15,7 @@ pub struct Args {
 }
 
 /// libproc, which `ps` and `lsof` use too. Every size is in bytes.
+@target(os: "macos")
 extern service Kernel {
     fn all(mut pids: [u8]) -> i32 = "proc_listallpids";
     fn info(pid: i32, flavor: i32, arg: u64, mut into: [u8]) -> i32 = "proc_pidinfo";
@@ -28,7 +29,6 @@ pub struct Process {
     path: str
     memory: u64
     cpu_ns: u64
-    started: i64
 }
 
 pub struct Listener {
@@ -68,7 +68,6 @@ pub fn read_info(pid: u64, path: str, d: [u8]) -> Process {
         pid, path: path.clone(), name: path[slash..path.len()].clone(),
         memory: std.bytes.load_u64_le(d, 144),
         cpu_ns: ticks_to_ns(std.bytes.load_u64_le(d, 152) + std.bytes.load_u64_le(d, 160)),
-        started: std.bytes.load_u64_le(d, 120).to_i64(),
     }
 }
 
@@ -86,7 +85,10 @@ pub fn read_socket(d: [u8]) -> Option<(u64, bool)> {
     .Some((port, !local))
 }
 
+// Each function that calls the kernel of macOS says so itself, since the compiler looks at one function at a time.
+
 fn pids() -> Vec<u64> needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return [] }
     let buf = std.bytes.Bytes.zeroed(65_536)
     let n = Kernel.all(mut buf.slice_mut(0, 65_536))
     let out: Vec<u64> = []
@@ -99,6 +101,7 @@ fn pids() -> Vec<u64> needs { Kernel } {
 }
 
 fn look_at(pid: u64) -> Option<Process> needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return .None }
     let d = std.bytes.Bytes.zeroed(TASK_ALL_SIZE)
     if Kernel.info(pid.to_i32(), TASK_ALL, 0, mut d.slice_mut(0, TASK_ALL_SIZE)) != TASK_ALL_SIZE.to_i32() { return .None }
     let p = std.bytes.Bytes.zeroed(4_096)
@@ -109,6 +112,7 @@ fn look_at(pid: u64) -> Option<Process> needs { Kernel } {
 }
 
 fn listeners(p: Process) -> Vec<Listener> needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return [] }
     let out: Vec<Listener> = []
     let fds = std.bytes.Bytes.zeroed(65_536)
     let n = Kernel.info(p.pid.to_i32(), LIST_FDS, 0, mut fds.slice_mut(0, 65_536))
@@ -130,6 +134,20 @@ fn listeners(p: Process) -> Vec<Listener> needs { Kernel } {
         if !known { out.push(Listener { port, pid: p.pid, name: p.name.clone(), open }) }
     }
     out
+}
+
+/// Fills in every process, or whoever listens on `port`, with 0 for any. Answers how many processes the system hides.
+fn mac_look(wants_ports: bool, port: u64, mut all: Vec<Process>, mut ports: Vec<Listener>) -> u64 needs { Kernel } {
+    let hidden: u64 = 0
+    for pid in pids() {
+        let .Some(p) = look_at(pid) else {
+            hidden += 1
+            continue
+        }
+        if wants_ports { for l in listeners(p) { if port == 0 || l.port == port { ports.push(Listener { port: l.port, pid: l.pid, name: l.name.clone(), open: l.open }) } } }
+        all.push(move p)
+    }
+    hidden
 }
 
 priv fn right(text: str, width: u64) -> str {
@@ -174,7 +192,8 @@ pub fn render_groups(rows: Vec<(str, u64, u64, u64)>, lines: u64) -> str {
 
 pub fn render_ports(list: Vec<Listener>) -> str {
     let out = " PORT     PID  REACHED FROM   NAME\n"
-    for l in list { out.push("${right("${l.port}", 5)}  ${right("${l.pid}", 6)}  ${if l.open { "other machines" } else { "this Mac      " }}  ${l.name}\n") }
+    let here = if std.os.linux() { "this machine  " } else { "this Mac      " }
+    for l in list { out.push("${right("${l.port}", 5)}  ${right(if l.pid == 0 { "?" } else { "${l.pid}" }, 6)}  ${if l.open { "other machines" } else { here }}  ${l.name}\n") }
     out
 }
 
@@ -194,27 +213,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         let all: Vec<Process> = []
         let ports: Vec<Listener> = []
         let hidden: u64 = 0
-        provide { Kernel } {
-            for pid in pids() {
-                let .Some(p) = look_at(pid) else {
-                    hidden += 1
-                    continue
-                }
-                if word.starts_with(":") { for l in listeners(p) { if port == 0 || l.port == port { ports.push(Listener { port: l.port, pid: l.pid, name: l.name.clone(), open: l.open }) } } }
-                all.push(p)
-            }
+        let wants_ports = word.starts_with(":")
+        if std.os.target() is .Linux {
+            provide { Files, std.os.Libc, std.tasks.PoolTasks } { if wants_ports { ports = linux_listeners(port) } else { all = linux_processes() } }
         }
-        if word.starts_with(":") {
+        if std.os.target() is .MacOs { provide { Kernel } { hidden = mac_look(wants_ports, port, mut all, mut ports) } }
+        if wants_ports {
             ports.sort_by { a, b => if a.port == b.port { a.pid.cmp(b.pid) } else { a.port.cmp(b.port) } }
             if ports.is_empty() {
-                std.sys.Stdio.eprintln("procs: no process of yours listens there")
+                std.sys.Stdio.eprintln(if std.os.linux() { "procs: nothing listens there" } else { "procs: no process of yours listens there" })
                 return 1
             }
             let _ = std.sys.Stdio.write_out_or_broken_pipe(render_ports(ports))?
             return 0
         }
         if word == "" {
-            let _ = std.sys.Stdio.write_out_or_broken_pipe("${render_groups(group(all, args.cpu), args.lines)}(${hidden} processes of the system or other users aren't counted)\n")?
+            let out = render_groups(group(all, args.cpu), args.lines)
+            // On Linux every process can be seen.
+            if hidden > 0 || !std.os.linux() { out.push("(${hidden} processes of the system or other users aren't counted)\n") }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
             return 0
         }
         let found: Vec<Process> = []

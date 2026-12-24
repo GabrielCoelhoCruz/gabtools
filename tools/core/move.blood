@@ -1,0 +1,415 @@
+/// `cp`, `mv` and `rm`: the tools that can lose something, so they refuse more than the system's do.
+///
+/// A copy is written beside its target and takes its place when it is complete. A folder is removed through folders
+/// that are held open, so no link can lead out of it.
+namespace core
+
+/// Folders below each other that may be open at once. macOS allows a program 256 files.
+const DEEPEST: u64 = 200
+
+@derive(Copy)
+pub struct Copying { deep: bool, links: bool, keeps: bool, force: bool, never_over: bool, says: bool }
+
+fn say_pair(mut c: Call, from: [u8], to: [u8]) {
+    c.out.push_bytes(from)
+    c.out.push_str(" -> ")
+    c.out.push_bytes(to)
+    c.out.push_byte('\n')
+}
+
+fn cp(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "aRrpfnvPL", "", [("recursive", 'R'), ("force", 'f'), ("verbose", 'v'), ("archive", 'a')])?
+    let n = g.rest.len()
+    if n < 2 { fail Refused { why: "cp [-Rapfnv] FILE... FILE or FOLDER" } }
+    let deep = has(g, 'R') || has(g, 'r') || has(g, 'a')
+    let last = last_of(g, "PLar")
+    // As on macOS, `-r` follows links and `-R` copies them.
+    let how = Copying {
+        deep, links: last == 'P' || last == 'a' || (last == 0 && deep), keeps: has(g, 'p') || has(g, 'a'),
+        force: last_of(g, "fn") == 'f', never_over: last_of(g, "fn") == 'n', says: has(g, 'v'),
+    }
+    let target = g.rest[n - 1].view_of()
+    let there = look(HERE, target, 0)
+    if n > 2 && there.kind != .Folder { fail Refused { why: "${show(target)} is no folder" } }
+    for i in 0..n - 1 {
+        let from = g.rest[i].view_of()
+        if from.len() == 0 {
+            complain(mut c, "''", reason(std.os.ENOENT))
+            continue
+        }
+        // As on macOS, a folder with a slash at its end means what is in it.
+        let inside = deep && from[from.len() - 1] == '/' && there.kind == .Folder
+        let name = last_part(from)
+        let to = if there.kind != .Folder || inside { own(target) } else { within(target, name) }
+        if !inside && there.kind == .Folder && (std.bytes.eq(name, ".") || std.bytes.eq(name, "..") || std.bytes.eq(name, "/")) { to = own(target) }
+        let above: Vec<(u64, u64)> = []
+        copy_any(mut c, from, to.view_of(), how, mut above)
+    }
+}
+
+/// Whether `to` is `from` or lies in it.
+priv fn holds(from: [u8], to: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let .Some(a) = real(from) else { return false }
+    let folder = folder_part(to)
+    let .Some(above) = real(if folder.len() == 0 { "." } else { folder }) else { return false }
+    let b = real(to) ?? within(above.view_of(), last_part(to))
+    if std.bytes.eq(a.view_of(), b.view_of()) { return true }
+    a.push_byte('/')
+    std.bytes.starts_with(b.view_of(), a.view_of())
+}
+
+/// `above` has the folders this one lies in and the target, so that a link back to one of them ends the way down.
+fn copy_any(mut c: Call, from: [u8], to: [u8], how: Copying, mut above: Vec<(u64, u64)>) -> bool needs { Sys, std.os.Libc } {
+    let depth = above.len()
+    let a = look(HERE, from, if how.links { NO_FOLLOW } else { 0 })
+    let b = look(HERE, to, 0)
+    if a.kind == .Missing { return wrong(mut c, from, reason(a.code)) }
+    if same(a, b) && !(a.kind == .Link) { return wrong(mut c, to, "is the same as ${show(from)}, not copied") }
+    match a.kind {
+        .Folder => {
+            if !how.deep { return wrong(mut c, from, "is a folder, not copied without -R") }
+            if depth == 0 && holds(from, to) { return wrong(mut c, from, "can't be copied into itself") }
+            if depth >= DEEPEST { return wrong(mut c, from, "is too deep") }
+            if b.kind != .Folder && look(HERE, to, NO_FOLLOW).kind != .Missing { return wrong(mut c, to, "is in the way and no folder") }
+            for (dev, ino) in above { if dev == a.dev && ino == a.ino { return wrong(mut c, from, "leads back to a folder above it or to the copy") } }
+            let fresh = b.kind != .Folder
+            if fresh {
+                // Writable for us until everything is in it.
+                let code = make_folder(to, a.mode & 0x1ff | 0x1c0)
+                if code != 0 { return wrong(mut c, to, reason(code)) }
+            }
+            if how.says { say_pair(mut c, from, to) }
+            let fd: i32 = try { std.os.DirFd.into_raw(open_folder(HERE, from, how.links)?) } catch { std.os.Errno { code } => return wrong(mut c, from, reason(code)) }
+            if depth == 0 {
+                let made = look(HERE, to, 0)
+                above.push((made.dev, made.ino))
+            }
+            above.push((a.dev, a.ino))
+            let before = c.status
+            c.status = 0
+            let list = entries(fd, mut c, from)
+            close(fd)
+            let good = c.status == 0
+            if before != 0 { c.status = before }
+            for (name, _kind) in list { if !copy_any(mut c, within(from, name.view_of()).view_of(), within(to, name.view_of()).view_of(), how, mut above) { good = false } }
+            above.truncate(depth)
+            if how.keeps { good = keep_about(mut c, to, a) && good } else if fresh && a.mode & 0x1c0 != 0x1c0 {
+                let mask = Sys.sys_umask(0)
+                let _ = Sys.sys_umask(mask)
+                let _ = try Sys.sys_chmod(HERE, c_text(to).view_of(), a.mode & 0x1ff & ~mask, 0)
+            }
+            good
+        }
+        .Link => {
+            let old = look(HERE, to, NO_FOLLOW)
+            if how.never_over && old.kind != .Missing { return skipped(mut c) }
+            if old.kind == .Folder { return wrong(mut c, to, reason(std.os.EISDIR)) }
+            if same(a, old) { return wrong(mut c, to, "is the same as ${show(from)}, not copied") }
+            try {
+                let fresh = beside(to)?
+                let _ = Sys.sys_symlink(c_text(link_text(HERE, from)?.view_of()).view_of(), HERE, c_text(fresh.view_of()).view_of())?
+                if how.keeps { let _ = try Sys.sys_times(HERE, c_text(fresh.view_of()).view_of(), [a.read.sec, a.read.nsec, a.changed.sec, a.changed.nsec], NO_FOLLOW) }
+                into_place(fresh.view_of(), to)?
+            } catch { std.os.Errno { code } => return wrong(mut c, to, reason(code)) }
+            if how.says { say_pair(mut c, from, to) }
+            true
+        }
+        .File => {
+            if b.kind == .Folder { return wrong(mut c, to, reason(std.os.EISDIR)) }
+            if how.never_over && (b.kind != .Missing || look(HERE, to, NO_FOLLOW).kind != .Missing) { return skipped(mut c) }
+            try { copy_file(from, to, b, how)? } catch { std.os.Errno { code } => return wrong(mut c, to, reason(code)) }
+            if how.says { say_pair(mut c, from, to) }
+            true
+        }
+        _ => {
+            // Such as `/dev/stdin`: read to its end. In a tree, a pipe would wait for ever.
+            if how.deep || depth > 0 { return wrong(mut c, from, "is no file, folder or link, not copied") }
+            try { copy_file(from, to, b, how)? } catch { std.os.Errno { code } => return wrong(mut c, to, reason(code)) }
+            if how.says { say_pair(mut c, from, to) }
+            true
+        }
+    }
+}
+
+fn wrong(mut c: Call, name: [u8], why: str) -> bool needs { Sys, std.os.Libc } {
+    complain(mut c, name, why)
+    false
+}
+
+/// `-n` met something. macOS says so only by the status.
+priv fn skipped(mut c: Call) -> bool {
+    c.status = 1
+    false
+}
+
+/// Gives a finished file its name, or takes it away again.
+priv fn into_place(fresh: [u8], to: [u8]) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let name = c_text(fresh)
+    try { let _ = Sys.sys_rename(HERE, name.view_of(), HERE, c_text(to).view_of())? } catch { std.os.Errno { code } => {
+        let _ = try Sys.sys_unlink(HERE, name.view_of(), 0)
+        fail std.os.Errno { code }
+    } }
+}
+
+/// `b` is what `to` leads to now.
+priv fn copy_file(from: [u8], to: [u8], b: Seen, how: Copying) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let src = open(HERE, from, 0, 0)?
+    defer close(src)
+    let a = look_fd(src)
+    // A link stays one, and the file behind it changes.
+    let target = if look(HERE, to, NO_FOLLOW).kind == .Link { real(to) ?? own("") } else { own(to) }
+    // A link that leads nowhere: the system wouldn't create a file through it either way round.
+    if target.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+    if b.kind == .File && !how.force { let _ = Sys.sys_access(HERE, c_text(target.view_of()).view_of(), 2, 0)? }
+    // Other names of the target have to see the new contents, and a device can't be replaced. Those are written in place.
+    if b.kind == .Other || (b.kind == .File && b.links > 1) {
+        let dst = open(HERE, target.view_of(), O_WRITE | O_TRUNCATE, 0)?
+        errdefer close(dst)
+        copy_data(src, dst, b.kind == .File)?
+        if how.keeps && b.kind == .File { keep_all(src, dst, a) }
+        let _ = Sys.sys_close(dst)?
+        return
+    }
+    let fresh = beside(target.view_of())?
+    // Nobody else reads it before it is complete.
+    let dst = open(HERE, fresh.view_of(), O_WRITE | O_CREATE | O_NEW, 0x180)?
+    let code: i32 = try {
+        copy_data(src, dst, true)?
+        if how.keeps { keep_all(src, dst, a) } else if b.kind == .File { let _ = Sys.sys_fchmod(dst, b.mode)? } else {
+            let mask = Sys.sys_umask(0)
+            let _ = Sys.sys_umask(mask)
+            let _ = Sys.sys_fchmod(dst, a.mode & 0x1ff & ~mask)?
+        }
+        Sys.sys_close(dst)?
+    } catch { std.os.Errno { code } => {
+        close(dst)
+        code
+    } }
+    if code != 0 {
+        let _ = try Sys.sys_unlink(HERE, c_text(fresh.view_of()).view_of(), 0)
+        fail std.os.Errno { code }
+    }
+    into_place(fresh.view_of(), target.view_of())?
+}
+
+/// The system copies without the data passing through this program, where it can.
+priv fn copy_data(src: i32, dst: i32, plain: bool) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .MacOs && plain {
+        // COPYFILE_XATTR and COPYFILE_DATA: extended attributes go along, as with macOS's `cp`.
+        if (try Sys.sys_copy(src, dst, 0, 12)) is .Ok(_) { return }
+        let _ = try Sys.sys_seek(src, 0, 0)
+    }
+    if std.os.target() is .Linux && plain {
+        let any = false
+        loop {
+            let n: i64 = try { Sys.sys_copy_range(src, 0, dst, 0, 1 << 30, 0)? } catch { std.os.Errno { .. } => -1 }
+            // Files in `/proc` say 0 at once, though there is something to read.
+            if n == 0 && any { return }
+            if n <= 0 { break }
+            any = true
+        }
+    }
+    let block = std.bytes.Bytes.with_capacity(262_144)
+    while take(src, mut block, 262_144)? > 0 {
+        put(dst, block.view_of())?
+        block.clear()
+    }
+}
+
+/// Owner, permissions and times. Who may not give a file away keeps it, but then without the bits that lend rights.
+priv fn keep_all(src: i32, dst: i32, a: Seen) needs { Sys, std.os.Libc } {
+    // COPYFILE_ACL.
+    if std.os.target() is .MacOs { let _ = try Sys.sys_copy(src, dst, 0, 1) }
+    let owned = (try Sys.sys_fchown(dst, a.user, a.group)) is .Ok(_)
+    let _ = try Sys.sys_fchmod(dst, if owned { a.mode } else { a.mode & 0x3ff })
+    let _ = try std.os.futimens(dst, std.os.FileTimes { access: a.read, modified: a.changed })
+}
+
+priv fn keep_about(mut c: Call, to: [u8], a: Seen) -> bool needs { Sys, std.os.Libc } {
+    try {
+        let fd = std.os.DirFd.into_raw(open_folder(HERE, to, false)?)
+        keep_all(fd, fd, a)
+        close(fd)
+        true
+    } catch { std.os.Errno { code } => wrong(mut c, to, reason(code)) }
+}
+
+fn mv(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "fnv", "", [("force", 'f'), ("no-clobber", 'n'), ("verbose", 'v')])?
+    let n = g.rest.len()
+    if n < 2 { fail Refused { why: "mv [-fnv] FILE... FILE or FOLDER" } }
+    let target = g.rest[n - 1].view_of()
+    let into = look(HERE, target, 0).kind == .Folder
+    if n > 2 && !into { fail Refused { why: "${show(target)} is no folder" } }
+    let force = last_of(g, "fn") == 'f'
+    let taken = Set.new<str>()
+    for i in 0..n - 1 {
+        let from = g.rest[i].view_of()
+        let to = if into { within(target, last_part(from)) } else { own(target) }
+        let a = look(HERE, from, NO_FOLLOW)
+        let b = look(HERE, to.view_of(), NO_FOLLOW)
+        if a.code != 0 {
+            complain(mut c, from, reason(a.code))
+            continue
+        }
+        // Two of the files would end up as one, and the first would be lost.
+        if into && b.code == 0 && taken.contains("${b.dev} ${b.ino}") {
+            complain(mut c, from, "would replace another file that was just moved")
+            continue
+        }
+        if last_of(g, "fn") == 'n' && b.code == 0 { continue }
+        if !force && b.kind == .File && !same(a, b) && Sys.sys_isatty(0) == 1 && (try Sys.sys_access(HERE, c_text(to.view_of()).view_of(), 2, 0)) is .Err(_) {
+            complain(mut c, to.view_of(), "is write-protected; -f replaces it")
+            continue
+        }
+        let code: i32 = try { Sys.sys_rename(HERE, c_text(from).view_of(), HERE, c_text(to.view_of()).view_of())? } catch { std.os.Errno { code } => code }
+        if code == std.os.EXDEV {
+            // Another disk: copy, and remove only when all of it arrived.
+            if b.kind == .Folder || (b.kind != .Missing && a.kind == .Folder) {
+                complain(mut c, to.view_of(), "is in the way on another disk")
+                continue
+            }
+            if forbidden(from, a) is .Some(why) {
+                complain(mut c, from, why)
+                continue
+            }
+            let how = Copying { deep: true, links: true, keeps: true, force: true, never_over: false, says: false }
+            let above: Vec<(u64, u64)> = []
+            if !copy_any(mut c, from, to.view_of(), how, mut above) { continue }
+            if !remove_any(mut c, HERE, from, from, a, false, 0) { continue }
+        } else if code != 0 {
+            complain(mut c, from, "cannot become ${show(to.view_of())}: ${reason(code)}")
+            continue
+        }
+        if into { taken.insert("${a.dev} ${a.ino}") }
+        if has(g, 'v') { say_pair(mut c, from, to.view_of()) }
+    }
+}
+
+/// Why something is never removed, whatever the options.
+fn forbidden(name: [u8], s: Seen) -> Option<str> needs { Sys, std.os.Libc, std.sys.Env } {
+    if never(name) is .Some(why) { return .Some(why) }
+    if s.kind != .Folder { return .None }
+    if same(s, look(HERE, "/", 0)) { return .Some("is the root of the disk") }
+    let home = std.os.env_bytes("HOME") ?? std.bytes.Bytes.new()
+    if home.len() == 0 { return .None }
+    if same(s, look(HERE, home.view_of(), 0)) { return .Some("is the home folder") }
+    if holds(name, home.view_of()) { return .Some("holds the home folder") }
+    .None
+}
+
+/// The same from the name alone.
+pub fn never(name: [u8]) -> Option<str> {
+    if name.len() == 0 { return .Some("an empty name is no file") }
+    let end = name.len()
+    while end > 0 && name[end - 1] == '/' { end -= 1 }
+    if end == 0 { return .Some("is the root of the disk") }
+    let last = last_part(name)
+    if std.bytes.eq(last, ".") || std.bytes.eq(last, "..") { return .Some("ends in . or ..") }
+    .None
+}
+
+fn rm(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "dfRrv", "", [("force", 'f'), ("recursive", 'r'), ("dir", 'd'), ("verbose", 'v')])?
+    let force = has(g, 'f')
+    let deep = has(g, 'r') || has(g, 'R')
+    if g.rest.is_empty() && !force { fail Refused { why: "rm [-rdfv] FILE..." } }
+    // All names are looked at before the first one goes.
+    for name in g.rest { if never(name.view_of()) is .Some(why) { fail Refused { why: "${show(name.view_of())} ${why}; nothing was removed" } } }
+    for name in g.rest {
+        let s = look(HERE, name.view_of(), NO_FOLLOW)
+        if forbidden(name.view_of(), s) is .Some(why) { fail Refused { why: "${show(name.view_of())} ${why}; nothing was removed" } }
+    }
+    // Where the system's tool would ask about a protected file, this one leaves it.
+    let careful = !force && Sys.sys_isatty(0) == 1
+    for name in g.rest {
+        let path = name.view_of()
+        let s = look(HERE, path, NO_FOLLOW)
+        if s.code == std.os.ENOENT && force { continue }
+        if s.code != 0 {
+            complain(mut c, path, reason(s.code))
+            continue
+        }
+        // With a slash at its end, the name of a link means the folder behind it.
+        if path[path.len() - 1] == '/' && look(HERE, path[0..folder_part(path).len() + last_part(path).len()], NO_FOLLOW).kind == .Link {
+            complain(mut c, path, "is a link; without the slash, the link itself goes")
+            continue
+        }
+        if s.kind == .Folder && !deep {
+            if !has(g, 'd') {
+                complain(mut c, path, "is a folder")
+                continue
+            }
+            try { let _ = Sys.sys_unlink(HERE, c_text(path).view_of(), std.os.AT_REMOVEDIR)? } catch { std.os.Errno { code } => {
+                complain(mut c, path, reason(code))
+                continue
+            } }
+            if has(g, 'v') { say_gone(mut c, path) }
+            continue
+        }
+        let _ = remove_any(mut c, HERE, path, path, s, careful, if has(g, 'v') { 1 } else { 0 })
+    }
+}
+
+priv fn say_gone(mut c: Call, name: [u8]) {
+    c.out.push_bytes(name)
+    c.out.push_byte('\n')
+}
+
+/// Removes `name` in the open folder `dir`, and all below it. `s` is what was found there when it was allowed.
+fn remove_any(mut c: Call, dir: i32, name: [u8], shown: [u8], s: Seen, careful: bool, says: u64) -> bool needs { Sys, std.os.Libc } {
+    if careful && s.kind != .Link && (try Sys.sys_access(dir, c_text(name).view_of(), 2, 0)) is .Err(_) { return wrong(mut c, shown, "is write-protected; -f removes it") }
+    if s.kind != .Folder {
+        try { let _ = Sys.sys_unlink(dir, c_text(name).view_of(), 0)? } catch { std.os.Errno { code } => return wrong(mut c, shown, reason(code)) }
+        if says > 0 { say_gone(mut c, shown) }
+        return true
+    }
+    let fd: i32 = try { std.os.DirFd.into_raw(open_folder(dir, name, true)?) } catch { std.os.Errno { code } => return wrong(mut c, shown, reason(code)) }
+    defer close(fd)
+    // It has to be the folder that was looked at, not one that took its name since.
+    if !same(s, look_fd(fd)) { return wrong(mut c, shown, "changed meanwhile") }
+    empty_folder(mut c, fd, shown, careful, says, 0) && drop_folder(mut c, dir, name, shown, says)
+}
+
+priv fn drop_folder(mut c: Call, dir: i32, name: [u8], shown: [u8], says: u64) -> bool needs { Sys, std.os.Libc } {
+    try { let _ = Sys.sys_unlink(dir, c_text(name).view_of(), std.os.AT_REMOVEDIR)? } catch { std.os.Errno { code } => return wrong(mut c, shown, reason(code)) }
+    if says > 0 { say_gone(mut c, shown) }
+    true
+}
+
+/// Removes everything in an open folder. Each folder below is opened without following links.
+priv fn empty_folder(mut c: Call, fd: i32, shown: [u8], careful: bool, says: u64, depth: u64) -> bool needs { Sys, std.os.Libc } {
+    if depth >= DEEPEST { return wrong(mut c, shown, "is too deep") }
+    let before = c.status
+    c.status = 0
+    let list = entries(fd, mut c, shown)
+    let good = c.status == 0
+    if before != 0 { c.status = before }
+    for (name, kind) in list {
+        let path = if says > 0 || careful { within(shown, name.view_of()) } else { std.bytes.Bytes.new() }
+        // 4 is a folder and 0 is "ask the file".
+        let folder = kind == 4 || (kind == 0 && look(fd, name.view_of(), NO_FOLLOW).kind == .Folder)
+        if careful && kind != 10 && (try Sys.sys_access(fd, c_text(name.view_of()).view_of(), 2, 0)) is .Err(_) {
+            good = wrong(mut c, path.view_of(), "is write-protected; -f removes it")
+            continue
+        }
+        if !folder {
+            try {
+                let _ = Sys.sys_unlink(fd, c_text(name.view_of()).view_of(), 0)?
+                if says > 0 { say_gone(mut c, path.view_of()) }
+            } catch { std.os.Errno { code } => {
+                good = wrong(mut c, within(shown, name.view_of()).view_of(), reason(code))
+            } }
+            continue
+        }
+        let full = within(shown, name.view_of())
+        let below: i32 = try { std.os.DirFd.into_raw(open_folder(fd, name.view_of(), true)?) } catch { std.os.Errno { code } => {
+            good = wrong(mut c, full.view_of(), reason(code))
+            continue
+        } }
+        let gone = empty_folder(mut c, below, full.view_of(), careful, says, depth + 1)
+        close(below)
+        if !gone || !drop_folder(mut c, fd, name.view_of(), full.view_of(), says) { good = false }
+    }
+    good
+}

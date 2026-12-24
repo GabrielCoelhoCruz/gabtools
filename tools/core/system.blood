@@ -1,0 +1,381 @@
+/// What the tools in the files beside this one share: calls to the system, options, and messages.
+///
+/// Words and paths are bytes here, never text: a name that isn't UTF-8 must not turn into the name of another file.
+namespace core
+
+/// C's `struct tm`: seconds to daylight saving, the offset from UTC, and the zone's name.
+@repr(C) @derive(Copy)
+pub struct Moment { f: [i32; 9], pad: i32, offset: i64, zone: u64 }
+
+/// `sigset_t`, signal 1 in the lowest bit. macOS uses the first 32 bits only.
+@repr(C) @derive(Copy)
+pub struct Signals { bits: [u64; 16] }
+
+/// `struct itimerval`: the pause between alarms and the time to the first, in seconds and microseconds.
+@repr(C) @derive(Copy)
+pub struct Alarm { again: [i64; 2], first: [i64; 2] }
+
+@target(os: "linux", os: "macos")
+shareable extern service Sys {
+    fn sys_write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn sys_read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn sys_seek(fd: i32, to: i64, how: i32) -> i64 fails { std.os.Errno } = "lseek";
+    fn sys_open(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    fn sys_close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn sys_stat(dir: i32, @ptr path: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    fn sys_fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    fn sys_mkdir(dir: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
+    fn sys_unlink(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    fn sys_rename(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8]) -> i32 fails { std.os.Errno } = "renameat";
+    fn sys_link(from_dir: i32, @ptr from: [u8], to_dir: i32, @ptr to: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
+    fn sys_symlink(@ptr text: [u8], dir: i32, @ptr path: [u8]) -> i32 fails { std.os.Errno } = "symlinkat";
+    fn sys_readlink(dir: i32, @ptr path: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    fn sys_chmod(dir: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
+    fn sys_fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn sys_fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn sys_times(dir: i32, @ptr path: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    fn sys_access(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
+    fn sys_realpath(@ptr path: [u8], @ptr mut into: [u8]) -> u64 = "realpath";
+    fn sys_umask(mask: u32) -> u32 = "umask";
+    fn sys_random(mut into: [u8]) -> i32 fails { std.os.Errno } = "getentropy";
+    fn sys_isatty(fd: i32) -> i32 = "isatty";
+    @target(os: "macos") fn sys_copy(from: i32, to: i32, state: u64, flags: u32) -> i32 fails { std.os.Errno } = "fcopyfile";
+    @target(os: "linux") fn sys_copy_range(from: i32, a: u64, to: i32, b: u64, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
+
+    fn sys_clock(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
+    fn sys_nanosleep(want: std.os.Timespec, mut left: std.os.Timespec) -> i32 = "nanosleep";
+    fn sys_localtime(@ptr t: [i64], mut tm: Moment) -> u64 = "localtime_r";
+    fn sys_mktime(mut tm: Moment) -> i64 = "mktime";
+    fn sys_strftime(mut into: [u8], @ptr format: [u8], tm: Moment) -> u64 = "strftime";
+    fn sys_strptime(@ptr text: [u8], @ptr format: [u8], mut tm: Moment) -> u64 = "strptime";
+
+    fn sys_setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 fails { std.os.Errno } = "setenv";
+    fn sys_unsetenv(@ptr name: [u8]) -> i32 = "unsetenv";
+    fn sys_priority(which: i32, who: u32) -> i32 = "getpriority";
+    fn sys_set_priority(which: i32, who: u32, to: i32) -> i32 = "setpriority";
+    fn sys_execvp(@ptr file: [u8], @ptr argv: [u64]) -> i32 fails { std.os.Errno } = "execvp";
+    fn sys_spawnp(mut pid: i32, @ptr file: [u8], actions: u64, @ptr attr: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawnp";
+    fn sys_attr_new(@ptr mut attr: [u8]) -> i32 = "posix_spawnattr_init";
+    fn sys_attr_flags(@ptr mut attr: [u8], flags: i16) -> i32 = "posix_spawnattr_setflags";
+    fn sys_attr_defaults(@ptr mut attr: [u8], set: Signals) -> i32 = "posix_spawnattr_setsigdefault";
+    fn sys_attr_mask(@ptr mut attr: [u8], set: Signals) -> i32 = "posix_spawnattr_setsigmask";
+    fn sys_signal(sig: i32, handler: u64) -> u64 = "signal";
+    /// Where our own handler is, see `on_child`.
+    @c_symbol("core_on_child") fn sys_on_child() -> std.ffi.CFn<fn(i32)>;
+    fn sys_mask(how: i32, set: Signals, mut old: Signals) -> i32 = "sigprocmask";
+    fn sys_sigwait(set: Signals, mut sig: i32) -> i32 = "sigwait";
+    fn sys_alarm(which: i32, new: Alarm, old: u64) -> i32 = "setitimer";
+    fn sys_waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
+    fn sys_setpgid(pid: i32, group: i32) -> i32 = "setpgid";
+    fn sys_pid() -> i32 = "getpid";
+    fn sys_kill(pid: i32, sig: i32) -> i32 = "kill";
+
+    // `memmove` answers where it wrote, which is how the address of a text for `argv` is had, and it reads from an
+    // address that C gave.
+    fn sys_address(@ptr d: [u8], from: u64, n: u64) -> u64 = "memmove";
+    fn sys_fetch(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove";
+    fn sys_strlen(at: u64) -> u64 = "strlen";
+}
+
+const HERE: i32 = std.os.AT_FDCWD
+const NO_FOLLOW: i32 = std.os.AT_SYMLINK_NOFOLLOW
+
+// The flags of `open` that differ between the two systems. `DIRECTORY` and `NOFOLLOW` also differ between processors.
+const O_WRITE: i32 = 1
+const O_NONBLOCK: i32 = if std.os.linux() { 0x800 } else { 0x4 }
+const O_APPEND: i32 = if std.os.linux() { 0x400 } else { 0x8 }
+const O_CREATE: i32 = if std.os.linux() { 0x40 } else { 0x200 }
+const O_TRUNCATE: i32 = if std.os.linux() { 0x200 } else { 0x400 }
+const O_NEW: i32 = if std.os.linux() { 0x80 } else { 0x800 }
+const O_CLOEXEC: i32 = if std.os.linux() { 0x8_0000 } else { 0x100_0000 }
+
+/// How much is read at a time.
+const BLOCK: u64 = 65_536
+
+/// One tool's run: what it will print, and how it will end.
+pub struct Call { tool: str, out: std.bytes.Bytes, status: u8 }
+
+/// Writes all of `d`.
+fn put(fd: i32, d: [u8]) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < d.len() {
+        let n: i64 = try { Sys.sys_write(fd, d[at..d.len()])? } catch {
+            std.os.Errno { code } if code == std.os.EINTR => 0
+            _ => ?
+        }
+        at += n.to_u64()
+    }
+}
+
+/// Reads once and adds it to `b`. Answers how much came, 0 at the end.
+fn take(fd: i32, mut b: std.bytes.Bytes, max: u64) -> u64 needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let file = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move file) }
+    b.read_from_fd_upto(file, max)?
+}
+
+/// Prints what was gathered. Nobody left to read it isn't worth a message.
+fn flush(mut c: Call) needs { Sys, std.os.Libc } fails { Refused } {
+    try { put(1, c.out.view_of())? } catch {
+        std.os.Errno { code } if code == std.os.EPIPE => c.status = 1
+        e => fail Refused { why: "cannot write: ${e.message()}" }
+    }
+    c.out.clear()
+}
+
+/// Says what went wrong with one file. The tool goes on with the next.
+fn complain(mut c: Call, name: [u8], why: str) needs { Sys, std.os.Libc } {
+    let line = std.bytes.Bytes.new()
+    line.push_str("core ${c.tool}: ")
+    line.push_bytes(name)
+    line.push_str(": ${why}\n")
+    let _ = try put(2, line.view_of())
+    c.status = 1
+}
+
+fn reason(code: i32) -> str { std.os.Errno { code }.message() }
+
+/// `text` with the NUL that C wants at its end.
+fn c_text(text: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 1)
+    b.push_bytes(text)
+    b.push_byte(0)
+    b
+}
+
+fn own(text: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_bytes(text)
+    b
+}
+
+fn show(text: [u8]) -> str { std.text.from_utf8_lossy(text) }
+
+/// The words of a tool, taken apart. `given` has every option with its value, in order.
+pub struct Given { given: Vec<(u8, std.bytes.Bytes)>, rest: Vec<std.bytes.Bytes> }
+
+/// Reads options up to the first word that is none, as on macOS. `known` are the letters without a value, `valued`
+/// those with one, `long` the long names and the letter each stands for.
+pub fn given(words: [std.bytes.Bytes], known: str, valued: str, long: [(str, u8)]) -> Given fails { Refused } {
+    let g = Given { given: [], rest: [] }
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].view_of()
+        if w.len() < 2 || w[0] != '-' { break }
+        i += 1
+        if std.bytes.eq(w, "--") { break }
+        if w[1] == '-' {
+            let end = std.bytes.find_byte(w, 2, w.len(), '=')
+            let letter: u8 = 0
+            for (name, l) in long { if std.bytes.eq(w[2..end], name) { letter = l } }
+            let takes = std.bytes.find_byte(valued, 0, valued.len(), letter) < valued.len()
+            if letter == 0 || (end < w.len() && !takes) { fail Refused { why: "option ${show(w)} isn't supported" } }
+            if end < w.len() { g.given.push((letter, own(w[end + 1..w.len()]))) } else if !takes { g.given.push((letter, std.bytes.Bytes.new())) } else {
+                if i == words.len() { fail Refused { why: "option ${show(w)} needs a value" } }
+                g.given.push((letter, words[i].clone()))
+                i += 1
+            }
+            continue
+        }
+        let at: u64 = 1
+        while at < w.len() {
+            let letter = w[at]
+            at += 1
+            if std.bytes.find_byte(known, 0, known.len(), letter) < known.len() {
+                g.given.push((letter, std.bytes.Bytes.new()))
+                continue
+            }
+            if std.bytes.find_byte(valued, 0, valued.len(), letter) == valued.len() { fail Refused { why: "option -${show([letter])} isn't supported" } }
+            if at < w.len() { g.given.push((letter, own(w[at..w.len()]))) } else {
+                if i == words.len() { fail Refused { why: "option -${show([letter])} needs a value" } }
+                g.given.push((letter, words[i].clone()))
+                i += 1
+            }
+            break
+        }
+    }
+    for k in i..words.len() { g.rest.push(words[k].clone()) }
+    g
+}
+
+fn has(g: Given, letter: u8) -> bool {
+    for (l, _v) in g.given { if l == letter { return true } }
+    false
+}
+
+/// The one of `letters` that was given last, or 0.
+fn last_of(g: Given, letters: str) -> u8 {
+    let last: u8 = 0
+    for (l, _v) in g.given { if std.bytes.find_byte(letters, 0, letters.len(), l) < letters.len() { last = l } }
+    last
+}
+
+fn value(g: Given, letter: u8) -> Option<std.bytes.Bytes> {
+    let out: Option<std.bytes.Bytes> = .None
+    for (l, v) in g.given { if l == letter { out = .Some(v.clone()) } }
+    out
+}
+
+fn whole(text: [u8]) -> u64 fails { Refused } {
+    let n: u64 = 0
+    if text.len() == 0 || text.len() > 15 { fail Refused { why: "${show(text)} is no number" } }
+    for b in text {
+        if b < '0' || b > '9' { fail Refused { why: "${show(text)} is no number" } }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+// What a name leads to.
+
+@derive(Copy, Eq)
+pub enum Kind { File, Folder, Link, Other, Missing }
+
+/// `code` says why nothing is known, or 0.
+@derive(Copy)
+pub struct Seen { code: i32, kind: Kind, mode: u32, size: u64, dev: u64, ino: u64, links: u64, user: u32, group: u32, read: std.os.Timespec, changed: std.os.Timespec }
+
+fn seen_of(st: std.sys.CStat, code: i32) -> Seen {
+    // The library's readers ask the system for the processor first, one call more. On Linux only the two known
+    // layouts differ in where the mode is, and x86-64 never has a mode in the place of its number of links.
+    let mode = std.sys.stat_mode(st).to_u32()
+    let kind: Kind = if code != 0 { .Missing } else {
+        match mode & 0xf000 {
+            0x8000 => .File
+            0x4000 => .Folder
+            0xa000 => .Link
+            _ => .Other
+        }
+    }
+    Seen {
+        code, kind, mode: mode & 0xfff, size: std.sys.stat_size(st).to_u64(), dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st), links: std.sys.stat_nlink(st),
+        user: std.sys.stat_uid(st), group: std.sys.stat_gid(st), read: std.sys.stat_atime(st), changed: std.sys.stat_mtime(st),
+    }
+}
+
+/// With `flags` 0 links are followed, with `NO_FOLLOW` the link itself is meant.
+fn look(dir: i32, name: [u8], flags: i32) -> Seen needs { Sys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let code: i32 = try { Sys.sys_stat(dir, c_text(name).view_of(), mut st, flags)? } catch { std.os.Errno { code } => code }
+    seen_of(st, code)
+}
+
+fn look_fd(fd: i32) -> Seen needs { Sys, std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let code: i32 = try { Sys.sys_fstat(fd, mut st)? } catch { std.os.Errno { code } => code }
+    seen_of(st, code)
+}
+
+fn same(a: Seen, b: Seen) -> bool { a.code == 0 && b.code == 0 && a.dev == b.dev && a.ino == b.ino }
+
+fn open(dir: i32, name: [u8], flags: i32, mode: u32) -> i32 needs { Sys, std.os.Libc } fails { std.os.Errno } { Sys.sys_open(dir, c_text(name).view_of(), flags | O_CLOEXEC, mode)? }
+
+/// Opens a file to read, or standard input for `-`.
+fn open_in(name: [u8]) -> i32 needs { Sys, std.os.Libc } fails { std.os.Errno } { if std.bytes.eq(name, "-") { 0 } else { open(HERE, name, 0, 0)? } }
+
+fn close(fd: i32) needs { Sys, std.os.Libc } { if fd > 2 { let _ = try Sys.sys_close(fd) } }
+
+/// The path without links, or nothing if it leads nowhere.
+fn real(path: [u8]) -> Option<std.bytes.Bytes> needs { Sys } {
+    let buf = std.bytes.Bytes.zeroed(4_097)
+    if path.len() == 0 || Sys.sys_realpath(c_text(path).view_of(), mut buf.slice_mut(0, 4_097)) == 0 { return .None }
+    buf.truncate(std.bytes.find_byte(buf.view_of(), 0, buf.len(), 0))
+    .Some(buf)
+}
+
+/// What a link says.
+fn link_text(dir: i32, name: [u8]) -> std.bytes.Bytes needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let buf = std.bytes.Bytes.zeroed(4_096)
+    let n = Sys.sys_readlink(dir, c_text(name).view_of(), mut buf.slice_mut(0, 4_096))?
+    buf.truncate(n.to_u64())
+    buf
+}
+
+/// The last part of a path, without slashes after it. `/` stays.
+fn last_part(path: [u8]) -> [u8] {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    if end == 1 { return path[0..1] }
+    let from: u64 = if std.bytes.rfind_byte(path[0..end], '/') is .Some(k) { k + 1 } else { 0 }
+    path[from..end]
+}
+
+/// The folder a path names something in, with its slash; empty for the current one.
+fn folder_part(path: [u8]) -> [u8] {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    let to: u64 = if std.bytes.rfind_byte(path[0..end], '/') is .Some(k) { k + 1 } else { 0 }
+    path[0..to]
+}
+
+/// `folder/name`, with one slash between.
+fn within(folder: [u8], name: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(folder.len() + name.len() + 2)
+    b.push_bytes(folder)
+    if folder.len() > 0 && folder[folder.len() - 1] != '/' { b.push_byte('/') }
+    b.push_bytes(name)
+    b
+}
+
+/// Adds `n` letters and digits nobody can guess.
+fn push_random(mut b: std.bytes.Bytes, n: u64) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let raw = std.bytes.Bytes.zeroed(64)
+    let left = n
+    while left > 0 {
+        let _ = Sys.sys_random(mut raw.slice_mut(0, 64))?
+        for r in raw.view_of() {
+            // 248 is the largest multiple of 62 in a byte. Past it some letters would come more often.
+            if left == 0 || r >= 248 { continue }
+            b.push_byte(letters.byte((r % 62).to_u64()))
+            left -= 1
+        }
+    }
+}
+
+/// Runs one of the tools in these files. Answers its exit status, or nothing if `words` start with none of them.
+pub fn run_more(words: [std.bytes.Bytes]) -> Option<u8> needs { Sys, std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Stdio } {
+    if words.is_empty() { return .None }
+    let tool = show(words[0].view_of())
+    if tool == "true" { return .Some(0) }
+    if tool == "false" { return .Some(1) }
+    let c = Call { tool: tool.clone(), out: std.bytes.Bytes.new(), status: 0 }
+    try {
+        let rest = words[1..words.len()]
+        match tool {
+            "tr" => tr(mut c, rest)?
+            "nl" => nl(mut c, rest)?
+            "base64" => base64(mut c, rest)?
+            "tee" => tee(mut c, rest)?
+            "md5" => md5(mut c, rest)?
+            "sha1" => sums(mut c, .Sha1, rest)?
+            "sha384" => sums(mut c, .Sha384, rest)?
+            "sha512" => sums(mut c, .Sha512, rest)?
+            "b3" => sums(mut c, .Blake3, rest)?
+            "touch" => touch(mut c, rest)?
+            "mkdir" => mkdir(mut c, rest)?
+            "mktemp" => mktemp(mut c, rest)?
+            "ln" => ln(mut c, rest)?
+            "readlink" => readlink(mut c, rest)?
+            "realpath" => realpath(mut c, rest)?
+            "chmod" => chmod(mut c, rest)?
+            "cp" => cp(mut c, rest)?
+            "mv" => mv(mut c, rest)?
+            "rm" => rm(mut c, rest)?
+            "date" => date(mut c, rest)?
+            "sleep" => sleep(rest)?
+            "env" => env(mut c, rest)?
+            "nice" => nice(mut c, rest)?
+            "timeout" => timeout(mut c, rest)?
+            _ => return .None
+        }
+        flush(mut c)?
+    } catch { Refused { why } => {
+        // What came before the trouble still counts.
+        let _ = try put(1, c.out.view_of())
+        std.sys.Stdio.eprintln("core ${tool}: ${why}")
+        // The status of these three is otherwise that of the command they start.
+        c.status = if tool == "env" || tool == "nice" || tool == "timeout" { 125 } else { 2 }
+    } }
+    .Some(c.status)
+}
