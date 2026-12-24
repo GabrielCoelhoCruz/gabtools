@@ -367,6 +367,29 @@ priv fn Machine.element(mut m: Machine, p: Program, d: [u8], array: u32, key: u3
         let t = m.rec.field(d, n.to_u64())
         return m.arrays[a].ensure(t, hash_of(t))
     } }
+    if p.gives[key.to_u64()] is .Number || m.at_hand(p, key) is .Some(_) {
+        let x = m.quick(p, d, key)?
+        if x >= 0.0 && x < 4_000_000_000.0 && x == x.trunc() {
+            // A whole number as a key is written down right here.
+            let digits = [0u8; 16]
+            let from: u64 = 16
+            let n = x.to_u64()
+            loop {
+                from -= 1
+                digits[from] = '0' + (n % 10).to_u8()
+                n /= 10
+                if n == 0 { break }
+            }
+            let a = m.array(array)
+            return m.arrays[a].ensure(digits[from..16], hash_of(digits[from..16]))
+        }
+        let t = m.borrow()
+        push_number(mut t, x, m.convfmt)
+        let a = m.array(array)
+        let k = m.arrays[a].ensure(t.view_of(), hash_of(t.view_of()))
+        m.give_back(move t)
+        return k
+    }
     let t = m.borrow()
     m.text(p, d, key, mut t)?
     let a = m.array(array)
@@ -385,6 +408,28 @@ priv fn Machine.has(mut m: Machine, p: Program, d: [u8], array: u32, key: u32) -
 }
 
 // Expressions.
+
+/// The value of a constant or of a variable that is a number now. That is what most sums are made of.
+@inline(always)
+priv fn Machine.at_hand(m: Machine, p: Program, e: u32) -> Option<f64> {
+    match p.exprs[e.to_u64()] {
+        .Number { x } => .Some(x),
+        .Var { name } => {
+            if name & OWN != 0 {
+                let k = m.own(name)
+                return if m.stack[k].kind is .Number { .Some(m.stack[k].num) } else { .None }
+            }
+            if name > NF && m.vars[name.to_u64()].kind is .Number { .Some(m.vars[name.to_u64()].num) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// `number`, without a call where none is needed.
+@inline(always)
+priv fn Machine.quick(mut m: Machine, p: Program, d: [u8], e: u32) -> f64 needs { World } fails { Stop } {
+    if m.at_hand(p, e) is .Some(x) { x } else { m.number(p, d, e)? }
+}
 
 /// A node as a number.
 fn Machine.number(mut m: Machine, p: Program, d: [u8], e: u32) -> f64 needs { World } fails { Stop } {
@@ -414,8 +459,8 @@ fn Machine.number(mut m: Machine, p: Program, d: [u8], e: u32) -> f64 needs { Wo
             m.arrays[m.array(array)].number(k)
         }
         .Math { op, a, b } => {
-            let x = m.number(p, d, a)?
-            let y = m.number(p, d, b)?
+            let x = m.quick(p, d, a)?
+            let y = m.quick(p, d, b)?
             math(op, x, y)?
         }
         .Minus { e } => -m.number(p, d, e)?,
@@ -549,9 +594,15 @@ priv fn Machine.note(mut m: Machine, name: u32, element: u64, x: f64) {
 }
 
 priv fn Machine.update(mut m: Machine, p: Program, d: [u8], op: Op, to: u32, e: u32) -> f64 needs { World } fails { Stop } {
-    let y = m.number(p, d, e)?
+    let y = m.quick(p, d, e)?
     match p.exprs[to.to_u64()] {
         .Var { name } => {
+            if name > NF && name & OWN == 0 { if m.vars[name.to_u64()].kind is .Number {
+                let x = math(op, m.vars[name.to_u64()].num, y)?
+                if m.is_sum(name) { m.note(name, 0, if op is .Sub { -y } else { y }) }
+                m.vars[name.to_u64()].num = x
+                return x
+            } }
             let x = math(op, m.var_number(d, name), y)?
             if m.is_sum(name) { m.note(name, 0, if op is .Sub { -y } else { y }) }
             m.store_number(p, d, to, x)?
@@ -595,6 +646,12 @@ priv fn Machine.change_field(mut m: Machine, d: [u8], n: u64, op: Op, y: f64, af
 priv fn Machine.step(mut m: Machine, p: Program, d: [u8], to: u32, by: f64, after: bool) -> f64 needs { World } fails { Stop } {
     match p.exprs[to.to_u64()] {
         .Var { name } => {
+            if name > NF && name & OWN == 0 { if m.vars[name.to_u64()].kind is .Number {
+                let old = m.vars[name.to_u64()].num
+                if m.is_sum(name) { m.note(name, 0, by) }
+                m.vars[name.to_u64()].num = old + by
+                return if after { old } else { old + by }
+            } }
             let old = m.var_number(d, name)
             if m.is_sum(name) { m.note(name, 0, by) }
             m.store_number(p, d, to, old + by)?
@@ -722,10 +779,11 @@ priv fn holds_text(cond: Test, a: [u8], b: [u8]) -> bool {
 priv fn Machine.compare(mut m: Machine, p: Program, d: [u8], cond: Test, a: u32, b: u32) -> bool needs { World } fails { Stop } {
     let (left, right) = (p.gives[a.to_u64()], p.gives[b.to_u64()])
     if left is .Number && right is .Number {
-        let x = m.number(p, d, a)?
-        let y = m.number(p, d, b)?
+        let x = m.quick(p, d, a)?
+        let y = m.quick(p, d, b)?
         return holds(cond, x, y)
     }
+    if m.at_hand(p, a) is .Some(x) { if m.at_hand(p, b) is .Some(y) { return holds(cond, x, y) } }
     // A field beside a constant is looked at where it lies.
     if p.exprs[a.to_u64()] is .Field { n } { if n > 0 {
         if p.exprs[b.to_u64()] is .Text { at } {
@@ -1648,7 +1706,7 @@ priv fn Machine.run_only(mut m: Machine, p: Program, d: [u8], e: u32) needs { Wo
     match p.exprs[e.to_u64()] {
         .Assign { to, e: from } => {
             if p.gives[from.to_u64()] is .Number {
-                let x = m.number(p, d, from)?
+                let x = m.quick(p, d, from)?
                 m.store_number(p, d, to, x)?
                 return
             }
@@ -1660,6 +1718,8 @@ priv fn Machine.run_only(mut m: Machine, p: Program, d: [u8], e: u32) needs { Wo
             m.values.push(move v)
         }
         .Call { .. } => m.call(p, d, e)?,
+        .Update { op, to, e: by } => { let _ = m.update(p, d, op, to, by)? }
+        .Step { to, by, after } => { let _ = m.step(p, d, to, by, after)? }
         _ => if p.gives[e.to_u64()] is .Text {
             let t = m.borrow()
             m.text(p, d, e, mut t)?
@@ -1689,31 +1749,38 @@ priv fn Machine.grow(mut m: Machine, p: Program, d: [u8], name: u32, from: u32) 
 
 priv fn Machine.for_in(mut m: Machine, p: Program, d: [u8], name: u32, array: u32, body: u32) -> Flow needs { World } fails { Stop } {
     let a = m.array(array)
+    if name & OWN == 0 && name <= NF { fail stop("${p.names[name.to_u64()]} can't go over an array") }
     // The keys are fixed before the first round. What is deleted meanwhile is left out.
     let keys = std.bytes.Bytes.new()
     let ends: Vec<u64> = []
-    for k in m.arrays[a].order() {
+    let order = m.arrays[a].order()
+    for k in order {
         keys.push_bytes(m.arrays[a].key(k.to_u64()))
         ends.push(keys.len())
     }
     let from: u64 = 0
-    let left = m.arrays[a].live
+    let removed = m.arrays[a].removed
+    let done = Flow.On
     for i in 0..ends.len() {
         let key = keys.view_range(from, ends[i])
         from = ends[i]
-        if m.arrays[a].live != left || i > 0 { if m.arrays[a].find(key, hash_of(key)) is .None { continue } }
-        let v = m.borrow_value()
-        v.set_text(key, .Input)
+        if m.arrays[a].removed == removed { m.arrays[a].hint = order[i].to_u64() } else {
+            m.arrays[a].hint = NONE
+            if m.arrays[a].find(key, hash_of(key)) is .None { continue }
+        }
         if name & OWN != 0 {
             let at = m.own(name)
-            m.stack[at].set(v)
-        } else if name > NF { m.vars[name.to_u64()].set(v) } else { fail stop("${p.names[name.to_u64()]} can't go over an array") }
-        m.values.push(move v)
+            m.stack[at].set_text(key, .Input)
+        } else { m.vars[name.to_u64()].set_text(key, .Input) }
         let flow = m.act(p, d, body)?
         if flow is .Break { break }
-        if !(flow is .On || flow is .Continue) { return flow }
+        if !(flow is .On || flow is .Continue) {
+            done = flow
+            break
+        }
     }
-    .On
+    m.arrays[a].hint = NONE
+    done
 }
 
 /// Runs all rules on the record at hand.

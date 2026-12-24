@@ -1,0 +1,105 @@
+namespace gabawk
+
+priv fn six(x: f64) -> str fails { Stop } { by("%.6g", x)? }
+
+priv fn by(how: str, x: f64) -> str fails { Stop } {
+    let out = std.bytes.Bytes.new()
+    push_number(mut out, x, shape_of(how)?)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn refused(text: str) -> bool { (try parse(text, true)) is .Err(_) }
+
+priv fn plan_of(text: str) -> Plan fails { Stop } { make_plan(parse(text, true)?) }
+
+priv fn split(how: str, text: str) -> str fails { Stop } {
+    let parts: Vec<Part> = []
+    let w = gabsed.Work.new()
+    split_text(text, 0, text.len(), split_by(how, true)?, false, NONE, mut w, mut parts)
+    let out = ""
+    for p in parts { out.push("<${text[p.from..p.to]}>") }
+    out
+}
+
+test "numbers are written as printf does" {
+    assert six(0.1 + 0.2)? == "0.3"
+    assert six(1e6)? == "1000000"
+    assert six(1234567.5)? == "1.23457e+06"
+    assert six(0.00001)? == "1e-05"
+    // Halves go to the even digit.
+    assert six(11327.25)? == "11327.2"
+    assert six(11327.75)? == "11327.8"
+    assert by("%.0f", 2.5)? == "2"
+    assert by("%.30g", 0.1)? == "0.100000000000000005551115123126"
+    assert by("%.2e", 9.999)? == "1.00e+01"
+}
+
+test "numbers are read as far as they go" {
+    assert number_of("  12abc") == 12.0
+    assert number_of("1e3x") == 1000.0
+    assert number_of(".5.") == 0.5
+    assert number_of("1e") == 1.0
+    assert number_of("0x1f") == 0.0
+    assert number_of("nan") == 0.0
+    assert whole_number(" 10 ") is .Some(_)
+    assert whole_number("10x") is .None
+    assert whole_number("") is .None
+}
+
+test "fields" {
+    assert split(" ", "  a b\t\tc ")? == "<a><b><c>"
+    assert split(",", "a,,b,")? == "<a><><b><>"
+    assert split("[0-9]+", "a1b22c")? == "<a><b><c>"
+    assert split("", "xyz")? == "<x><y><z>"
+    // Longer than one step of 32 bytes.
+    assert split(" ", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b  cccccccccccccccccccccccccccccccccccc")? == "<aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa><b><cccccccccccccccccccccccccccccccccccc>"
+}
+
+test "short keys spread over the array" {
+    let seen = Vec.filled<bool>(4096, false)
+    let hit: u64 = 0
+    for i in 0..1000 {
+        let k = hash_of("${i}") & 4095
+        if seen[k] { hit += 1 }
+        seen[k] = true
+    }
+    assert hit < 200
+}
+
+test "an array forgets and finds again" {
+    let a = Array.new()
+    for i in 0..100 {
+        let k = a.ensure("${i}", hash_of("${i}"))
+        a.set_number(k, i.to_f64())
+    }
+    for i in 0..90 { a.remove("${i}", hash_of("${i}")) }
+    let _ = a.ensure("new", hash_of("new"))
+    assert a.live == 11
+    assert a.find("5", hash_of("5")) is .None
+    assert a.find("95", hash_of("95")) is .Some(_)
+    assert a.order().len() == 11
+}
+
+test "only sums and what a record sets itself go in pieces" {
+    assert plan_of("{print $1}")?.apart
+    assert plan_of("{n += $2; c[$1]++} END{print n}")?.apart
+    assert plan_of("{x = $1; print x}")?.apart
+    assert !plan_of("{print x; x = $1}")?.apart
+    assert !plan_of("!seen[$1]++")?.apart
+    assert !plan_of("{n += $1; print n}")?.apart
+    assert !plan_of("/a/,/b/")?.apart
+    assert !plan_of("{x = $1} END{print x}")?.apart
+    assert !plan_of("{print > $1}")?.apart
+    assert !plan_of("NR == 3{exit}")?.apart
+    assert !plan_of("{getline; print}")?.apart
+}
+
+test "wrong programs and what only gawk knows are refused" {
+    assert refused("{print")
+    assert refused("BEGIN{f(1)}")
+    assert refused("BEGIN{x[1] = 1; x = 2}")
+    assert refused("BEGIN{print gensub(/a/, \"b\", 1)}")
+    assert refused("BEGIN{print strftime()}")
+    assert refused("BEGIN{return 1}")
+    assert refused("/(/")
+}

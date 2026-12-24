@@ -37,15 +37,15 @@ struct Study {
     deepest: u64
 }
 
-/// How much of the stack a call of each function may take. Measured: up to 1.2 KB for each node
-/// around the next call.
+/// How much of the stack a call of each function may take. Measured: up to 1.2 KB for each node around the next call
+/// on Linux, and up to 0.8 KB on a Mac.
 fn weights(p: Program) -> Vec<u64> {
     let all: Vec<u64> = []
     for f in p.functions {
         let none = Vec.filled<bool>(p.names.len(), false)
         let s = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false, depth: 0, deepest: 0 }
         s.act(p, f.body, mut none)
-        all.push((s.deepest + 1) * 1200)
+        all.push((s.deepest + 1) * (if std.os.linux() { 1200 } else { 800 }))
     }
     all
 }

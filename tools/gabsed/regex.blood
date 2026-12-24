@@ -91,6 +91,9 @@ pub struct Regex {
     literal: std.bytes.Bytes
     /// It starts with `^`, and from there on there is just one way to match. So the steps alone find the match.
     direct: bool
+    /// It is one set of single bytes, by itself or with a `+`. Then this says of each byte whether it is in there.
+    priv run: Option<Vec<bool>>
+    priv many: bool
 }
 
 /// Room to match in. `at[2 * n]` and `at[2 * n + 1]` are where group `n` starts and ends.
@@ -534,7 +537,24 @@ pub fn compile(p: [u8], how: Dialect, options: Options) -> Regex fails { Bad } {
     let unsure = s.own || s.unsure()
     let literal = if options.fold { std.bytes.Bytes.new() } else { literal_of(steps, s.sets) }
     let direct = !s.own && !options.each_line && one_way(steps)
-    Regex { find, lined, sets: move s.sets, steps, slots, groups: s.groups.to_u64(), unsure, empty, wide: options.wide, each_line: options.each_line, first, literal, direct }
+    let run: Option<Vec<bool>> = .None
+    let many = if steps[0] is .Many { min: 1, max, .. } { max == ENDLESS } else { false }
+    let only = match steps[0] {
+        .Many { set, .. } => if many { set } else { ENDLESS }
+        .One { set } => set,
+        _ => ENDLESS,
+    }
+    if only != ENDLESS && steps.len() == 2 {
+        let kinds = s.sets[only.to_u64()].kinds
+        let plain = true
+        for k in kinds { if k == ASK { plain = false } }
+        if plain {
+            let of: Vec<bool> = []
+            for k in kinds { of.push(k == YES) }
+            run = .Some(of)
+        }
+    }
+    Regex { find, lined, sets: move s.sets, steps, slots, groups: s.groups.to_u64(), unsure, empty, wide: options.wide, each_line: options.each_line, first, literal, direct, run, many }
 }
 
 /// Writes a node in the notation of the package `regex`. In `lines`, nothing but `^` and `$` meets a line end.
@@ -964,6 +984,14 @@ pub fn Regex.find(r: Regex, d: [u8], from: u64, mut w: Work) -> Option<regex.Spa
     if r.literal.len() > 0 {
         let lo = std.bytes.find(d, from, d.len(), r.literal.view_of())
         return if lo < d.len() { .Some(regex.Span { lo, hi: lo + r.literal.len() }) } else { .None }
+    }
+    if r.run is .Some(of) {
+        let lo = from
+        while lo < d.len() && !of[d[lo].to_u64()] { lo += 1 }
+        if lo >= d.len() { return .None }
+        let hi = lo + 1
+        if r.many { while hi < d.len() && of[d[hi].to_u64()] { hi += 1 } }
+        return .Some(regex.Span { lo, hi })
     }
     if r.direct {
         if from > 0 { return .None }

@@ -186,7 +186,7 @@ priv fn save(path: str, suffix: str, text: [u8]) needs { std.sys.Fs, std.os.Libc
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
     let wrote = try {
         defer std.sys.Fs.close_quiet(move fd)
-        std.os.fchmod(fd.borrow().raw_fd(), mode) catch { std.os.Errno { .. } => {} }
+        let _ = try std.os.fchmod(fd.borrow().raw_fd(), mode)
         std.sys.Fs.write_all(fd, text)?
         if suffix != "" {
             // A * in the suffix stands for the file's name.
@@ -196,7 +196,7 @@ priv fn save(path: str, suffix: str, text: [u8]) needs { std.sys.Fs, std.os.Libc
         std.sys.Fs.rename(temp, path)?
     }
     if wrote is .Err(e) {
-        std.sys.Fs.remove(temp) catch { std.sys.IoError { .. } => {} }
+        let _ = try std.sys.Fs.remove(temp)
         fail std.sys.IoError { kind: e.kind, path: path.clone() }
     }
 }

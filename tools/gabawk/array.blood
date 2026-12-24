@@ -66,15 +66,20 @@ struct Array {
     /// Its order for `in` follows from that.
     places: u64
     grown: Vec<u32>
+    /// How many elements were taken out.
+    removed: u64
+    /// The element that `for in` is at. It is most likely the next one asked for. Beyond the last one if there is none.
+    hint: u64
 }
 
-fn Array.new() -> Array { Array { slots: [], entries: [], keys: std.bytes.Bytes.new(), texts: [], live: 0, places: 50, grown: [] } }
+fn Array.new() -> Array { Array { slots: [], entries: [], keys: std.bytes.Bytes.new(), texts: [], live: 0, places: 50, grown: [], removed: 0, hint: std.u64.MAX } }
 
 fn Array.clear(mut a: Array) {
     if a.slots.len() > 1024 { a.slots = [] } else { for i in 0..a.slots.len() { a.slots[i] = 0 } }
     a.entries.clear()
     a.keys.clear()
     a.texts.clear()
+    a.removed += a.live
     a.live = 0
     a.places = 50
     a.grown.clear()
@@ -89,7 +94,7 @@ fn Array.twin(a: Array) -> Array {
         b.push_bytes(t.view_of())
         texts.push(move b)
     }
-    Array { slots: a.slots.clone(), entries: a.entries.clone(), keys, texts, live: a.live, places: a.places, grown: a.grown.clone() }
+    Array { slots: a.slots.clone(), entries: a.entries.clone(), keys, texts, live: a.live, places: a.places, grown: a.grown.clone(), removed: 0, hint: std.u64.MAX }
 }
 
 @inline
@@ -102,20 +107,28 @@ fn hash_of(d: [u8]) -> u64 {
         h = h ^ (h >> 32)
         at += 8
     }
-    h
+    // A short key sits in the high bits, which a multiplication never brings down.
+    h = (h ^ (h >> 29)) * 0xc4ce_b9fe_1a85_ec53
+    h ^ (h >> 32)
+}
+
+@inline
+priv fn Array.is_at(a: Array, k: u64, key: [u8], hash: u64) -> bool {
+    let e = a.entries[k]
+    e.hash == hash && !(e.kind is .Gone) && e.len.to_u64() == key.len() && std.bytes.eq(a.keys.view_range(e.from, e.from + e.len.to_u64()), key)
 }
 
 /// Where the element with this key is.
 @inline
 fn Array.find(a: Array, key: [u8], hash: u64) -> Option<u64> {
     if a.slots.is_empty() { return .None }
+    if a.hint < a.entries.len() { if a.is_at(a.hint, key, hash) { return .Some(a.hint) } }
     let mask = a.slots.len() - 1
     let at = hash & mask
     loop {
         let place = a.slots[at].to_u64()
         if place == 0 { return .None }
-        let e = a.entries[place - 1]
-        if e.hash == hash && !(e.kind is .Gone) && e.len.to_u64() == key.len() && std.bytes.eq(a.keys.view_range(e.from, e.from + e.len.to_u64()), key) { return .Some(place - 1) }
+        if a.is_at(place - 1, key, hash) { return .Some(place - 1) }
         at = (at + 1) & mask
     }
 }
@@ -189,6 +202,7 @@ priv fn Array.pack(mut a: Array) {
 fn Array.remove(mut a: Array, key: [u8], hash: u64) {
     let .Some(k) = a.find(key, hash) else { return }
     a.entries[k].kind = .Gone
+    a.removed += 1
     a.live -= 1
     if k < a.texts.len() { a.texts[k].clear() }
 }
