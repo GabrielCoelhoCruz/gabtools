@@ -2,7 +2,7 @@
 # Builds the tools for Linux on x86-64 as small static files: linux.sh OUT_FOLDER [TOOL]...
 #
 # Blood writes LLVM IR, clang and lld link it against musl as one piece. A program that loads no C library starts sooner.
-# Needs Blood 0.0.20, clang 16 or newer, lld and musl-dev. The binaries need a processor with AVX2.
+# Needs Blood 0.0.22, clang 16 or newer, lld and musl-dev. The binaries need a processor with AVX2.
 set -eu
 out=$(realpath -m "$1"); shift; cd "$(dirname "$0")"; mkdir -p "$out"
 [ $# -gt 0 ] || set -- $(cd tools && for t in *; do case $t in procs|fetch|ghlook) ;; *) echo "$t";; esac; done)

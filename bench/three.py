@@ -33,6 +33,13 @@ if not os.path.exists('pic.png'):
         row[1::3] = bytes(128+sx[x]+a//2+n[x] & 255 for x in range(W)); row[2::3] = bytes(120+cx[x]+b+n[x] & 255 for x in range(W)); row[3::3] = bytes(110+sx[x]+b//2 & 255 for x in range(W)); rows.append(bytes(row))
     chunk = lambda t, d: struct.pack('>I', len(d))+t+d+struct.pack('>I', zlib.crc32(t+d))
     open('pic.png', 'wb').write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))+chunk(b'IDAT', zlib.compress(b''.join(rows), 6))+chunk(b'IEND', b''))
+if not os.path.exists('small'):
+    os.makedirs('small.new')
+    for i in range(40): Path(f'small.new/f{i}.txt').write_text(''.join(f'line {j} of {i} value={j*i%97}\n' for j in range(60)))
+    Path('functions.sh').write_text(''.join(f'f{i}() {{\n  local a=$1\n  if [ "$a" = x ]; then\n    echo "f{i} $a"\n  fi\n}}\n' for i in range(3300))+'f7 x\n')
+    Path('commands.sh').write_text(''.join(f'a{i%50}=v{i}\n: $a{i%50} word\n' for i in range(10000))+'echo $a7\n'); os.rename('small.new', 'small')
+# git tools that take care don't trust a repository of somebody else, and hand the call over.
+if os.getuid() == 0: subprocess.run(['chown', '-R', '0:0', 'gitrepo'], check=True)
 if not os.path.exists('t.toml'):
     q = random.Random(3)
     with open('t.toml', 'w') as f:
@@ -72,11 +79,15 @@ plain = lambda o: hashlib.md5(re.sub(rb'\x1b\[[0-9;]*m', b'', o)).hexdigest()
 # Without p: bmd shows a raw HTML comment as a paragraph of text, the others leave it out.
 tags = lambda o: collections.Counter(re.findall(rb'<(h[1-6]|li|pre|table|tr|em|strong|del|blockquote)\b', o))
 sh = lambda s: {'bash': ['bash', '-c', s], 'dash': ['dash', '-c', s], 'maria': [R+'/bsh.bin', '-c', s], 'mine': [M+'/gsh', '-c', s]}
+more = lambda s: {k: v for k, v in sh(s).items() if k != 'dash'}  # what only bash and its like know
+file = lambda f: {k: [v[0], f] for k, v in sh('').items()}
 def awk(p): return {'usual': ['mawk', p, 'log'], 'site': [S+'/bawk2', p, 'log'], 'mine': [M+'/gabawk', p, 'log']}
-def search(p, *o, where='repo'): return {'usual': ['rg', '-n', *o, p, where], 'site': [S+'/bgrep', '-n', *o, p, where], 'maria': [G+'grep', '-rn' if where == 'repo' else '-n', '-E', p, where], 'mine': [M+'/look', p, where]}
+def search(p, *o, where='repo'): return {'usual': ['rg', '-n', *o, p, where], 'site': [S+'/bgrep', '-n', *o, p, where], 'maria': [G+'grep', '-n' if os.path.isfile(where) else '-rn', '-E', p, where], 'mine': [M+'/look', p, where]}
 J = {
  'search a folder, many hits': (search('import'), None), 'search a folder, few hits': (search('sha256_blocks_raw'), None), 'search a folder, pattern': (search('fn [a-z]+_quiet'), None),
  'search a 36 MB file': (search('status=500 ms=8', where='log'), found),
+ 'search one small file': (search('value=5', where='small/f7.txt'), found), 'search 40 small files': (search('value=96', where='small'), found),
+ 'search a log for either of two words': (search('ms=8123|ms=17', where='log'), found),
  'find by name': ({'usual': ['fdfind', '-t', 'f', '-g', '*.blood', 'repo'], 'site': [S+'/bfd', '-t', 'f', '-g', '*.blood', 'repo'], 'maria': [G+'find', 'repo', '-type', 'f', '-name', '*.blood'], 'mine': [M+'/files', '-n', '0', '*.blood', 'repo']}, bag),
  'count equal lines, 300 kinds': ({'usual': pipe('sort', 'uniq', 'few'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' few | "+S+'/bsort -rn'], 'maria': pipe(R+'/bin/bcore sort', R+'/bin/bcore uniq', 'few'), 'mine': [M+'/tally', 'few']}, bag),
  'count equal lines, all differ': ({'usual': pipe('sort', 'uniq', 'words'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' words | "+S+'/bsort -rn'], 'maria': pipe(R+'/bin/bcore sort', R+'/bin/bcore uniq', 'words'), 'mine': [M+'/tally', 'words']}, bag),
@@ -113,6 +124,28 @@ J = {
  '4000x3000 PNG to a small JPEG': ({'usual': ['vipsthumbnail', 'pic.png', '-s', '1200', '-o', Z+'/small.jpg'], 'mine': ['sh', '-c', f'rm -f {Z}/small.jpg; {M}/img pic.png -o {Z}/small.jpg -m 1200']}, lambda o: made('small.jpg', lambda b: re.search(rb'\xff\xc0..\x08(.{4})', b, re.S)[1])),
  'shell: start': (sh('echo hi'), None), 'shell: count to 300,000': (sh('i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; echo $i'), None), 'shell: read 20,000 lines': (sh('n=0; while read a b; do n=$((n+1)); done < two; echo $n $b'), None),
  'shell: start 300 programs': (sh('for i in $(seq 300); do /bin/true; done; echo $?'), None), 'shell: 300 pipes': (sh('for i in $(seq 300); do echo $i | cat; done'), None), 'shell: 3,000 $(echo)': (sh('for i in $(seq 3000); do x=$(echo $i); done; echo $x'), None),
+ 'shell: start two programs': (sh('/bin/true; /bin/true; echo $?'), None),
+ 'shell: for over 30,000 words': (sh('n=0; for i in $(seq 30000); do n=$((n+1)); done; echo $n'), None),
+ 'shell: for ((;;))': (more('for ((i=0;i<30000;i++)); do :; done; echo $i'), None),
+ 'shell: nested loops with break': (sh('n=0; i=0; while [ $i -lt 200 ]; do j=0; while :; do j=$((j+1)); n=$((n+1)); [ $j -ge 100 ] && break; done; i=$((i+1)); done; echo $n'), None),
+ 'shell: build a 100 KB string': (sh('s=; i=0; while [ $i -lt 10000 ]; do s="${s}0123456789"; i=$((i+1)); done; echo ${#s}'), None),
+ 'shell: s+=text, 50,000 times': (more('s=; for ((i=0;i<50000;i++)); do s+=ab; done; echo ${#s}'), None),
+ 'shell: ${x#} ${x%}': (sh('x=/usr/local/lib/name.tar.gz; i=0; while [ $i -lt 10000 ]; do a=${x#*/}; b=${x%.*}; c=${x##*/}; d=${x%%.*}; i=$((i+1)); done; echo $a $b $c $d'), None),
+ 'shell: ${x//a/b} ${x:1:3}': (more('x=banana; for ((i=0;i<10000;i++)); do a=${x/a/o}; b=${x//a/o}; c=${x:1:3}; done; echo $a $b $c'), None),
+ 'shell: case with patterns': (sh('n=0; i=0; while [ $i -lt 20000 ]; do case file$i.txt in *.c|*.h) n=0;; file*9.txt) n=$((n+1));; *) ;; esac; i=$((i+1)); done; echo $n'), None),
+ 'shell: [[ == ]] and =~': (more('n=0; for ((i=0;i<10000;i++)); do [[ ab$i == ab*7 ]] && ((n++)); [[ ab$i =~ ^ab[0-9]+3$ ]] && ((n++)); done; echo $n'), None),
+ 'shell: primes below 3,000': (more('c=0; for ((n=2;n<3000;n++)); do p=1; for ((d=2;d*d<=n;d++)); do ((n%d==0)) && { p=0; break; }; done; ((c+=p)); done; echo $c'), None),
+ 'shell: arrays, 20,000': (more('a=(); for ((i=0;i<20000;i++)); do a+=($i); done; s=0; for x in "${a[@]}"; do ((s+=x)); done; b=("${a[@]}"); echo $s ${#b[@]}'), None),
+ 'shell: tables, 5,000 keys': (more('declare -A m; for ((i=0;i<5000;i++)); do m[k$i]=$i; done; s=0; for k in "${!m[@]}"; do ((s+=m[$k])); done; echo $s ${#m[@]}'), None),
+ 'shell: function calls': (sh('f() { r=$(($1+$2)); }; i=0; while [ $i -lt 20000 ]; do f $i 2; i=$((i+1)); done; echo $r'), None),
+ 'shell: fib 17': (more('fib() { local n=$1; if ((n<2)); then r=$n; return; fi; fib $((n-1)); local a=$r; fib $((n-2)); ((r+=a)); }; fib 17; echo $r'), None),
+ 'shell: echo 30,000 lines': (sh('i=0; while [ $i -lt 30000 ]; do echo "line $i"; i=$((i+1)); done'), None),
+ 'shell: printf, four fields': (sh('i=0; while [ $i -lt 10000 ]; do printf "%s %d %5d %s\\n" a $i 7 z; i=$((i+1)); done'), None),
+ 'shell: $(/bin/true) 100 times': (sh('for i in $(seq 100); do x=$(/bin/true); done; echo $?'), None),
+ 'shell: $(basename)': (sh('for i in $(seq 100); do x=$(basename /a/b/$i.txt); done; echo $x'), None),
+ 'shell: cat into while read': (sh('cat two | { n=0; while read -r a b; do n=$((n+1)); done; echo $n; }'), None),
+ 'shell: a script with 3,300 functions': (file('functions.sh'), None),
+ 'shell: a script with 20,000 commands': (file('commands.sh'), None),
 }
 OUT = '/dev/shm/three.out'
 class Ran: pass

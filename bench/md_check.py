@@ -76,6 +76,7 @@ def squeezed(html):
     """Without blanks at the start of lines, and with one where there are more, but in blocks of code."""
     return "".join(p if p.startswith("<pre>") else re.sub(r"[ \t]+", " ", re.sub(r"[ \t]+</code>", "</code>", re.sub(r"(<p>|<li>|<br />\n|<code>)[ \t]+", r"\1", p))) for p in re.split(r"(<pre>.*?</pre>)", html, flags=re.S))
 
+TAB_FENCE = re.compile(r"(?m)^[^\n`~]*\t[^\n`~]*(```|~~~)")
 EMPTY_ITEM = re.compile(r"(?m)^[ \t>]*(([-+*]|\d+[.)])[ \t>]*)+\n[ \t>]*[ \t][ \t>]*$")
 DEFINITION = r"\[[^\n]*\]:"
 
@@ -92,7 +93,7 @@ def odd(text, ours, html):
     if "<!--" in text and html.count("&lt;!") > ours.count("&lt;!"): return "cmark reads no <! behind a comment without an end"
     if re.search(DEFINITION + r"[^\n]*\n[ \t>]*\n[ \t>]+\S|\n[ \t>]*\n[ \t>]+(([-+*]|\d+[.)])[ \t>]+)*" + DEFINITION, text): return "cmark forgets a definition when it looks for blank lines between blocks"
     if EMPTY_ITEM.search(text): return "cmark goes on with an empty item after a line of blanks"
-    if re.search(r"(?m)^[^\n`~]*\t[^\n`~]*(```|~~~)", text): return "cmark counts a tab before a fence as one blank"
+    if TAB_FENCE.search(text): return "cmark counts a tab before a fence as one blank"
     if re.search(r"(?m)^[ \t]*([-+*]|\d+[.)])[ \t]", text) and re.search(r"<li>.*<hr />", html, re.S): return "cmark forgets the blank line behind a rule in a nested list"
     return None
 
@@ -224,7 +225,7 @@ if "large" in WANTED and CMARK:
         parts, size = [], 0
         while size < 1_500_000:
             t = document() if k % 2 else inline() + "\n" + document(["a", "b ", "*c*", "`d` "], ["", "", "- a", "  - b", "text", "~~~", "# h", "    x", "> q"])
-            if "``" in t or "]:" in t or EMPTY_ITEM.search(t) or run([OURS, "--html", "--unsafe-html"], t) != run([CMARK, "--unsafe"], t): continue
+            if "``" in t or "]:" in t or EMPTY_ITEM.search(t) or TAB_FENCE.search(t) or run([OURS, "--html", "--unsafe-html"], t) != run([CMARK, "--unsafe"], t): continue
             parts += [t] * rng.randrange(1, 40); size += len(t.encode()) * 20
         # Fences left open go on into the next text, over the places where the work is cut.
         text = "\n\nword\n\n".join(parts) + ("" if k % 2 else "\n\n[ref]: /url 'T'\n")
