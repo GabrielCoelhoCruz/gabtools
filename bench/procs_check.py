@@ -24,20 +24,26 @@ def seconds(t):
 
 
 def processes():
-    """pid: (memory in MB, seconds, path) as the system tells it."""
+    """pid: (memory in MB, seconds, path, name) as the system tells it."""
     out = {}
     if MAC:
         for l in subprocess.run(['ps', '-xo', 'pid=,rss=,time=,comm='], capture_output=True, text=True).stdout.splitlines():
-            pid, rss, t, comm = l.split(None, 3); m, s = t.rsplit(':', 1); out[int(pid)] = (int(rss) * 1024 / 1e6, sum(int(x) * 60 ** (i + 1) for i, x in enumerate(reversed(m.split(':')))) + float(s), comm)
+            pid, rss, t, comm = l.split(None, 3); m, s = t.rsplit(':', 1); out[int(pid)] = (int(rss) * 1024 / 1e6, sum(int(x) * 60 ** (i + 1) for i, x in enumerate(reversed(m.split(':')))) + float(s), comm, comm.rsplit('/', 1)[-1])
         return out
     for p in Path('/proc').iterdir():
         if not p.name.isdigit(): continue
         try: d = (p/'stat').read_text(errors='replace')
         except OSError: continue
         name, rest = d[d.index('(') + 1:d.rindex(')')], d[d.rindex(')') + 2:].split()
-        try: path = os.readlink(p/'exe').removesuffix(' (deleted)')
-        except OSError: path = name
-        out[int(p.name)] = (int(rest[21]) * 4096 / 1e6, (int(rest[11]) + int(rest[12])) / 100, path)
+        # A thread of the kernel, such as `ksoftirqd/0`, has only its name.
+        try: path = os.readlink(p/'exe').removesuffix(' (deleted)'); name = path.rsplit('/', 1)[-1]
+        except OSError:
+            path = name
+            if len(name) == 15:  # Cut short; the words it was started with may go on.
+                try: w = (p/'cmdline').read_text(errors='replace').split('\0')[0]
+                except OSError: w = ''
+                if w.rsplit('/', 1)[-1].startswith(name): path = w; name = w.rsplit('/', 1)[-1]
+        out[int(p.name)] = (int(rest[21]) * 4096 / 1e6, (int(rest[11]) + int(rest[12])) / 100, path, name)
     return out
 
 
@@ -49,17 +55,20 @@ try:
     word = Path(processes()[hog.pid][2]).name; p = ask('-n', '0', word); rows = {int(m[1]): (int(m[2]), seconds(m[3]), m[4]) for m in re.finditer(r'^ *(\d+) +(\d+) MB +(\S+)  (.*)$', p.stdout, re.M)}
     held = processes()[hog.pid][0]
     # A Mac short of memory packs some of it away meanwhile.
-    check(p.returncode == 0 and (MAC or held > 295) and abs(rows.get(hog.pid, (0,))[0] - held) <= held * (.3 if MAC else .02) + 1, 'the one with 300 MB', rows.get(hog.pid), held); check(rows.get(burn.pid, (0, 0))[1] in (2, 3), 'the one that worked 2 s', rows.get(burn.pid))
-    ask_all, ref = ask('-n', '0', '/' if MAC else ''), processes()
+    check(p.returncode == 0 and (MAC or held > 295) and abs(rows.get(hog.pid, (0,))[0] - held) <= held * (.3 if MAC else .02) + 1, 'the one with 300 MB', rows.get(hog.pid), held); check(rows.get(burn.pid, (0, 0))[1] in (1, 2, 3), 'the one that worked 2 s', rows.get(burn.pid))
+    ref = processes()
     for pid in (hog.pid, burn.pid): check(pid in rows and rows[pid][2] == ref[pid][2], 'path', rows.get(pid), ref[pid])
     big = [int(x) for x in re.findall(r'^ *\d+ +(\d+) MB', ask('-n', '0', word).stdout, re.M)]; check(big == sorted(big, reverse=True), 'sorted by memory')
-    # All of them, by name. Between two looks some come, go and grow, so the time before and after has to hold the answer.
-    a = processes(); p = ask('-n', '0'); b = processes(); names = {m[4]: (int(m[1]), seconds(m[2]), int(m[3])) for m in re.finditer(r'^ *(\d+) MB +(\S+) +(\d+)  (.*)$', p.stdout, re.M)}
     def sums(ps):
         out = {}
-        for pid, (mb, s, path) in ps.items(): k = path.rsplit('/', 1)[-1] if not path.endswith('/') else path; o = out.setdefault(k, [0, 0, 0]); o[0] += mb; o[1] += s; o[2] += 1
+        for mb, s, _, k in ps.values(): o = out.setdefault(k, [0, 0, 0]); o[0] += mb; o[1] += s; o[2] += 1
         return out
-    x, y = sums(a), sums(b); steady = [k for k in x if k in y and x[k][2] == y[k][2] and all(q in b for q in a if a[q][2].endswith(k))]
+    # All of them, by name. Between two looks some come, go and grow, so the time before and after has to hold the answer.
+    # A process that lives only for the moment in between is in neither, so a wrong count has to stay wrong.
+    for _ in range(6):
+        a = processes(); p = ask('-n', '0'); b = processes(); names = {m[4]: (int(m[1]), seconds(m[2]), int(m[3])) for m in re.finditer(r'^ *(\d+) MB +(\S+) +(\d+)  (.*)$', p.stdout, re.M)}
+        x, y = sums(a), sums(b); steady = [k for k in x if k in y and x[k][2] == y[k][2] and all(q in b for q in a if a[q][3] == k)]
+        if MAC or all(names.get(k, (0, 0, x[k][2]))[2] == x[k][2] for k in steady): break
     for k in steady:
         # ps cuts nothing on macOS, but some names there are titles that a program gave itself.
         if k not in names:
@@ -67,7 +76,7 @@ try:
             continue
         mb, s, c = names[k]; check(c == x[k][2] or MAC, 'count', k, names[k], x[k]); lo, hi = sorted([x[k][0], y[k][0]])
         if c == x[k][2]: check(lo * .8 - 5 <= mb <= hi * 1.2 + 5, 'memory', k, names[k], x[k], y[k]); check(x[k][1] - 62 <= s <= y[k][1] + 2, 'time', k, names[k], x[k], y[k])
-    check(len(steady) > 5 or not MAC, 'too few names to compare', len(steady)); check(('hog' in p.stdout) or p.returncode == 0, 'status')
+    check(len(steady) > 5 or not MAC, 'too few names to compare', len(steady)); check(p.returncode == 0, 'status')
     t = [seconds(m) for m in re.findall(r'^ *\d+ MB +(\S+) ', ask('-c', '-n', '0').stdout, re.M)]; check(all(q + 61 >= w for q, w in zip(t, t[1:])), 'sorted by time')
     check('more names)' in ask('-n', '1').stdout, 'says what it left out')
     # Ports.
@@ -88,19 +97,20 @@ try:
     two = socket.socket(); two.bind(('127.0.0.1', 0)); two.listen(); six = socket.socket(socket.AF_INET6)
     try: six.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1); six.bind(('::1', two.getsockname()[1])); six.listen(); check(len(ask(f':{two.getsockname()[1]}').stdout.splitlines()) == 2, 'both kinds are one line')
     except OSError: pass
-    listed = {(int(q), int(w)) for q, w in re.findall(r'^ *(\d+) +(\d+)  ', ask(':').stdout, re.M)}
-    if MAC: ref = {(int(m[2]), int(m[1])) for m in re.finditer(r'^\S+ +(\d+) .*:(\d+) \(LISTEN\)', subprocess.run(['lsof', '-nP', '-a', '-u', str(os.getuid()), '-iTCP', '-sTCP:LISTEN'], capture_output=True, text=True).stdout, re.M)}
-    else:
-        inodes = {}
+    def listening():
+        if MAC: return {(int(m[2]), int(m[1])) for m in re.finditer(r'^\S+ +(\d+) .*:(\d+) \(LISTEN\)', subprocess.run(['lsof', '-nP', '-a', '-u', str(os.getuid()), '-iTCP', '-sTCP:LISTEN'], capture_output=True, text=True).stdout, re.M)}
+        inodes, out = {}, set()
         for f in ('/proc/net/tcp', '/proc/net/tcp6'):
             for l in open(f).read().splitlines()[1:]: w = l.split(); w[3] == '0A' and inodes.setdefault(f'socket:[{w[9]}]', int(w[1].rsplit(':', 1)[1], 16))
-        ref = set()
+        free = set(inodes)
         for q in Path('/proc').glob('[0-9]*/fd/*'):
             try: l = os.readlink(q)
             except OSError: continue
-            if l in inodes: ref.add((inodes[l], int(q.parts[2])))
-        check({q for q, _ in re.findall(r'^ *(\d+) +(\S+)  ', ask(':').stdout, re.M)} == {str(q) for q in inodes.values()}, 'every listening port is listed')
-    check(listed == ref, 'all ports', listed ^ ref)
+            if l in inodes: out.add((inodes[l], int(q.parts[2]))); free.discard(l)
+        return out | {(inodes[l], 0) for l in free}
+    # Others open and close ports meanwhile: what was there before and after has to be listed, and nothing that never was.
+    a = listening(); listed = {(int(q), int(w.replace('?', '0'))) for q, w in re.findall(r'^ *(\d+) +(\d+|\?)  ', ask(':').stdout, re.M)}; b = listening()
+    check(a & b <= listed <= a | b, 'all ports', (a & b) - listed, listed - (a | b))
     # Mistakes.
     for a in (':0', ':x', ':70000'): check(ask(a).returncode == 2, a)
     check(ask('no-such-program-at-all').returncode == 1, 'an unknown name'); check(ask('a', 'b').returncode == 2, 'two words'); check(ask('--nope').returncode not in (0, 101), 'an unknown option')

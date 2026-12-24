@@ -95,7 +95,7 @@ fn mkdir(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails
             continue
         }
         // The mask of the shell doesn't hold for a mode that was asked for.
-        if exact && made.len() > 0 { let _ = try Sys.sys_chmod(HERE, c_text(path).view_of(), mode, 0) }
+        if exact && made.len() > 0 { try { let _ = Sys.sys_chmod(HERE, c_text(path).view_of(), mode, 0)? } catch { std.os.Errno { code } => complain(mut c, path, reason(code)) } }
         if has(g, 'v') { for k in made {
             c.out.push_bytes(path[0..k])
             c.out.push_byte('\n')

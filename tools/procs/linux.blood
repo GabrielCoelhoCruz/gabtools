@@ -32,12 +32,14 @@ priv fn numbers_in(path: str) -> Vec<u64> needs { Files, std.os.Libc } {
     let dir = std.os.DirFd.from_raw(fd)
     let cursor = std.os.DirCursor.new()
     let buf = std.bytes.Bytes.new()
-    try { while cursor.next(dir, mut buf, 32_768)? is .Some(e) {
+    loop {
+        // A process that ended meanwhile has nothing more to list.
+        let .Some(e) = cursor.next(dir, mut buf, 32_768) ?? .None else { break }
         let n: u64 = 0
         let good = true
         for b in buf.view_range(e.name_off, e.name_off + e.name_len) { if b >= '0' && b <= '9' && n < 1_000_000_000 { n = n * 10 + (b - '0').to_u64() } else { good = false } }
         if good { out.push(n) }
-    } } catch { std.os.Errno { .. } => {} }
+    }
     dir.close_quiet()
     out
 }
@@ -74,20 +76,21 @@ pub fn read_stat(d: [u8]) -> Option<Process> {
 /// The program behind a process. Others' links can't be read, but the words they were started with can.
 priv fn named(move p: Process) -> Process needs { Files } {
     let buf: [u8; 4096] = [0; 4096]
+    let sure = true
     let n: u64 = try { Files.link(std.os.AT_FDCWD, "/proc/${p.pid}/exe\0", mut buf)?.to_u64() } catch { std.os.Errno { code } => {
         // A thread of the kernel has no program, and only names of 15 bytes are cut.
         if code == std.os.ENOENT || p.name.len() < 15 { return move p }
+        sure = false
         let got = start_of("/proc/${p.pid}/cmdline", mut buf)
         std.bytes.find_byte(buf, 0, got, 0)
     } }
-    if n == 0 { return move p }
     let path = std.text.from_utf8_lossy(buf[0..n])
     // A program whose file was replaced since it started, as by an upgrade.
     if path.ends_with(" (deleted)") { path = path[0..path.len() - 10].clone() }
     let slash = if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 }
     let name = path[slash..path.len()].clone()
     // The words can be anything. They count only where they go on from the short name.
-    if n < 4_096 && name != "" && (path.starts_with("/") || name.starts_with(p.name)) {
+    if name != "" && (sure || name.starts_with(p.name)) {
         p.name = move name
         p.path = move path
     }

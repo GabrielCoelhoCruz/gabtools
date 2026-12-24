@@ -172,11 +172,27 @@ pub fn without(d: [u8], gone: [bool; 256], few: Vec<Step>, mut out: [u8]) -> u64
 /// Keeps one of each run of a byte in the set. `last` is the byte before, 256 at the start.
 pub fn squeeze(mut d: [u8], once: [bool; 256], mut last: u64) -> u64 {
     let n: u64 = 0
-    for at in 0..d.len() {
-        let b = d[at]
-        d[n] = b
-        if b.to_u64() != last || !once[b.to_u64()] { n += 1 }
-        last = b.to_u64()
+    let at: u64 = 0
+    while at < d.len() {
+        let to = std.num.min<u64>(at + 32, d.len())
+        // What was written lies before `at - 1`, or is what was there already.
+        if at > 0 && at + 32 <= d.len() {
+            let v = std.simd.u8x32.load(d, at)
+            if (v == std.simd.u8x32.load(d, at - 1)).bitmask() == 0 {
+                std.simd.u8x32.store(v, mut d, n)
+                n += 32
+                at = to
+                last = d[at - 1].to_u64()
+                continue
+            }
+        }
+        while at < to {
+            let b = d[at]
+            d[n] = b
+            if b.to_u64() != last || !once[b.to_u64()] { n += 1 }
+            last = b.to_u64()
+            at += 1
+        }
     }
     n
 }

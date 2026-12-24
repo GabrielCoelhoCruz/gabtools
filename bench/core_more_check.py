@@ -83,6 +83,8 @@ def text(n=None): return ''.join(r.choice(['a', 'b', 'B', 'z', 'Q', ' ', '  ', '
 # Random: tr, nl, base64, sums.
 SETS = ['a', 'ab', 'a-z', 'A-Z', 'a-c', 'a-zA-Z', '0-9', '[:lower:]', '[:upper:]', '[:digit:]', '[:space:]', '[:punct:]', '[:alnum:]', '\\n', '\\t ', '\\141b', '[a]', '-a', 'a-', 'c-a', 'aa', 'hlo', '\\\\', '[:blank:]x', '[=a=]b', 'a-e0-3x-z']
 TO = ['x', 'xy', 'A-Z', 'a-z', 'N-ZA-M', '\\n', ' ', '[x*]', '[x*2]y', 'xy[z*]', '_', '0-9', '\\0', 'z-a']
+if not MAC:  # GNU's tr refuses these, or reads them in its own way.
+    SETS = [x for x in SETS if x not in ('c-a', '[=a=]b', '[a]', 'a-')]; TO = [x for x in TO if x != 'z-a']
 for _ in range(N):
     k = r.randrange(10); d = text()
     if k < 5:
@@ -90,7 +92,13 @@ for _ in range(N):
         o, s = r.choice([('', 2), ('', 2), ('-d', 1), ('-s', 1), ('-s', 2), ('-ds', 2)])
         sets = [r.choice(SETS), r.choice(TO if o != '-ds' else SETS)][:s]
         if r.random() < .15 and s == 2 and o != '-ds' and not c: sets = r.choice([['[:lower:]', '[:upper:]'], ['[:upper:]', '[:lower:]']])
+        if not MAC:  # GNU's -C is its -c, and one class has to become one byte.
+            c = c and '-c'
+            if s == 2 and (c or o == '-s') and o != '-ds': sets[1] = 'x'
         same(['tr', *([c] if c else []), *([o] if o else []), '--', *sets], data=d)
+    elif k < 7 and not MAC:  # GNU's nl puts blanks for the text after a missing number, and closes the last line.
+        o = [x for f, v in [('-w', ['1', '3', '9']), ('-s', ['', ': ']), ('-n', ['ln', 'rn', 'rz']), ('-v', ['0', '98']), ('-i', ['1', '7'])] if r.random() < .3 for x in (f, r.choice(v))]
+        same(['nl', '-ba', *o], data=b''.join(r.choice([b'\n', b'a\n', b' \n', b'line two\n']) for _ in range(r.choice([0, 3, 40, 9000]))))
     elif k < 7:
         o = [x for f, v in [('-b', 'atn'), ('-h', 'atn'), ('-f', 'atn')] if r.random() < .4 for x in (f, r.choice(v))]
         for f, v in [('-w', ['1', '3', '9']), ('-s', ['', ': ', '\t\t']), ('-n', ['ln', 'rn', 'rz']), ('-v', ['0', '98', '1234567']), ('-i', ['1', '7'])]: o += [f, r.choice(v)] if r.random() < .3 else []
@@ -98,7 +106,8 @@ for _ in range(N):
         same(['nl', *o], data=b''.join(r.choice([b'\\:\\:\\:\n', b'\\:\\:\n', b'\\:\n', b'\n', b'a\n', b' \n', b'line two\n']) for _ in range(r.choice([0, 3, 40, 9000]))) + r.choice([b'', b'end']))
     elif k < 9:
         raw = r.randbytes(r.choice([0, 1, 2, 3, 57, 1000, 65535, 65536, 65537, 200_000]))
-        same(['base64', *r.choice([[], ['-b', '76'], ['-b', '5'], ['-b', '4']])], data=raw)
+        if MAC: same(['base64', *r.choice([[], ['-b', '76'], ['-b', '5'], ['-b', '4']])], data=raw)
+        elif raw: w = r.choice(['76', '5', '4']); same(['base64', '-b', w], ['base64', '-w', w], data=raw)
         same(['base64', '-d'], data=go(['base64', *r.choice([[], ['-b', '76'], ['-b', '7']])] if MAC else ['base64'], raw, T).stdout)
     else:
         f = T/f's{nr}'; f.write_bytes(r.randbytes(r.choice([0, 1, 55, 64, 111, 128, 5000, 262_144, 262_145, 1_500_000])))
@@ -106,6 +115,9 @@ for _ in range(N):
         same(['sha1'], ['shasum'], data=d)
         if MAC: same(['md5', *r.choice([[], ['-q'], ['-r']]), str(f)]); same(['md5'], data=d)
 
+# core does these the way of macOS, with other words or another answer than GNU's tools.
+WAYS = {'mkdir -v n', 'mkdir -pv n//m/', 'ln -sfh none ld', 'ln l n', 'ln -sv a n', 'readlink -f dead', 'readlink -f missing', 'realpath missing', 'realpath -q missing', 'realpath', 'realpath l ld dead',
+        'chmod -R 500 ld', 'cp -r d n', 'cp -R d/ e', 'cp -n a b', 'cp -v a n', 'mv a a', 'mv -v a n', 'rm -v a'}
 # Fixed: what everybody types, and the corners.
 if MAC: same(['md5', '-s', 'abc']); same(['md5', 'missing'])
 same(['sha1', 'missing'], ['shasum', 'missing']); same(['sha1', '.'], ['shasum', '.'])
@@ -119,6 +131,7 @@ for a in ['mkdir n', 'mkdir n/m', 'mkdir -p n/m/o', 'mkdir -p d/sub', 'mkdir -p 
           'mv a n', 'mv a b', 'mv a d', 'mv a b d', 'mv d e', 'mv d n', 'mv d none', 'mv d a', 'mv a a', 'mv missing n', 'mv a missing/n', 'mv -n a b', 'mv -n a n', 'mv -f a b', 'mv -v a n', 'mv l n', 'mv ld n', 'mv a ld', 'mv a missing b d', 'mv dead n', 'mv d d/sub', 'mv a b missing', 'mv a l', 'mv full none', 'mv d/ n',
           'rm a', 'rm a b', 'rm missing', 'rm -f missing', 'rm -f', 'rm', 'rm d', 'rm -d none', 'rm -d d', 'rm -r d', 'rm -rf d e', 'rm -R none', 'rm l', 'rm -r ld', 'rm -rf dead', 'rm a missing b', 'rm -v a', 'rm -f a missing', 'rm -rf missing d', 'rm -r a', 'rm d/x d/up', 'rm -r d/sub', 'rm -- a',
           'tee n', 'tee a b', 'tee -a a n', 'tee missing/x n', 'tee', 'tee -i n']:
+    if not MAC and a in WAYS: continue
     w = a.split(' ')
     # Folders that were removed or copied with -v come in the order the disk has them.
     same(w, files=True, data=b'some\ninput' if w[0] == 'tee' else b'')
@@ -144,7 +157,7 @@ for a in [['env', '-i'], E, [*E, 'A=3'], [*E, 'sh', '-c', 'echo $A$B; exit 7'], 
           ['timeout', '5', 'sh', '-c', 'exit 9'], ['timeout', '0.2', 'sleep', '5'], ['timeout', '-s', 'KILL', '0.2', 'sleep', '5'], ['timeout', '-s', 'INT', '0.2', 'sleep', '5'], ['timeout', '-k', '0.2', '0.2', 'sh', '-c', 'trap "" TERM; while :; do sleep 0.05; done'], ['timeout', '-p', '0.2', 'sleep', '5'], ['timeout', '--preserve-status', '0.2', 'sleep', '5'],
           ['timeout', '-f', '0.2', 'sleep', '5'], ['timeout', '0', 'true'], ['timeout', '5', 'missing-command'], ['timeout', '5', '/'], ['timeout', '1m', 'cat'], ['timeout', '0.3', 'sh', '-c', 'trap "echo got; exit 4" TERM; while :; do sleep 0.02; done'], ['timeout', '-p', '0.3', 'sh', '-c', 'trap "exit 4" TERM; while :; do sleep 0.02; done'],
           ['timeout', 'x', 'true'], ['timeout', '5'], ['true'], ['false'], ['true', 'x', '--y'], ['sleep', '0.01'], ['sleep', '0.01s'], ['sleep', '0.0001m'], ['sleep', 'x'], ['sleep']]:
-    if not MAC and a[1:] in (['nice'],): continue
+    if not MAC and a in (['nice'], ['timeout', '-p', '0.2', 'sleep', '5'], ['timeout', '--preserve-status', '0.2', 'sleep', '5']): continue  # GNU's nice alone prints the level, and its timeout says 143 where core ends by the signal.
     b = ['/usr/bin/' + a[0] if (Path('/usr/bin')/a[0]).exists() else a[0], *a[1:]]
     same(a, b, data=b'in', exact=a[0] == 'timeout' and a[1:] not in (['x', 'true'], ['5']))
 

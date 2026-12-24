@@ -28,7 +28,8 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
   sha1, sha384, sha512     checksums, as shasum prints them
   b3                       BLAKE3 on all cores, as b3sum prints it
 
-  cp [-Rapfnv] FROM... TO  a copy takes its place only when it is complete
+  cp [-Rapfnv] FROM... TO  a copy takes its place only when it is complete;
+                           -R copies links, -r follows them, as on macOS
   mv [-fnv] FROM... TO
   rm [-rdfv] FILE...       never /, ., .. or the home folder
   mkdir [-pv] [-m MODE], touch [-acmh] [-r FILE | -t TIME], chmod [-Rh] MODE

@@ -114,6 +114,11 @@ fn date(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails 
                 let digits = "${at.nsec}"
                 for _k in digits.len()..9 { ready.push_byte('0') }
                 ready.push_str(digits)
+            } else if f[i + 1] == 'k' || f[i + 1] == 'l' {
+                // The hour with a blank before it, which not every C library knows.
+                let hour = if f[i + 1] == 'k' { m.f[2] } else { (m.f[2] + 11) % 12 + 1 }
+                if hour < 10 { ready.push_byte(' ') }
+                ready.push_str("${hour}")
             } else {
                 // GNU's `%-d` and the like work with some C libraries only, so with none here.
                 if std.bytes.find_byte("aAbBcCdDeFgGhHIjklmMnprRsStTuUvVwWxXyYzZ%", 0, 41, f[i + 1]) == 41 { fail Refused { why: "%${show(f[i + 1..i + 2])} isn't supported" } }
