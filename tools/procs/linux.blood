@@ -218,7 +218,15 @@ fn linux_listeners(port: u64) -> Vec<Listener> needs { Files, std.os.Libc, std.t
         let e = found[k]
         if !joined(mut out, pid, e) { out.push(Listener { port: e.port, pid, name: if read_process(pid) is .Some(p) { p.name.clone() } else { "?" }, open: e.open }) }
     } }
-    for k in 0..found.len() { if !owned[k] && !joined(mut out, 0, found[k]) { out.push(Listener { port: found[k].port, pid: 0, name: "(another user's program)", open: found[k].open }) } }
+    if !owned.contains(false) { return out }
+    // Whose sockets those are is hidden, unless they were closed while we looked. So look once more.
+    let still: Vec<Ear> = []
+    ears("/proc/net/tcp", port, mut still)
+    ears("/proc/net/tcp6", port, mut still)
+    for e in still {
+        let .Some(k) = places.get_cloned(e.inode) else { continue }
+        if !owned[k] && !joined(mut out, 0, e) { out.push(Listener { port: e.port, pid: 0, name: "(another user's program)", open: e.open }) }
+    }
     out
 }
 

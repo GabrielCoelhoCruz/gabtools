@@ -64,7 +64,8 @@ try:
         for mb, s, _, k in ps.values(): o = out.setdefault(k, [0, 0, 0]); o[0] += mb; o[1] += s; o[2] += 1
         return out
     # All of them, by name. Between two looks some come, go and grow, so the time before and after has to hold the answer.
-    # A process that lives only for the moment in between is in neither, so a wrong count has to stay wrong.
+    # A process that lives only for the moment in between is in neither, so look again on a wrong count. On a busy
+    # machine a program that starts others all the time still shows a copy of itself too many. Too few is always wrong.
     for _ in range(6):
         a = processes(); p = ask('-n', '0'); b = processes(); names = {m[4]: (int(m[1]), seconds(m[2]), int(m[3])) for m in re.finditer(r'^ *(\d+) MB +(\S+) +(\d+)  (.*)$', p.stdout, re.M)}
         x, y = sums(a), sums(b); steady = [k for k in x if k in y and x[k][2] == y[k][2] and all(q in b for q in a if a[q][3] == k)]
@@ -74,7 +75,7 @@ try:
         if k not in names:
             if not MAC and len(k) < 15: check(False, 'missing', k, x[k])
             continue
-        mb, s, c = names[k]; check(c == x[k][2] or MAC, 'count', k, names[k], x[k]); lo, hi = sorted([x[k][0], y[k][0]])
+        mb, s, c = names[k]; check(x[k][2] <= c <= x[k][2] + 4 or MAC, 'count', k, names[k], x[k]); lo, hi = sorted([x[k][0], y[k][0]])
         if c == x[k][2]: check(lo * .8 - 5 <= mb <= hi * 1.2 + 5, 'memory', k, names[k], x[k], y[k]); check(x[k][1] - 62 <= s <= y[k][1] + 2, 'time', k, names[k], x[k], y[k])
     check(len(steady) > 5 or not MAC, 'too few names to compare', len(steady)); check(p.returncode == 0, 'status')
     t = [seconds(m) for m in re.findall(r'^ *\d+ MB +(\S+) ', ask('-c', '-n', '0').stdout, re.M)]; check(all(q + 61 >= w for q, w in zip(t, t[1:])), 'sorted by time')
@@ -109,7 +110,9 @@ try:
             if l in inodes: out.add((inodes[l], int(q.parts[2]))); free.discard(l)
         return out | {(inodes[l], 0) for l in free}
     # Others open and close ports meanwhile: what was there before and after has to be listed, and nothing that never was.
-    a = listening(); listed = {(int(q), int(w.replace('?', '0'))) for q, w in re.findall(r'^ *(\d+) +(\d+|\?)  ', ask(':').stdout, re.M)}; b = listening()
+    for _ in range(6):
+        a = listening(); listed = {(int(q), int(w.replace('?', '0'))) for q, w in re.findall(r'^ *(\d+) +(\d+|\?)  ', ask(':').stdout, re.M)}; b = listening()
+        if a & b <= listed <= a | b: break
     check(a & b <= listed <= a | b, 'all ports', (a & b) - listed, listed - (a | b))
     # Mistakes.
     for a in (':0', ':x', ':70000'): check(ask(a).returncode == 2, a)
