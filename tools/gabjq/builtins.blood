@@ -1,0 +1,1290 @@
+/// What single steps and functions of jq's language do to values.
+namespace gabjq
+
+/// The C library's functions. Others can differ in the last digit.
+pub shareable extern service Maths {
+    fn pow(x: f64, y: f64) -> f64 = "pow";
+    fn log(x: f64) -> f64 = "log";
+    fn log2(x: f64) -> f64 = "log2";
+    fn log10(x: f64) -> f64 = "log10";
+    fn exp(x: f64) -> f64 = "exp";
+    fn exp2(x: f64) -> f64 = "exp2";
+}
+
+// Getting parts
+
+priv fn field(mut r: Run, doc: Doc, v: Value, name: Value, hash: u32) -> Value fails { Fault } {
+    if v.kind is .Null { return NOTHING }
+    if !is_object(v) { fail index_error(mut r, doc, v, name) }
+    if v.kind is .Object || doc.nodes[v.b].slow { return member_named(mut r.h, doc, v, name) ?? NOTHING }
+    let at = v.b + 1
+    for _k in 0..v.a {
+        let n = doc.nodes[at]
+        if n.next == hash && n.end - n.at == name.a && std.bytes.eq(doc.text[n.at.to_u64()..n.end.to_u64()], bytes(r.h, doc, name)) { return at_node(doc, at + 1) }
+        at = doc.nodes[at + 1].next.to_u64()
+    }
+    NOTHING
+}
+
+priv fn index_error(mut r: Run, doc: Doc, v: Value, key: Value) -> Fault {
+    if !is_text(key) { return error(mut r, "Cannot index ${kind_name(v)} with ${kind_name(key)}") }
+    let k = plain(mut r.h, doc, key)
+    let name = std.text.from_utf8_lossy(bytes(r.h, doc, k))
+    error(mut r, "Cannot index ${kind_name(v)} with string \"${name}\"")
+}
+
+priv fn index(mut r: Run, doc: Doc, v: Value, key: Value) -> Value fails { Fault } {
+    if is_text(key) && (is_object(v) || v.kind is .Null) { return if v.kind is .Null { NOTHING } else { member_named(mut r.h, doc, v, key) ?? NOTHING } }
+    if is_number(key) && (is_list(v) || v.kind is .Null) {
+        if v.kind is .Null { return NOTHING }
+        let i = std.f64.floor(to_f64(r.h, doc, key))
+        if i < 0.0 { i += size(v).to_f64() }
+        return if i >= 0.0 && i < size(v).to_f64() { element(mut r.h, doc, v, i.to_u64()) } else { NOTHING }
+    }
+    if is_object(key) && v.kind is .Null { return NOTHING }
+    if is_object(key) && is_list(v) {
+        let (from, to) = bounds_of(mut r, doc, key)?
+        return slice(mut r, doc, v, from, to)?
+    }
+    if is_list(key) && is_list(v) { return indices(mut r, doc, v, key)? }
+    fail index_error(mut r, doc, v, key)
+}
+
+/// The two ends that `{"start": 1, "end": 2}` in a path names.
+priv fn bounds_of(mut r: Run, doc: Doc, key: Value) -> (Value, Value) fails { Fault } {
+    let (start, end) = ("start", "end")
+    let from = member(mut r.h, doc, key, start, hash_of(start))
+    let to = member(mut r.h, doc, key, end, hash_of(end))
+    let .Some(a) = from else { fail error(mut r, "Array/string slice indices must be integers") }
+    let .Some(b) = to else { fail error(mut r, "Array/string slice indices must be integers") }
+    (a, b)
+}
+
+/// The whole places that the ends of a slice stand for in something `len` long.
+priv fn ends(mut r: Run, doc: Doc, len: u64, from: Value, to: Value) -> (u64, u64) fails { Fault } {
+    if !(from.kind is .Null || is_number(from)) || !(to.kind is .Null || is_number(to)) { fail error(mut r, "Array/string slice indices must be integers") }
+    let n = len.to_f64()
+    let a = if from.kind is .Null { 0.0 } else { to_f64(r.h, doc, from) }
+    let b = if to.kind is .Null { n } else { to_f64(r.h, doc, to) }
+    if a != a { a = 0.0 }
+    if b != b { b = n }
+    if a < 0.0 { a += n }
+    if b < 0.0 { b += n }
+    a = std.f64.floor(std.f64.max(a, 0.0))
+    b = std.f64.ceil(std.f64.max(b, 0.0))
+    if a > n { a = n }
+    if b > n { b = n }
+    if b < a { b = a }
+    (a.to_u64(), b.to_u64())
+}
+
+priv fn slice(mut r: Run, doc: Doc, v: Value, from: Value, to: Value) -> Value fails { Fault } {
+    if v.kind is .Null { return NOTHING }
+    if is_list(v) {
+        let (a, b) = ends(mut r, doc, size(v), from, to)?
+        let all = open_list(mut r.h, doc, v)
+        return r.h.list(r.h.cells[all.b + a..all.b + b].to_vec())
+    }
+    if !is_text(v) { fail error(mut r, "Cannot index ${kind_name(v)} with object") }
+    let x = plain(mut r.h, doc, v)
+    let d = bytes(r.h, doc, x)
+    let whole = characters(d)
+    let (a, b) = ends(mut r, doc, whole, from, to)?
+    let e = bytes(r.h, doc, x)
+    let start = if whole == e.len() { a } else { place_of_character(e, a) }
+    let end = if whole == e.len() { b } else { place_of_character(e, b) }
+    Value { kind: x.kind, a: (end - start).to_u32(), b: x.b + start }
+}
+
+/// Where character `n` starts.
+priv fn place_of_character(d: [u8], n: u64) -> u64 {
+    let at: u64 = 0
+    let left = n
+    while at < d.len() {
+        if d[at] & 0xc0 != 0x80 {
+            if left == 0 { return at }
+            left -= 1
+        }
+        at += 1
+    }
+    at
+}
+
+priv fn slice_key(mut r: Run, doc: Doc, from: Value, to: Value) -> Value {
+    let (a, b) = (r.h.str("start"), r.h.str("end"))
+    let v = r.h.object(2)
+    v = with_member(mut r.h, doc, v, a, from)
+    with_member(mut r.h, doc, v, b, to)
+}
+
+// Paths
+
+priv fn get_path(mut r: Run, doc: Doc, v: Value, path: Value, _all: bool) -> Value fails { Fault } {
+    if !is_list(path) { fail error(mut r, "Path must be specified as an array") }
+    let x = v
+    for k in children(mut r.h, doc, path) {
+        if x.kind is .Null { return NOTHING }
+        x = index(mut r, doc, x, k)?
+    }
+    x
+}
+
+/// `v` with `x` at the end of a path, whose keys from `i` on are left.
+priv fn set_path(mut r: Run, doc: Doc, v: Value, keys: Vec<Value>, i: u64, x: Value) -> Value fails { Fault } {
+    if i == keys.len() { return x }
+    let key = keys[i]
+    if is_list(key) { fail error(mut r, "Cannot update field at array index of array") }
+    let old = if i + 1 == keys.len() && !(is_text(key) || is_number(key)) { index(mut r, doc, v, key)? } else if i + 1 == keys.len() { NOTHING } else { index(mut r, doc, v, key)? }
+    let new = set_path(mut r, doc, old, keys, i + 1, x)?
+    put(mut r, doc, v, key, new)?
+}
+
+priv fn put(mut r: Run, doc: Doc, v: Value, key: Value, x: Value) -> Value fails { Fault } {
+    if is_text(key) && (is_object(v) || v.kind is .Null) {
+        let to = if v.kind is .Null { r.h.object(1) } else { v }
+        return with_member(mut r.h, doc, to, key, x)
+    }
+    if is_number(key) && (is_list(v) || v.kind is .Null) {
+        let i = std.f64.trunc(to_f64(r.h, doc, key))
+        if i != i { fail error(mut r, "Cannot set array element at NaN index") }
+        if i < 0.0 { i += size(v).to_f64() }
+        if i < 0.0 { fail error(mut r, "Out of bounds negative array index") }
+        if i > 536_870_911.0 { fail error(mut r, "Array index too large") }
+        let to = if v.kind is .Null { r.h.list([]) } else { v }
+        return with_element(mut r.h, doc, to, i.to_u64(), x)
+    }
+    if is_object(key) && (is_list(v) || v.kind is .Null) {
+        if !is_list(x) { fail error(mut r, "A slice of an array can only be assigned another array") }
+        let (from, to) = bounds_of(mut r, doc, key)?
+        let (a, b) = ends(mut r, doc, size(v), from, to)?
+        let old = if v.kind is .Null { [] } else { children(mut r.h, doc, v) }
+        let all = old[..a].to_vec()
+        all.append_copy(children(mut r.h, doc, x))
+        for y in old[b..] { all.push(y) }
+        return r.h.list(all)
+    }
+    fail index_error(mut r, doc, v, key)
+}
+
+/// `v` without what the paths lead to.
+priv fn del_paths(mut r: Run, doc: Doc, v: Value, paths: Vec<Value>) -> Value fails { Fault } {
+    let all: Vec<Vec<Value>> = []
+    for x in sorted(mut r, doc, paths, paths) {
+        let keys = children(mut r.h, doc, x)
+        if keys.is_empty() { return NOTHING }
+        all.push(keys)
+    }
+    del_sorted(mut r, doc, v, all, 0)?
+}
+
+/// Paths with the same key at `depth` stand together, the shortest first. What goes from one list goes at once, so that
+/// every index means the list as it was.
+priv fn del_sorted(mut r: Run, doc: Doc, v: Value, paths: [Vec<Value>], depth: u64) -> Value fails { Fault } {
+    let out = v
+    let gone: Vec<Value> = []
+    let i: u64 = 0
+    while i < paths.len() {
+        let key = paths[i][depth]
+        let j = i + 1
+        while j < paths.len() && same(mut r.h, doc, key, paths[j][depth]) { j += 1 }
+        if paths[i].len() == depth + 1 { gone.push(key) } else {
+            let old = index(mut r, doc, out, key)?
+            if !(old.kind is .Null) {
+                let new = del_sorted(mut r, doc, old, paths[i..j], depth + 1)?
+                out = put(mut r, doc, out, key, new)?
+            }
+        }
+        i = j
+    }
+    if gone.is_empty() || out.kind is .Null { return out }
+    if is_object(out) {
+        for key in gone {
+            if !is_text(key) { fail error(mut r, "Cannot delete field at array index of object") }
+            out = without_member(mut r.h, doc, out, key)
+        }
+        return out
+    }
+    if !is_list(out) { fail error(mut r, "Cannot delete fields from ${kind_name(out)}") }
+    let all = children(mut r.h, doc, out)
+    let drop: Vec<bool> = Vec.filled<bool>(all.len(), false)
+    for key in gone {
+        if is_number(key) {
+            let at = std.f64.trunc(to_f64(r.h, doc, key))
+            if at < 0.0 { at += all.len().to_f64() }
+            if at >= 0.0 && at < all.len().to_f64() { drop[at.to_u64()] = true }
+        } else if is_object(key) {
+            let (from, to) = bounds_of(mut r, doc, key)?
+            let (a, b) = ends(mut r, doc, all.len(), from, to)?
+            for k in a..b { drop[k] = true }
+        } else { fail error(mut r, "Cannot delete field at object index of array") }
+    }
+    let left: Vec<Value> = []
+    for k in 0..all.len() { if !drop[k] { left.push(all[k]) } }
+    r.h.list(left)
+}
+
+priv fn keys_of(r: Run, path: u32) -> Vec<Value> {
+    let keys: Vec<Value> = []
+    let at = path
+    while at > ROOT {
+        keys.push(r.places[at].key)
+        at = r.places[at].before
+    }
+    keys.reverse()
+    keys
+}
+
+/// `path = value`
+priv fn assign(mut r: Run, p: Program, doc: Doc, path: u32, home: u32, v: Value, x: Value) -> Value needs { Maths } fails { Fault } {
+    let count = r.places.len()
+    let bin = collect(mut r, p, doc, path, home, v, ROOT)?
+    r.stamps += 1
+    let stamp = r.stamps
+    let out = v
+    for i in 0..r.bins[bin].len() {
+        let keys = keys_of(r, r.bins[bin][i].a)
+        r.h.stamp = stamp
+        out = set_path(mut r, doc, out, keys, 0, x)?
+    }
+    r.bins_used -= 1
+    r.places.truncate(count)
+    out
+}
+
+/// `path |= body`, or `path op= x` without a body. Where the body gives nothing, the place is deleted.
+priv fn update(mut r: Run, p: Program, doc: Doc, path: u32, body: u32, op: Op, x: Value, home: u32, v: Value) -> Value needs { Maths } fails { Fault } {
+    let count = r.places.len()
+    let bin = collect(mut r, p, doc, path, home, v, ROOT)?
+    r.stamps += 1
+    let stamp = r.stamps
+    let out = v
+    let deepest: u64 = 0
+    let gone: Vec<Value> = []
+    for i in 0..r.bins[bin].len() {
+        let place = r.bins[bin][i].a
+        let keys = keys_of(r, place)
+        let old = out
+        for k in keys { old = index(mut r, doc, old, k)? }
+        // The body may keep what it is given. If this update made any of it, it must not be changed in place from now on.
+        if keys.len() < deepest {
+            r.stamps += 1
+            stamp = r.stamps
+        }
+        deepest = std.num.max<u64>(deepest, keys.len())
+        let new = old
+        if body == NONE { new = if op is .Else { if is_true(old) { old } else { x } } else { math(mut r, doc, op, old, x)? } } else if p.single[body] { new = one(mut r, p, doc, body, home, old)? } else {
+            let into = new_bin(mut r)
+            let to = follow(mut r, .Collect { bin: into, paths: false }, NOTHING)
+            limited(mut r, p, doc, body, home, old, 0, 1, to)?
+            unfollow(mut r)
+            r.bins_used -= 1
+            if r.bins[into].is_empty() {
+                gone.push(path_list(mut r, place))
+                continue
+            }
+            new = r.bins[into][0]
+        }
+        r.h.stamp = stamp
+        out = set_path(mut r, doc, out, keys, 0, new)?
+    }
+    r.bins_used -= 1
+    r.places.truncate(count)
+    if gone.is_empty() { out } else { del_paths(mut r, doc, out, gone)? }
+}
+
+// Arithmetic
+
+priv fn cannot(mut r: Run, doc: Doc, a: Value, b: Value, what: str) -> Fault {
+    let x = shown(mut r, doc, a)
+    let y = shown(mut r, doc, b)
+    error(mut r, "${x} and ${y} cannot be ${what}")
+}
+
+pub fn math(mut r: Run, doc: Doc, op: Op, a: Value, b: Value) -> Value fails { Fault } {
+    let numbers = is_number(a) && is_number(b)
+    match op {
+        .Equal => return yes(same(mut r.h, doc, a, b))
+        .Differ => return yes(!same(mut r.h, doc, a, b))
+        .Less => return yes(compare(mut r.h, doc, a, b) is .Less)
+        .AtMost => return yes(!(compare(mut r.h, doc, a, b) is .Greater))
+        .More => return yes(compare(mut r.h, doc, a, b) is .Greater)
+        .AtLeast => return yes(!(compare(mut r.h, doc, a, b) is .Less))
+        .Else => return if is_true(a) { a } else { b }
+        _ => {}
+    }
+    if numbers {
+        let (x, y) = (to_f64(r.h, doc, a), to_f64(r.h, doc, b))
+        match op {
+            .Add => return number(x + y)
+            .Sub => return number(x - y)
+            .Mul => return number(x * y)
+            .Div => {
+                if y == 0.0 { fail cannot(mut r, doc, a, b, "divided because the divisor is zero") }
+                return number(x / y)
+            }
+            _ => {
+                if x != x || y != y { return number(std.f64.NAN) }
+                let m = y.to_i64()
+                if m == 0 { fail cannot(mut r, doc, a, b, "divided (remainder) because the divisor is zero") }
+                let n = x.to_i64()
+                if m == -1 || m == std.i64.MIN { return number(if m == -1 || n == std.i64.MIN { 0.0 } else { n.to_f64() }) }
+                return number((n % m).to_f64())
+            }
+        }
+    }
+    match op {
+        .Add => {
+            if a.kind is .Null { return b }
+            if b.kind is .Null { return a }
+            if is_text(a) && is_text(b) { return joined(mut r.h, doc, a, b) }
+            if is_list(a) && is_list(b) { return appended(mut r.h, doc, a, b) }
+            if is_object(a) && is_object(b) {
+                let out = a
+                for m in members(mut r.h, doc, b) { out = with_member(mut r.h, doc, out, m.0, m.1) }
+                return out
+            }
+            fail cannot(mut r, doc, a, b, "added")
+        }
+        .Sub => {
+            if !is_list(a) || !is_list(b) { fail cannot(mut r, doc, a, b, "subtracted") }
+            let less = children(mut r.h, doc, b)
+            let out: Vec<Value> = []
+            for x in children(mut r.h, doc, a) {
+                let found = false
+                for y in less { if same(mut r.h, doc, x, y) { found = true; break } }
+                if !found { out.push(x) }
+            }
+            r.h.list(out)
+        }
+        .Mul => {
+            if is_object(a) && is_object(b) { return merged(mut r, doc, a, b) }
+            let (text, times) = if is_text(a) { (a, b) } else { (b, a) }
+            if !is_text(text) || !is_number(times) { fail cannot(mut r, doc, a, b, "multiplied") }
+            let n = to_f64(r.h, doc, times)
+            if n < 0.0 { return NOTHING }
+            let x = plain(mut r.h, doc, text)
+            if n * size(x).to_f64() > 1e9 { fail refused(mut r, "a text of more than 1 GB isn't supported") }
+            let from = r.h.text.len()
+            for _i in 0..n.to_u64() { push_text(mut r.h, doc, x) }
+            r.h.str_since(from)
+        }
+        .Div => {
+            if !is_text(a) || !is_text(b) { fail cannot(mut r, doc, a, b, "divided") }
+            split(mut r, doc, a, b)
+        }
+        _ => fail cannot(mut r, doc, a, b, "divided (remainder)")
+    }
+}
+
+/// `a * b` of objects: where both have an object, those are merged too.
+priv fn merged(mut r: Run, doc: Doc, a: Value, b: Value) -> Value {
+    let out = a
+    for m in members(mut r.h, doc, b) {
+        let x = m.1
+        if is_object(x) { if member_named(mut r.h, doc, out, m.0) is .Some(old) { if is_object(old) { x = merged(mut r, doc, old, x) } } }
+        out = with_member(mut r.h, doc, out, m.0, x)
+    }
+    out
+}
+
+priv fn split(mut r: Run, doc: Doc, a: Value, b: Value) -> Value {
+    let x = plain(mut r.h, doc, a)
+    let y = plain(mut r.h, doc, b)
+    let d = bytes(r.h, doc, x)
+    let cut = bytes(r.h, doc, y)
+    let out: Vec<Value> = []
+    if d.len() > 0 && cut.len() == 0 {
+        let at: u64 = 0
+        while at < d.len() {
+            let end = at + 1
+            while end < d.len() && d[end] & 0xc0 == 0x80 { end += 1 }
+            out.push(Value { kind: x.kind, a: (end - at).to_u32(), b: x.b + at })
+            at = end
+        }
+    } else if d.len() > 0 {
+        let at: u64 = 0
+        loop {
+            let end = find(d, cut, at) ?? d.len()
+            out.push(Value { kind: x.kind, a: (end - at).to_u32(), b: x.b + at })
+            if end >= d.len() { break }
+            at = end + cut.len()
+            if at == d.len() { out.push(Value { kind: x.kind, a: 0, b: x.b + at }); break }
+        }
+    }
+    r.h.list(out)
+}
+
+/// The first place at or behind `from` where `d` has `part`.
+priv fn find(d: [u8], part: [u8], from: u64) -> Option<u64> {
+    if part.len() == 0 { return .Some(from) }
+    let at = from
+    while at + part.len() <= d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), part[0])
+        if at + part.len() > d.len() { return .None }
+        if std.bytes.eq(d[at..at + part.len()], part) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+// Order
+
+/// The items by their keys. Equal ones stay as they are.
+priv fn sorted(mut r: Run, doc: Doc, items: Vec<Value>, keys: Vec<Value>) -> Vec<Value> {
+    [x.1 for x in sorted_pairs(mut r, doc, items, keys)]
+}
+
+priv fn sorted_pairs(mut r: Run, doc: Doc, items: Vec<Value>, keys: Vec<Value>) -> Vec<(Value, Value)> {
+    let all: Vec<(Value, Value)> = Vec.with_capacity(items.len())
+    let (numbers, texts) = (true, true)
+    for i in 0..items.len() {
+        let k = plain(mut r.h, doc, keys[i])
+        if is_number(k) && !(k.kind is .Num) && k.a <= 15 { k = number(to_f64(r.h, doc, k)) }
+        if !(k.kind is .Num) || std.f64.from_bits(k.b) != std.f64.from_bits(k.b) { numbers = false }
+        if !is_text(k) { texts = false }
+        all.push((k, items[i]))
+    }
+    if numbers {
+        all.sort_by { x, y => if std.f64.from_bits(x.0.b) < std.f64.from_bits(y.0.b) { .Less } else if std.f64.from_bits(x.0.b) > std.f64.from_bits(y.0.b) { .Greater } else { .Equal } }
+        return all
+    }
+    if texts {
+        let h: view Heap = r.h
+        all.sort_by { x, y => std.bytes.cmp(bytes(h, doc, x.0), bytes(h, doc, y.0)) }
+        return all
+    }
+    // Comparing lists and objects may have to decode keys, for which it needs the heap.
+    let spare = all.clone()
+    let width: u64 = 1
+    while width < all.len() {
+        let from: u64 = 0
+        while from < all.len() {
+            let middle = std.num.min<u64>(from + width, all.len())
+            let end = std.num.min<u64>(from + width * 2, all.len())
+            let (i, j) = (from, middle)
+            for k in from..end {
+                if j >= end || (i < middle && !(compare(mut r.h, doc, all[j].0, all[i].0) is .Less)) {
+                    spare[k] = all[i]
+                    i += 1
+                } else {
+                    spare[k] = all[j]
+                    j += 1
+                }
+            }
+            from = end
+        }
+        std.mem.swap(mut all, mut spare)
+        width *= 2
+    }
+    all
+}
+
+/// The keys that `f` gives for each item.
+priv fn keys_by(mut r: Run, p: Program, doc: Doc, f: u32, home: u32, items: Vec<Value>) -> Vec<Value> needs { Maths } fails { Fault } {
+    let out: Vec<Value> = Vec.with_capacity(items.len())
+    for x in items {
+        if p.single[f] { out.push(one(mut r, p, doc, f, home, x)?) } else {
+            let bin = collect(mut r, p, doc, f, home, x, 0)?
+            r.bins_used -= 1
+            out.push(r.h.list(r.bins[bin]))
+        }
+    }
+    out
+}
+
+priv fn need_list(mut r: Run, doc: Doc, v: Value, what: str) -> Vec<Value> fails { Fault } {
+    if !is_list(v) {
+        let text = shown(mut r, doc, v)
+        fail error(mut r, "${text} cannot be ${what}, as it is not an array")
+    }
+    children(mut r.h, doc, v)
+}
+
+priv fn indices(mut r: Run, doc: Doc, v: Value, part: Value) -> Value fails { Fault } {
+    let out: Vec<Value> = []
+    if is_text(v) && is_text(part) {
+        // jq 1.7.1 counts bytes here, not characters.
+        let x = plain(mut r.h, doc, v)
+        let y = plain(mut r.h, doc, part)
+        let (d, e) = (bytes(r.h, doc, x), bytes(r.h, doc, y))
+        let at: u64 = 0
+        while e.len() > 0 && find(d, e, at) is .Some(i) {
+            out.push(number(i.to_f64()))
+            at = i + 1
+        }
+        return r.h.list(out)
+    }
+    if is_list(v) {
+        let all = children(mut r.h, doc, v)
+        let few: Vec<Value> = if is_list(part) { children(mut r.h, doc, part) } else { [part] }
+        if few.is_empty() { return if is_list(part) { r.h.list([]) } else { NOTHING } }
+        for i in 0..all.len() {
+            if i + few.len() > all.len() { break }
+            let found = true
+            for k in 0..few.len() { if !same(mut r.h, doc, all[i + k], few[k]) { found = false; break } }
+            if found { out.push(number(i.to_f64())) }
+        }
+        return r.h.list(out)
+    }
+    index(mut r, doc, v, part)?
+}
+
+priv fn contains(mut r: Run, doc: Doc, a: Value, b: Value) -> bool fails { Fault } {
+    if is_object(a) && is_object(b) {
+        for m in members(mut r.h, doc, b) {
+            let .Some(x) = member_named(mut r.h, doc, a, m.0) else { return false }
+            if !contained(mut r, doc, x, m.1)? { return false }
+        }
+        return true
+    }
+    if is_list(a) && is_list(b) {
+        let all = children(mut r.h, doc, a)
+        for y in children(mut r.h, doc, b) {
+            let found = false
+            for x in all { if contained(mut r, doc, x, y)? { found = true; break } }
+            if !found { return false }
+        }
+        return true
+    }
+    if is_text(a) && is_text(b) {
+        let x = plain(mut r.h, doc, a)
+        let y = plain(mut r.h, doc, b)
+        return find(bytes(r.h, doc, x), bytes(r.h, doc, y), 0) is .Some(_)
+    }
+    same(mut r.h, doc, a, b)
+}
+
+priv fn contained(mut r: Run, doc: Doc, a: Value, b: Value) -> bool fails { Fault } { kind_name(a) == kind_name(b) && contains(mut r, doc, a, b)? }
+
+// Text
+
+priv fn to_text(mut r: Run, doc: Doc, v: Value) -> Value {
+    if is_text(v) { return plain(mut r.h, doc, v) }
+    let out = std.bytes.Bytes.new()
+    write(mut r.h, doc, v, COMPACT, 0, mut out)
+    r.h.str(out)
+}
+
+priv fn format(mut r: Run, doc: Doc, how: Format, v: Value, mut out: std.bytes.Bytes) fails { Fault } {
+    match how {
+        .Plain => {
+            let x = to_text(mut r, doc, v)
+            out.push_bytes(bytes(r.h, doc, x))
+        }
+        .Json => write(mut r.h, doc, v, COMPACT, 0, mut out)
+        .Csv | .Tsv => {
+            let name = if how is .Csv { "csv" } else { "tsv" }
+            if !is_list(v) {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} cannot be ${name}-formatted, only an array can be")
+            }
+            let first = true
+            for x in children(mut r.h, doc, v) {
+                if !first { out.push_byte(if how is .Csv { ',' } else { '\t' }) }
+                first = false
+                if x.kind is .Null { continue }
+                if is_text(x) {
+                    let y = plain(mut r.h, doc, x)
+                    if how is .Csv {
+                        out.push_byte('"')
+                        for c in bytes(r.h, doc, y) {
+                            if c == '"' { out.push_byte('"') }
+                            out.push_byte(c)
+                        }
+                        out.push_byte('"')
+                    } else {
+                        for c in bytes(r.h, doc, y) { match c { '\t' => out.push_str("\\t"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\\' => out.push_str("\\\\"), _ => out.push_byte(c) } }
+                    }
+                } else if is_list(x) || is_object(x) {
+                    let text = shown(mut r, doc, x)
+                    fail error(mut r, "${text} is not valid in a csv row")
+                } else { write(mut r.h, doc, x, COMPACT, 0, mut out) }
+            }
+        }
+        .Html => {
+            let x = to_text(mut r, doc, v)
+            for c in bytes(r.h, doc, x) { match c { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), '\'' => out.push_str("&apos;"), '"' => out.push_str("&quot;"), _ => out.push_byte(c) } }
+        }
+        .Uri => {
+            let x = to_text(mut r, doc, v)
+            for c in bytes(r.h, doc, x) {
+                if is_letter(c) || is_digit(c) || c == '-' || c == '.' || c == '~' { out.push_byte(c) } else {
+                    out.push_byte('%')
+                    out.push_hex(c.to_u64(), 2, .Upper)
+                }
+            }
+        }
+        .Sh => {
+            let all: Vec<Value> = if is_list(v) { children(mut r.h, doc, v) } else { [v] }
+            for i in 0..all.len() {
+                if i > 0 { out.push_byte(' ') }
+                if is_list(all[i]) || is_object(all[i]) {
+                    let text = shown(mut r, doc, all[i])
+                    fail error(mut r, "${text} can not be escaped for shell")
+                }
+                if !is_text(all[i]) { write(mut r.h, doc, all[i], COMPACT, 0, mut out); continue }
+                let x = plain(mut r.h, doc, all[i])
+                out.push_byte('\'')
+                for c in bytes(r.h, doc, x) { if c == '\'' { out.push_str("'\\''") } else { out.push_byte(c) } }
+                out.push_byte('\'')
+            }
+        }
+        .Base64 => {
+            let x = to_text(mut r, doc, v)
+            out.push_str(std.enc.base64_str(bytes(r.h, doc, x), .Standard))
+        }
+        .Base64d => {
+            let x = to_text(mut r, doc, v)
+            let d = bytes(r.h, doc, x)
+            let end = d.len()
+            while end > 0 && d[end - 1] == '=' { end -= 1 }
+            let text = d[..end].to_vec()
+            while text.len() % 4 != 0 { text.push('=') }
+            let got: Option<Vec<u8>> = try std.enc.base64_decode_vec(text, .Standard)
+            if got is .Some(y) && std.bytes.is_valid_utf8(y) { out.push_bytes(y) } else {
+                let shown_text = shown(mut r, doc, x)
+                fail error(mut r, "${shown_text} is not valid base64 data")
+            }
+        }
+    }
+}
+
+/// Reads one JSON value from a text and keeps it in the heap.
+priv fn from_json(mut r: Run, d: Vec<u8>) -> Value fails { Fault } {
+    let nodes: Vec<Node> = []
+    let reader = Reader.new()
+    let at = skip_blank(d, 0)
+    let bad = ""
+    if at >= d.len() { bad = "Expected JSON value" } else {
+        let got = try read_value(d, mut at, mut reader, mut nodes)
+        if got is .Err(e) { bad = e.what.clone() } else if skip_blank(d, at) < d.len() { bad = "Unexpected extra JSON values" }
+    }
+    if bad != "" { fail error(mut r, "${bad} (while parsing '${std.text.from_utf8_lossy(d)}')") }
+    let doc = Doc { text: d, nodes }
+    kept(mut r.h, doc, at_node(doc, 0))
+}
+
+/// A copy of a value from a text that doesn't stay.
+pub fn kept(mut h: Heap, doc: Doc, v: Value) -> Value {
+    if v.kind is .DocDigits { return digits(mut h, doc.text[v.b..v.b + v.a.to_u64()]) }
+    if v.kind is .DocStr { return h.str(doc.text[v.b..v.b + v.a.to_u64()]) }
+    if v.kind is .DocEscaped { return plain(mut h, doc, v) }
+    if v.kind is .DocList {
+        let all: Vec<Value> = []
+        for x in children(mut h, doc, v) { all.push(kept(mut h, doc, x)) }
+        return h.list(all)
+    }
+    if v.kind is .DocObject {
+        let out = h.object(size(v))
+        for m in members(mut h, doc, v) {
+            let key = kept(mut h, doc, m.0)
+            let x = kept(mut h, doc, m.1)
+            out = with_member(mut h, doc, out, key, x)
+        }
+        return out
+    }
+    v
+}
+
+priv fn need_number(mut r: Run, doc: Doc, v: Value) -> f64 fails { Fault } {
+    if !is_number(v) {
+        let text = shown(mut r, doc, v)
+        fail error(mut r, "${text} number required")
+    }
+    to_f64(r.h, doc, v)
+}
+
+// Functions with one value
+
+priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, count: u32, home: u32, v: Value, base: u64) -> Value needs { Maths } fails { Fault } {
+    // A function that runs a filter has no arguments in `values`.
+    let a = if count > 0 && !takes_filter(name) { r.values[base] } else { NOTHING }
+    let f = if count > 0 { p.parts[first] } else { NONE }
+    match name {
+        .Negate => {
+            if !is_number(a) {
+                let text = shown(mut r, doc, a)
+                fail error(mut r, "${text} cannot be negated")
+            }
+            number(-to_f64(r.h, doc, a))
+        }
+        .Error => fail Fault { stop: .Error, value: if count > 0 { a } else { v }, id: 0, past: std.u64.MAX }
+        .Not => yes(!is_true(v))
+        .Length => match v.kind {
+            .Null => number(0.0)
+            .False | .True => {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} has no length")
+            }
+            .Num | .Digits | .DocDigits => number(std.f64.max(to_f64(r.h, doc, v), -to_f64(r.h, doc, v)))
+            .Str | .DocStr | .DocEscaped => {
+                let x = plain(mut r.h, doc, v)
+                number(characters(bytes(r.h, doc, x)).to_f64())
+            }
+            _ => number(size(v).to_f64())
+        }
+        .Utf8Length => {
+            if !is_text(v) {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} only strings have UTF-8 byte length")
+            }
+            number(size(plain(mut r.h, doc, v)).to_f64())
+        }
+        .Keys | .KeysUnsorted => {
+            if is_list(v) { 
+                let all: Vec<Value> = []
+                for i in 0..size(v) { all.push(number(i.to_f64())) }
+                return r.h.list(all)
+            }
+            if !is_object(v) {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} has no keys")
+            }
+            let all = if name is .Keys { sorted_members(mut r.h, doc, v) } else { members(mut r.h, doc, v) }
+            let names: Vec<Value> = [m.0 for m in all]
+            r.h.list(names)
+        }
+        .ToString => to_text(mut r, doc, v)
+        .ToJson => {
+            let out = std.bytes.Bytes.new()
+            write(mut r.h, doc, v, COMPACT, 0, mut out)
+            r.h.str(out)
+        }
+        .FromJson => {
+            if !is_text(v) {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} only strings can be parsed")
+            }
+            let x = plain(mut r.h, doc, v)
+            from_json(mut r, bytes(r.h, doc, x).to_vec())?
+        }
+        .ToNumber => {
+            if is_number(v) { return v }
+            if !is_text(v) {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} cannot be parsed as a number")
+            }
+            let x = plain(mut r.h, doc, v)
+            let d = bytes(r.h, doc, x).to_vec()
+            let at = skip_blank(d, 0)
+            if at < d.len() && (d[at] == 'N' || d[at] == 'I' || d[at] == 'i') { fail refused(mut r, "tonumber on NaN or Infinity isn't supported") }
+            let y = from_json(mut r, d)?
+            if !is_number(y) { fail error(mut r, "Invalid numeric literal (while parsing '${std.text.from_utf8_lossy(d)}')") }
+            y
+        }
+        .Type => r.h.str(kind_name(v))
+        .Add => {
+            if !is_list(v) && !is_object(v) { fail cannot_iterate(mut r, doc, v) }
+            let out = NOTHING
+            for x in children(mut r.h, doc, v) { out = math(mut r, doc, .Add, out, x)? }
+            out
+        }
+        .Floor => number(std.f64.floor(need_number(mut r, doc, v)?))
+        .Ceil => number(std.f64.ceil(need_number(mut r, doc, v)?))
+        .Round => number(std.f64.round(need_number(mut r, doc, v)?))
+        .Trunc => number(std.f64.trunc(need_number(mut r, doc, v)?))
+        .Sqrt => number(need_number(mut r, doc, v)?.sqrt())
+        .Fabs => {
+            let x = need_number(mut r, doc, v)?
+            number(if x < 0.0 || x.to_bits() >> 63 == 1 { -x } else { x })
+        }
+        .Abs => {
+            if !(compare(mut r.h, doc, v, number(0.0)) is .Less) { return v }
+            if !is_number(v) {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} cannot be negated")
+            }
+            number(-to_f64(r.h, doc, v))
+        }
+        .Pow => {
+            let y = need_number(mut r, doc, r.values[base + 1])?
+            number(Maths.pow(need_number(mut r, doc, a)?, y))
+        }
+        .Log => number(Maths.log(need_number(mut r, doc, v)?))
+        .Log2 => number(Maths.log2(need_number(mut r, doc, v)?))
+        .Log10 => number(Maths.log10(need_number(mut r, doc, v)?))
+        .Exp => number(Maths.exp(need_number(mut r, doc, v)?))
+        .Exp2 => number(Maths.exp2(need_number(mut r, doc, v)?))
+        .Exp10 => number(Maths.pow(10.0, need_number(mut r, doc, v)?))
+        .Infinite => number(std.f64.INFINITY)
+        .Nan => number(std.f64.NAN)
+        .IsInfinite => yes(std.f64.is_infinite(need_number(mut r, doc, v)?))
+        .IsNan => yes(std.f64.is_nan(need_number(mut r, doc, v)?))
+        .IsNormal => {
+            let e = (need_number(mut r, doc, v)?.to_bits() >> 52) & 0x7ff
+            yes(e != 0 && e != 0x7ff)
+        }
+        .Now => number(r.now)
+        .Sort => {
+            let all = need_list(mut r, doc, v, "sorted")?
+            let out = sorted(mut r, doc, all, all)
+            r.h.list(out)
+        }
+        .SortBy => {
+            let all = need_list(mut r, doc, v, "sorted")?
+            let keys = keys_by(mut r, p, doc, f, home, all)?
+            let out = sorted(mut r, doc, all, keys)
+            r.h.list(out)
+        }
+        .GroupBy | .UniqueBy | .Unique => {
+            let all = need_list(mut r, doc, v, if name is .GroupBy { "grouped" } else { "sorted" })?
+            let keys = if name is .Unique { all.clone() } else { keys_by(mut r, p, doc, f, home, all)? }
+            let pairs = sorted_pairs(mut r, doc, all, keys)
+            let out: Vec<Value> = []
+            let i: u64 = 0
+            while i < pairs.len() {
+                let j = i + 1
+                while j < pairs.len() && same(mut r.h, doc, pairs[i].0, pairs[j].0) { j += 1 }
+                if name is .GroupBy {
+                    let group: Vec<Value> = [x.1 for x in pairs.view_of()[i..j]]
+                    out.push(r.h.list(group))
+                } else { out.push(pairs[i].1) }
+                i = j
+            }
+            r.h.list(out)
+        }
+        .Min | .Max | .MinBy | .MaxBy => {
+            let all = need_list(mut r, doc, v, "iterated over")?
+            if all.is_empty() { return NOTHING }
+            let keys = if name is .Min | .Max { all.clone() } else { keys_by(mut r, p, doc, f, home, all)? }
+            let least = name is .Min | .MinBy
+            let best: u64 = 0
+            for i in 1..all.len() { if (compare(mut r.h, doc, keys[i], keys[best]) is .Less) == least { best = i } }
+            all[best]
+        }
+        .Flatten | .FlattenTo => {
+            let depth = if name is .Flatten { 1e9 } else { need_number(mut r, doc, a)? }
+            if depth < 0.0 { fail error(mut r, "flatten depth must not be negative") }
+            if !is_list(v) && !is_object(v) { fail cannot_iterate(mut r, doc, v) }
+            let out: Vec<Value> = []
+            flatten(mut r, doc, v, depth, mut out)
+            r.h.list(out)
+        }
+        .Reverse => {
+            if !is_list(v) && (v.kind is .Null || ((is_object(v) || is_text(v)) && size(v) == 0) || (is_number(v) && to_f64(r.h, doc, v) == 0.0)) { return r.h.list([]) }
+            if v.kind is .True | .False {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} has no length")
+            }
+            if !is_list(v) { fail index_error(mut r, doc, v, number(0.0)) }
+            let all = children(mut r.h, doc, v)
+            all.reverse()
+            r.h.list(all)
+        }
+        .ToEntries => {
+            let out: Vec<Value> = []
+            let (key, value) = (r.h.str("key"), r.h.str("value"))
+            let all: Vec<(Value, Value)> = []
+            if is_list(v) {
+                let i: u64 = 0
+                for x in children(mut r.h, doc, v) {
+                    all.push((number(i.to_f64()), x))
+                    i += 1
+                }
+            } else if is_object(v) { all = members(mut r.h, doc, v) } else {
+                let text = shown(mut r, doc, v)
+                fail error(mut r, "${text} has no keys")
+            }
+            for m in all {
+                let e = r.h.object(2)
+                e = with_member(mut r.h, doc, e, key, m.0)
+                out.push(with_member(mut r.h, doc, e, value, m.1))
+            }
+            r.h.list(out)
+        }
+        .FromEntries => from_entries(mut r, doc, v)?
+        .Explode => {
+            if !is_text(v) { fail error(mut r, "explode input must be a string") }
+            let x = plain(mut r.h, doc, v)
+            let out: Vec<Value> = []
+            for c in std.text.from_utf8_lossy(bytes(r.h, doc, x)).chars() { out.push(number(c.to_f64())) }
+            r.h.list(out)
+        }
+        .Implode => {
+            if !is_list(v) { fail error(mut r, "implode input must be an array") }
+            let out = std.bytes.Bytes.new()
+            for x in children(mut r.h, doc, v) {
+                if !is_number(x) { fail error(mut r, "Unicode codepoint must be numeric") }
+                let c = to_f64(r.h, doc, x)
+                if !(c >= 0.0 && c < 1_114_112.0) || (c >= 55_296.0 && c < 57_344.0) { fail refused(mut r, "implode with a number that is no character isn't supported") }
+                let _ = out.push_scalar(c.to_u32())
+            }
+            r.h.str(out)
+        }
+        .Lower | .Upper => {
+            if !is_text(v) { fail error(mut r, "explode input must be a string") }
+            let x = plain(mut r.h, doc, v)
+            let d = bytes(r.h, doc, x).to_vec()
+            for c in mut d {
+                if name is .Lower && c >= 'A' && c <= 'Z' { c += 32 }
+                if name is .Upper && c >= 'a' && c <= 'z' { c -= 32 }
+            }
+            r.h.str(d)
+        }
+        .CutStart | .CutEnd | .StartsWith | .EndsWith => {
+            if !is_text(v) || !is_text(a) {
+                if name is .CutStart | .CutEnd { return v }
+                fail error(mut r, "${if name is .StartsWith { "startswith" } else { "endswith" }}() requires string inputs")
+            }
+            let x = plain(mut r.h, doc, v)
+            let y = plain(mut r.h, doc, a)
+            let front = name is .CutStart | .StartsWith
+            let has = if front { std.bytes.starts_with(bytes(r.h, doc, x), bytes(r.h, doc, y)) } else { std.bytes.ends_with(bytes(r.h, doc, x), bytes(r.h, doc, y)) }
+            if name is .StartsWith | .EndsWith { return yes(has) }
+            if !has { return x }
+            Value { kind: x.kind, a: x.a - y.a, b: if front { x.b + y.a.to_u64() } else { x.b } }
+        }
+        .Split => {
+            if !is_text(v) || !is_text(a) { fail error(mut r, "split input and separator must be strings") }
+            split(mut r, doc, v, a)
+        }
+        .Join => join(mut r, doc, v, a)?
+        .Contains => {
+            if rank(v) != rank(a) {
+                let (x, y) = (shown(mut r, doc, v), shown(mut r, doc, a))
+                fail error(mut r, "${x} and ${y} cannot have their containment checked")
+            }
+            yes(contains(mut r, doc, v, a)?)
+        }
+        .Has => {
+            if is_object(v) && is_text(a) { return yes(member_named(mut r.h, doc, v, a) is .Some(_)) }
+            if is_list(v) && is_number(a) {
+                let i = to_f64(r.h, doc, a)
+                return yes(i >= 0.0 && i < size(v).to_f64())
+            }
+            if v.kind is .Null { return yes(false) }
+            fail error(mut r, "Cannot check whether ${kind_name(v)} has a ${if is_text(a) { "string" } else { kind_name(a) }} key")
+        }
+        .Indices => indices(mut r, doc, v, a)?
+        .SetPath => {
+            if !is_list(a) { fail error(mut r, "Path must be specified as an array") }
+            let keys = children(mut r.h, doc, a)
+            r.stamps += 1
+            r.h.stamp = r.stamps
+            set_path(mut r, doc, v, keys, 0, r.values[base + 1])?
+        }
+        .GetPath => get_path(mut r, doc, v, a, true)?
+        .DelPaths => {
+            if !is_list(a) { fail error(mut r, "Paths must be specified as an array") }
+            let paths = children(mut r.h, doc, a)
+            for x in paths { if !is_list(x) { fail error(mut r, "Path must be specified as an array") } }
+            r.stamps += 1
+            r.h.stamp = r.stamps
+            del_paths(mut r, doc, v, paths)?
+        }
+        .Last => {
+            let to = follow(mut r, .Last { found: false, path: 0 }, NOTHING)
+            each(mut r, p, doc, f, home, v, 0, to)?
+            let x = r.state[to]
+            unfollow(mut r)
+            x
+        }
+        .IsEmpty => {
+            let bin = new_bin(mut r)
+            let to = follow(mut r, .Collect { bin, paths: false }, NOTHING)
+            limited(mut r, p, doc, f, home, v, 0, 1, to)?
+            unfollow(mut r)
+            r.bins_used -= 1
+            yes(r.bins[bin].is_empty())
+        }
+        .Test => {
+            let found = matches(mut r, doc, v, a, r.values[base + 1], true)?
+            yes(!found.is_empty())
+        }
+        .Replace => replace(mut r, p, doc, first, home, v)?
+        .Debug | .Stderr => {
+            let out = std.bytes.Bytes.new()
+            write(mut r.h, doc, v, COMPACT, 0, mut out)
+            let text = std.text.from_utf8_lossy(out)
+            r.errors.push(if name is .Debug { "[\"DEBUG:\",${text}]\n" } else { text })
+            v
+        }
+        .HaltError => {
+            let code = if count > 0 { need_number(mut r, doc, a)?.to_u64() } else { 5 }
+            if is_text(v) {
+                let x = plain(mut r.h, doc, v)
+                r.errors.push(std.text.from_utf8_lossy(bytes(r.h, doc, x)))
+            } else {
+                let out = std.bytes.Bytes.new()
+                write(mut r.h, doc, v, COMPACT, 0, mut out)
+                r.errors.push("${std.text.from_utf8_lossy(out)}\n")
+            }
+            fail Fault { stop: .Halt, value: NOTHING, id: code, past: 0 }
+        }
+        _ => fail refused(mut r, "this function has no single value")
+    }
+}
+
+priv fn flatten(mut r: Run, doc: Doc, v: Value, depth: f64, mut out: Vec<Value>) {
+    for x in children(mut r.h, doc, v) { if is_list(x) && depth != 0.0 { flatten(mut r, doc, x, depth - 1.0, mut out) } else { out.push(x) } }
+}
+
+priv fn join(mut r: Run, doc: Doc, v: Value, by: Value) -> Value fails { Fault } {
+    if !is_list(v) && !is_object(v) { fail cannot_iterate(mut r, doc, v) }
+    let all = children(mut r.h, doc, v)
+    if all.is_empty() { return r.h.str("") }
+    let out = r.h.str("")
+    for i in 0..all.len() {
+        let x = all[i]
+        if i > 0 { out = math(mut r, doc, .Add, out, by)? }
+        if x.kind is .Null {
+            x = r.h.str("")
+        } else if !is_text(x) && !is_list(x) && !is_object(x) { x = to_text(mut r, doc, x) }
+        out = math(mut r, doc, .Add, out, x)?
+    }
+    out
+}
+
+/// Members from pairs. A key is under `key`, `name`, `Name` or `Key`, a value under `value` or `Value`.
+priv fn from_entries(mut r: Run, doc: Doc, v: Value) -> Value fails { Fault } {
+    if !is_list(v) && !is_object(v) { fail cannot_iterate(mut r, doc, v) }
+    let out = r.h.object(size(v))
+    for x in children(mut r.h, doc, v) {
+        let key = NOTHING
+        for name in ["key", "name", "Name", "Key"] {
+            let named = r.h.str(name)
+            key = field(mut r, doc, x, named, hash_of(name))?
+            if is_true(key) { break }
+            key = NOTHING
+        }
+        if !is_text(key) {
+            let text = shown(mut r, doc, key)
+            fail error(mut r, "Cannot use ${text} as object key")
+        }
+        let value = NOTHING
+        for name in ["value", "Value"] { if x.kind is .Null { break } else if member(mut r.h, doc, x, name, hash_of(name)) is .Some(got) { value = got; break } }
+        out = with_member(mut r.h, doc, out, key, value)
+    }
+    out
+}
+
+// Regular expressions
+
+/// A pattern that was used. `tail` is the same for a text that ends with a line end, before which `$` matches too.
+pub struct Compiled { text: str, m: Option<regex.Matcher>, back: Option<regex.PcreMatcher>, ascii: bool }
+
+/// What a pattern found: where, and where each of its groups is.
+struct Hit { groups: Vec<Option<(u64, u64)>>, names: Vec<str> }
+
+/// Why this pattern may mean something else to jq's engine than to ours.
+priv fn doubt(d: [u8]) -> str {
+    let i: u64 = 0
+    let inside = false
+    while i < d.len() {
+        let c = d[i]
+        let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+        if c == '\\' {
+            if (is_letter(next) && !"dDwWsSbBntrfvAzZx".contains(std.text.from_utf8_lossy([next]))) || next == '0' { return "\\${std.text.from_utf8_lossy([next])}" }
+            i += 2
+            continue
+        }
+        if inside {
+            if c == ']' { inside = false } else if (c == '&' && next == '&') || (c == '-' && next == '-') || (c == '~' && next == '~') { return "set operations" } else if c == '[' && next == ':' { i = std.bytes.find_byte(d, i + 2, d.len(), ']') } else if c == '[' { return "a class inside a class" }
+        } else if c == '[' {
+            inside = true
+            if next == '^' { i += 1 }
+            if i + 1 < d.len() && d[i + 1] == ']' { return "] at the start of a class" }
+        } else if c == '(' && next == '?' {
+            let kind: u8 = if i + 2 < d.len() { d[i + 2] } else { 0 }
+            if !(kind == ':' || kind == '=' || kind == '!' || kind == '<' || kind == '>' || kind == 'i' || kind == 'x') { return "this kind of group" }
+            if kind == 'i' || kind == 'x' { if i + 3 >= d.len() || !(d[i + 3] == ')' || d[i + 3] == ':') { return "these flags in a group" } }
+        }
+        i += 1
+    }
+    ""
+}
+
+/// A pattern whose `$` also matches before a line end that ends the text.
+priv fn with_soft_ends(d: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let inside = false
+    let found = false
+    while i < d.len() {
+        let c = d[i]
+        if c == '\\' && i + 1 < d.len() {
+            if d[i + 1] == 'Z' { found = true }
+            out.push_bytes(d[i..i + 2])
+            i += 2
+            continue
+        }
+        if c == '[' { inside = true } else if c == ']' { inside = false }
+        if c == '$' && !inside {
+            found = true
+            out.push_str("\\Z")
+        } else { out.push_byte(c) }
+        i += 1
+    }
+    if found { .Some(std.text.from_utf8_lossy(out)) } else { .None }
+}
+
+/// Letters that jq's engine takes for several others when it ignores case.
+priv fn folds_long(text: str) -> bool {
+    for c in text.chars() { if c == 0xdf || c == 0x130 || c == 0x149 || c == 0x1f0 || c == 0x390 || c == 0x3b0 || c == 0x587 || (c >= 0x1e96 && c <= 0x1e9e) || (c >= 0x1f50 && c <= 0x1ffc) || (c >= 0xfb00 && c <= 0xfb17) { return true } }
+    false
+}
+
+/// All places where a pattern matches, as jq's `match` shows them. `quick` wants to know only whether there is one.
+priv fn matches(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, quick: bool) -> Vec<Value> fails { Fault } {
+    let (hits, text) = found(mut r, doc, v, pattern, flags, quick)?
+    if quick { return [NOTHING for _h in hits] }
+    let d = bytes(r.h, doc, text).to_vec()
+    let whole = characters(d) == d.len()
+    let out: Vec<Value> = []
+    let (offset, length, string, captures, called) = (r.h.str("offset"), r.h.str("length"), r.h.str("string"), r.h.str("captures"), r.h.str("name"))
+    let (seen_bytes, seen_characters): (u64, u64) = (0, 0)
+    for h in hits {
+        let .Some(all) = h.groups[0] else { continue }
+        seen_characters += if whole { all.0 - seen_bytes } else { characters(d[seen_bytes..all.0]) }
+        seen_bytes = all.0
+        let at = seen_characters
+        let groups: Vec<Value> = []
+        let outer = r.h.object(4)
+        for g in 0..h.groups.len() {
+            let o = r.h.object(4)
+            if h.groups[g] is .Some(s) {
+                let start = if s.0 >= all.0 { at + (if whole { s.0 - all.0 } else { characters(d[all.0..s.0]) }) } else { characters(d[..s.0]) }
+                let long = if whole { s.1 - s.0 } else { characters(d[s.0..s.1]) }
+                let part = Value { kind: text.kind, a: (s.1 - s.0).to_u32(), b: text.b + s.0 }
+                o = with_member(mut r.h, doc, o, offset, number(start.to_f64()))
+                // jq has another order for an empty group.
+                if long == 0 && g > 0 { o = with_member(mut r.h, doc, o, string, part) }
+                o = with_member(mut r.h, doc, o, length, number(long.to_f64()))
+                if long > 0 || g == 0 { o = with_member(mut r.h, doc, o, string, part) }
+            } else {
+                o = with_member(mut r.h, doc, o, offset, number(-1.0))
+                o = with_member(mut r.h, doc, o, string, NOTHING)
+                o = with_member(mut r.h, doc, o, length, number(0.0))
+            }
+            if g == 0 { outer = o; continue }
+            let label = if g - 1 < h.names.len() && h.names[g - 1] != "" { r.h.str(h.names[g - 1]) } else { NOTHING }
+            groups.push(with_member(mut r.h, doc, o, called, label))
+        }
+        let list = r.h.list(groups)
+        out.push(with_member(mut r.h, doc, outer, captures, list))
+    }
+    out
+}
+
+/// What a pattern finds in a text, and that text without escapes.
+priv fn found(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, quick: bool) -> (Vec<Hit>, Value) fails { Fault } {
+    if !is_text(v) {
+        let text = shown(mut r, doc, v)
+        fail error(mut r, "${text} cannot be matched, as it is not a string")
+    }
+    if !is_text(pattern) {
+        let text = shown(mut r, doc, pattern)
+        fail error(mut r, "${text} cannot be matched, as it is not a string")
+    }
+    if !is_text(flags) && !(flags.kind is .Null) {
+        let text = shown(mut r, doc, flags)
+        fail error(mut r, "${text} is not a string")
+    }
+    let text = plain(mut r.h, doc, v)
+    let p = plain(mut r.h, doc, pattern)
+    let source = std.text.from_utf8_lossy(bytes(r.h, doc, p))
+    let (global, skip_empty, fold, wide) = (false, false, false, false)
+    if is_text(flags) {
+        let q = plain(mut r.h, doc, flags)
+        let letters = std.text.from_utf8_lossy(bytes(r.h, doc, q))
+        let d: [u8] = letters
+        for c in d {
+            match c {
+                'g' => global = true
+                'i' => fold = true
+                'x' => wide = true
+                'n' => skip_empty = true
+                's' | 'l' | 'p' => fail refused(mut r, "the flags s, l and p for a regular expression aren't supported")
+                _ => fail error(mut r, "${letters} is not a valid modifier string")
+            }
+        }
+    }
+    let d = bytes(r.h, doc, text).to_vec()
+    let ascii = std.bytes.is_ascii(d)
+    if fold && (folds_long(source) || (!ascii && folds_long(std.text.from_utf8_lossy(d)))) { fail refused(mut r, "ignoring case with letters like \u{df} isn't supported") }
+    let soft = d.len() > 0 && d[d.len() - 1] == '\n'
+    let key = "${if fold { "i" } else { "" }}${if wide { "x" } else { "" }}${if soft { "\n" } else { "" }}:${source}"
+    let place = r.regexes.len()
+    for i in 0..r.regexes.len() { if r.regexes[i].text == key { place = i; break } }
+    if place == r.regexes.len() {
+        let why = doubt(source)
+        if why != "" { fail refused(mut r, "${why} in a regular expression isn't supported") }
+        let changed: Option<str> = if soft { with_soft_ends(source) } else { .None }
+        let full = "${if fold { "(?i)" } else { "" }}${if wide { "(?x)" } else { "" }}${changed ?? source.clone()}"
+        let c = Compiled { text: key, m: .None, back: .None, ascii: false }
+        let bad = ""
+        try {
+            if regex.needs_pcre(full) {
+                c.ascii = true
+                c.back = .Some(regex.compile_pcre(full)?)
+            } else { c.m = .Some(regex.Matcher.compile(full, regex.CompileOptions { ucp: true, budget: .Runtime })?) }
+        } catch { regex.Refused { why: w, .. } => bad = w.clone() }
+        if bad != "" { fail error(mut r, "Regex failure: ${bad}") }
+        r.regexes.push(move c)
+    }
+    if r.regexes[place].ascii && (!ascii || !std.bytes.is_ascii(source)) { fail refused(mut r, "looking around in a text that isn't ASCII isn't supported") }
+    let hits: Vec<Hit> = []
+    let c: view Compiled = r.regexes[place]
+    if quick && !skip_empty {
+        let is = if c.m is .Some(m) { regex.is_match_bytes(m, d) } else if c.back is .Some(b) { b.is_match(d) } else { false }
+        if is { hits.push(Hit { groups: [], names: [] }) }
+        return (move hits, text)
+    }
+    let at: u64 = 0
+    let broken = false
+    let subject = std.text.from_utf8_lossy(d)
+    while at <= d.len() {
+        let groups: Vec<Option<(u64, u64)>> = []
+        let names: Vec<str> = []
+        if c.m is .Some(m) {
+            let .Some(got) = m.captures_at(subject, at) else { break }
+            for g in 0..got.len() { groups.push(got.group(g)) }
+            for x in m.capture_names() { names.push(x.clone()) }
+        } else if c.back is .Some(b) {
+            let .Some(got) = b.captures_at(d, at) else { break }
+            for g in got { groups.push(if g is .Some(s) { .Some((s.lo, s.hi)) } else { .None }) }
+            for x in b.capture_names() { names.push(x.clone()) }
+        }
+        let .Some(all) = groups[0] else { break }
+        if all.0 == all.1 {
+            // jq goes on one byte behind an empty match, even inside a character.
+            if global && all.0 < d.len() && d[all.0] >= 128 { broken = true; break }
+            at = all.0 + 1
+        } else { at = all.1 }
+        if all.0 != all.1 || !skip_empty { hits.push(Hit { groups, names }) }
+        if !global && !(all.0 == all.1 && skip_empty) { break }
+        if !global { break }
+    }
+    if broken { fail refused(mut r, "an empty match before a letter that isn't ASCII isn't supported") }
+    (move hits, text)
+}
+
+/// `sub(pattern; text; flags)`. The text is made from the groups that have names.
+priv fn replace(mut r: Run, p: Program, doc: Doc, first: u32, home: u32, v: Value) -> Value needs { Maths } fails { Fault } {
+    let pattern = only(mut r, p, doc, p.parts[first], home, v)?
+    let flags = only(mut r, p, doc, p.parts[first + 2], home, v)?
+    let (hits, text) = found(mut r, doc, v, pattern, flags, false)?
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    for h in hits {
+        let .Some(all) = h.groups[0] else { continue }
+        let o = r.h.object(h.groups.len())
+        for g in 1..h.groups.len() {
+            if g - 1 >= h.names.len() || h.names[g - 1] == "" { continue }
+            let key = r.h.str(h.names[g - 1])
+            let part = if h.groups[g] is .Some(s) { Value { kind: text.kind, a: (s.1 - s.0).to_u32(), b: text.b + s.0 } } else { NOTHING }
+            o = with_member(mut r.h, doc, o, key, part)
+        }
+        let x = only(mut r, p, doc, p.parts[first + 1], home, o)?
+        let before = Value { kind: text.kind, a: (all.0 - done).to_u32(), b: text.b + done }
+        if !is_text(x) { fail cannot(mut r, doc, before, x, "added") }
+        let y = plain(mut r.h, doc, x)
+        out.push_bytes(bytes(r.h, doc, before))
+        out.push_bytes(bytes(r.h, doc, y))
+        done = all.1
+    }
+    if hits.is_empty() { return text }
+    let rest = Value { kind: text.kind, a: text.a - done.to_u32(), b: text.b + done }
+    out.push_bytes(bytes(r.h, doc, rest))
+    r.h.str(out)
+}
