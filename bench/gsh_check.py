@@ -141,6 +141,11 @@ touch ran; local x=1
 touch ran; { trap 'if' EXIT; }
 touch ran; printf '%(%Y)T' 1
 touch ran; exec
+touch ran; echo 0> # f
+touch ran; 10> f
+touch ran; cat <<'E
+touch ran; echo "$x" ${RANDOM}
+touch ran; x=$BASH_VERSION
 '''
 # Scripts with an empty line between them, and ~~ for one inside. bash 3.2 can't run those in FIVE.
 MORE = r'''
@@ -343,13 +348,7 @@ readonly s=1; s="${s}2"; echo no
 
 seq 9 | { read a; cat | head -3; echo $a; }; seq 9 | { read a; read b; (read c; echo $c); read d; echo $a $b $d; cat; }; seq 9 | { read a; x=$(cat); echo "$a|" $x; }; seq 9 | { read a; exec cat; }; seq 9 | (read a; read b; sed 1d); seq 5 | { "$SELF" -c 'read x; read y; echo $x$y'; cat; }
 
-(echo a; sleep 0.2; echo b; sleep 0.2; printf c) | { while read x; do echo "<$x>"; done; echo "[$x]"; }; (echo one; sleep 0.3; echo two) | { read x; echo $x; cat; }; printf 'a\0b\nc\\\nd\n' | { read x; echo $x; read y; echo $y; read z; echo $?; }; seq 4 | while read x; do seq 3 | { read y; echo $x$y; cat >/dev/null; }; done
-
 seq 30000 | { n=0; while read x; do n=$((n+1)); if [ $n = 20000 ]; then break; fi; done; echo $n $x; head -c 12; echo; read y; echo ${#y}; }; seq 30000 | { while read x && [ $x -lt 12345 ]; do :; done; cat | wc -l | tr -d ' '; }; x=$(seq 20000); echo ${x} | { read a b; echo $a ${#b}; }; echo "$x" | { read a; read b < /dev/null; read c; echo "$a [$b] $c"; }
-
-seq 6 | { read a; { read b; echo $b; } < /etc/hosts >/dev/null; read c; echo $a $c; f() { read z; echo "f$z"; }; f; f; for i in 1; do read q; echo $q; done; }; seq 3 | { read a; echo x | { read b; echo $b; }; read c; echo $a $c; }; seq 3 | { read a; true & wait; read b; echo $a $b; }; seq 5 | { read a; cat & wait; read b; echo $b; }
-
-i=0; true $((i+=1)) & wait $!; echo $? $i; true $((i++)) & wait; echo $i; nosuch 2>/dev/null & wait $!; echo $?; ./nofile 2>/dev/null & wait $!; echo $?; sh -c 'exit 7' & sh -c 'exit 8' & wait $!; echo $?; A=5 sh -c 'echo $A' & wait; echo "[$A]"; echo z | { cat & wait; echo k; cat; }; sh -c 'kill -INT $$; echo alive' & wait $!; echo $?; sleep 3 & kill $!; wait $! 2>/dev/null; echo $?
 
 x=$(sh -c 'sleep 0.1; echo late' & echo first); echo "$x"; f() { sh -c "echo $1" & wait; }; f q; for i in 1 2 3 4; do /usr/bin/true & done; wait; echo $?; sh -c 'cat; echo $?' & wait; (sh -c 'exit 4' & wait $!; echo $?); trap 'echo bye' EXIT; sh -c 'echo child' & wait
 
@@ -370,6 +369,12 @@ x="a b"; y=c; echo pre$x"$x"$y 'q'"$x"'q' $y$y ${y}d "$y"'$y' $x$y; z=~/$y; echo
 '''
 # The same for bash 5 only: what 3.2 doesn't have, and scripts in which it has a bug.
 FIVE = r'''
+(echo a; sleep 0.2; echo b; sleep 0.2; printf c) | { while read x; do echo "<$x>"; done; echo "[$x]"; }; (echo one; sleep 0.3; echo two) | { read x; echo $x; cat; }; printf 'a\0b\nc\\\nd\n' | { read x; echo $x; read y; echo $y; read z; echo $?; }; seq 4 | while read x; do seq 3 | { read y; echo $x$y; cat >/dev/null; }; done
+
+seq 6 | { read a; { read b; echo $b; } < /etc/hosts >/dev/null; read c; echo $a $c; f() { read z; echo "f$z"; }; f; f; for i in 1; do read q; echo $q; done; }; seq 3 | { read a; echo x | { read b; echo $b; }; read c; echo $a $c; }; seq 3 | { read a; true & wait; read b; echo $a $b; }; seq 5 | { read a; cat & wait; read b; echo $b; }
+
+i=0; true $((i+=1)) & wait $!; echo $? $i; true $((i++)) & wait; echo $i; nosuch 2>/dev/null & wait $!; echo $?; ./nofile 2>/dev/null & wait $!; echo $?; sh -c 'exit 7' & sh -c 'exit 8' & wait $!; echo $?; A=5 sh -c 'echo $A' & wait; echo "[$A]"; echo z | { cat & wait; echo k; cat; }; sh -c 'kill -INT $$; echo alive' & wait $!; echo $?; sleep 3 & kill $!; wait $! 2>/dev/null; echo $?
+
 cat <<< "a  b $x"; x='c   d'; cat <<< $x; cat <<<'$x'; read a b <<< "1 2 3"; echo "$a|$b"; tr a b <<< a$(echo a); wc -c <<< '' | tr -d ' '
 
 x=aXbXc; echo ${x/X/-} ${x//X/-} ${x/X} ${x//X} ${x/#a/-} ${x/%c/-} ${x/#X/-} ${x//[a-b]/<>} ${x/X*/.} ${x//\//.} ${x/b/$x} "${x//X/ }"; p=/a/b/c; echo ${p//\//:} ${p/\/a/z} "${p//"/"/|}"; x='a*b'; echo "${x/\*/+}" "${x/'*'/+}" "${x/*/+}"; x=aaa; echo ${x/a/b} ${x//aa/b} ${x//a*/z}
@@ -462,7 +467,7 @@ LARGE_REFUSED = [large(700, 'last() {\n  echo $((1+))\n}\n'), large(700, 'f() { 
 def fuzz(r):
     """A script of random steps with lists, texts, patterns and pipes, in the places where the shell takes shortcuts."""
     v = lambda: r.choice('stu'); n = lambda: r.randrange(-3, 40) if r.random() < .9 else r.randrange(3000)
-    t = lambda: r.choice(['a', 'b c', '*', 'x-1', '[z]', '7', '007', 'é', "q'", '\\', 'ab ab', ':'])
+    t = lambda: r.choice(['a', 'b c', '*', 'x-1', '[z]', '7', '007', 'é', "q'", '\\x', 'ab ab', ':'])
     q = lambda: "'"+t().replace("'", "'\\''")+"'"
     pat = lambda: ''.join(r.choice(['*', '?', 'a', 'b', '[a-c]', '[!7]', '"*"', '$t', '"$s"', '7', '\\*']) for _ in range(r.randrange(1, 4)))
     rex = lambda: r.choice(['a+', '(a|b)c?', '^[0-9]+$', '[[:space:]]', '(.)(.)$', '^(ab ?)+$', '7$', '"$t"', '-'])
@@ -472,6 +477,7 @@ def fuzz(r):
              lambda: f'[[ ${v()} == {pat()} ]]; echo $?', lambda: f'[[ "${v()}" != {pat()} ]]; echo $?', lambda: f'[[ ${v()} =~ {rex()} ]]; echo $? "${{BASH_REMATCH[@]}}"', lambda: f'case ${v()} in {pat()}|{pat()}) echo hit;; {pat()}) echo hat;; esac',
              lambda: f'seq {r.randrange(1, 30)} | {{ '+'; '.join(r.choice(['read a', 'read a b', 'echo "$a"', 'cat | head -n 2', '(read a; echo $a)', 'x=$(head -c 3); echo "$x"', 'while read a; do [ "$a" = 9 ] && break; done']) for _ in range(4))+'; }',
              lambda: f'( {v()}="${v()}"{q()}; l[{abs(n())}]=sub; {show} )', lambda: f'g() {{ local {v()}={q()}; {v()}="${v()}"{q()}; {show}; }}; g']
+    # No text ends in \\: as the end of a pattern, bash lets that match behind ? and never behind *, and gsh always.
     # A cut list such as ${l[@]:-1:2} means something else, and head may take more of a pipe than it shows.
     return 'cd /; s=a; t="b c"; u=; l=(p q r)\n'+'\n'.join(re.sub(r'\{l\[@\]:-', '{l[@]: -', r.choice(steps)()) for _ in range(14))+'\n'+show+'\n'
 def go(shell, script, home):

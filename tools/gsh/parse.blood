@@ -1031,9 +1031,12 @@ priv fn skim(mut p: Parser) -> bool {
             if i < p.end && p.src[i] == '(' { return false }
             continue
         }
-        if end == i || (end < p.end && !is_in(ENDS, p.src[end])) || std.bytes.find_byte(p.src, i, end, '{') < end { return false }
+        if end == i || (end < p.end && (!is_in(ENDS, p.src[end]) || is_digit(p.src[end - 1]))) || std.bytes.find_byte(p.src, i, end, '{') < end { return false }
+        // The [ ] of a[1 + 1]=x may have blanks in it.
+        if std.bytes.find_byte(p.src, i + 1, end, '[') < end { return false }
         let (_slot, builtin) = meaning(mut p, piece(p, i, end))
-        if builtin is .Some(b) && !harmless(b) { return false }
+        let fine = if builtin is .Some(b) { harmless(b) } else { true }
+        if !fine { return false }
         named = true
         i = end
     }
@@ -1056,7 +1059,7 @@ priv fn skim_redirect(mut p: Parser, from: u64) -> u64 {
     }
     if out && i < p.end && p.src[i] == '>' { i += 1 }
     while i < p.end && (p.src[i] == ' ' || p.src[i] == '\t') { i += 1 }
-    if i == p.end || is_in(ENDS, p.src[i]) { 0 } else { skim_word(mut p, i) }
+    if i == p.end || p.src[i] == '#' || is_in(ENDS, p.src[i]) { 0 } else { skim_word(mut p, i) }
 }
 
 /// The end of a word in which nothing can be wrong, or 0.
@@ -1114,7 +1117,7 @@ priv fn harmless(b: Builtin) -> bool { b == .Echo || b == .Colon || b == .Bracke
 /// The number of a command's name, and which builtin it is. The parser remembers the second.
 priv fn meaning(mut p: Parser, name: str) -> (u64, Option<Builtin>) {
     let slot = slot_of(mut p.names, name)
-    while p.meanings.len() <= slot { p.meanings.push(.Unknown) }
+    for _i in p.meanings.len()..slot + 1 { p.meanings.push(.Unknown) }
     if p.meanings[slot] is .Unknown { p.meanings[slot] = if builtin_named(name) is .Some(b) { .Is { builtin: b } } else { .Other } }
     (slot, if p.meanings[slot] is .Is { builtin } { .Some(builtin) } else { .None })
 }
@@ -1248,6 +1251,7 @@ priv fn read_delimiter(mut p: Parser) -> (str, bool) fails { Syntax } {
                 end.push_byte(peek(p, 0))
                 p.at += 1
             }
+            if at_end(p) { fail Syntax { line: p.line, why: "the text for << is missing" } }
             p.at += 1
         } else { end.push_byte(c) }
     }
