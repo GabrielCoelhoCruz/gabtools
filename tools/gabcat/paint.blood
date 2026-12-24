@@ -1,0 +1,275 @@
+/// Writing a text with colours, numbers and marks.
+namespace gabcat
+
+/// The kinds of tokens.
+pub const COMMENT: u64 = 0
+pub const TEXT: u64 = 1
+pub const NUMBER: u64 = 2
+pub const WORD: u64 = 3
+pub const TYPE: u64 = 4
+pub const CALL: u64 = 5
+pub const KEY: u64 = 6
+pub const META: u64 = 7
+pub const HEAD: u64 = 8
+pub const ADDED: u64 = 9
+pub const REMOVED: u64 = 10
+pub const CONSTANT: u64 = 11
+
+/// The terminal's own colours, so that they fit what the reader has chosen for it: bright ones on a dark ground, the
+/// others on a light one. They are in the order of the kinds.
+priv const DARK: [u64; 12] = [90, 92, 95, 91, 96, 93, 94, 33, 36, 32, 31, 35]
+priv const LIGHT: [u64; 12] = [90, 32, 35, 31, 36, 34, 34, 33, 34, 32, 31, 35]
+
+/// How long every colour code is, also the one that ends a colour.
+priv const CODE: u64 = 5
+priv const OFF_AT: u64 = 12
+priv const OFF: str = "\x1b[39m"
+
+/// What is done to the text besides colouring its tokens.
+@derive(Copy)
+pub struct Look {
+    colour: bool = false
+    light: bool = false
+    numbers: bool = false
+    marks: bool = false
+    /// Spaces, tabs, line ends and all that can't be seen are written as signs.
+    invisible: bool = false
+    /// The reader is a terminal. What could control it is written as letters.
+    safe: bool = false
+}
+
+pub fn Look.changes(l: Look) -> bool { l.numbers || l.marks || l.invisible || l.safe }
+
+/// The text on its way out. The input up to `done` is written, what follows waits until a token needs a colour.
+pub struct Out {
+    priv room: std.bytes.Bytes
+    pub n: u64
+    pub done: u64
+    /// Nothing is written, only the state at the end counts.
+    mute: bool
+    /// The code of every kind, and last the one that ends a colour.
+    priv codes: [simd<u8, 16>; 13]
+    priv look: Look
+    priv slow: bool
+    /// The lines to mark, in order, and the first that may still come.
+    priv marks: Vec<(u64, u64)>
+    priv mark: u64
+    priv line: u64
+    priv fresh: bool
+    priv marked: bool
+}
+
+pub fn Out.new(look: Look, marks: Vec<(u64, u64)>) -> Out {
+    let codes = [std.simd.u8x16.splat(0); 13]
+    for k in 0u64..12 {
+        let c = if look.light { LIGHT[k] } else { DARK[k] }
+        let code: [u8; 16] = [0; 16]
+        code[0] = 27
+        code[1] = '['
+        code[2] = '0' + (c / 10).to_u8()
+        code[3] = '0' + (c % 10).to_u8()
+        code[4] = 'm'
+        codes[k] = std.simd.u8x16.from_array(code)
+    }
+    let off: [u8; 16] = [0; 16]
+    for k in 0..OFF.len() { off[k] = OFF.byte(k) }
+    codes[OFF_AT] = std.simd.u8x16.from_array(off)
+    Out { room: std.bytes.Bytes.new(), n: 0, done: 0, mute: false, codes, look, slow: look.changes(), marks: marks.clone(), mark: 0, line: 1, fresh: true, marked: false }
+}
+
+/// Starts over with the text from `at` on, which is line number `line`.
+pub fn Out.start(mut o: Out, at: u64, line: u64, mute: bool) {
+    o.n = 0
+    o.done = at
+    o.line = line
+    o.mute = mute
+    o.mark = 0
+    o.fresh = true
+    o.marked = false
+}
+
+pub fn Out.view(o: Out) -> [u8] from { o } { o.room.view_range(0, o.n) }
+
+/// Makes room for `more` bytes, and some to spare for writing 32 at a time.
+@inline
+priv fn Out.need(mut o: Out, more: u64) { if o.n + more + 64 > o.room.len() { o.grow(more) } }
+
+priv fn Out.grow(mut o: Out, more: u64) {
+    let want = std.num.max<u64>(o.room.len() * 2, o.n + more + 64)
+    o.room.resize(std.num.max<u64>(want, 4_096), 0)
+}
+
+/// Copies input. There has to be room.
+@inline
+priv fn Out.carry(mut o: Out, d: [u8], from: u64, to: u64) {
+    let size = o.room.len()
+    let room = o.room.slice_mut(0, size)
+    let at = from
+    let n = o.n
+    while at < to {
+        if at + 32 <= d.len() { std.simd.u8x32.store(std.simd.u8x32.load(d, at), mut room, n) } else {
+            for k in at..to { room[n + (k - at)] = d[k] }
+            break
+        }
+        at += 32
+        n += 32
+    }
+    o.n += to - from
+}
+
+@inline
+priv fn Out.code(mut o: Out, kind: u64) {
+    let size = o.room.len()
+    let code = o.codes[kind]
+    let room = o.room.slice_mut(0, size)
+    std.simd.u8x16.store(code, mut room, o.n)
+    o.n += CODE
+}
+
+priv fn Out.say(mut o: Out, what: str) {
+    o.need(what.len())
+    let size = o.room.len()
+    let room = o.room.slice_mut(0, size)
+    for k in 0..what.len() { room[o.n + k] = what.byte(k) }
+    o.n += what.len()
+}
+
+/// Writes what waits, up to `to`, without a colour.
+@inline
+pub fn Out.plain(mut o: Out, d: [u8], to: u64) {
+    if o.done >= to { return }
+    if o.slow || o.mute { o.slowly(d, o.done, to) } else {
+        o.need(to - o.done)
+        o.carry(d, o.done, to)
+    }
+    o.done = to
+}
+
+/// One token inside of a line.
+@inline
+pub fn Out.token(mut o: Out, d: [u8], from: u64, to: u64, kind: u64) {
+    if o.slow || o.mute { o.slow_token(d, from, to, kind); return }
+    o.need(to - o.done + 2 * CODE)
+    if o.done < from { o.carry(d, o.done, from) }
+    o.code(kind)
+    o.carry(d, from, to)
+    o.code(OFF_AT)
+    o.done = to
+}
+
+priv fn Out.slow_token(mut o: Out, d: [u8], from: u64, to: u64, kind: u64) {
+    if !o.mute {
+        o.plain(d, from)
+        if o.fresh { o.begin() }
+        o.need(2 * CODE)
+        o.code(kind)
+        o.slowly(d, from, to)
+        o.need(2 * CODE)
+        o.code(OFF_AT)
+    }
+    o.done = to
+}
+
+/// A token that may go over several lines. Every line gets its own colour codes.
+pub fn Out.block(mut o: Out, d: [u8], from: u64, to: u64, kind: u64) {
+    let at = from
+    while at < to {
+        let end = std.bytes.find_byte(d, at, to, '\n')
+        if end > at { o.token(d, at, end, kind) }
+        at = end + 1
+    }
+}
+
+/// Text with something done to it.
+priv fn Out.slowly(mut o: Out, d: [u8], from: u64, to: u64) {
+    if o.mute { return }
+    let at = from
+    while at < to {
+        if o.fresh { o.begin() }
+        let end = std.bytes.find_byte(d, at, to, '\n')
+        if o.look.invisible || o.look.safe { o.spell(d, at, end) } else {
+            o.need(end - at)
+            o.carry(d, at, end)
+        }
+        if end < to {
+            if o.look.invisible { o.say("\u{240a}") }
+            o.finish()
+            o.say("\n")
+            o.line += 1
+            o.fresh = true
+        }
+        at = end + 1
+    }
+}
+
+/// What stands before a line.
+priv fn Out.begin(mut o: Out) {
+    o.fresh = false
+    while o.mark < o.marks.len() && o.marks[o.mark].1 < o.line { o.mark += 1 }
+    o.marked = o.look.marks && o.mark < o.marks.len() && o.marks[o.mark].0 <= o.line
+    if o.look.marks {
+        if o.look.colour { if o.marked { o.say(if o.look.light { "\x1b[48;5;254m" } else { "\x1b[48;5;237m" }) } } else { o.say(if o.marked { "> " } else { "  " }) }
+    }
+    if !o.look.numbers { return }
+    // As `cat -n` does it.
+    let text = "${o.line}"
+    if o.look.colour { o.say("\x1b[90m") }
+    for _k in text.len()..6 { o.say(" ") }
+    o.say(text)
+    if o.look.colour { o.say(OFF) }
+    o.say("\t")
+}
+
+/// Ends the ground colour of a marked line. The last line of a text may have no end of its own.
+pub fn Out.finish(mut o: Out) {
+    if o.marked && o.look.colour { o.say("\x1b[49m") }
+    o.marked = false
+}
+
+/// Characters that show nothing or turn the direction of the text around.
+priv fn hidden(c: u32) -> bool {
+    c == 0xa0 || c == 0xad || c == 0x061c || c == 0x180e || c == 0x3000 || c == 0xfeff || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) || (c >= 0x205f && c <= 0x206f)
+}
+
+/// Writes text without a line end and spells out what can't be seen or could control the terminal.
+priv fn Out.spell(mut o: Out, d: [u8], from: u64, to: u64) {
+    let at = from
+    let kept = from
+    while at < to {
+        let b = d[at]
+        if b > 32 && b < 127 { at += 1; continue }
+        let size: u64 = 1
+        let sign = ""
+        if b >= 128 {
+            let c: u32 = 0
+            // A whole character that can be seen stays.
+            let read = try std.bytes.decode_utf8_at(d, at)
+            if read is .Ok(x) { let char: u32 = x.c; c = char; size = x.len } else { sign = "\\x${hex(b.to_u32(), 2)}" }
+            if c >= 128 && (c < 160 || (o.look.invisible && hidden(c))) { sign = "\\u{${hex(c, 1)}}" }
+        } else if o.look.invisible {
+            if b == ' ' { sign = "\u{b7}" } else if b == '\t' { sign = "\u{2192}" } else { std.text.push_scalar(mut sign, 0x2400 + (if b == 127 { 0x21 } else { b.to_u32() })) }
+        } else if b != ' ' && b != '\t' && !(b == '\r' && at + 1 < d.len() && d[at + 1] == '\n') {
+            sign = "^"
+            std.text.push_scalar(mut sign, (b ^ 64).to_u32())
+        }
+        if sign.len() > 0 {
+            o.need(at - kept)
+            o.carry(d, kept, at)
+            o.say(sign)
+            kept = at + size
+        }
+        at += size
+    }
+    if kept < to {
+        o.need(to - kept)
+        o.carry(d, kept, to)
+    }
+}
+
+priv fn hex(x: u32, least: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: u64 = least
+    while x.to_u64() >> (digits * 4) != 0 { digits += 1 }
+    out.push_hex(x.to_u64(), digits, .Lower)
+    out.to_str() ?? ""
+}

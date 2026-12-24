@@ -1,0 +1,124 @@
+/// Where a reader is, and the looks around that all readers share.
+///
+/// A text is read in pieces of whole lines, on several processors. So all that a reader knows at the start of a line is
+/// in its `State`. Whatever else it asks, it asks the whole text, never the piece: then it doesn't matter where the
+/// text was cut.
+namespace gabcat
+
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Between tokens, in a language that `code` reads.
+    Code
+    /// At the start of a line, in one that goes line by line.
+    Line
+    /// Between tags.
+    Markup
+    /// In something that ends with `ENDS[depth]`.
+    Until
+    /// In a comment that holds `depth` others.
+    Nested
+    /// In a text of the sort `depth`, see `QUOTE`.
+    Quoted
+    /// In a raw text that ends with a quote and `depth` times `#`, or with `)`, the bytes from `at` to `to` and a quote.
+    Hashes
+    Named
+    /// In lines that go on up to one with just the bytes from `at` to `to`. Tabs may stand before it if `depth` is 1.
+    Here
+    /// In a template, in a tag, in a quoted value there, and in the text between tags in a script.
+    Template
+    Tag
+    TagText
+    Between
+    /// In lines that are further in than `depth`.
+    Block
+    /// Between two lines of `depth` times the byte `at`, or more.
+    Fence
+}
+
+@derive(Copy, Eq)
+pub struct State {
+    mode: Mode = .Code
+    depth: u64 = 0
+    at: u64 = 0
+    to: u64 = 0
+    /// What a script is nested in, the innermost in the lowest byte, see `push`.
+    stack: u64 = 0
+    /// Inside of a page: 1 for a script, 2 for a style, up to `limit`.
+    inner: u64 = 0
+    limit: u64 = 0
+}
+
+/// Where a language starts.
+pub fn State.of(r: Reader) -> State { State { mode: match r { .Code => .Code, .Markup => .Markup, _ => .Line } } }
+
+/// What is over leaves nothing behind, so that equal places have equal states.
+pub fn State.settle(mut s: State) {
+    if s.mode is .Code | .Line | .Markup | .Between { s.depth = 0 }
+    if !(s.mode is .Named | .Here | .Fence) { s.at = 0; s.to = 0 }
+    if s.inner == 0 { s.limit = 0 }
+}
+
+// The sorts of texts: the quote in the low eight bits, and these.
+pub const QUOTE: u64 = 255
+pub const THREE: u64 = 256
+pub const HIDES: u64 = 512
+pub const RUNS_ON: u64 = 1024
+/// Python's f"{...}". What stands between the braces has to end on its line, or the text ends there as others do.
+pub const FORMAT: u64 = 2048
+
+/// What ends a long token, and the kind of the token.
+pub const ENDS: [str; 6] = ["*/", "-->", "]]>", "?>", ">", "-->"]
+pub const END_KINDS: [u64; 6] = [COMMENT, COMMENT, TEXT, META, META, COMMENT]
+
+/// The byte at `at`, 0 past the end.
+@inline
+pub fn byte_at(d: [u8], at: u64) -> u8 { if at < d.len() { d[at] } else { 0 } }
+
+@inline
+pub fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// A letter, digit or `_`.
+@inline
+pub fn is_letter(c: u8) -> bool { (c | 32 >= 'a' && c | 32 <= 'z') || is_digit(c) || c == '_' }
+
+pub fn is_hex(c: u8) -> bool { is_digit(c) || (c | 32 >= 'a' && c | 32 <= 'f') }
+
+pub fn one_of(c: u8, some: str) -> bool {
+    for k in 0..some.len() { if some.byte(k) == c { return true } }
+    false
+}
+
+/// The end of the line that `at` is in, before its line end.
+@inline
+pub fn line_end(d: [u8], at: u64, to: u64) -> u64 { std.bytes.find_byte(d, std.num.min<u64>(at, to), to, '\n') }
+
+/// How far something is looked for that has to be in the same line. In a file that is one long line, looking further each
+/// time would never end.
+pub const NEAR: u64 = 4_096
+/// The same where it goes byte by byte.
+pub const CLOSE: u64 = 256
+
+/// The end of the line, or a place `NEAR` bytes on if that comes first.
+pub fn near_end(d: [u8], at: u64, to: u64) -> u64 { line_end(d, at, std.num.min<u64>(at + NEAR, to)) }
+
+pub fn skip_blanks(d: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && is_blank(d[at]) { at += 1 }
+    at
+}
+
+/// Whether only blanks stand before `at` in its line.
+pub fn starts_line(d: [u8], at: u64) -> bool {
+    let i = at
+    while i > 0 && is_blank(d[i - 1]) { i -= 1 }
+    i == 0 || d[i - 1] == '\n'
+}
+
+pub fn has(d: [u8], at: u64, what: str) -> bool {
+    if at + what.len() > d.len() { return false }
+    for k in 0..what.len() { if d[at + k] != what.byte(k) { return false } }
+    true
+}

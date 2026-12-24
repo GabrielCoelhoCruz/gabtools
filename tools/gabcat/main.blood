@@ -1,0 +1,500 @@
+/// `gabcat`: prints files with colours for comments, texts, numbers, words and names, by their language.
+///
+/// Into a pipe or a file it copies the bytes as they are, unless asked for more. Without the colour codes, and without
+/// `-n`, `-H`, `-d` and `-A`, what it prints is the input byte for byte. A text in UTF-16 is not decoded.
+namespace gabcat
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "n", help: "Number the lines")
+    number: bool,
+    @cli.Command(short: "r", help: "Only these lines: 5, 5:9, 5:, :9 or 5:+4. Can be repeated")
+    range: Vec<str>,
+    @cli.Command(short: "H", help: "Mark these lines, written like ranges. Can be repeated")
+    mark: Vec<str>,
+    @cli.Command(short: "l", help: "The language, by name or file ending", default: "")
+    language: str,
+    @cli.Command(short: "d", help: "Only lines changed since the last commit, marked, with some around them")
+    diff: bool,
+    @cli.Command(short: "c", help: "Lines around a change", default: "2")
+    context: u64,
+    @cli.Command(short: "A", help: "Show spaces, tabs, line ends and other invisible characters")
+    show_all: bool,
+    @cli.Command(short: "p", help: "Only the text: no colours, no pager")
+    plain: bool,
+    @cli.Command(help: "auto, always or never. auto colours for a terminal, unless NO_COLOR is set", default: "auto")
+    color: str,
+    @cli.Command(help: "auto, dark or light. auto asks COLORFGBG", default: "auto")
+    theme: str,
+    @cli.Command(help: "Never start a pager. Else $$PAGER or less shows what is longer than the terminal")
+    no_pager: bool,
+    @cli.Command(help: "List the languages")
+    languages: bool,
+    @cli.Command(positional: true, help: "Files. None, or -, is standard input")
+    files: Vec<str>,
+}
+
+pub struct Complaint { what: str }
+
+/// Whole lines of a text, from the one with number `line` on. What isn't shown is only read for what follows from it.
+@derive(Copy)
+pub struct Piece { from: u64, to: u64, line: u64, show: bool }
+
+/// `5`, `5:9`, `5:`, `:9` or `5:+4`, as the numbers of the first and the last line.
+pub fn parse_lines(word: str) -> (u64, u64) fails { Complaint } {
+    let d: [u8] = word
+    let colon = std.bytes.find_byte(d, 0, d.len(), ':')
+    let from: Option<u64> = if colon == 0 && d.len() > 1 { .Some(1) } else { number_of(d[..colon]) }
+    let last: Option<u64> = if colon == d.len() { from } else if colon + 1 == d.len() { .Some(std.u64.MAX) } else if d[colon + 1] == '+' {
+        if from is .Some(a) { if number_of(d[colon + 2..]) is .Some(b) { (try a.checked_add(b)).ok() } else { .None } } else { .None }
+    } else { number_of(d[colon + 1..]) }
+    if from is .Some(a) { if last is .Some(b) { if a > 0 && a <= b { return (a, b) } } }
+    fail Complaint { what: "${word} are no lines. Write 5, 5:9, 5:, :9 or 5:+4" }
+}
+
+priv fn number_of(d: [u8]) -> Option<u64> {
+    if d.len() == 0 { return .None }
+    for c in d { if !is_digit(c) { return .None } }
+    (try std.num.parse_u64(std.text.from_utf8_lossy(d))).ok()
+}
+
+/// In order, with those that touch made one.
+pub fn merged(move all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(u64, u64)> = []
+    for x in all {
+        let n = out.len()
+        if n > 0 && (out[n - 1].1 == std.u64.MAX || x.0 <= out[n - 1].1 + 1) { out[n - 1].1 = std.num.max<u64>(out[n - 1].1, x.1) } else { out.push(x) }
+    }
+    out
+}
+
+/// Behind the line end number `count` after `from`, or the text's end, and how many there were.
+pub fn skip_lines(d: [u8], from: u64, count: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let at = from
+    let left = count
+    // Large stretches on all processors.
+    let step: u64 = 524_288
+    let wide = std.tasks.Tasks.width() * 2
+    while left > 0 && wide > 2 && d.len() - at > lines.LARGE * 4 {
+        let parts: Vec<(u64, u64)> = []
+        for k in 0..wide { if at + k * step < d.len() { parts.push((at + k * step, std.num.min<u64>(at + (k + 1) * step, d.len()))) } }
+        let counts = std.tasks.par_map_dynamic(parts, 1) { p => std.bytes.count_byte(d[p.0..p.1], '\n') }
+        let k: u64 = 0
+        while k < parts.len() && counts[k] < left {
+            left -= counts[k]
+            at = parts[k].1
+            k += 1
+        }
+        if k < parts.len() { break }
+    }
+    while left > 0 && at < d.len() {
+        let end = std.num.min<u64>(at + 16_384, d.len())
+        let some = std.bytes.count_byte(d[at..end], '\n')
+        if some < left { left -= some; at = end; continue }
+        while left > 0 { at = std.bytes.find_byte(d, at, end, '\n') + 1; left -= 1 }
+    }
+    (at, count - left)
+}
+
+/// Cuts a text into pieces. `ranges` are the lines to show, in order; none shows all. Without colours nothing follows
+/// from the lines that aren't shown, so they are left out.
+priv fn pieces_of(d: [u8], ranges: Option<Vec<(u64, u64)>>, coloured: bool, numbered: bool) -> Vec<Piece> needs { std.tasks.Tasks } {
+    let out: Vec<Piece> = []
+    let (at, line): (u64, u64) = (0, 1)
+    if ranges is .Some(list) {
+        for x in list {
+            let (from, skipped) = skip_lines(d, at, x.0 - line)
+            if coloured { cut(mut out, d, at, from, line, false, false) }
+            line += skipped
+            if from == d.len() { return out }
+            let (to, shown): (u64, u64) = if x.1 == std.u64.MAX { (d.len(), 0) } else { skip_lines(d, from, x.1 - x.0 + 1) }
+            cut(mut out, d, from, to, line, true, numbered)
+            line += shown
+            at = to
+        }
+    } else { cut(mut out, d, 0, d.len(), 1, true, numbered) }
+    out
+}
+
+/// How long a piece is. What is made of one should stay in the processor's cache until it is printed.
+priv const PIECE: u64 = 131_072
+
+priv fn cut(mut out: Vec<Piece>, d: [u8], from: u64, to: u64, line: u64, show: bool, numbered: bool) needs { std.tasks.Tasks } {
+    if from >= to { return }
+    let first = out.len()
+    for (a, b) in lines.pieces(d[from..to], (to - from) / PIECE + 1) { out.push(Piece { from: from + a, to: from + b, line, show }) }
+    if !numbered || out.len() - first < 2 { return }
+    let counts = std.tasks.par_map_dynamic(out[first..], 1) { p => std.bytes.count_byte(d[p.from..p.to], '\n') }
+    let n = line
+    for k in first..out.len() {
+        out[k].line = n
+        n += counts[k - first]
+    }
+}
+
+/// How a text is printed.
+pub struct Job { look: Look, all: Vec<Rules>, marks: Vec<(u64, u64)> }
+
+/// The rules for a language. A page needs those for scripts and styles too.
+pub fn rules_for(language: Option<u64>) -> Vec<Rules> {
+    let out: Vec<Rules> = []
+    if language is .Some(i) {
+        if LANGUAGES[i].name == "Text" { return out }
+        out.push(Rules.new(LANGUAGES[i]))
+        if LANGUAGES[i].name == "HTML" { for k in 0..LANGUAGES.len() { if LANGUAGES[k].name == "JavaScript" || LANGUAGES[k].name == "CSS" { out.push(Rules.new(LANGUAGES[k])) } } }
+    }
+    out
+}
+
+/// Writes one piece to `o` and gives the state behind it.
+pub fn piece(mut o: Out, d: [u8], p: Piece, job: Job, s: State) -> State {
+    let now = s
+    o.start(p.from, p.line, !p.show)
+    if job.all.is_empty() { o.plain(d, p.to) } else { colour(mut o, d, p.from, p.to, job.all, mut now) }
+    o.finish()
+    now
+}
+
+priv fn first_state(job: Job) -> State { if job.all.is_empty() { State {} } else { State.of(job.all[0].reader) } }
+
+/// Where the output goes: a pager, or else standard output. While there is a pager, Ctrl-C is for it alone.
+priv struct Sink { pager: Option<std.sys.PipeChild>, watch: Option<std.sys.SignalWatcher> }
+
+priv fn Sink.put(mut k: Sink, move pager: Option<std.sys.PipeChild>) needs { std.sys.Process } {
+    match move std.mem.replace(mut k.pager, move pager) { .Some(old) => old.abort(), .None => {} }
+}
+
+priv fn Sink.watch_out(mut k: Sink) needs { std.sys.Signals } {
+    match move std.mem.replace(mut k.watch, (try std.sys.Signals.open([.Int])).ok()) { .Some(old) => std.sys.Signals.close(move old) ?? (), .None => {} }
+}
+
+/// False says that nobody reads any more.
+priv fn Sink.write(mut k: Sink, bytes: [u8]) -> bool needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if bytes.len() == 0 { return true }
+    match move std.mem.replace(mut k.pager, .None) {
+        .Some(child) => {
+            let c = child
+            let wrote = try c.write_all(bytes)
+            k.put(.Some(move c))
+            // Whoever leaves the pager early has seen enough.
+            wrote is .Ok(_)
+        }
+        .None => std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+    }
+}
+
+/// One piece after the other.
+priv fn print_serial(d: [u8], pieces: Vec<Piece>, job: Job, mut k: Sink) -> bool needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let o = Out.new(job.look, job.marks)
+    let s = first_state(job)
+    for p in pieces {
+        s = piece(mut o, d, p, job, s)
+        if !k.write(o.view())? { return false }
+    }
+    true
+}
+
+/// A piece that a worker coloured, by a guess of the state it starts in.
+priv struct Made { k: u64, out: Out, guess: State, end: State }
+
+/// Pieces side by side. Each worker guesses that a piece starts as the last one known to be right ended. The printer
+/// knows better, and does a piece again whose guess was wrong.
+priv fn print_parallel(d: [u8], pieces: Vec<Piece>, job: Job) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let done: std.sync.Channel<Made> = std.sync.Channel.unbounded()
+    // Room for a few pieces goes round. A worker takes some before it takes a number, so the next piece to print always
+    // has room, and nobody runs far ahead.
+    let room: std.sync.Channel<Out> = std.sync.Channel.unbounded()
+    let workers = std.num.min<u64>(std.tasks.Tasks.width(), pieces.len())
+    for _i in 0..workers * 2 { let _ = room.send(Out.new(job.look, job.marks)) }
+    let taken = std.sync.Atomic.new<u64>(0)
+    let latest = Mutex.new(first_state(job))
+    let ended = std.tasks.run_workers(workers + 1) { w =>
+        if w == 0 {
+            let result = print_in_order(d, pieces, job, done, room, latest)
+            room.close()
+            result
+        } else {
+            while (try room.recv()) is .Ok(empty) {
+                let k = taken.fetch_add(1, .Relaxed)
+                if k >= pieces.len() { break }
+                let o = empty
+                let guess = latest.with { s => s }
+                let end = piece(mut o, d, pieces[k], job, guess)
+                let _ = done.send(Made { k, out: move o, guess, end })
+            }
+            Result<bool, std.sys.IoError>.Ok(true)
+        }
+    }
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move room)
+    let _ = Mutex.into_inner(move latest)
+    let open = true
+    for e in move ended { match move e { .Err(x) => { fail x }, .Ok(yes) => open = open && yes } }
+    open
+}
+
+priv fn print_in_order(d: [u8], pieces: Vec<Piece>, job: Job, done: std.sync.Channel<Made>, room: std.sync.Channel<Out>, latest: Mutex<State>) -> Result<bool, std.sys.IoError> needs { std.sys.Stdio } {
+    let waiting: Vec<Option<Made>> = [.None for _p in pieces]
+    let next: u64 = 0
+    let now = first_state(job)
+    while next < pieces.len() {
+        let got: Option<Made> = try done.recv()
+        let .Some(m) = got else { break }
+        let place = m.k
+        waiting[place] = .Some(m)
+        while next < pieces.len() && waiting[next] is .Some(_) {
+            let .Some(ready) = std.mem.replace(mut waiting[next], .None) else { break }
+            let Made { k, out, guess, end } = move ready
+            let o = out
+            if guess != now { now = piece(mut o, d, pieces[k], job, now) } else { now = end }
+            if now != guess {
+                let right = now
+                latest.with { s => s = right }
+            }
+            let wrote = try std.sys.Stdio.write_out_or_broken_pipe(o.view())
+            if wrote is .Ok(false) { return .Ok(false) }
+            if wrote is .Err(e) { return .Err(e) }
+            let _ = room.send(move o)
+            next += 1
+        }
+    }
+    .Ok(true)
+}
+
+/// Whether a text needs more lines than the terminal has.
+pub fn too_long(d: [u8], pieces: Vec<Piece>, rows: u64, columns: u64) -> bool {
+    let used: u64 = 0
+    for p in pieces {
+        if !p.show { continue }
+        let at = p.from
+        while at < p.to {
+            let end = std.bytes.find_byte(d, at, p.to, '\n')
+            used += 1 + (end - at) / std.num.max<u64>(columns, 1)
+            if used >= rows { return true }
+            at = end + 1
+        }
+    }
+    false
+}
+
+/// The lines that git finds changed since the last commit, and whether the file is new to it.
+priv fn changes(path: str) -> Vec<(u64, u64)> needs { std.sys.Process } fails { Complaint, std.sys.IoError } {
+    let d: [u8] = path
+    let (folder, name): (str, str) = if std.bytes.rfind_byte(d, '/') is .Some(i) { (path[..i + 1].clone(), path[i + 1..].clone()) } else { (".", path.clone()) }
+    let said = git(folder, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", "HEAD", "--", name.clone()])?
+    let out: Vec<(u64, u64)> = []
+    if said.is_empty() {
+        // Not a change, or a file that git doesn't have yet.
+        if (git(folder, ["ls-files", "-z", "--", name])?).is_empty() { out.push((1, std.u64.MAX)) }
+        return out
+    }
+    let all: [u8] = said
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), '\n')
+        if std.bytes.starts_with(all[at..end], "Binary files ") { fail Complaint { what: "git takes ${path} for a binary file" } }
+        if std.bytes.starts_with(all[at..end], "@@ -") {
+            // @@ -5,2 +7,3 @@
+            let plus = std.bytes.find_byte(all, at, end, '+') + 1
+            let stop = std.bytes.find_byte(all, plus, end, ' ')
+            let comma = std.bytes.find_byte(all, plus, stop, ',')
+            let from = number_of(all[plus..comma]) ?? 0
+            let count = if comma < stop { number_of(all[comma + 1..stop]) ?? 0 } else { 1 }
+            // Where lines were only taken out, the place is between two lines.
+            out.push(if count == 0 { (from + 1, from) } else { (from, from + count - 1) })
+        }
+        at = end + 1
+    }
+    out
+}
+
+priv fn git(folder: str, words: Vec<str>) -> std.bytes.Bytes needs { std.sys.Process } fails { Complaint, std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["--literal-pathspecs", "-C", folder.clone()]
+    for w in words { cmd.args.push(w.clone()) }
+    let got = std.sys.run_bytes(cmd, 1 << 30)?
+    if !(got.status is .Code(0)) { fail Complaint { what: "git: ${std.text.trim(std.text.from_utf8_lossy(got.stderr))}" } }
+    std.bytes.Bytes.from_vec(move got.stdout)
+}
+
+/// `$PAGER`, or `less` with the options that keep colours.
+priv fn open_pager(command: str) -> Option<std.sys.PipeChild> needs { std.sys.Process, std.sys.Env } {
+    let line = if std.sys.Env.var("LESS") is .Some(_) { command.clone() } else { "LESS=FRX; export LESS; ${command}" }
+    let words: Vec<std.bytes.Bytes> = []
+    for w in ["/bin/sh", "-c", line] {
+        let b = std.bytes.Bytes.new()
+        b.push_str(w)
+        words.push(move b)
+    }
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false }
+    (try std.sys.spawn_stdin_raw(std.sys.RawCommand.new(move words), how)).ok()
+}
+
+/// Rows and columns of the terminal behind standard output.
+priv fn screen() -> (u64, u64) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(1)
+    let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(fd)).ok()
+    let _ = std.os.into_raw(move fd)
+    if size is .Some(w) { (w.rows.to_u64(), w.cols.to_u64()) } else { (0, 0) }
+}
+
+/// What was asked for, checked.
+priv struct Plan { look: Look, language: Option<u64>, ranges: Option<Vec<(u64, u64)>>, marks: Vec<(u64, u64)>, terminal: bool, pager: Option<str> }
+
+priv fn plan_of(args: Args) -> Plan needs { std.sys.Env, std.sys.Stdio } fails { Complaint } {
+    let terminal = std.sys.Stdio.is_tty(1)
+    if args.plain && (args.number || !args.mark.is_empty() || args.diff || args.show_all || args.color == "always") { fail Complaint { what: "--plain prints only the text, so it goes with none of -n, -H, -d, -A and --color always" } }
+    if args.diff && !args.range.is_empty() { fail Complaint { what: "-d and -r both choose lines. Take one" } }
+    if args.diff && !args.mark.is_empty() { fail Complaint { what: "-d and -H both mark lines. Take one" } }
+    let colour = match args.color {
+        "always" => true
+        "never" => false
+        "auto" => terminal && !args.plain && (std.sys.Env.var("NO_COLOR") ?? "") == "" && (std.sys.Env.var("TERM") ?? "") != "dumb"
+        _ => fail Complaint { what: "--color is auto, always or never" }
+    }
+    let light = match args.theme {
+        "light" => true
+        "dark" => false
+        "auto" => { let ground = std.sys.Env.var("COLORFGBG") ?? ""; ground.ends_with(";7") || ground.ends_with(";15") }
+        _ => fail Complaint { what: "--theme is auto, dark or light" }
+    }
+    let language: Option<u64> = .None
+    if args.language != "" {
+        language = language_called(args.language)
+        if language is .None { fail Complaint { what: "there is no language ${args.language}. See gabcat --languages" } }
+    }
+    let ranges: Vec<(u64, u64)> = []
+    for w in args.range { ranges.push(parse_lines(w)?) }
+    let marks: Vec<(u64, u64)> = []
+    for w in args.mark { marks.push(parse_lines(w)?) }
+    let pager: Option<str> = .None
+    if terminal && !args.no_pager && !args.plain {
+        let command = std.sys.Env.var("PAGER") ?? "less"
+        if command != "" && command != "cat" { pager = .Some(command) }
+    }
+    Plan {
+        look: Look { colour, light, numbers: args.number, marks: args.diff || !args.mark.is_empty(), invisible: args.show_all, safe: terminal }
+        language, ranges: if args.range.is_empty() { .None } else { .Some(merged(move ranges)) }, marks: merged(move marks), terminal, pager
+    }
+}
+
+/// Prints one text.
+priv fn show(d: [u8], path: str, plan: Plan, ranges: Option<Vec<(u64, u64)>>, marks: Vec<(u64, u64)>, mut k: Sink) -> bool needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Tty, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !plan.look.colour && !plan.look.changes() && ranges is .None { return k.write(d)? }
+    let language = if !plan.look.colour { Option<u64>.None } else if plan.language is .Some(i) { Option<u64>.Some(i) } else { language_of(path, d) }
+    let job = Job { look: plan.look, all: rules_for(language), marks: marks.clone() }
+    let pieces = pieces_of(d, ranges, !job.all.is_empty(), plan.look.numbers || plan.look.marks)
+    if job.all.is_empty() && !plan.look.changes() {
+        // Nothing to do but copy.
+        if ranges is .None { return k.write(d)? }
+        for p in pieces { if !k.write(d[p.from..p.to])? { return false } }
+        return true
+    }
+    if plan.pager is .Some(command) { if k.pager is .None {
+        let (rows, columns) = screen()
+        if rows > 0 && too_long(d, pieces, rows, columns) {
+            if k.watch is .None { k.watch_out() }
+            k.put(open_pager(command))
+        }
+    } }
+    if k.pager is .None && pieces.len() > 2 && std.tasks.Tasks.width() > 1 { return print_parallel(d, pieces, job)? }
+    print_serial(d, pieces, job, mut k)?
+}
+
+/// Copies standard input as it comes, coloured line by line if somebody watches.
+priv fn stream(plan: Plan) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    if !plan.look.colour && !plan.look.changes() {
+        while std.sys.Stdio.read_in(mut text)? > 0 {
+            if !std.sys.Stdio.write_out_or_broken_pipe(text.view_of())? { return }
+            text.clear()
+        }
+        return
+    }
+    let job = Job { look: plan.look, all: rules_for(plan.language), marks: plan.marks.clone() }
+    let o = Out.new(job.look, job.marks)
+    let s = first_state(job)
+    let (at, line, more): (u64, u64, bool) = (0, 1, true)
+    while more {
+        more = std.sys.Stdio.read_in(mut text)? > 0
+        let d = text.view_of()
+        let to = if !more { d.len() } else if std.bytes.rfind_byte(d[at..], '\n') is .Some(i) { at + i + 1 } else { continue }
+        if at == 0 && plan.language is .None { job.all = rules_for(if plan.look.colour { language_of("", d) } else { .None }); s = first_state(job) }
+        s = piece(mut o, d, Piece { from: at, to, line, show: true }, job, s)
+        line += std.bytes.count_byte(d[at..to], '\n')
+        at = to
+        if !std.sys.Stdio.write_out_or_broken_pipe(o.view())? { return }
+    }
+}
+
+/// Reads one file or standard input and prints it.
+priv fn take(path: str, args: Args, plan: Plan, mut k: Sink) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Tty, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Complaint } {
+    let given = path == "-"
+    if given && args.diff { fail Complaint { what: "git doesn't know standard input, so -d needs a file" } }
+    if given && plan.ranges is .None && k.pager is .None && (plan.pager is .None || (!plan.look.colour && !plan.look.changes())) && (plan.terminal || (!plan.look.colour && !plan.look.changes())) { stream(plan)?; return true }
+    let map = if given {
+        let all = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut all)? > 0 {}
+        std.ReadMap.from_bytes(move all)
+    } else { lines.open(path)? }
+    defer lines.close(move map)
+    let d = map.view_of()
+    if plan.terminal && !args.show_all && std.bytes.find_byte(d, 0, std.num.min<u64>(d.len(), 8_192), 0) < std.num.min<u64>(d.len(), 8_192) {
+        fail Complaint { what: "${path} holds no text. -A shows it anyway" }
+    }
+    if !args.diff { return show(d, path, plan, plan.ranges, plan.marks, mut k)? }
+    let marks = changes(path)?
+    let around: Vec<(u64, u64)> = []
+    for x in marks {
+        let from = if x.0 > args.context { x.0 - args.context } else { 1 }
+        let to = x.1.checked_add(args.context) ?? std.u64.MAX
+        if to >= from { around.push((from, to)) }
+    }
+    marks.retain { x => x.0 <= x.1 }
+    show(d, path, plan, .Some(merged(move around)), marks, mut k)?
+}
+
+/// All files, one after the other. Gives the program's status.
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Tty, std.sys.Signals, std.os.Libc, std.tasks.Tasks } fails { Complaint } {
+    let plan = plan_of(args)?
+    let files: Vec<str> = if args.files.is_empty() { ["-"] } else { args.files.clone() }
+    let k = Sink { pager: .None, watch: .None }
+    let status: u8 = 0
+    for path in files {
+        let open: Result<bool, str> = try { .Ok(take(path, args, plan, mut k)?) } catch {
+            std.sys.IoError { kind, path: where_ } => .Err("${where_}: ${kind.message()}")
+            Complaint { what } => .Err(what)
+        }
+        if open is .Err(what) { status = complain(what, 1) }
+        if open is .Ok(false) { break }
+    }
+    let Sink { pager, watch } = move k
+    match move pager { .Some(child) => if (try child.close_exit()) is .Err(_) { status = 1 }, .None => {} }
+    match move watch { .Some(w) => std.sys.Signals.close(move w) ?? (), .None => {} }
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Signals } {
+    try {
+        let args = cli.parse_versioned<Args>("gabcat", "gabcat 0.1.0", std.os.args())?
+        if args.languages {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(list_languages())?
+            return 0
+        }
+        provide { std.os.Libc, std.tasks.PoolTasks } { run(args)? }
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot write ${path}", 2)
+        Complaint { what } => complain(what, 2)
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    // A file's name can hold anything too.
+    let o = Out.new(Look { safe: true }, [])
+    o.start(0, 1, false)
+    o.plain(what, what.len())
+    std.sys.Stdio.eprintln("gabcat: ${std.text.from_utf8_lossy(o.view())}")
+    status
+}
