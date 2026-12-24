@@ -56,8 +56,37 @@ test "ranges" {
 
 test "the rest is counted when the output is full" {
     let found: Vec<Found> = []
-    for p in ["a", "b"] { found.push(Found { path: p.clone(), total: 3, hits: [Hit { line: 1, text: "t" }, Hit { line: 2, text: "t" }], unreadable: false }) }
+    for p in ["a", "b"] { found.push(Found { path: p.clone(), total: 3, hits: [Hit { line: 1, near: false, text: "t" }, Hit { line: 2, near: false, text: "t" }], unreadable: false }) }
     assert render(found, 1) == "a\n  1: t\n  (2 more)\n6 matching lines in 2 files, 1 shown\nnot shown: b 3\n"
+}
+
+/// The lines shown for `x` in `text`, as `1:` for a match and `2-` for one near it.
+priv fn around(text: str, before: u64, after: u64) -> str fails { regex.Refused } {
+    let (_, hits) = search(text, matcher("x", false, false)?, 100, 80)
+    std.text.join(["${h.line}${if h.near { "-" } else { ":" }}" for h in surround(text, hits, before, after, 80)], " ")
+}
+
+test "lines around a match, each once" {
+    assert around("a\nb\nx\nc\nd\n", 1, 1)? == "2- 3: 4-"
+    assert around("a\nb\nx\nc\nd\n", 9, 0)? == "1- 2- 3:"
+    assert around("x\na\nx\nx\nb", 1, 9)? == "1: 2- 3: 4: 5-"
+    assert around("x\na\nb\nc\nx", 1, 1)? == "1: 2- 4- 5:"
+    assert around("a\n", 1, 1)? == ""
+}
+
+test "a gap between lines around matches is marked" {
+    let hits: Vec<Hit> = [Hit { line: 1, near: false, text: "x" }, Hit { line: 2, near: true, text: "a" }, Hit { line: 9, near: false, text: "x" }]
+    let found: Vec<Found> = []
+    found.push(Found { path: "f", total: 2, hits, unreadable: false })
+    assert render(found, 60) == "f\n  1: x\n  2- a\n  --\n  9: x\n2 matching lines in 1 files\n"
+    assert render(found, 2) == "f\n  1: x\n  2- a\n  (1 more)\n2 matching lines in 1 files, 1 shown\n"
+}
+
+test "names choose files" {
+    assert included("a.ts", ["*.ts"]) && !included("a.js", ["*.ts"]) && included("a.js", ["*.ts", "*.js"])
+    assert !included("a.min.js", ["*.js", "!*.min.js"]) && included("a.js", ["*.js", "!*.min.js"])
+    assert included("b.c", ["!*.js"]) && !included("b.js", ["!*.js"])
+    assert included("a.tsx", ["*.{ts,tsx}"]) && !included("a.js", ["*.{ts,tsx}"])
 }
 
 test "ignored, hidden and binary files are left out, and long ones read to the end" {
@@ -72,7 +101,8 @@ test "ignored, hidden and binary files are left out, and long ones read to the e
             for _i in 0..70_000 { long.push_str("0123456789") }
             long.push_str("\nneedle")
             std.sys.Fs.write_atomic("${r}/long", long.view_of())?
-            let found = search_all([r.clone()], false, matcher("^needle", false, false)?, 5, 80)
+            let show = Show { keep: 5, width: 80, before: 0, after: 0 }
+            let found = search_all([r.clone()], false, [], matcher("^needle", false, false)?, show)
             found.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
             assert [f.path[r.len() + 1..f.path.len()].clone() for f in found] == ["in.txt", "long", "marked"]
             assert found[1].hits[0].line == 2
