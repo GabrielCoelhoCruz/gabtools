@@ -156,6 +156,15 @@ priv fn expand_pattern(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str need
     move f.pattern
 }
 
+/// Whether a text fits a word as a pattern. Without quotes and variables, the word's own text is that pattern.
+priv fn fits(mut sh: Shell, code: Code, w: Word, text: str, fds: Fds) -> bool needs { World } fails { Stop } {
+    if w is .Text { text: own, quoted, plain } {
+        if plain { return own == text }
+        if !quoted { return matches(own, text) }
+    }
+    matches(expand_pattern(mut sh, code, w, fds)?, text)
+}
+
 /// A word behind =~, in which what was quoted stands for itself.
 priv fn expand_regex(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
     let out = ""

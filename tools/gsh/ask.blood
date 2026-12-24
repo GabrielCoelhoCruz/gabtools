@@ -25,7 +25,7 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
                 return regex(mut sh, x, pattern, fds)?
             }
             if op == "=" || op == "!=" {
-                let hit = if right is .Text { text, plain: true, .. } { text == x } else { matches(expand_pattern(mut sh, code, right, fds)?, x) }
+                let hit = fits(mut sh, code, right, x, fds)?
                 return hit == (op == "=")
             }
             let y = expand_one(mut sh, code, right, fds)?

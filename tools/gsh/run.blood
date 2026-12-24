@@ -257,8 +257,7 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             for arm in arms {
                 let hit = fall
                 if !hit { for p in arm.patterns {
-                    // Plain text needs no pattern made of it.
-                    hit = if p is .Text { text: t, plain: true, .. } { t == text } else { matches(expand_pattern(mut sh, code, p, fds)?, text) }
+                    hit = fits(mut sh, code, p, text, fds)?
                     if hit { break }
                 } }
                 if !hit { continue }
@@ -577,7 +576,7 @@ priv fn run_words(mut sh: Shell, code: Code, sets: Vec<Set>, move argv: Vec<str>
 }
 
 priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
-    let ready = if sh.functions[function].ready.try_pop() is .Some(x) { x } else { build(mut sh, function) catch { Syntax { why, .. } => {
+    let ready: Box<Ready> = if sh.functions[function].ready.try_pop() is .Some(x) { x } else { build(mut sh, function) catch { Syntax { why, .. } => {
         complain(mut sh, fds, why)
         fail Stop.Exit { code: 2 }
     } } }
@@ -589,7 +588,7 @@ priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, fds: Fds, tested
     sh.frame = sh.locals.len()
     sh.loops = 0
     sh.calls += 1
-    let done = try run_command(mut sh, ready.code, ready.body, fds, tested, false)
+    let done = try run_command(mut sh, ready.view().code, ready.view().body, fds, tested, false)
     sh.functions[function].ready.push(move ready)
     end_locals(mut sh, sh.frame)
     sh.calls -= 1

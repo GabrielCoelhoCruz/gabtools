@@ -124,7 +124,7 @@ pub struct Function {
     open: Vec<Waiting>
     late: Vec<Late>
     /// Trees that no call uses right now.
-    ready: Vec<Ready>
+    ready: Vec<Box<Ready>>
 }
 
 struct Late { text: str, line: u64 }
@@ -253,7 +253,7 @@ priv fn next_commands(mut sh: Shell, mut p: Parser) -> Vec<Item> fails { Syntax 
 }
 
 /// Makes the tree of a function.
-priv fn build(mut sh: Shell, at: u64) -> Ready fails { Syntax } {
+priv fn build(mut sh: Shell, at: u64) -> Box<Ready> fails { Syntax } {
     let p = new_parser()
     p.next = at + 1
     p.at = sh.functions[at].from
@@ -270,7 +270,7 @@ priv fn build(mut sh: Shell, at: u64) -> Ready fails { Syntax } {
     if !own { std.mem.swap(mut p.src, mut sh.src) }
     fit(mut sh)
     let body = got?
-    Ready { body, code: move p.code }
+    Box.new(Ready { body, code: move p.code })
 }
 
 priv fn read_body(mut p: Parser, at: u64) -> Command fails { Syntax } {
