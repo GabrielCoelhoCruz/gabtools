@@ -30,7 +30,7 @@ priv struct Slot { node: u32, entry: u32, key: u32, hash: u32 }
 
 /// The tables of a document, or those of one share. `tops` are the entries of the document itself, in order. `now` is the
 /// table that the last header opened.
-pub struct Tree { nodes: Vec<Node>, entries: Vec<Entry>, tops: Vec<u32>, priv slots: Vec<Slot>, priv used: u64, priv now: u64, priv section: u32 }
+pub struct Tree { nodes: Vec<Node>, entries: Vec<Entry>, tops: Vec<u32>, priv heads: u64, priv slots: Vec<Slot>, priv used: u64, priv now: u64, priv section: u32 }
 
 /// Where a key was found: an entry, and for plain statements which of the piece's keys.
 @derive(Copy)
@@ -39,7 +39,12 @@ pub struct Found { entry: u32, key: u32 }
 /// Up to this many keys are compared one by one.
 const SMALL: u32 = 16
 
-priv fn Tree.new() -> Tree { Tree { nodes: [new_node(.Header, 0, NONE, 0)], entries: [], tops: [], slots: [], used: 0, now: 0, section: 0 } }
+/// A tree with room for the tables of some headers.
+priv fn Tree.new(heads: u64) -> Tree {
+    let t = Tree { nodes: Vec.with_capacity<Node>(heads * 2 + 1), entries: Vec.with_capacity<Entry>(heads * 3), tops: [], heads, slots: [], used: 0, now: 0, section: 0 }
+    t.nodes.push(new_node(.Header, 0, NONE, 0))
+    t
+}
 
 priv fn Tree.item(mut t: Tree, pieces: Vec<Piece>, p: u64, i: u64) fails { Bad } {
     match pieces[p].items[i].kind {
@@ -53,15 +58,17 @@ priv fn Tree.item(mut t: Tree, pieces: Vec<Piece>, p: u64, i: u64) fails { Bad }
 priv fn is_head(item: Item) -> bool { item.kind is .Table | .List }
 
 /// All tables, one after the other.
-priv fn one_tree(pieces: Vec<Piece>) -> Tree fails { Bad } {
-    let t = Tree.new()
+priv fn one_tree(pieces: Vec<Piece>, heads: u64) -> Tree fails { Bad } {
+    let t = Tree.new(heads)
     for p in 0..pieces.len() { for i in 0..pieces[p].items.len() { t.item(pieces, p, i)? } }
     t
 }
 
 /// What stands before the first header, and the tables of one share.
 priv fn share_tree(pieces: Vec<Piece>, share: u64) -> Tree fails { Bad } {
-    let t = Tree.new()
+    let heads: u64 = 0
+    for p in pieces { heads += p.heads[share].len() }
+    let t = Tree.new(heads)
     let i: u64 = 0
     while i < pieces[0].items.len() && !is_head(pieces[0].items[i]) {
         t.item(pieces, 0, i)?
@@ -103,7 +110,7 @@ pub fn trees_of(pieces: Vec<Piece>) -> Vec<Tree> needs { std.tasks.Tasks } fails
             .Err(e) => if first is .None || (first is .Some(f) && e.at < f.at) { first = .Some(Bad { what: e.what.clone(), at: e.at }) }
         } }
     } else {
-        let made = try one_tree(pieces)
+        let made = try one_tree(pieces, heads)
         match move made {
             .Ok(t) => out.push(move t)
             .Err(e) => first = .Some(Bad { what: e.what.clone(), at: e.at })
@@ -168,6 +175,7 @@ priv fn Tree.place(mut t: Tree, s: Slot) {
     if (t.used + 1) * 2 > t.slots.len() {
         let old = std.mem.take(mut t.slots)
         let size = std.num.max<u64>(old.len() * 4, 256)
+        while size < t.heads * 2 { size *= 2 }
         t.slots = Vec.filled<Slot>(size, Slot { node: NONE, entry: 0, key: 0, hash: 0 })
         for o in old { if o.node != NONE { t.put(o) } }
     }
@@ -337,7 +345,7 @@ priv fn Tree.write_entry(t: Tree, pieces: Vec<Piece>, at: u64, list: bool, mut f
     let out: [u8] = pieces[e.piece].out
     if !first && !(is_plain(item, e) && item.start == item.end) { o.push(",")? }
     if is_plain(item, e) {
-        o.push(out[item.start..item.end])?
+        o.push(out[item.start.to_u64()..item.end.to_u64()])?
         // It may end in an element that has nothing yet.
         first = if item.start == item.end { first } else { item.from == item.to }
         return
@@ -348,7 +356,7 @@ priv fn Tree.write_entry(t: Tree, pieces: Vec<Piece>, at: u64, list: bool, mut f
         o.push(out[e.key.from.to_u64() - 1..e.key.from.to_u64() + e.key.size.to_u64() + 1])?
         o.push(":")?
     }
-    if e.node == NONE { o.push(out[item.start..item.end])? } else { t.write(pieces, e.node.to_u64(), mut o)? }
+    if e.node == NONE { o.push(out[item.start.to_u64()..item.end.to_u64()])? } else { t.write(pieces, e.node.to_u64(), mut o)? }
 }
 
 /// Writes what piece `p` added at the top of the document.
@@ -509,7 +517,7 @@ pub fn Tree.get(t: Tree, pieces: Vec<Piece>, parts: Vec<Part>, mut o: Out) -> bo
                     if is_plain(item, e) {
                         closed = item.closed.to_u64()
                         if left < closed {
-                            let text = pieces[e.piece].out.view_range(item.start, item.end)
+                            let text = pieces[e.piece].out.view_range(item.start.to_u64(), item.end.to_u64())
                             // It starts behind the first element's {.
                             let from: u64 = 0
                             for _k in 0..left { from = json_end(text, from, 1) + 2 }
@@ -536,9 +544,9 @@ pub fn Tree.get(t: Tree, pieces: Vec<Piece>, parts: Vec<Part>, mut o: Out) -> bo
         }
         let item = pieces[e.piece].items[e.item]
         let out = pieces[e.piece].out
-        if f.key == NONE { return write_inner(out.view_range(item.start, item.end), parts, i + 1, mut o)? }
+        if f.key == NONE { return write_inner(out.view_range(item.start.to_u64(), item.end.to_u64()), parts, i + 1, mut o)? }
         let k = pieces[e.piece].keys[f.key]
-        let end = if f.key + 1 < item.to { pieces[e.piece].keys[f.key + 1].from.to_u64() - 2 } else { item.end }
+        let end = if f.key + 1 < item.to { pieces[e.piece].keys[f.key + 1].from.to_u64() - 2 } else { item.end.to_u64() }
         return write_inner(out.view_range(k.from.to_u64() + k.size.to_u64() + 2, end), parts, i + 1, mut o)?
     }
     // The last element of a list can have closed ones in front of its text.

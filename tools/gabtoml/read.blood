@@ -33,7 +33,7 @@ pub enum Kind {
 /// If a header is the same `[[a]]` as the one before, the element before is closed and the new one goes on in the same
 /// `Plain`: its JSON is `"x":1},{"x":2`. `closed` counts those before the last, and only the last one's keys are kept.
 @derive(Copy)
-pub struct Item { kind: Kind, from: u32, to: u32, closed: u32, start: u64, end: u64, at: u64, lead: u64 }
+pub struct Item { kind: Kind, from: u32, to: u32, closed: u32, start: u32, end: u32, at: u32, lead: u32 }
 
 /// Headers are dealt out by the hash of their key's first part, so that several processors can put tables together.
 pub const SHARES: u64 = 16
@@ -46,9 +46,9 @@ pub fn share_of(k: Key) -> u64 { (k.hash >> 28).to_u64() }
 /// `heads` has the places of the headers in `items`, by their share.
 pub struct Piece { from: u64, stop: u64, after: u64, out: std.bytes.Bytes, keys: Vec<Key>, names: Vec<Key>, items: Vec<Item>, heads: Vec<Vec<u32>>, bad: Option<Bad> }
 
-/// Which version of TOML to read, and whether to keep all keys, for edits.
+/// Which version of TOML to read, whether to keep all keys, for edits, and whether to forget all values, for a check.
 @derive(Copy)
-pub struct Rules { new: bool = false, keep: bool = false }
+pub struct Rules { new: bool = false, keep: bool = false, forget: bool = false }
 
 pub struct Reader {
     rules: Rules
@@ -661,20 +661,23 @@ pub fn Reader.statement(mut r: Reader, d: [u8], from: u64, lead: u64) -> u64 fai
         if byte_at(d, at) != '=' { fail Bad { what: "expected = behind the key", at } }
         let value = r.out.len()
         at = r.value(d, skip_blank(d, at + 1))?
-        r.items.push(Item { kind: .Dotted, from: first.to_u32(), to: r.names.len().to_u32(), closed: 0, start: value, end: r.out.len(), at: from, lead })
+        if r.rules.forget { r.out.truncate(value) }
+        r.items.push(Item { kind: .Dotted, from: first.to_u32(), to: r.names.len().to_u32(), closed: 0, start: value.to_u32(), end: r.out.len().to_u32(), at: from.to_u32(), lead: lead.to_u32() })
         return finish_line(d, at)?
     }
     if byte_at(d, at) != '=' { fail Bad { what: "expected = behind the key", at } }
-    if !on { r.items.push(Item { kind: .Plain, from: r.keys.len().to_u32(), to: r.keys.len().to_u32(), closed: 0, start, end: start, at: from, lead }) }
+    if !on { r.items.push(Item { kind: .Plain, from: r.keys.len().to_u32(), to: r.keys.len().to_u32(), closed: 0, start: start.to_u32(), end: start.to_u32(), at: from.to_u32(), lead: lead.to_u32() }) }
     let me = r.items.len() - 1
     let first = r.items[me].from.to_u64()
     if r.items[me].to.to_u64() == first { r.seen.clear() }
     r.keys.push(key)
     if r.seen.twice(r.out, r.keys, first) { fail Bad { what: "a key for the second time", at: from } }
     r.out.push_byte(':')
+    let value = r.out.len()
     at = r.value(d, skip_blank(d, at + 1))?
+    if r.rules.forget { r.out.truncate(value) }
     r.items[me].to = r.keys.len().to_u32()
-    r.items[me].end = r.out.len()
+    r.items[me].end = r.out.len().to_u32()
     finish_line(d, at)?
 }
 
@@ -690,7 +693,7 @@ priv fn Reader.header(mut r: Reader, d: [u8], from: u64, lead: u64) -> u64 fails
     at += if list { 2 } else { 1 }
     let end = r.out.len()
     r.heads[share_of(r.names[first])].push(r.items.len().to_u32())
-    r.items.push(Item { kind: if list { .List } else { .Table }, from: first.to_u32(), to: r.names.len().to_u32(), closed: 0, start: end, end: at, at: from, lead })
+    r.items.push(Item { kind: if list { .List } else { .Table }, from: first.to_u32(), to: r.names.len().to_u32(), closed: 0, start: end.to_u32(), end: at.to_u32(), at: from.to_u32(), lead: lead.to_u32() })
     finish_line(d, at)?
 }
 
@@ -704,18 +707,18 @@ priv fn Reader.again(mut r: Reader, d: [u8], from: u64) -> Option<u64> {
     if plain && n == 1 { return .None }
     let h = r.items[if plain { n - 2 } else { n - 1 }]
     if !(h.kind is .List) { return .None }
-    let size = h.end - h.at
-    if from + size > d.len() || !std.bytes.eq(d[from..from + size], d[h.at..h.at + size]) { return .None }
+    let (old, size) = (h.at.to_u64(), (h.end - h.at).to_u64())
+    if from + size > d.len() || !std.bytes.eq(d[from..from + size], d[old..old + size]) { return .None }
     if !plain {
-        let (at, end) = (r.keys.len().to_u32(), r.out.len())
-        r.items.push(Item { kind: .Plain, from: at, to: at, closed: 0, start: end, end, at: from, lead: from })
+        let (at, end) = (r.keys.len().to_u32(), r.out.len().to_u32())
+        r.items.push(Item { kind: .Plain, from: at, to: at, closed: 0, start: end, end, at: from.to_u32(), lead: from.to_u32() })
     }
     let me = r.items.len() - 1
     r.keys.truncate(r.items[me].from.to_u64())
     r.items[me].to = r.items[me].from
     r.items[me].closed += 1
     r.out.push_str("},{")
-    r.items[me].end = r.out.len()
+    r.items[me].end = r.out.len().to_u32()
     .Some(from + size)
 }
 

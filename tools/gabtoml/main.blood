@@ -176,7 +176,7 @@ priv fn work(a: Args, name: str, d: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdi
         put_out(a, name, d, text)?
         return 0
     }
-    let pieces = read(d, a.rules)
+    let pieces = read(d, Rules { forget: a.check, ..a.rules })
     let trees = trees_of(pieces)?
     if a.check { return 0 }
     if a.get is .Some(path) {

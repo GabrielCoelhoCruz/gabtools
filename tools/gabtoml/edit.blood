@@ -163,7 +163,7 @@ pub fn changed(d: [u8], c: Change, rules: Rules) -> Option<std.bytes.Bytes> need
             continue
         }
         let p = pieces[e.piece]
-        let at = if f.key == NONE { p.items[e.item].at } else { p.from + p.keys[f.key].at.to_u64() }
+        let at = if f.key == NONE { p.items[e.item].at.to_u64() } else { p.from + p.keys[f.key].at.to_u64() }
         if i + 1 == parts.len() && c.how is .Delete { return .Some(without_all(d, [at], rules)?) }
         return in_value(d, member_at(d, at, rules)?, c, value, i + 1, rules)?
     }
@@ -177,13 +177,13 @@ pub fn changed(d: [u8], c: Change, rules: Rules) -> Option<std.bytes.Bytes> need
 /// Where the statements and headers are that make a table and all it holds.
 priv fn Tree.places(t: Tree, pieces: Vec<Piece>, n: u64, mut all: Vec<u64>) {
     let node = t.nodes[n]
-    if node.state is .Header { all.push(pieces[node.piece].items[node.item].at) }
+    if node.state is .Header { all.push(pieces[node.piece].items[node.item].at.to_u64()) }
     let at = node.first
     while at != NONE {
         let e = t.entries[at]
         let p = pieces[e.piece]
         let item = p.items[e.item]
-        if e.node != NONE { t.places(pieces, e.node.to_u64(), mut all) } else if item.kind is .Plain { for k in item.from..item.to { all.push(p.from + p.keys[k].at.to_u64()) } } else { all.push(item.at) }
+        if e.node != NONE { t.places(pieces, e.node.to_u64(), mut all) } else if item.kind is .Plain { for k in item.from..item.to { all.push(p.from + p.keys[k].at.to_u64()) } } else { all.push(item.at.to_u64()) }
         at = e.next
     }
 }
@@ -311,7 +311,7 @@ priv fn added(d: [u8], pieces: Vec<Piece>, t: Tree, n: u64, c: Change, value: st
         let item = pieces[node.piece].items[node.item]
         push_table(mut new, parts, all, last, value, end)
         new.push_str(end)
-        let at = above(d, item.at)
+        let at = above(d, item.at.to_u64())
         return replaced(d, at, at, new)
     }
     let (at, next) = section_end(pieces, n, node)
@@ -326,7 +326,7 @@ priv fn added(d: [u8], pieces: Vec<Piece>, t: Tree, n: u64, c: Change, value: st
     }
     if node.first != NONE && t.entries[node.first].node == NONE {
         let e = t.entries[node.first]
-        let from = pieces[e.piece].items[e.item].at
+        let from = pieces[e.piece].items[e.item].at.to_u64()
         new.push_bytes(d[line_start(d, from)..from])
     }
     new.push_bytes(assignment(parts, rest, value))
@@ -368,7 +368,7 @@ priv fn Tree.last_dotted(t: Tree, pieces: Vec<Piece>, n: u64) -> u64 {
     let at = t.nodes[n].first
     while at != NONE {
         let e = t.entries[at]
-        if e.node == NONE { most = std.num.max<u64>(most, pieces[e.piece].items[e.item].at) } else if t.nodes[e.node].state is .Dotted { most = std.num.max<u64>(most, t.last_dotted(pieces, e.node.to_u64())) }
+        if e.node == NONE { most = std.num.max<u64>(most, pieces[e.piece].items[e.item].at.to_u64()) } else if t.nodes[e.node].state is .Dotted { most = std.num.max<u64>(most, t.last_dotted(pieces, e.node.to_u64())) }
         at = e.next
     }
     most
@@ -382,7 +382,7 @@ priv fn section_end(pieces: Vec<Piece>, n: u64, node: Node) -> (u64, Option<u64>
             let item = pieces[p].items[i]
             if !(item.kind is .Table | .List) { continue }
             // A piece doesn't know where the statement before its first one ended.
-            return (if i == 0 && p > 0 { pieces[p - 1].after } else { item.lead }, .Some(item.at))
+            return (if i == 0 && p > 0 { pieces[p - 1].after } else { item.lead.to_u64() }, .Some(item.at.to_u64()))
         }
         from = 0
     }
