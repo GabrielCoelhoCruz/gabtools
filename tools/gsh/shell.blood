@@ -141,8 +141,9 @@ pub struct Shell {
     base: u64
     /// The status the shell ended with while its EXIT trap runs, or -1.
     leaving: i32
-    /// Whether C was told that texts are UTF-8.
-    wide: bool
+    /// How many places of 32 bits C needs for a number in the answers to =~, or 0 before the first one.
+    wide: u64
+    compiled: Vec<Compiled>
 }
 
 // The first names, in the order `new_shell` gives them.
