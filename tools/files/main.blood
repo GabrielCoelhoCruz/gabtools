@@ -30,54 +30,26 @@ pub fn wanted(rel: str, name: str, pattern: str) -> bool {
     walk.glob_at(pattern, 0, if pattern.contains("/") { rel } else { name }, 0, .Sensitive)
 }
 
-priv struct Part { root: str, rel: str }
+priv fn name_of(path: str) -> str { path[(if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 })..path.len()].clone() }
 
-/// Every wanted file below `roots`. The folders two levels down are read side by side, each with the ignore
-/// files above it.
+/// Every wanted file below `roots`.
 pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File> needs { std.sys.Fs, std.tasks.Tasks } {
-    let found: Vec<File> = []
-    for root in roots {
-        let deeper: Vec<Part> = []
-        scan(root, "", pattern, all, order, 2, mut found, mut deeper)
-        let lists = std.tasks.par_map_dynamic(deeper, 1) { p =>
-            let files: Vec<File> = []
-            let none: Vec<Part> = []
-            scan(p.root, p.rel, pattern, all, order, 0, mut files, mut none)
-            files
+    let paths = tree.files(roots, all)
+    paths.retain { f => wanted(f.rel(), name_of(f.path), pattern) }
+    if order is .Name {
+        paths.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+        return [File { path: f.path.clone(), size: 0, changed: 0 } for f in paths]
+    }
+    let found = std.tasks.par_map_dynamic(paths, 32) { f =>
+        let out = File { path: f.path.clone(), size: 0, changed: 0 }
+        if (try std.sys.Fs.stat(f.path)) is .Ok(s) {
+            out.size = s.len
+            out.changed = s.modified.ns
         }
-        for files in lists { for f in files { found.push(File { path: f.path.clone(), size: f.size, changed: f.changed }) } }
+        out
     }
-    match order {
-        .Name => found.sort_by { a, b => a.path.cmp(b.path) }
-        .Size => found.sort_by { a, b => b.size.cmp(a.size) }
-        .Time => found.sort_by { a, b => b.changed.cmp(a.changed) }
-    }
+    if order is .Size { found.sort_by { a, b => b.size.cmp(a.size) } } else { found.sort_by { a, b => b.changed.cmp(a.changed) } }
     found
-}
-
-/// Adds the wanted files below `root`, which is `above` seen from where the search starts. Folders at `depth`
-/// go to `deeper` (0 = no limit).
-priv fn scan(root: str, above: str, pattern: str, all: bool, order: Order, depth: u64, mut found: Vec<File>, mut deeper: Vec<Part>) needs { std.sys.Fs } {
-    let opts = walk.Options.new([root.clone()])
-    opts.max_depth = depth
-    opts.hidden = all
-    opts.no_ignore = all
-    let w = walk.Walk.new(opts)
-    while w.next() is .Some(e) {
-        let rel = if above == "" { e.rel.clone() } else { "${above}/${e.rel}" }
-        if depth > 0 && e.kind is .Dir && std.bytes.count_byte(e.rel, '/') + 1 == depth {
-            deeper.push(Part { root: e.path.clone(), rel: rel.clone() })
-        }
-        if !(e.kind is .File) || !wanted(rel, e.name, pattern) { continue }
-        let f = File { path: if e.path.starts_with("./") { e.path[2..e.path.len()].clone() } else { e.path.clone() }, size: 0, changed: 0 }
-        if !(order is .Name) {
-            if (try std.sys.Fs.stat(f.path)) is .Ok(s) {
-                f.size = s.len
-                f.changed = s.modified.ns
-            }
-        }
-        found.push(f)
-    }
 }
 
 pub fn render(found: Vec<File>, order: Order, lines: u64) -> str {
@@ -97,9 +69,9 @@ pub fn render(found: Vec<File>, order: Order, lines: u64) -> str {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("files", "files 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("files", "files 0.2.0", std.os.args())?
         // One word that names a folder is where to look, not what for.
-        let only_folder = args.words.len() == 1 && (std.sys.Fs.exists(args.words[0]) ?? false) && std.sys.Fs.stat(args.words[0])?.kind is .Dir
+        let only_folder = args.words.len() == 1 && (std.sys.Fs.exists(args.words[0]) ?? false) && std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(args.words[0]))?.kind is .Dir
         let pattern: str = if args.words.is_empty() || only_folder { "" } else { args.words[0].clone() }
         let roots: Vec<str> = if only_folder { args.words.clone() } else if args.words.len() > 1 { args.words[1..].to_vec() } else { ["."] }
         for r in roots { let _ = std.sys.Fs.stat(r)? }

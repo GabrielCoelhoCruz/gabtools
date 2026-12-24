@@ -1,0 +1,53 @@
+namespace lines
+
+priv fn sorted(d: [u8], order: Order) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for part in sort(d, split(d), order) { for r in part { out.push(std.text.from_utf8_lossy(d[r.from..r.to])) } }
+    std.text.join(out, "\n")
+}
+
+test "pieces hold whole lines and all of them" {
+    let d = "a\nbb\n\nccc\nd"
+    for n in 1u64..12 {
+        let at: u64 = 0
+        for (from, to) in pieces(d, n) {
+            assert from == at && to > from && (to == d.len() || d.byte(to - 1) == '\n')
+            at = to
+        }
+        assert at == d.len()
+    }
+    assert pieces("", 3).is_empty()
+}
+
+test "lines that share long beginnings, end early or hold zero bytes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert sorted("2026-12-24 abcdefgh b\n2026-12-24 abcdefgh a\n2026-12-24\n2026-12-24 abcdefgh", .Bytes) == "2026-12-24\n2026-12-24 abcdefgh\n2026-12-24 abcdefgh a\n2026-12-24 abcdefgh b"
+        assert sorted("a\0\0b\na\0\na\na\0\0a\n", .Bytes) == "a\na\0\na\0\0a\na\0\0b"
+        assert sorted("", .Bytes) == "" && sorted("\n\n", .Bytes) == "\n"
+    }
+}
+
+test "many lines sort as one comparison after the other would" {
+    provide { std.tasks.PoolTasks } {
+        let text = std.bytes.Bytes.new()
+        let x: u64 = 7
+        let plain: Vec<str> = []
+        for _i in 0..30_000 {
+            x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+            let line = "same start ${if x % 3 == 0 { "aaaaaaaaaaaaaaaa" } else { "b" }}${x % 5_000}"
+            text.push_str(line)
+            text.push_byte('\n')
+            plain.push(line)
+        }
+        plain.sort_by { a, b => std.bytes.cmp(a, b) }
+        assert sorted(text.view_of(), .Bytes) == std.text.join(plain, "\n")
+    }
+}
+
+test "numbers" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert sorted("10\n9\n-3\nx\n1.5\n1.50\n -20\n0.0001\n", .Number) == " -20\n-3\nx\n0.0001\n1.5\n1.50\n9\n10"
+        assert sorted("2 b\n2 a\n1\n", .NumberOnly) == "1\n2 b\n2 a"
+        assert sorted("123456789012345678901\n123456789012345678900\n", .Number) == "123456789012345678900\n123456789012345678901"
+    }
+}

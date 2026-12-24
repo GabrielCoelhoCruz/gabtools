@@ -61,11 +61,13 @@ test "the rest is counted when the output is full" {
 }
 
 test "ignored, hidden and binary files are left out" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/r/.git")?
         std.sys.write_text("/r/.gitignore", "out.txt\n")?
         for f in ["in.txt", "out.txt", ".hidden"] { std.sys.write_text("/r/$f", "needle\n")? }
         assert list_files(["/r"], false) == ["/r/in.txt"]
+        std.sys.write_text("/r/m", "\u{feff}needle\n")?
+        assert search_file("/r/m", matcher("^needle", false, false)?, 5, 80).total == 1
         std.sys.write_text("/r/b", "needle\0")?
         assert search_file("/r/b", matcher("needle", false, false)?, 5, 80).total == 0
     }

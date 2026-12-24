@@ -23,7 +23,7 @@ priv fn here() -> str needs { Os } {
 }
 
 priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, Os } {
-    let sh = Shell { values: Map.new(), exported: Map.new(), args, status: 0, folder: "/", careful: false, strict: false, pipefail: false, loops: 0, started: 0, feeding: -1, handed: -1, found: Map.new() }
+    let sh = Shell { values: Map.new(), exported: Map.new(), args, status: 0, folder: "/", careful: false, strict: false, pipefail: false, loops: 0, started: 0, feeding: -1, handed: -1, found: Map.new(), memory: "", ahead: Ahead { fd: -1, text: std.bytes.Bytes.new(), at: 0 } }
     for (k, v) in std.sys.Env.vars() {
         sh.values.insert(k.clone(), v.clone())
         sh.exported.insert(k.clone(), true)
@@ -85,7 +85,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             if path != "" { args = words.clone() }
         }
         let sh = new_shell(args)
-        run_script(mut sh, script).0
+        let code = run_script(mut sh, script).0
+        settle(mut sh)
+        code
     }
 }
 
@@ -105,6 +107,7 @@ priv fn talk() -> u8 needs { std.sys.Env, Os, std.sys.ProcSys, std.os.Libc, std.
         if !got { return sh.status }
         let (code, ended) = run_script(mut sh, std.text.from_utf8_lossy(line.view_of()))
         sh.status = code
+        settle(mut sh)
         if ended { return code }
     }
 }

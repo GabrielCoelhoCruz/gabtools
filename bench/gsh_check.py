@@ -64,6 +64,11 @@ x=1; x=2 | true; echo $x; cd / | true; pwd | wc -l | tr -d ' '; false | true; ec
 cat nofile 2>/dev/null | wc -c | tr -d ' '; echo x | (read y; echo $y; exit 5); echo $?
 exec echo gone; echo no
 if ! grep -q zz /etc/hosts; then echo none; fi; find . -name '*.x' -exec echo {} \; ; echo {} {a} }x
+ln -s /bin/ls mine; ./mine; mkdir r; touch r/f; ln -s r l; [ -d l ] && echo d; [ -f mine ] && echo f; ln -s nofile x; [ -e x ]; echo $?; echo */ */f; cd l; pwd; cd ..; pwd; sort --version >/dev/null; PATH=$PWD:$PATH; mine
+seq 1 9 > f; { read a; read b; head -1; read c; echo $a $b "[$c]"; } < f; { read a; (read b; echo $b); read c; echo $c; cat; } < f; while read x; do echo "$x"; cat | wc -l; done < f
+seq 1 9 > f; { read a; echo $(cat | head -1); } < f; { read a; read b < f; read c; echo $a $b $c; } < f; { read a; exec cat; } < f; read a < f; read b < f; echo $a $b; { read x | cat; read y; echo $y; } < f
+x=$(echo "a  b"); echo "$x" $(echo 'c   d') "$(echo e; )" $(pwd | wc -l) "$(echo)" "[$(echo -n q)]"; echo $(echo $(echo a) b); y=$(echo x >&2) 2>/dev/null; echo $?; echo $(echo '*' | cat) "$(echo '*.none')"
+x=' 5 '; echo $((x+1)) $((x)); [ 5 -eq 05 ]; echo $?; [ a -eq 1 ] 2>/dev/null; echo $?; [ -5 -lt 3 ] && echo y; x=[; echo $x a[ ; x=; [ "$x" = "" ] && echo empty; echo [
 x=a.b; y=/p/q; echo $x/$y "$x$y" ${x}y $x-1 "$ a" a$ $; echo "cost: $5" x
 > made; ls; : > two; ls; echo hi >nodir/x; echo $?
 sh -c 'kill -9 $$'; echo $?; sh -c 'kill $$' 2>/dev/null; echo $?

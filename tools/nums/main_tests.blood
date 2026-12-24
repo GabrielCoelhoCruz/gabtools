@@ -22,3 +22,14 @@ test "small numbers survive beside large ones" {
 test "nothing to count" {
     assert report(read("", 0, .None)) == "no numbers, 0 other words\n"
 }
+
+test "short numbers read as the library reads them" {
+    for w in ["0", "-0", "7", "-1.5", "0.1", "123456.789", "999999999999999", "0.00000000000001", ".5", "5.", "1.7976931348623"] {
+        assert read(w, 0, .None).values == [std.num.parse_f64_bytes(w)?]
+    }
+    assert read("1.2.3 - . -. 1e5 1234567890123456789", 0, .None).values == [1e5f64, 1234567890123456789.0f64]
+}
+
+test "a column is found again on every line" {
+    assert read("1 2 3\n4 5\n6\n 7 8 9", 2, .None).values == [2.0f64, 5.0f64, 8.0f64]
+}

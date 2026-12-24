@@ -2,5 +2,5 @@ Package {
     name: "gsh"
     version: "0.1.0"
     entry: "gsh.main"
-    ffi: Ffi { symbols: ["pipe", "read", "write", "close", "chdir", "getcwd", "mkstemp", "unlink", "lseek", "posix_spawn_file_actions_addclose"] }
+    ffi: Ffi { symbols: ["pipe", "read", "write", "close", "chdir", "getcwd", "mkstemp", "mkostemp", "unlink", "lseek", "posix_spawn_file_actions_addclose"] }
 }

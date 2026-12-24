@@ -4,17 +4,18 @@ import os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 CORE = str(Path(__file__).resolve().parent.parent/'bin/core'); N = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+BIG = int(os.environ.get('BIG', 0))  # lines in every file: from about 60,000, core works in parallel
 T = Path(tempfile.mkdtemp()); r = random.Random(seed); ENV = {**os.environ, 'LC_ALL': 'C'}
 def text():
-    kind = r.randrange(5)
+    kind = 1 if BIG else r.randrange(5)
     if kind == 0: return r.choice(['', '\n', 'a', 'a\n', '\n\n', ' \n', 'a\n\nb'])
     word = lambda: r.choice(['a', 'b', 'B', 'ab', '', ' ', 'x y', '10', '9', '-3', '1.5', '1.50', '007', '-0', '0', '.5', '-.5', '1.', 'é', '\t', 'a:b:c', ':', '::', '12345678901234567890', 'abcdefgh', 'abcdefghi', '+4', '- 1', '1e3', '--2'])
-    s = '\n'.join(word()+r.choice(['', ':', ' '])+word() if r.random() < .5 else word() for _ in range(r.choice([1, 3, 20, 3000])))
+    s = '\n'.join(word()+r.choice(['', ':', ' '])+word() if r.random() < .5 else word() for _ in range(BIG or r.choice([1, 3, 20, 3000])))
     return s+r.choice(['', '\n'])
 def pick(*x): return r.choice(x)
 def closed(d): return d if not d or d.endswith(b'\n') else d+b'\n'
 def call(i):
-    f, g = T/f'{i}a', T/f'{i}b'; f.write_text(text()); g.write_text(text()); files = pick([f], [f], [f, g], []); n = str(pick(0, 1, 2, 5, 2999, 9999)) ; two = [str(x) for x in files]; one = two[:1]
+    f, g = T/f'{i}a', T/f'{i}b'; f.write_text(text()); g.write_text(text()); r.random() < .1 and (f.rename(T/f'{i}real'), f.symlink_to(T/f'{i}real')); files = pick([f], [f], [f, g], []); n = str(pick(0, 1, 2, 5, 2999, 9999)) ; two = [str(x) for x in files]; one = two[:1]
     lst = pick('1', '2', '1,3', '2-', '-2', '2-3', '1-', '3,1', '1,1')
     t = r.randrange(13)
     if t == 0: a = ['cat', *two]; b = a

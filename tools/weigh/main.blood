@@ -18,6 +18,8 @@ pub struct Item {
 pub struct Listed {
     folders: Vec<str>
     files: Vec<Item>
+    size: u64
+    count: u64
     unreadable: bool
 }
 
@@ -29,41 +31,70 @@ pub struct Total {
     unreadable: u64
 }
 
-priv fn list(folder: str) -> Listed needs { std.sys.Fs } {
-    let l = Listed { folders: [], files: [], unreadable: false }
-    let .Ok(entries) = (try std.sys.Fs.list(folder)) else {
-        l.unreadable = true
-        return l
-    }
-    for e in entries {
-        let path = std.path.join(folder, e.name)
-        if e.kind is .Dir { l.folders.push(move path) } else if e.kind is .File {
-            if (try std.sys.Fs.stat(path)) is .Ok(s) { l.files.push(Item { path, size: s.len }) } else { l.unreadable = true }
+/// The most that `items` needs to hold is `keep`: the largest.
+priv fn trim(mut items: Vec<Item>, keep: u64) {
+    items.sort_by { a, b => b.size.cmp(a.size) }
+    items.truncate(keep)
+}
+
+/// Reads one folder. macOS tells the sizes along with the names. Elsewhere each file is asked for its own.
+priv fn list(folder: str, keep: u64) -> Listed needs { std.os.Libc, walk.DarwinBulkSys } {
+    let l = Listed { folders: [], files: [], size: 0, count: 0, unreadable: false }
+    let names = std.bytes.Bytes.new()
+    try {
+        let dir = std.os.DirFd.open_dir(folder)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let items: Vec<walk.RawDirItem> = []
+        let buffer = std.bytes.Bytes.new()
+        let _ = walk.list_dir_raw(dir, walk.RawListConfig { scan_ignore_dots: false, sort_entries: false, files_and_dirs_only: true, want_meta: true }, { _name => true }, mut buffer, mut names, mut items)?
+        let least: u64 = 0
+        for x in items {
+            let from = x.off.to_u64()
+            let name = names.view_range(from, from + x.len.to_u64())
+            if x.kind is .Dir {
+                l.folders.push(std.path.join(folder, std.text.from_utf8_lossy(name)))
+                continue
+            }
+            let size = if x.meta.present { x.meta.size } else {
+                // 0x100 on Linux and 0x20 on macOS: don't follow links.
+                let got: Option<std.sys.CStat> = try dir.fstatat_bytes(name, if std.os.linux() { 0x100 } else { 0x20 })
+                let .Some(st) = got else {
+                    l.unreadable = true
+                    continue
+                }
+                std.sys.stat_meta(st).len
+            }
+            l.size += size
+            l.count += 1
+            if size <= least { continue }
+            l.files.push(Item { path: std.path.join(folder, std.text.from_utf8_lossy(name)), size })
+            if l.files.len() >= keep * 2 + 16 {
+                trim(mut l.files, keep)
+                least = if keep > 0 { l.files[l.files.len() - 1].size } else { std.u64.MAX }
+            }
         }
-    }
+    } catch { std.os.Errno { .. } => l.unreadable = true }
     l
 }
 
-/// Reads a tree level by level, each on all processors, and adds every file to all folders above it.
-pub fn measure(root: str) -> Total needs { std.sys.Fs, std.tasks.Tasks } {
+/// Reads a tree level by level, each on all processors, and adds every file to all folders above it. Of the files,
+/// it keeps the `keep` largest.
+pub fn measure(root: str, keep: u64) -> Total needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
     let t = Total { folders: [], files: [], size: 0, count: 0, unreadable: 0 }
     let parents: Vec<u64> = []
     let level: Vec<str> = [root.clone()]
     let above: Vec<u64> = [0]
     while !level.is_empty() {
-        let lists = std.tasks.par_map_dynamic(level, 4) { path => list(path) }
+        let lists = std.tasks.par_map_dynamic(level, if level.len() > 256 { 4 } else { 1 }) { path => list(path, keep) }
         let next: Vec<str> = []
         let next_above: Vec<u64> = []
         for i in 0..lists.len() {
             let own = t.folders.len()
-            let size: u64 = 0
-            for f in lists[i].files {
-                size += f.size
-                t.count += 1
-                t.files.push(Item { path: f.path.clone(), size: f.size })
-            }
+            t.count += lists[i].count
             if lists[i].unreadable { t.unreadable += 1 }
-            t.folders.push(Item { path: level[i].clone(), size })
+            for f in lists[i].files { t.files.push(Item { path: f.path.clone(), size: f.size }) }
+            if t.files.len() > 100_000 { trim(mut t.files, keep) }
+            t.folders.push(Item { path: level[i].clone(), size: lists[i].size })
             parents.push(above[i])
             for d in lists[i].folders {
                 next.push(d.clone())
@@ -72,8 +103,6 @@ pub fn measure(root: str) -> Total needs { std.sys.Fs, std.tasks.Tasks } {
         }
         level = move next
         above = move next_above
-        // Only the largest files are ever shown.
-        if t.files.len() > 100_000 { t.files.sort_by { a, b => b.size.cmp(a.size) }; t.files.truncate(1_000) }
     }
     // Folders come after the one they are in, so from the end each is complete when it is added on.
     let i = t.folders.len()
@@ -84,7 +113,7 @@ pub fn measure(root: str) -> Total needs { std.sys.Fs, std.tasks.Tasks } {
     }
     t.size = t.folders[0].size
     t.folders.sort_by { a, b => b.size.cmp(a.size) }
-    t.files.sort_by { a, b => b.size.cmp(a.size) }
+    trim(mut t.files, keep)
     t
 }
 
@@ -119,14 +148,14 @@ priv fn push_item(mut out: str, x: Item) {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("weigh", "weigh 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("weigh", "weigh 0.2.0", std.os.args())?
         if args.paths.len() > 1 {
             std.sys.Stdio.eprintln("weigh: name one folder")
             return 2
         }
         let root: str = if args.paths.is_empty() { "." } else { args.paths[0].clone() }
         let _ = std.sys.Fs.list(root)?
-        let t = provide { std.tasks.PoolTasks } { measure(root) }
+        let t = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { measure(root, args.lines) }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(render(t, args.lines))?
         0
     } catch {

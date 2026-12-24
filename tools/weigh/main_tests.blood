@@ -1,17 +1,21 @@
 namespace weigh
 
-test "a file counts in every folder above it" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
-        std.sys.Fs.make_dir_all("/r/a/b")?
-        std.sys.Fs.make_dir_all("/r/c")?
-        std.sys.write_text("/r/a/b/x", "12345")?
-        std.sys.write_text("/r/a/y", "123")?
-        std.sys.write_text("/r/c/z", "1")?
-        let t = measure("/r")
-        assert t.size == 9 && t.count == 3 && t.unreadable == 0
-        assert [f.size for f in t.folders] == [9u64, 8u64, 5u64, 1u64]
-        assert t.files[0].path == "/r/a/b/x"
-        assert render(t, 1).contains("      8 B  /r/a\n")
+test "a file counts in every folder above it, and links count for nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks.Deterministic } {
+        std.r#test.with_temp_dir("weigh") { r =>
+            std.sys.Fs.make_dir_all("${r}/a/b")?
+            std.sys.Fs.make_dir_all("${r}/c")?
+            std.sys.write_text("${r}/a/b/x", "12345")?
+            std.sys.write_text("${r}/a/y", "123")?
+            std.sys.write_text("${r}/c/z", "1")?
+            std.sys.Fs.symlink("${r}/a/b/x", "${r}/c/link")?
+            let t = measure(r, 2)
+            assert t.size == 9 && t.count == 3 && t.unreadable == 0
+            assert [f.size for f in t.folders] == [9u64, 8u64, 5u64, 1u64]
+            assert t.files.len() == 2 && t.files[0].path == "${r}/a/b/x"
+            assert render(t, 1).contains("      8 B  ${r}/a\n")
+            assert measure("${r}/none", 2).unreadable == 1
+        }?
     }
 }
 

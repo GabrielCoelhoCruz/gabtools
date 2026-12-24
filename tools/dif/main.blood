@@ -23,11 +23,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             std.sys.Stdio.eprintln("dif: name two files")
             return 2
         }
-        let old = std.sys.Fs.read(args.paths[0])?
-        let new = std.sys.Fs.read(args.paths[1])?
-        if std.bytes.eq(old, new) { return 0 }
-        if args.short { std.sys.Stdio.write_out(count(old, new))? } else {
-            let _ = std.sys.Stdio.write_out_or_broken_pipe(diff.format_unified(old, new, args.paths[0], args.paths[1], args.around).view_of())?
+        provide { std.os.Libc } {
+            let old_text = lines.open(args.paths[0])?
+            defer lines.close(move old_text)
+            let new_text = lines.open(args.paths[1])?
+            defer lines.close(move new_text)
+            let (old, new) = (old_text.view_of(), new_text.view_of())
+            if std.bytes.eq(old, new) { return 0 }
+            if args.short { std.sys.Stdio.write_out(count(old, new))? } else {
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(diff.format_unified(old, new, args.paths[0], args.paths[1], args.around).view_of())?
+            }
         }
         1
     } catch {

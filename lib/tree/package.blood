@@ -1,0 +1,6 @@
+/// Lists the files below folders on all processors, without what git and ripgrep ignore. `look` and `files` use it.
+Package {
+    name: "tree"
+    version: "0.1.0"
+    deps: [Dep { name: "walk", source: .Blood, caps: [.Fs, .Env], allow_ffi: true }]
+}

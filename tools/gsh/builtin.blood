@@ -20,6 +20,29 @@ priv fn simple_test(argv: Vec<str>) -> Option<Vec<str>> {
     .None
 }
 
+/// The commonest tests, `[ a -lt b ]` and `[ a = b ]`, without another list.
+priv fn quick_test(argv: Vec<str>) -> Option<bool> {
+    if argv.len() != 5 || argv[0] != "[" || argv[4] != "]" { return .None }
+    let op = argv[2]
+    if op == "=" { return .Some(argv[1] == argv[3]) }
+    if op == "!=" { return .Some(argv[1] != argv[3]) }
+    let .Some(x) = short_number(argv[1]) else { return .None }
+    let .Some(y) = short_number(argv[3]) else { return .None }
+    compare(x, op, y)
+}
+
+priv fn compare(x: i64, op: str, y: i64) -> Option<bool> {
+    match op {
+        "-eq" => .Some(x == y)
+        "-ne" => .Some(x != y)
+        "-lt" => .Some(x < y)
+        "-le" => .Some(x <= y)
+        "-gt" => .Some(x > y)
+        "-ge" => .Some(x >= y)
+        _ => .None
+    }
+}
+
 priv fn whole(text: str) -> Option<i64> {
     let n: Option<i64> = try std.num.parse_i64(text)
     n
@@ -29,7 +52,7 @@ priv fn test_answer(a: Vec<str>) -> bool needs { std.sys.Fs } {
     if a.len() == 2 {
         if a[0] == "-n" { return a[1] != "" }
         if a[0] == "-z" { return a[1] == "" }
-        let .Ok(s) = (try std.sys.Fs.stat(a[1])) else { return false }
+        let .Ok(s) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a[1]))) else { return false }
         return match a[0] {
             "-f" => s.kind is .File
             "-d" => s.kind is .Dir
@@ -230,6 +253,7 @@ priv fn builtin(mut sh: Shell, argv: Vec<str>, fds: Fds) needs { Os, std.sys.Pro
                 complain(fds, "exec needs a command")
                 fail Stop.Exit { code: 2 }
             }
+            settle(mut sh)
             let pid = start(mut sh, argv[1..].to_vec(), [], fds)
             fail Stop.Exit { code: if pid < 0 { (0 - pid).to_u8() } else { wait_for(pid) } }
         }
@@ -241,14 +265,44 @@ priv fn builtin(mut sh: Shell, argv: Vec<str>, fds: Fds) needs { Os, std.sys.Pro
     sh.status = code
 }
 
-/// One byte at a time, because what follows the line belongs to the next command.
+/// The next byte of a file, or -1. From a file that can go back, `read` takes more than it needs. From a pipe it
+/// takes one byte at a time, because what follows the line belongs to the next command.
+priv fn next_byte(mut sh: Shell, fd: i32, mut one: std.bytes.Bytes) -> i32 needs { Os } {
+    if sh.ahead.fd == fd {
+        if sh.ahead.at < sh.ahead.text.len() {
+            sh.ahead.at += 1
+            return sh.ahead.text.view_of()[sh.ahead.at - 1].to_i32()
+        }
+    } else { settle(mut sh) }
+    if Os.lseek(fd, 0, 1) < 0 { return if Os.read(fd, mut one.slice_mut(0, 1)) == 1 { one.view_of()[0].to_i32() } else { -1 } }
+    let piece = std.bytes.Bytes.zeroed(16_384)
+    let n = Os.read(fd, mut piece.slice_mut(0, 16_384))
+    if n <= 0 { return -1 }
+    piece.truncate(n.to_u64())
+    sh.ahead = Ahead { fd, text: move piece, at: 1 }
+    sh.ahead.text.view_of()[0].to_i32()
+}
+
+/// Takes what is left of a line from the text read ahead. False if its end isn't there.
+priv fn take_line(mut sh: Shell, mut line: std.bytes.Bytes) -> bool {
+    let end = std.bytes.find_byte(sh.ahead.text.view_of(), sh.ahead.at, sh.ahead.text.len(), '\n')
+    line.push_bytes(sh.ahead.text.view_range(sh.ahead.at, end))
+    let whole = end < sh.ahead.text.len()
+    sh.ahead.at = if whole { end + 1 } else { end }
+    whole
+}
+
 priv fn read_line(mut sh: Shell, names: Vec<str>, raw: bool, fds: Fds) -> u8 needs { Os } {
     let line = std.bytes.Bytes.new()
     let one = std.bytes.Bytes.zeroed(1)
     let ended = false
+    // Usually the whole line was read ahead already.
+    if raw && sh.ahead.fd == fds.read { ended = take_line(mut sh, mut line) }
     let escaped = false
-    while Os.read(fds.read, mut one.slice_mut(0, 1)) == 1 {
-        let c = one.view_of()[0]
+    while !ended {
+        let next = next_byte(mut sh, fds.read, mut one)
+        if next < 0 { break }
+        let c = next.to_u8()
         if escaped {
             escaped = false
             if c != '\n' { line.push_byte(c) }
@@ -271,12 +325,12 @@ priv fn read_line(mut sh: Shell, names: Vec<str>, raw: bool, fds: Fds) -> u8 nee
     let rest = if whole_line { text } else { trim_blanks(text) }
     for i in 0..names.len() {
         if i + 1 == names.len() || whole_line {
-            sh.values.insert(names[i].clone(), if i > 0 && whole_line { "" } else { rest.clone() })
+            put_value(mut sh, names[i], if i > 0 && whole_line { "" } else { rest.clone() })
             continue
         }
         let end: u64 = 0
         while end < rest.len() && rest.byte(end) != ' ' && rest.byte(end) != '\t' { end += 1 }
-        sh.values.insert(names[i].clone(), rest[0..end].clone())
+        put_value(mut sh, names[i], rest[0..end].clone())
         while end < rest.len() && (rest.byte(end) == ' ' || rest.byte(end) == '\t') { end += 1 }
         rest = rest[end..rest.len()].clone()
     }

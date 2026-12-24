@@ -1,0 +1,702 @@
+{
+ "search a folder, many hits": {
+  "usual": {
+   "median": 44.16,
+   "min": 40.35,
+   "max": 50.62,
+   "cpu": 208.11
+  },
+  "site": {
+   "median": 38.87,
+   "min": 27.8,
+   "max": 58.5,
+   "cpu": 150.54
+  },
+  "maria": {
+   "median": 217.42,
+   "min": 176.55,
+   "max": 247.85,
+   "cpu": 930.96
+  },
+  "mine": {
+   "median": 60.32,
+   "min": 47.52,
+   "max": 63.29,
+   "cpu": 180.08
+  }
+ },
+ "search a folder, few hits": {
+  "usual": {
+   "median": 41.65,
+   "min": 37.62,
+   "max": 53.83,
+   "cpu": 196.15
+  },
+  "site": {
+   "median": 42.19,
+   "min": 37.19,
+   "max": 57.05,
+   "cpu": 149.93
+  },
+  "maria": {
+   "median": 205.21,
+   "min": 184.66,
+   "max": 232.14,
+   "cpu": 938.36
+  },
+  "mine": {
+   "median": 64.73,
+   "min": 47.74,
+   "max": 75.7,
+   "cpu": 175.38
+  }
+ },
+ "search a folder, pattern": {
+  "usual": {
+   "median": 36.82,
+   "min": 32.42,
+   "max": 39.12,
+   "cpu": 205.58
+  },
+  "site": {
+   "median": 34.63,
+   "min": 32.55,
+   "max": 39.9,
+   "cpu": 157.83
+  },
+  "maria": {
+   "median": 189.78,
+   "min": 147.49,
+   "max": 212.13,
+   "cpu": 954.46
+  },
+  "mine": {
+   "median": 54.2,
+   "min": 47.91,
+   "max": 56.02,
+   "cpu": 192.23
+  }
+ },
+ "search a 45 MB file": {
+  "usual": {
+   "median": 26.25,
+   "min": 22.74,
+   "max": 29.87,
+   "cpu": 22.42
+  },
+  "site": {
+   "median": 23.71,
+   "min": 19.61,
+   "max": 35.82,
+   "cpu": 33.03
+  },
+  "maria": {
+   "median": 14.19,
+   "min": 11.92,
+   "max": 21.43,
+   "cpu": 29.46
+  },
+  "mine": {
+   "median": 52.38,
+   "min": 44.44,
+   "max": 59.15,
+   "cpu": 47.67
+  }
+ },
+ "find by name": {
+  "usual": {
+   "median": 15.1,
+   "min": 14.51,
+   "max": 20.25,
+   "cpu": 55.8
+  },
+  "site": {
+   "median": 10.78,
+   "min": 7.36,
+   "max": 13.39,
+   "cpu": 29.5
+  },
+  "maria": {
+   "median": 12.84,
+   "min": 11.16,
+   "max": 15.49,
+   "cpu": 30.34
+  },
+  "mine": {
+   "median": 17.65,
+   "min": 13.6,
+   "max": 22.5,
+   "cpu": 57.46
+  }
+ },
+ "count equal lines, 300 kinds": {
+  "usual": {
+   "median": 291.12,
+   "min": 254.62,
+   "max": 310.01,
+   "cpu": 663.64
+  },
+  "site": {
+   "median": 105.84,
+   "min": 84.63,
+   "max": 136.84,
+   "cpu": 101.03
+  },
+  "maria": {
+   "median": 257.55,
+   "min": 218.49,
+   "max": 313.99,
+   "cpu": 255.64
+  },
+  "mine": {
+   "median": 35.7,
+   "min": 32.8,
+   "max": 39.11,
+   "cpu": 31.6
+  }
+ },
+ "count equal lines, all differ": {
+  "usual": {
+   "median": 888.24,
+   "min": 748.69,
+   "max": 1178.7,
+   "cpu": 1397.33
+  },
+  "site": {
+   "median": 1041.31,
+   "min": 954.76,
+   "max": 1252.58,
+   "cpu": 1021.48
+  },
+  "maria": {
+   "median": 867.96,
+   "min": 607.38,
+   "max": 1243.2,
+   "cpu": 779.6
+  },
+  "mine": {
+   "median": 1509.23,
+   "min": 1310.53,
+   "max": 2077.91,
+   "cpu": 1445.4
+  }
+ },
+ "statistics of a column": {
+  "usual": {
+   "median": 454.39,
+   "min": 400.64,
+   "max": 564.24,
+   "cpu": 440.49
+  },
+  "site": {
+   "median": 402.44,
+   "min": 383.51,
+   "max": 695.77,
+   "cpu": 368.25
+  },
+  "mine": {
+   "median": 482.14,
+   "min": 375.38,
+   "max": 568.63,
+   "cpu": 456.79
+  }
+ },
+ "shape of 200,000 records": {
+  "usual": {
+   "median": 14666.24,
+   "min": 14308.48,
+   "max": 14854.58,
+   "cpu": 14442.99
+  },
+  "site": {
+   "median": 2309.81,
+   "min": 2078.49,
+   "max": 2630.78,
+   "cpu": 2294.93
+  },
+  "mine": {
+   "median": 266.2,
+   "min": 221.03,
+   "max": 327.17,
+   "cpu": 250.33
+  }
+ },
+ "diff, 200,000 lines": {
+  "usual": {
+   "median": 118.81,
+   "min": 93.75,
+   "max": 129.39,
+   "cpu": 112.63
+  },
+  "site": {
+   "median": 13.2,
+   "min": 11.5,
+   "max": 18.62,
+   "cpu": 12.5
+  },
+  "maria": {
+   "median": 44.69,
+   "min": 35.93,
+   "max": 136.52,
+   "cpu": 67.88
+  },
+  "mine": {
+   "median": 32.09,
+   "min": 29.22,
+   "max": 37.19,
+   "cpu": 29.97
+  }
+ },
+ "sort words": {
+  "usual": {
+   "median": 376.59,
+   "min": 317.8,
+   "max": 433.14,
+   "cpu": 751.42
+  },
+  "maria": {
+   "median": 311.15,
+   "min": 266.4,
+   "max": 415.24,
+   "cpu": 267.19
+  },
+  "mine": {
+   "median": 911.19,
+   "min": 876.96,
+   "max": 1001.08,
+   "cpu": 873.86
+  },
+  "site": {
+   "median": 63.25,
+   "min": 48.91,
+   "max": 68.46,
+   "cpu": 125.1
+  }
+ },
+ "sort a log": {
+  "usual": {
+   "median": 403.52,
+   "min": 326.59,
+   "max": 433.32,
+   "cpu": 667.06
+  },
+  "maria": {
+   "median": 576.97,
+   "min": 407.16,
+   "max": 649.43,
+   "cpu": 459.52
+  },
+  "mine": {
+   "median": 1701.51,
+   "min": 1544.24,
+   "max": 1837.16,
+   "cpu": 1607.78
+  },
+  "site": {
+   "median": 113.13,
+   "min": 109.23,
+   "max": 146.46,
+   "cpu": 172.47
+  }
+ },
+ "sort by number": {
+  "usual": {
+   "median": 495.64,
+   "min": 412.47,
+   "max": 587.28,
+   "cpu": 1243.13
+  },
+  "maria": {
+   "median": 427.95,
+   "min": 405.13,
+   "max": 577.78,
+   "cpu": 383.75
+  },
+  "mine": {
+   "median": 1152.39,
+   "min": 1026.53,
+   "max": 1181.17,
+   "cpu": 1116.26
+  },
+  "site": {
+   "median": 57.21,
+   "min": 54.2,
+   "max": 69.21,
+   "cpu": 151.88
+  }
+ },
+ "count words": {
+  "usual": {
+   "median": 63.16,
+   "min": 54.94,
+   "max": 64.6,
+   "cpu": 58.19
+  },
+  "maria": {
+   "median": 11.68,
+   "min": 10.27,
+   "max": 19.51,
+   "cpu": 10.3
+  },
+  "mine": {
+   "median": 66.37,
+   "min": 59.06,
+   "max": 76.75,
+   "cpu": 60.87
+  },
+  "site": {
+   "median": 9.93,
+   "min": 6.69,
+   "max": 12.56,
+   "cpu": 15.96
+  }
+ },
+ "count lines": {
+  "usual": {
+   "median": 10.23,
+   "min": 9.26,
+   "max": 11.89,
+   "cpu": 9.84
+  },
+  "maria": {
+   "median": 9.37,
+   "min": 8.3,
+   "max": 13.45,
+   "cpu": 8.4
+  },
+  "mine": {
+   "median": 15.63,
+   "min": 14.27,
+   "max": 17.78,
+   "cpu": 14.18
+  },
+  "site": {
+   "median": 7.44,
+   "min": 6.2,
+   "max": 9.58,
+   "cpu": 14.75
+  }
+ },
+ "uniq -c": {
+  "usual": {
+   "median": 136.69,
+   "min": 113.35,
+   "max": 164.01,
+   "cpu": 117.22
+  },
+  "maria": {
+   "median": 78.51,
+   "min": 62.93,
+   "max": 111.63,
+   "cpu": 51.39
+  },
+  "mine": {
+   "median": 91.79,
+   "min": 75.36,
+   "max": 101.0,
+   "cpu": 71.22
+  }
+ },
+ "cut a field": {
+  "usual": {
+   "median": 116.6,
+   "min": 93.89,
+   "max": 155.8,
+   "cpu": 99.45
+  },
+  "maria": {
+   "median": 46.01,
+   "min": 41.03,
+   "max": 51.17,
+   "cpu": 29.19
+  },
+  "mine": {
+   "median": 106.16,
+   "min": 99.7,
+   "max": 121.7,
+   "cpu": 94.76
+  }
+ },
+ "cat": {
+  "usual": {
+   "median": 73.65,
+   "min": 64.67,
+   "max": 82.4,
+   "cpu": 25.42
+  },
+  "maria": {
+   "median": 60.64,
+   "min": 57.07,
+   "max": 72.94,
+   "cpu": 23.14
+  },
+  "mine": {
+   "median": 100.4,
+   "min": 90.66,
+   "max": 115.96,
+   "cpu": 51.29
+  }
+ },
+ "last 1,000 lines": {
+  "usual": {
+   "median": 1.34,
+   "min": 1.13,
+   "max": 1.9,
+   "cpu": 1.15
+  },
+  "maria": {
+   "median": 0.77,
+   "min": 0.67,
+   "max": 0.87,
+   "cpu": 0.53
+  },
+  "mine": {
+   "median": 1.3,
+   "min": 1.2,
+   "max": 1.58,
+   "cpu": 1.08
+  }
+ },
+ "first 10 lines": {
+  "usual": {
+   "median": 1.16,
+   "min": 0.77,
+   "max": 2.79,
+   "cpu": 0.89
+  },
+  "maria": {
+   "median": 0.48,
+   "min": 0.39,
+   "max": 1.16,
+   "cpu": 0.34
+  },
+  "mine": {
+   "median": 1.05,
+   "min": 0.79,
+   "max": 2.74,
+   "cpu": 0.77
+  }
+ },
+ "sha256": {
+  "usual": {
+   "median": 42.95,
+   "min": 34.15,
+   "max": 53.29,
+   "cpu": 34.16
+  },
+  "site": {
+   "median": 31.91,
+   "min": 28.83,
+   "max": 40.63,
+   "cpu": 30.47
+  },
+  "maria": {
+   "median": 32.38,
+   "min": 30.14,
+   "max": 44.63,
+   "cpu": 30.3
+  },
+  "mine": {
+   "median": 56.71,
+   "min": 54.61,
+   "max": 66.79,
+   "cpu": 54.35
+  }
+ },
+ "git summary": {
+  "usual": {
+   "median": 28.47,
+   "min": 26.04,
+   "max": 33.85,
+   "cpu": 33.02
+  },
+  "maria": {
+   "median": 29.31,
+   "min": 26.65,
+   "max": 35.59,
+   "cpu": 36.76
+  },
+  "mine": {
+   "median": 21.75,
+   "min": 18.49,
+   "max": 27.62,
+   "cpu": 20.03
+  }
+ },
+ "folder sizes": {
+  "usual": {
+   "median": 110.24,
+   "min": 101.52,
+   "max": 131.25,
+   "cpu": 140.03
+  },
+  "site": {
+   "median": 30.38,
+   "min": 22.96,
+   "max": 33.77,
+   "cpu": 69.14
+  },
+  "mine": {
+   "median": 53.7,
+   "min": 48.93,
+   "max": 62.46,
+   "cpu": 90.89
+  }
+ },
+ "shell: start": {
+  "bash": {
+   "median": 2.25,
+   "min": 1.77,
+   "max": 2.75,
+   "cpu": 2.08
+  },
+  "dash": {
+   "median": 1.31,
+   "min": 1.0,
+   "max": 2.02,
+   "cpu": 1.13
+  },
+  "maria": {
+   "median": 0.85,
+   "min": 0.66,
+   "max": 1.8,
+   "cpu": 0.64
+  },
+  "mine": {
+   "median": 1.33,
+   "min": 1.19,
+   "max": 1.98,
+   "cpu": 1.15
+  }
+ },
+ "shell: count to 300,000": {
+  "bash": {
+   "median": 992.27,
+   "min": 933.43,
+   "max": 1076.86,
+   "cpu": 973.65
+  },
+  "dash": {
+   "median": 388.68,
+   "min": 343.3,
+   "max": 417.77,
+   "cpu": 374.83
+  },
+  "maria": {
+   "median": 72.96,
+   "min": 63.31,
+   "max": 82.76,
+   "cpu": 67.68
+  },
+  "mine": {
+   "median": 429.62,
+   "min": 379.11,
+   "max": 456.56,
+   "cpu": 407.54
+  }
+ },
+ "shell: read 20,000 lines": {
+  "bash": {
+   "median": 139.09,
+   "min": 122.96,
+   "max": 160.98,
+   "cpu": 134.3
+  },
+  "dash": {
+   "median": 155.71,
+   "min": 152.2,
+   "max": 159.2,
+   "cpu": 150.09
+  },
+  "maria": {
+   "median": 9.66,
+   "min": 8.31,
+   "max": 13.78,
+   "cpu": 8.07
+  },
+  "mine": {
+   "median": 181.9,
+   "min": 155.43,
+   "max": 190.42,
+   "cpu": 167.49
+  }
+ },
+ "shell: start 300 programs": {
+  "bash": {
+   "median": 398.35,
+   "min": 338.33,
+   "max": 480.46,
+   "cpu": 390.62
+  },
+  "dash": {
+   "median": 314.77,
+   "min": 259.3,
+   "max": 369.38,
+   "cpu": 271.54
+  },
+  "maria": {
+   "median": 300.15,
+   "min": 276.39,
+   "max": 395.02,
+   "cpu": 278.16
+  },
+  "mine": {
+   "median": 309.67,
+   "min": 254.37,
+   "max": 385.37,
+   "cpu": 289.08
+  }
+ },
+ "shell: 300 pipes": {
+  "bash": {
+   "median": 558.72,
+   "min": 497.87,
+   "max": 614.07,
+   "cpu": 665.17
+  },
+  "dash": {
+   "median": 450.97,
+   "min": 388.64,
+   "max": 531.26,
+   "cpu": 501.97
+  },
+  "maria": {
+   "median": 325.71,
+   "min": 283.66,
+   "max": 376.95,
+   "cpu": 295.91
+  },
+  "mine": {
+   "median": 340.76,
+   "min": 314.09,
+   "max": 412.82,
+   "cpu": 324.18
+  }
+ },
+ "shell: 3,000 $(echo)": {
+  "bash": {
+   "median": 3202.13,
+   "min": 2583.9,
+   "max": 6333.11,
+   "cpu": 2592.25
+  },
+  "dash": {
+   "median": 2075.7,
+   "min": 1317.64,
+   "max": 3320.68,
+   "cpu": 1524.08
+  },
+  "maria": {
+   "median": 4.52,
+   "min": 3.21,
+   "max": 7.74,
+   "cpu": 3.62
+  },
+  "mine": {
+   "median": 277.74,
+   "min": 245.99,
+   "max": 333.88,
+   "cpu": 239.67
+  }
+ }
+}

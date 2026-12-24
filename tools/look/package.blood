@@ -2,8 +2,11 @@ Package {
     name: "look"
     version: "0.1.0"
     entry: "look.main"
+    ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "lines", caps: [.Fs] }
+        Dep { name: "tree", caps: [.Env, .Fs] }
         Dep { name: "walk", source: .Blood, caps: [.Fs, .Env], allow_ffi: true }
     ]
 }

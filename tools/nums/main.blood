@@ -18,6 +18,10 @@ pub struct Read {
 
 priv fn take(mut r: Read, word: [u8]) {
     if word.len() == 0 { return }
+    if simple(word) is .Some(x) {
+        r.values.push(x)
+        return
+    }
     try {
         let x = std.num.parse_f64_bytes(word)?
         // `nan` and `inf` are words in a log, not measurements.
@@ -25,21 +29,65 @@ priv fn take(mut r: Read, word: [u8]) {
     } catch { std.Malformed { .. } => r.skipped += 1 }
 }
 
+const POWERS: [f64; 16] = [1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15]
+
+/// A number of at most 15 digits. Both the digits and the power of ten are exact, so one division rounds right.
+@inline
+priv fn simple(word: [u8]) -> Option<f64> {
+    let negative = word[0] == '-'
+    let i: u64 = if negative { 1 } else { 0 }
+    if word.len() - i > 16 || word.len() == i { return .None }
+    let digits: u64 = 0
+    let seen: u64 = 0
+    let after: u64 = 0
+    let dot = false
+    while i < word.len() {
+        let c = word[i]
+        if c >= '0' && c <= '9' {
+            digits = digits * 10 + (c - '0').to_u64()
+            seen += 1
+            if dot { after += 1 }
+        } else if c == '.' && !dot { dot = true } else { return .None }
+        i += 1
+    }
+    if seen == 0 || seen > 15 { return .None }
+    let x = digits.to_f64() / POWERS[after]
+    .Some(if negative { 0.0 - x } else { x })
+}
+
 /// Reads the numbers of `text`. Without a separator, any run of blanks separates.
 pub fn read(text: [u8], column: u64, separator: Option<u8>) -> Read {
     let r = Read { values: [], skipped: 0 }
+    let own = separator is .Some(_)
+    let sep = separator ?? ' '
     let from: u64 = 0
     let field: u64 = 1
-    for i in 0..text.len() + 1 {
+    let i: u64 = 0
+    while i <= text.len() {
         let c = if i < text.len() { text[i] } else { '\n' }
-        let cut = c == '\n' || c == '\r' || (if separator is .Some(s) { c == s } else { c == ' ' || c == '\t' })
-        if !cut { continue }
+        if c != sep && c != '\n' && c != '\r' && (own || c != '\t') {
+            i += 1
+            continue
+        }
         let empty = i == from
         if column == 0 || field == column { take(mut r, text[from..i]) }
-        if c == '\n' { field = 1 } else if !empty || separator is .Some(_) { field += 1 }
-        from = i + 1
+        if c == '\n' { field = 1 } else if !empty || own { field += 1 }
+        // Nothing after the column matters.
+        if column > 0 && field > column { i = std.bytes.find_byte(text, i, text.len(), '\n') } else { i += 1 }
+        from = i
     }
     r
+}
+
+/// Reads a large text in pieces, side by side.
+pub fn read_all(text: [u8], column: u64, separator: Option<u8>) -> Read needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(lines.pieces(text, lines.share(text.len())), 1) { p => read(text[p.0..p.1], column, separator) }
+    let all = Read { values: [], skipped: 0 }
+    for p in parts {
+        all.skipped += p.skipped
+        for x in p.values { all.values.push(x) }
+    }
+    all
 }
 
 /// The value below which `share` of the sorted values lie, between the two nearest.
@@ -53,7 +101,7 @@ pub fn quantile(sorted: [f64], share: f64) -> f64 {
 pub fn report(move r: Read) -> str {
     if r.values.is_empty() { return "no numbers, ${r.skipped} other words\n" }
     let v = r.values
-    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    std.slice.sort_f64_stable(mut v)
     let n = v.len().to_f64()
     let sum: f64 = 0.0
     // Neumaier's sum keeps what a plain one rounds away.
@@ -80,19 +128,25 @@ pub fn report(move r: Read) -> str {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("nums", "nums 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("nums", "nums 0.2.0", std.os.args())?
         if args.separator.len() > 1 {
             std.sys.Stdio.eprintln("nums: a separator is one byte")
             return 2
         }
-        let text = std.bytes.Bytes.new()
-        if args.paths.is_empty() { while std.sys.Stdio.read_in(mut text)? > 0 {} }
-        for p in args.paths {
-            std.sys.Fs.read_into(p, mut text)?
-            text.push_byte('\n')
-        }
         let sep: Option<u8> = if args.separator.is_empty() { .None } else { .Some(args.separator.byte(0)) }
-        std.sys.Stdio.write_out(report(read(text.view_of(), args.column, sep)))?
+        provide { std.os.Libc, std.tasks.PoolTasks } {
+            let text = if args.paths.len() == 1 { lines.open(args.paths[0])? } else {
+                let all = std.bytes.Bytes.new()
+                if args.paths.is_empty() { while std.sys.Stdio.read_in(mut all)? > 0 {} }
+                for p in args.paths {
+                    std.sys.Fs.read_into(p, mut all)?
+                    all.push_byte('\n')
+                }
+                std.ReadMap.from_bytes(move all)
+            }
+            defer lines.close(move text)
+            std.sys.Stdio.write_out(report(read_all(text.view_of(), args.column, sep)))?
+        }
         0
     } catch {
         std.sys.IoError { path, .. } => {

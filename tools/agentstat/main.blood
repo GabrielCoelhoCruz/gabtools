@@ -184,7 +184,7 @@ priv fn Report.add_failure(mut r: Report, id: str) {
 
 /// Lists a file, or every `*.jsonl` below a folder, in name order. Symlinks inside a folder are not followed.
 pub fn list_files(mut out: Vec<str>, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !(std.sys.Fs.stat(path)?.kind is .Dir) {
+    if !(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir) {
         out.push(path.clone())
         return
     }

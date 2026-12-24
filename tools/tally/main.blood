@@ -10,81 +10,161 @@ pub struct Args {
     paths: Vec<str>,
 }
 
-/// Adds every line of `text`. A last line without a line end counts too.
-pub fn count_lines(mut counts: Map<Vec<u8>, u64>, text: [u8]) {
-    let at: u64 = 0
-    while at < text.len() {
-        let end = std.bytes.find_byte(text, at, text.len(), '\n')
-        let line = text[at..end]
-        if counts.index_of_slice_opt(line) is .Some(i) {
-            counts.with_value_mut(i) { mut n => n += 1 }
-        } else {
-            counts.insert(line.to_vec(), 1)
-        }
-        at = end + 1
-    }
-}
-
-/// A line's place in the ranking. `head` is its first eight bytes, which settle most comparisons.
+/// A line, how often it occurs, and a number made of its bytes that finds it again.
 @derive(Copy)
-struct Rank {
-    count: u64
-    head: u64
-    at: u64
-}
+pub struct Entry { hash: u64, from: u64, to: u64, count: u64 }
 
-/// The first eight bytes as a number that orders as they do. A shorter line is filled up with zeros.
-priv fn head_of(line: [u8]) -> u64 {
-    let head: u64 = 0
-    for i in 0..8 { head = (head << 8) | (if i < line.len() { line[i].to_u64() } else { 0 }) }
-    head
-}
+/// Different lines. `slots` holds places in `entries`, plus one. It is a power of two long and at most half full.
+struct Table { slots: Vec<u32>, entries: Vec<Entry> }
 
-/// Where the lines are in `counts`, the most frequent first. Equal counts go by their bytes, the highest first,
-/// as `sort -r` does.
-pub fn ranked(counts: Map<Vec<u8>, u64>) -> Vec<Rank> {
-    let lines = counts.keys_view()
-    let numbers = counts.values_view()
-    let ranks = Vec.with_capacity<Rank>(lines.len())
-    for i in 0..lines.len() { ranks.push(Rank { count: numbers[i], head: head_of(lines[i]), at: i }) }
-    ranks.sort_by { a, b =>
-        if a.count != b.count { b.count.cmp(a.count) } else if a.head != b.head { b.head.cmp(a.head) } else { std.bytes.cmp(lines[b.at], lines[a.at]) }
+priv fn new_table() -> Table { Table { slots: Vec.filled<u32>(1_024, 0), entries: [] } }
+
+@inline
+@overflow(wrap)
+priv fn hash_of(d: [u8], from: u64, to: u64) -> u64 {
+    let h: u64 = (to - from) * 0x9e37_79b9_7f4a_7c15
+    let at = from
+    while at < to {
+        h = (h ^ lines.eight(d, at, to)) * 0xff51_afd7_ed55_8ccd
+        h = h ^ (h >> 32)
+        at += 8
     }
-    ranks
+    h
 }
 
-/// `uniq -c` on macOS pads a count to four columns.
-pub fn render(counts: Map<Vec<u8>, u64>, top: u64) -> std.bytes.Bytes {
-    let rows = ranked(counts)
-    let lines = counts.keys_view()
-    let out = std.bytes.Bytes.new()
-    let shown = if top == 0 { rows.len() } else { std.num.min(top, rows.len()) }
-    for i in 0..shown {
-        for _i in std.text.decimal_len(rows[i].count)..4 { out.push_byte(' ') }
-        out.push_u64(rows[i].count)
-        out.push_byte(' ')
-        out.push_bytes(lines[rows[i].at])
-        out.push_byte('\n')
+@overflow(wrap)
+priv fn add(mut t: Table, d: [u8], e: Entry) {
+    let mask = t.slots.len() - 1
+    let at = e.hash & mask
+    loop {
+        let place = t.slots[at].to_u64()
+        if place == 0 { break }
+        let old = t.entries[place - 1]
+        if old.hash == e.hash && std.bytes.eq(d[old.from..old.to], d[e.from..e.to]) {
+            t.entries[place - 1].count += e.count
+            return
+        }
+        at = (at + 1) & mask
+    }
+    t.entries.push(e)
+    t.slots[at] = t.entries.len().to_u32()
+    if t.entries.len() * 2 < t.slots.len() { return }
+    let wider = Vec.filled<u32>(t.slots.len() * 4, 0)
+    let wide = wider.len() - 1
+    for i in 0..t.entries.len() {
+        let k = t.entries[i].hash & wide
+        while wider[k] != 0 { k = (k + 1) & wide }
+        wider[k] = (i + 1).to_u32()
+    }
+    t.slots = move wider
+}
+
+/// Every different line of `d` with its count. Each piece is counted by itself. Then equal lines, which have equal
+/// hashes, come together: every worker takes the lines whose hashes start alike.
+pub fn count_lines(d: [u8]) -> Vec<Vec<Entry>> needs { std.tasks.Tasks } {
+    let pieces = lines.pieces(d, lines.share(d.len()))
+    let groups: u64 = if pieces.len() > 1 { 64 } else { 1 }
+    let parts = std.tasks.par_map_dynamic(pieces, 1) { p =>
+        let t = new_table()
+        let at = p.0
+        while at < p.1 {
+            let end = std.bytes.find_byte(d, at, p.1, '\n')
+            add(mut t, d, Entry { hash: hash_of(d, at, end), from: at, to: end, count: 1 })
+            at = end + 1
+        }
+        let out: Vec<Vec<Entry>> = []
+        for _i in 0..groups { out.push([]) }
+        for e in t.entries { out[if groups == 1 { 0 } else { e.hash >> 58 }].push(e) }
+        out
+    }
+    if groups == 1 { return [[e for e in p[0]] for p in parts] }
+    let numbers: Vec<u64> = [i for i in 0..groups]
+    std.tasks.par_map_dynamic(numbers, 1) { g =>
+        let t = new_table()
+        for p in parts { for e in p[g] { add(mut t, d, e) } }
+        move t.entries
+    }
+}
+
+/// The lines by count, the most frequent first, and equal counts by their bytes, the highest first, as `sort -rn`
+/// has them. `uniq -c` on macOS pads a count to four columns.
+pub fn render(d: [u8], counted: Vec<Vec<Entry>>, top: u64) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let by_count: Map<u64, Vec<lines.Row>> = Map.new()
+    for part in counted { for e in part {
+        let i = by_count.ensure(e.count, [])
+        by_count.with_value_mut(i) { mut rows => rows.push(lines.Row { head: 0, from: e.from, to: e.to }) }
+    } }
+    let counts: Vec<u64> = by_count.keys_view().to_vec()
+    counts.sort_by { a, b => b.cmp(a) }
+    let left = if top == 0 { std.u64.MAX } else { top }
+    let out: Vec<std.bytes.Bytes> = []
+    for n in counts {
+        if left == 0 { break }
+        let start = ""
+        for _i in std.text.decimal_len(n)..4 { start.push(" ") }
+        start.push("${n} ")
+        let rows: Vec<lines.Row> = by_count.get(n) ?? []
+        let total = rows.len()
+        let parts = lines.sort(d, chunks(rows), .Bytes)
+        parts.reverse()
+        let texts = std.tasks.par_map_dynamic(parts, 1) { sorted =>
+            let text = std.bytes.Bytes.new()
+            for k in 0..sorted.len() {
+                let r = sorted[sorted.len() - 1 - k]
+                text.push_str(start)
+                text.push_bytes(d[r.from..r.to])
+                text.push_byte('\n')
+            }
+            text
+        }
+        if total <= left {
+            out.append_move(move texts)
+            left -= total
+            continue
+        }
+        for t in texts {
+            let at: u64 = 0
+            while left > 0 && at < t.len() {
+                at = std.bytes.find_byte(t.view_of(), at, t.len(), '\n') + 1
+                left -= 1
+            }
+            let some = std.bytes.Bytes.new()
+            some.push_bytes(t.view_range(0, at))
+            out.push(move some)
+        }
+    }
+    out
+}
+
+/// Cuts many rows into parts that workers can take.
+priv fn chunks(rows: Vec<lines.Row>) -> Vec<lines.Part> {
+    let out: Vec<lines.Part> = []
+    let at: u64 = 0
+    while at < rows.len() {
+        let to = std.num.min<u64>(at + 32_768, rows.len())
+        out.push(.Rows { rows: rows[at..to].to_vec() })
+        at = to
     }
     out
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("tally", "tally 0.1.0", std.os.args())?
-        let counts: Map<Vec<u8>, u64> = Map.new()
-        let text = std.bytes.Bytes.new()
-        if args.paths.is_empty() {
-            while std.sys.Stdio.read_in(mut text)? > 0 {}
-        } else {
-            for p in args.paths {
-                std.sys.Fs.read_into(p, mut text)?
-                // The next file starts a new line, whatever this one ends with.
-                if text.len() > 0 && text.view_of()[text.len() - 1] != '\n' { text.push_byte('\n') }
+        let args = cli.parse_versioned<Args>("tally", "tally 0.2.0", std.os.args())?
+        provide { std.os.Libc, std.tasks.PoolTasks } {
+            let text = if args.paths.len() == 1 { lines.open(args.paths[0])? } else {
+                let all = std.bytes.Bytes.new()
+                if args.paths.is_empty() { while std.sys.Stdio.read_in(mut all)? > 0 {} }
+                for p in args.paths {
+                    std.sys.Fs.read_into(p, mut all)?
+                    // The next file starts a new line, whatever this one ends with.
+                    if all.len() > 0 && all.view_of()[all.len() - 1] != '\n' { all.push_byte('\n') }
+                }
+                std.ReadMap.from_bytes(move all)
             }
+            defer lines.close(move text)
+            for part in render(text.view_of(), count_lines(text.view_of()), args.top) { let _ = std.sys.Stdio.write_out_or_broken_pipe(part.view_of())? }
         }
-        count_lines(mut counts, text.view_of())
-        let _ = std.sys.Stdio.write_out_or_broken_pipe(render(counts, args.top).view_of())?
         0
     } catch {
         std.sys.IoError { path, .. } => {

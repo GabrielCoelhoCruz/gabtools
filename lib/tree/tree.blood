@@ -1,0 +1,105 @@
+namespace tree
+
+/// A file: where it is, and from which byte its path is the one below the folder the search started in.
+pub struct File { path: str, below: u64 }
+
+pub fn File.rel(f: File) -> str { f.path[f.below..f.path.len()].clone() }
+
+/// The ignore rules that hold in a folder, and whether it is in a git checkout.
+priv struct Rules { all: walk.RootIgnore, repo: bool }
+
+priv fn rules_of(move ignore: walk.Ignore, repo: bool) -> Rules { Rules { all: walk.RootIgnore { root: ignore, global: walk.Ignore.empty(), custom: walk.Ignore.empty(), in_repo: repo }, repo } }
+
+/// A folder to read. `rules` is its place in the list of rules.
+priv struct Folder { path: str, rel: str, rules: u64 }
+
+priv struct Listed { files: Vec<File>, folders: Vec<Folder>, own: Vec<Rules> }
+
+/// The files below `roots`, in no order. `all` adds hidden and
+/// ignored ones. It reads level by level: all folders of a level side by side.
+pub fn files(roots: Vec<str>, all: bool) -> Vec<File> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<File> = []
+    for root in roots {
+        let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other }
+        if !(kind is .Dir) {
+            if kind is .File { out.push(File { path: root.clone(), below: 0 }) }
+            continue
+        }
+        let rules: Vec<Rules> = [root_rules(root, all)]
+        let level: Vec<Folder> = [Folder { path: if root == "." { "" } else { root.clone() }, rel: "", rules: 0 }]
+        while !level.is_empty() {
+            let lists = std.tasks.par_map_dynamic(level, if level.len() > 256 { 8 } else { 1 }) { f => read(f, rules, all) }
+            let next: Vec<Folder> = []
+            for l in move lists {
+                let Listed { files: found, folders, own } = move l
+                if own.len() > 0 { for d in mut folders { d.rules = rules.len() } }
+                rules.append_move(move own)
+                out.append_move(move found)
+                next.append_move(move folders)
+            }
+            level = move next
+        }
+    }
+    out
+}
+
+/// The rules above and in the folder a search starts in, as the library's own walk collects them.
+priv fn root_rules(root: str, all: bool) -> Rules needs { std.sys.Fs } {
+    if all { return rules_of(walk.Ignore.empty(), false) }
+    let opts = walk.Options.new([root.clone()])
+    opts.max_depth = 1
+    let w = walk.Walk.new(opts)
+    let _ = w.next()
+    rules_of(w.ig.clone(), w.repo)
+}
+
+priv fn join(folder: str, name: str) -> str { if folder == "" { name.clone() } else if folder.ends_with("/") { "${folder}${name}" } else { "${folder}/${name}" } }
+
+priv fn load(mut r: Rules, folder: str, rel: str, name: str, tier: walk.Tier) needs { std.sys.Fs } {
+    if walk.read_ignore_file_fs(join(folder, name)) is .Ok { data } { r.all.root.add_bytes_tiered_raw(rel, walk.BaseKind.UnderRoot, data.view_of(), tier) }
+}
+
+priv fn read(f: Folder, rules: Vec<Rules>, all: bool) -> Listed needs { std.sys.Fs } {
+    let out = Listed { files: [], folders: [], own: [] }
+    let entries = std.sys.Fs.list(if f.path == "" { "." } else { f.path }) ?? []
+    // The start folder's own files are part of its rules already.
+    if !all && f.rel != "" {
+        let git: Option<std.sys.FileKind> = .None
+        let (ignore, more, tool) = (false, false, false)
+        for e in entries {
+            if !e.name.starts_with(".") { continue }
+            if e.name == ".git" { git = .Some(e.kind) } else if e.name == ".gitignore" { ignore = true } else if e.name == ".ignore" { more = true } else if e.name == ".rgignore" { tool = true }
+        }
+        let repo = git is .Some(_) || rules[f.rules].repo
+        if git is .Some(_) || more || tool || (ignore && repo) {
+            let r = rules_of(rules[f.rules].all.root.clone(), repo)
+            if git is .Some(kind) {
+                let _ = r.all.root.enter_repo()
+                if walk.git_exclude_path(f.path, kind) is .Some(path) { load(mut r, "", f.rel, std.text.from_utf8_lossy(path.view_of()), .Exclude) }
+            }
+            if ignore { load(mut r, f.path, f.rel, ".gitignore", .Gitignore) }
+            if more { load(mut r, f.path, f.rel, ".ignore", .Ignore) }
+            if tool { load(mut r, f.path, f.rel, ".rgignore", .Rgignore) }
+            out.own.push(move r)
+        }
+    }
+    let scratch = walk.EntryScratch.new()
+    let here = walk.DirIgnore.root(if out.own.is_empty() { rules[f.rules].repo } else { out.own[0].repo })
+    for e in entries {
+        let folder = e.kind is .Dir
+        if !folder && !(e.kind is .File) { continue }
+        if e.name == ".git" && !all { continue }
+        if !all {
+            scratch.reset()
+            let kind: walk.EntryKind = if folder { .Dir } else { .File }
+            let verdict = if out.own.is_empty() { rules[f.rules].all.entry_verdict(here, f.rel, e.name, kind, mut scratch) } else { out.own[0].all.entry_verdict(here, f.rel, e.name, kind, mut scratch) }
+            if verdict is .Some(true) || ((e.hidden || e.name.starts_with(".")) && !(verdict is .Some(false))) { continue }
+        }
+        let path = join(f.path, e.name)
+        if folder { out.folders.push(Folder { path, rel: join(f.rel, e.name), rules: f.rules }) } else {
+            let below = path.len() - e.name.len() - (if f.rel == "" { 0 } else { f.rel.len() + 1 })
+            out.files.push(File { path, below })
+        }
+    }
+    out
+}

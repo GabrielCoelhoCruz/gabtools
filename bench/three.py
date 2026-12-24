@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Races gabtools (mine), the tools from the Blood repository (site), Maria's tools (maria) and the usual ones.
+
+Runs on Linux, where all of them build: three.py [--runs N] [--only WORD] [--json FILE]. Binaries: $MINE, $SITE, $MARIA.
+Every run's status and answer is checked. Sides take turns, and the first round isn't counted.
+"""
+import argparse, collections, hashlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
+a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); A = a.parse_args()
+M, S, R = (os.environ.get(k, d) for k, d in (('MINE', '/w/mine'), ('SITE', '/w/site'), ('MARIA', '/w/maria')))
+D = os.environ.get('DATA', '/w/data'); os.makedirs(D, exist_ok=True); os.chdir(D); os.environ.update(LC_ALL='C', GIT_PAGER='cat', PATH=os.environ['PATH'])
+r = random.Random(1)
+if not os.path.exists('done'):
+    with open('log', 'w') as f: f.writelines(f"2026-12-{r.randint(1, 28):02} {r.choice(['GET', 'POST'])} /api/item/{r.randint(1, 10**6)} status={r.choice([200, 404, 500])} ms={r.randint(1, 9000)}\n" for _ in range(700_000))
+    with open('words', 'w') as f: f.writelines(f'{r.getrandbits(64):x}\n' for _ in range(1_000_000))
+    with open('nums', 'w') as f: f.writelines(f'{r.randint(1, 10**6)} {r.random()*1000:.4f}\n' for _ in range(1_000_000))
+    with open('few', 'w') as f: f.writelines(f'GET /api/{r.randint(1, 300)}\n' for _ in range(1_000_000))
+    with open('x.jsonl', 'w') as f: f.writelines(json.dumps({'id': i, 'user': {'name': f'u{i}', 'tags': ['a', 'b']}, 'n': r.random()})+'\n' for i in range(200_000))
+    L = open('log').read().split('\n')[:200_000]; open('a', 'w').write('\n'.join(L)+'\n'); L[::400] = ['changed']*len(L[::400]); open('b', 'w').write('\n'.join(L)+'\n')
+    open('two', 'w').write('one two\n'*20_000)
+    subprocess.run('git clone -q --depth 200 https://github.com/cli/cli gitrepo && cd gitrepo && for f in $(ls *.md); do echo x >> $f; done; cd .. && cp -r /w/blood repo && rm -rf repo/.git && git -C repo init -q', shell=True, check=False)
+    open('done', 'w').close()
+squash = lambda o: re.sub(rb'[ \t]+', b' ', re.sub(rb'^ +', b'', o, flags=re.M))
+bag = lambda o: b'\n'.join(sorted(squash(o).split(b'\n')))
+def first_numbers(n): return lambda o: re.findall(rb'\d+', o)[:n]
+def patch_size(o): return (len(re.findall(rb'^\+(?!\+\+ )', o, re.M)), len(re.findall(rb'^-(?!-- )', o, re.M)))
+def found(o): m = re.search(rb'^(\d+) matching lines', o, re.M); return int(m[1]) if m else o.count(b'\n')
+def stats(o):
+    d = dict(l.split()[:2] for l in o.decode().splitlines() if len(l.split()) > 1); return tuple(round(float(d[k]), 2) for k in ('count', 'sum', 'min', 'max', 'mean'))
+def shape(o):
+    if o[:1] == b'{': return dict(collections.Counter(json.loads(o)))
+    return {m[1].decode().replace('[]', '.[]').lstrip('.').replace('..', '.'): int(m[2]) for m in re.finditer(rb'^(\S+)  \S+ x(\d+)', o, re.M) if m[1] != b'.'}
+core = lambda *w: {'usual': [w[0], *w[1:]], 'maria': [R+'/bin/bcore', *w], 'mine': [M+'/core', *w]}
+AWK = '{s+=$2; if(NR==1||$2<m)m=$2; if($2>x)x=$2} END{printf "count %d\\nsum %.4f\\nmin %s\\nmax %s\\nmean %.6f\\n", NR, s, m, x, s/NR}'
+JQ = 'reduce (inputs|paths|map(if type=="number" then "[]" else . end)|join(".")) as $p ({}; .[$p]+=1)'
+pipe = lambda s, u, p: ['sh', '-c', f'{s} {p} | {u} -c | {s} -rn']
+G = R+'/brep/dist/linux-x86_64/'
+sh = lambda s: {'bash': ['bash', '-c', s], 'dash': ['dash', '-c', s], 'maria': [R+'/bsh.bin', '-c', s], 'mine': [M+'/gsh', '-c', s]}
+def search(p, *o, where='repo'): return {'usual': ['rg', '-n', *o, p, where], 'site': [S+'/bgrep', '-n', *o, p, where], 'maria': [G+'grep', '-rn' if where == 'repo' else '-n', '-E', p, where], 'mine': [M+'/look', p, where]}
+J = {
+ 'search a folder, many hits': (search('import'), None), 'search a folder, few hits': (search('sha256_blocks_raw'), None), 'search a folder, pattern': (search('fn [a-z]+_quiet'), None),
+ 'search a 45 MB file': (search('status=500 ms=8', where='log'), found),
+ 'find by name': ({'usual': ['fdfind', '-t', 'f', '-g', '*.blood', 'repo'], 'site': [S+'/bfd', '-t', 'f', '-g', '*.blood', 'repo'], 'maria': [G+'find', 'repo', '-type', 'f', '-name', '*.blood'], 'mine': [M+'/files', '-n', '0', '*.blood', 'repo']}, bag),
+ 'count equal lines, 300 kinds': ({'usual': pipe('sort', 'uniq', 'few'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' few | "+S+'/bsort -rn'], 'maria': pipe(R+'/bin/bcore sort', R+'/bin/bcore uniq', 'few'), 'mine': [M+'/tally', 'few']}, bag),
+ 'count equal lines, all differ': ({'usual': pipe('sort', 'uniq', 'words'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' words | "+S+'/bsort -rn'], 'maria': pipe(R+'/bin/bcore sort', R+'/bin/bcore uniq', 'words'), 'mine': [M+'/tally', 'words']}, bag),
+ 'statistics of a column': ({'usual': ['mawk', AWK, 'nums'], 'site': [S+'/bawk2', AWK, 'nums'], 'mine': [M+'/nums', '-c', '2', 'nums']}, stats),
+ 'shape of 200,000 records': ({'usual': ['jq', '-nc', JQ, 'x.jsonl'], 'site': [S+'/bjq', '-nc', JQ, 'x.jsonl'], 'mine': [M+'/jslook', 'x.jsonl']}, shape),
+ 'diff, 200,000 lines': ({'usual': ['diff', '-u', 'a', 'b'], 'site': [S+'/bdiff', '-u', 'a', 'b'], 'maria': [R+'/bdiff/out/diff', '-u', 'a', 'b'], 'mine': [M+'/dif', 'a', 'b']}, patch_size),
+ 'sort words': ({**core('sort', 'words'), 'site': [S+'/bsort', 'words']}, None), 'sort a log': ({**core('sort', 'log'), 'site': [S+'/bsort', 'log']}, None),
+ 'sort by number': ({**core('sort', '-n', 'nums'), 'site': [S+'/bsort', '-n', 'nums']}, None),
+ 'count words': ({**core('wc', 'log'), 'site': [S+'/bwc', 'log']}, squash), 'count lines': ({**core('wc', '-l', 'log'), 'site': [S+'/bwc', '-l', 'log']}, squash),
+ 'uniq -c': (core('uniq', '-c', 'few'), squash), 'cut a field': (core('cut', '-d', ' ', '-f', '3', 'log'), None), 'cat': (core('cat', 'log'), None), 'last 1,000 lines': (core('tail', '-n', '1000', 'log'), None), 'first 10 lines': (core('head', '-n', '10', 'log'), None),
+ 'sha256': ({'usual': ['sha256sum', 'log'], 'site': [S+'/bhash', '-a', 'sha256', 'log'], 'maria': [R+'/bin/bcore', 'sha256sum', 'log'], 'mine': [M+'/core', 'sha256', 'log']}, lambda o: re.search(rb'[0-9a-f]{64}', o)[0]),
+ 'git summary': ({'usual': ['sh', '-c', 'cd gitrepo; git status --short; git diff --stat HEAD; git log -5'], 'maria': ['sh', '-c', f'cd gitrepo; {R}/bit/dist/git status --short; {R}/bit/dist/git diff --stat HEAD; {R}/bit/dist/git log -5'], 'mine': [M+'/gitlook', 'gitrepo']}, lambda o: None),
+ 'folder sizes': ({'usual': ['sh', '-c', 'du -ab repo | sort -rn | head -40'], 'site': [S+'/bdu', '--json', 'repo'], 'mine': [M+'/weigh', 'repo']}, lambda o: None),
+ 'shell: start': (sh('echo hi'), None), 'shell: count to 300,000': (sh('i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; echo $i'), None), 'shell: read 20,000 lines': (sh('n=0; while read a b; do n=$((n+1)); done < two; echo $n $b'), None),
+ 'shell: start 300 programs': (sh('for i in $(seq 300); do /bin/true; done; echo $?'), None), 'shell: 300 pipes': (sh('for i in $(seq 300); do echo $i | cat; done'), None), 'shell: 3,000 $(echo)': (sh('for i in $(seq 3000); do x=$(echo $i); done; echo $x'), None),
+}
+def go(c):
+    u = resource.getrusage(resource.RUSAGE_CHILDREN); t = time.perf_counter(); p = subprocess.run(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL); w = time.perf_counter()-t; v = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return w*1e3, (v.ru_utime+v.ru_stime-u.ru_utime-u.ru_stime)*1e3, p
+out = {}; bad = 0; print('load', os.getloadavg(), 'cores', os.cpu_count(), 'runs', A.runs)
+print(f'{"job":31}'+''.join(f'{s:>17}' for s in ('usual', 'site', 'maria', 'mine'))+'   mine against the best other')
+for name, (sides, view) in J.items():
+    if A.only not in name: continue
+    sides = {k: v for k, v in sides.items() if not A.sides or k in A.sides.split(',')}
+    if name.startswith('search a folder'): view = lambda o: found(o) > 0
+    X = {k: [] for k in sides}; answers = {}; order = list(sides)
+    for i in range(A.runs+1):
+        for k in order[i % len(order):]+order[:i % len(order)]:
+            w, c, p = go(sides[k])
+            if i == 0: answers[k] = (p.returncode if not name.startswith('diff,') else p.returncode == 1, (view or (lambda o: hashlib.md5(o).hexdigest()))(p.stdout) if p.stdout else 'EMPTY '+p.stderr.decode()[:150], len(p.stdout), found(p.stdout) if name.startswith('search') else '')
+            else: X[k].append((w, c))
+    m = {k: (st.median(x[0] for x in v), min(x[0] for x in v), max(x[0] for x in v), st.median(x[1] for x in v)) for k, v in X.items()}
+    ref = answers.get('usual') or answers.get('bash') or next(iter(answers.values())); wrong = [k for k, x in answers.items() if x[:2] != ref[:2]]; bad += bool(wrong or 'EMPTY' in str(ref[1]) or not ref[0] in (0, True)); out[name] = {k: dict(zip(('median', 'min', 'max', 'cpu'), map(lambda x: round(x, 2), v))) for k, v in m.items()}
+    best = min((m[k][0], k) for k in m if k != 'mine') if 'mine' in m and len(m) > 1 else None
+    cell = lambda k: f'{m[k][0]:9.1f}/{m[k][3]:<7.1f}' if k in m else ' '*13+'-   '
+    print(f'{name:31}'+cell('usual' if 'usual' in m else 'bash')+cell('site' if 'site' in m else 'dash')+cell('maria')+cell('mine')+(f'  {best[0]/m["mine"][0]:5.2f}x {best[1]}' if best else '')+('' if not wrong else f'  DIFFERENT {wrong}: {[(k, x[0], str(x[1])[:160]) for k, x in answers.items() if k in wrong or x is ref]}')+(f'  hits {[x[3] for x in answers.values()]}' if 'folder' in name and 'search' in name else ''), flush=True)
+print(f'{len(out)} jobs, {bad} with different answers. Wall/processor time in ms, medians. In shell jobs the second column is dash.')
+if A.json: json.dump(out, open(A.json, 'w'), indent=1)

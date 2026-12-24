@@ -1,0 +1,305 @@
+namespace lines
+
+/// Below this, starting workers costs more than it saves.
+pub const LARGE: u64 = 262_144
+
+/// The whole of a file. A large one is mapped, so that workers read it side by side and nothing is copied.
+pub fn open(path: str) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?
+    if size.kind is .File && size.len >= LARGE {
+        let mapped = try { std.os.mmap_ro_fd(fd.borrow(), size.len)? } catch { std.os.Errno { .. } => std.ReadMap.empty() }
+        if mapped.len() > 0 { return mapped }
+        close(move mapped)
+    }
+    let text = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(fd, mut text)? > 0 {}
+    std.ReadMap.from_bytes(move text)
+}
+
+/// Lets go of a file. Nothing was written, so nothing can be lost.
+pub fn close(move m: std.ReadMap) needs { std.os.Libc } { std.ReadMap.close(move m) ?? () }
+
+/// Cuts a text after line ends, into about `count` pieces of whole lines.
+pub fn pieces(d: [u8], count: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let size = d.len() / std.num.max<u64>(count, 1) + 1
+    let from: u64 = 0
+    while from < d.len() {
+        let to = if d.len() - from <= size { d.len() } else { std.num.min<u64>(std.bytes.find_byte(d, from + size, d.len(), '\n') + 1, d.len()) }
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// How many pieces to cut a text into: one if it is small, else some for every processor.
+pub fn share(size: u64) -> u64 needs { std.tasks.Tasks } { if size < LARGE { 1 } else { std.num.min<u64>(std.tasks.Tasks.width() * 4, size / 65_536) } }
+
+/// One line. `head` settles most comparisons.
+@derive(Copy)
+pub struct Row { head: u64, from: u64, to: u64 }
+
+pub enum Order {
+    Bytes,
+    /// By the number a line starts with, then by bytes.
+    Number,
+    /// By the number alone. Lines with equal ones stay as they are.
+    NumberOnly,
+}
+
+/// Lines to sort: all of a piece of text, or some that were picked.
+pub enum Part { Piece { from: u64, to: u64 }, Rows { rows: Vec<Row> } }
+
+/// All lines of a text.
+pub fn split(d: [u8]) -> Vec<Part> needs { std.tasks.Tasks } {
+    let out: Vec<Part> = []
+    for (from, to) in pieces(d, share(d.len())) { out.push(.Piece { from, to }) }
+    out
+}
+
+/// Calls `f` with where each line starts and ends, without its line end, until it says false.
+priv fn each(d: [u8], p: Part, f: |u64, u64| -> bool) {
+    match p {
+        .Piece { from, to } => {
+            let at = from
+            while at < to {
+                let end = std.bytes.find_byte(d, at, to, '\n')
+                if !f(at, end) { return }
+                at = end + 1
+            }
+        }
+        .Rows { rows } => for r in rows { if !f(r.from, r.to) { return } }
+    }
+}
+
+/// Eight bytes from `at` as a number that orders as they do. Past the line's end they count as zeros.
+@inline
+pub fn eight(d: [u8], at: u64, to: u64) -> u64 {
+    if at + 8 <= to { return std.bytes.load_u64_be(d, at) }
+    let head: u64 = 0
+    for i in 0..8 { head = (head << 8) | (if at + i < to { d[at + i].to_u64() } else { 0 }) }
+    head
+}
+
+/// Sorts lines. The result comes in parts, each sorted and all of it before the next.
+pub fn sort(d: [u8], parts: Vec<Part>, order: Order) -> Vec<Vec<Row>> needs { std.tasks.Tasks } {
+    if parts.is_empty() { return [] }
+    let bytes = order is .Bytes
+    // What all lines start with decides nothing.
+    let skip = if bytes { common(d, parts) } else { 0 }
+    let limits = if parts.len() < 2 || std.tasks.Tasks.width() < 2 { [] } else { limits_of(d, parts, skip, bytes) }
+    let spread = std.tasks.par_map_dynamic(parts, 1) { p =>
+        let buckets: Vec<Vec<Row>> = []
+        for _i in 0..limits.len() + 1 { buckets.push([]) }
+        each(d, p) { from, to =>
+            let head = if bytes { eight(d, from + skip, to) } else { number_head(d, from, to) }
+            let low: u64 = 0
+            let high = limits.len()
+            while low < high {
+                let middle = (low + high) / 2
+                if limits[middle] <= head { low = middle + 1 } else { high = middle }
+            }
+            buckets[low].push(Row { head, from, to })
+            true
+        }
+        buckets
+    }
+    let numbers: Vec<u64> = [i for i in 0..limits.len() + 1]
+    std.tasks.par_map_dynamic(numbers, 1) { b =>
+        let n: u64 = 0
+        for s in spread { n += s[b].len() }
+        let rows = Vec.with_capacity<Row>(n)
+        for s in spread { rows.append_copy(s[b]) }
+        by_head(mut rows)
+        let only = order is .NumberOnly
+        let i: u64 = 0
+        while i < rows.len() {
+            let j = i + 1
+            while j < rows.len() && rows[j].head == rows[i].head { j += 1 }
+            if j - i > 1 { if bytes { settle_bytes(d, mut rows, i, j, skip) } else {
+                let same: Vec<Row> = rows[i..j].to_vec()
+                same.sort_by { x, y =>
+                    let k = compare_numbers(d, number_at(d, x.from, x.to), number_at(d, y.from, y.to))
+                    if !(k is .Equal) { k } else if only { x.from.cmp(y.from) } else { std.bytes.cmp(d[x.from..x.to], d[y.from..y.to]) }
+                }
+                for k in 0..same.len() { rows[i + k] = same[k] }
+            } }
+            i = j
+        }
+        rows
+    }
+}
+
+/// Sorts by the heads alone. The heads of one bucket lie close together, so a head without what they share and a
+/// row's place fit in one number, and numbers sort without a single comparison.
+priv fn by_head(mut rows: Vec<Row>) {
+    let n = rows.len()
+    if n < 2 { return }
+    let (least, most) = (rows[0].head, rows[0].head)
+    for r in rows {
+        least = std.num.min(least, r.head)
+        most = std.num.max(most, r.head)
+    }
+    if least == most { return }
+    let place_bits = 64 - (n - 1).leading_zeros()
+    let head_bits = 64 - (most - least).leading_zeros()
+    if n < 64 || place_bits + head_bits > 64 {
+        rows.sort_by { a, b => a.head.cmp(b.head) }
+        return
+    }
+    let keys = Vec.with_capacity<u64>(n)
+    for i in 0..n { keys.push((rows[i].head - least) << place_bits | i) }
+    std.slice.sort_u64_stable(mut keys)
+    let old = rows.clone()
+    let mask = (1u64 << place_bits) - 1
+    for i in 0..n { rows[i] = old[keys[i] & mask] }
+}
+
+/// Heads that cut the lines into parts of about the same size, judged by a sample.
+priv fn limits_of(d: [u8], parts: Vec<Part>, skip: u64, bytes: bool) -> Vec<u64> needs { std.tasks.Tasks } {
+    let wanted = std.num.min<u64>(std.tasks.Tasks.width() * 8, 256)
+    let each_part = wanted * 24 / parts.len() + 1
+    let sample: Vec<u64> = []
+    for p in parts {
+        for k in 0..each_part {
+            let (at, to) = match p {
+                .Piece { from, to } => {
+                    let spot = from + (to - from) * k / each_part
+                    let start = if k == 0 { from } else { std.bytes.find_byte(d, spot, to, '\n') + 1 }
+                    if start >= to { continue }
+                    (start, std.bytes.find_byte(d, start, to, '\n'))
+                }
+                .Rows { rows } => {
+                    if rows.is_empty() { continue }
+                    let r = rows[rows.len() * k / each_part]
+                    (r.from, r.to)
+                }
+            }
+            sample.push(if bytes { eight(d, at + skip, to) } else { number_head(d, at, to) })
+        }
+    }
+    let out: Vec<u64> = []
+    if sample.is_empty() { return out }
+    std.slice.sort_u64_stable(mut sample)
+    for k in 1..wanted {
+        let x = sample[k * sample.len() / wanted]
+        if out.is_empty() || out[out.len() - 1] != x { out.push(x) }
+    }
+    out
+}
+
+/// How many bytes all lines start with alike.
+priv fn common(d: [u8], parts: Vec<Part>) -> u64 needs { std.tasks.Tasks } {
+    let first: (u64, u64) = (0, 0)
+    for p in parts {
+        let any = false
+        each(d, p) { from, to =>
+            first = (from, to)
+            any = true
+            false
+        }
+        if any { break }
+    }
+    let each_part = std.tasks.par_map_dynamic(parts, 1) { p =>
+        let n = first.1 - first.0
+        each(d, p) { from, to =>
+            n = std.num.min<u64>(n, to - from)
+            let k: u64 = 0
+            while k < n && d[first.0 + k] == d[from + k] { k += 1 }
+            n = k
+            n > 0
+        }
+        n
+    }
+    let n = first.1 - first.0
+    for x in each_part { n = std.num.min<u64>(n, x) }
+    n
+}
+
+/// Orders `rows[i..j]`, which are alike up to `depth` and in the eight bytes there, by what follows.
+priv fn settle_bytes(d: [u8], mut rows: Vec<Row>, i: u64, j: u64, depth: u64) {
+    let same: Vec<Row> = rows[i..j].to_vec()
+    let more = false
+    for r in same { if r.to - r.from > depth + 8 { more = true; break } }
+    if !more || same.len() <= 8 {
+        same.sort_by { a, b => std.bytes.cmp(d[a.from + depth..a.to], d[b.from + depth..b.to]) }
+    } else {
+        for r in mut same { r.head = eight(d, r.from + depth + 8, r.to) }
+        by_head(mut same)
+        let a: u64 = 0
+        while a < same.len() {
+            let b = a + 1
+            while b < same.len() && same[b].head == same[a].head { b += 1 }
+            if b - a > 1 { settle_bytes(d, mut same, a, b, depth + 8) }
+            a = b
+        }
+    }
+    for k in 0..same.len() { rows[i + k] = same[k] }
+}
+
+/// The number a line starts with, as `sort -n` reads it: blanks, a minus, digits and a decimal part.
+@derive(Copy)
+struct Number { negative: bool, from: u64, dot: u64, end: u64 }
+
+priv fn number_at(d: [u8], from: u64, to: u64) -> Number {
+    let i = from
+    while i < to && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+    let negative = i < to && d[i] == '-'
+    if negative { i += 1 }
+    while i < to && d[i] == '0' { i += 1 }
+    let start = i
+    while i < to && d[i] >= '0' && d[i] <= '9' { i += 1 }
+    let dot = i
+    let end = i
+    if i < to && d[i] == '.' {
+        i += 1
+        while i < to && d[i] >= '0' && d[i] <= '9' {
+            i += 1
+            if d[i - 1] != '0' { end = i }
+        }
+    }
+    Number { negative: negative && (dot > start || end > dot), from: start, dot, end }
+}
+
+/// The number cut to three decimals, so that it orders as the numbers do. Those with more than 15 digits all count
+/// as the largest here and are compared digit by digit.
+priv fn number_head(d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+    let negative = i < to && d[i] == '-'
+    if negative { i += 1 }
+    while i < to && d[i] == '0' { i += 1 }
+    let start = i
+    let head: u64 = 0
+    while i < to && d[i] >= '0' && d[i] <= '9' && i - start < 16 {
+        head = head * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i - start > 15 { head = 1u64 << 62 } else {
+        let point = i < to && d[i] == '.'
+        for _k in 0..3 {
+            i += 1
+            if point && i < to && d[i] >= '0' && d[i] <= '9' { head = head * 10 + (d[i] - '0').to_u64() } else {
+                point = false
+                head = head * 10
+            }
+        }
+    }
+    if negative { (1u64 << 63) - head } else { (1u64 << 63) + head }
+}
+
+/// Compares digit by digit, so no number is too long.
+priv fn compare_numbers(d: [u8], a: Number, b: Number) -> Ordering {
+    if a.negative != b.negative { return if a.negative { .Less } else { .Greater } }
+    let (x, y) = if a.negative { (b, a) } else { (a, b) }
+    let (p, q) = (x.dot - x.from, y.dot - y.from)
+    if p != q { return p.cmp(q) }
+    let whole = std.bytes.cmp(d[x.from..x.dot], d[y.from..y.dot])
+    if !(whole is .Equal) { return whole }
+    std.bytes.cmp(d[x.dot..x.end], d[y.dot..y.end])
+}
+
+/// Whether two lines start with the same number.
+pub fn same_number(d: [u8], a: Row, b: Row) -> bool { compare_numbers(d, number_at(d, a.from, a.to), number_at(d, b.from, b.to)) is .Equal }

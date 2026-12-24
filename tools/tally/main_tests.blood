@@ -1,9 +1,11 @@
 namespace tally
 
 priv fn tallied(text: str, top: u64) -> str {
-    let counts: Map<Vec<u8>, u64> = Map.new()
-    count_lines(mut counts, text)
-    render(counts, top).to_str() ?? "not text"
+    provide { std.tasks.Tasks.Deterministic } {
+        let out = ""
+        for part in render(text, count_lines(text), top) { out.push(part.to_str() ?? "not text") }
+        out
+    }
 }
 
 test "the most frequent line comes first" {
@@ -29,4 +31,27 @@ test "top cuts the list" {
 
 test "lines alike in their first eight bytes are still in order" {
     assert tallied("abcdefgh1\nabcdefgh\nabcdefgh2\n", 0) == "   1 abcdefgh2\n   1 abcdefgh1\n   1 abcdefgh\n"
+}
+
+test "many pieces give what one piece gives" {
+    let text = std.bytes.Bytes.new()
+    let want: Map<str, u64> = Map.new()
+    for i in 0u64..60_000 {
+        let line = "line ${i * i % 7_919}"
+        text.push_str("${line}\n")
+        let k = want.ensure_str(line, 0)
+        want.with_value_mut(k) { mut n => n += 1 }
+    }
+    provide { std.tasks.PoolTasks } {
+        let lines_seen: u64 = 0
+        for part in count_lines(text.view_of()) { for e in part {
+            lines_seen += 1
+            assert (want.get(std.text.from_utf8_lossy(text.view_range(e.from, e.to))) ?? 0) == e.count
+        } }
+        assert lines_seen == want.len()
+        let first = render(text.view_of(), count_lines(text.view_of()), 3)
+        let n: u64 = 0
+        for part in first { n += std.bytes.count_byte(part.view_of(), '\n') }
+        assert n == 3
+    }
 }

@@ -11,6 +11,7 @@ pub extern service Os {
     fn getcwd(@ptr mut into: [u8], size: u64) -> u64 = "getcwd";
     /// Fills in the X's of a path that ends with a zero byte.
     fn mkstemp(@ptr mut path: [u8]) -> i32 = "mkstemp";
+    @target(os = "linux") fn mkostemp(@ptr mut path: [u8], flags: i32) -> i32 = "mkostemp";
     fn unlink(@ptr path: [u8]) -> i32 = "unlink";
     fn close_in(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
     fn lseek(fd: i32, by: i64, from: i32) -> i64 = "lseek";
@@ -40,9 +41,26 @@ pub struct Shell {
     handed: i32
     /// Where programs were found, by PATH and name.
     found: Map<str, str>
+    /// What `$(echo ...)` writes, which needs no file.
+    memory: str
+    /// What `read` took from a file beyond its line. The file's own place is behind it until `settle`.
+    ahead: Ahead
 }
 
+struct Ahead { fd: i32, text: std.bytes.Bytes, at: u64 }
+
+const MEMORY: i32 = -2
+
 const TERMINAL: Fds = Fds { read: 0, write: 1, errors: 2 }
+
+/// Sets a variable. One that is there already keeps its place and its name.
+priv fn put_value(mut sh: Shell, name: str, move value: str) {
+    let at: Option<u64> = try sh.values.index_of_str(name)
+    if at is .Some(i) { sh.values.with_value_mut(i) { mut v =>
+        v.clear()
+        v.push(value)
+    } } else { sh.values.insert(name.clone(), value) }
+}
 
 priv fn look(values: Map<str, str>, name: str) -> Option<str> {
     let v: Option<str> = try values.get(name)
@@ -70,6 +88,10 @@ priv fn put(fd: i32, text: str) -> bool needs { Os } {
 /// Writes a builtin's output. Nobody reads the pipe to the next stage yet and it could fill up, so what is more
 /// than a pipe always takes goes into a file that the next stage reads instead.
 priv fn emit(mut sh: Shell, fds: Fds, text: str) -> bool needs { Os } {
+    if fds.write == MEMORY {
+        sh.memory.push(text)
+        return true
+    }
     if sh.feeding < 0 || fds.write != sh.feeding || text.len() <= 512 { return put(fds.write, text) }
     let file = scratch()
     if file < 0 { return false }
@@ -77,6 +99,16 @@ priv fn emit(mut sh: Shell, fds: Fds, text: str) -> bool needs { Os } {
     let _ = Os.lseek(file, 0, 0)
     sh.handed = file
     fine
+}
+
+/// Puts a file's place back to where `read` stopped, for whoever reads it next.
+priv fn settle(mut sh: Shell) needs { Os } {
+    if sh.ahead.fd < 0 { return }
+    let left = sh.ahead.text.len() - sh.ahead.at
+    if left > 0 { let _ = Os.lseek(sh.ahead.fd, 0 - left.to_i64(), 1) }
+    sh.ahead.fd = -1
+    sh.ahead.text.clear()
+    sh.ahead.at = 0
 }
 
 priv fn complain(fds: Fds, text: str) needs { Os } { let _ = put(fds.errors, "gsh: ${text}\n") }
@@ -196,9 +228,61 @@ priv fn check_set(sh: Shell, text: str, fds: Fds) needs { Os } fails { Stop } {
     }
 }
 
+/// Most words are one text, one variable or one sum that stays one word. This gives that word, or nothing if there
+/// is more to it.
+priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
+    if w.parts.len() != 1 { return .None }
+    match w.parts[0] {
+        .Text { text, quoted } => if quoted || !split || (text != "" && !divides(text)) { .Some(text.clone()) } else { .None }
+        .Math { text } => {
+            if sh.strict { return .None }
+            let n: Option<i64> = try calculate(text, sh.values)
+            if n is .Some(x) { .Some("${x}") } else { .None }
+        }
+        .Var { name, quoted, op, .. } => {
+            if op != "" || !is_name(name.byte(0), true) { return .None }
+            let .Some(value) = sh.values.get_view_str(name) else { return .None }
+            if quoted || !split || (value != "" && !divides(value)) { .Some(value.to_owned()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whether a text without quotes may become several words or files. `[` alone doesn't.
+priv fn divides(text: str) -> bool {
+    let d: [u8] = text
+    for c in d { if c == ' ' || c == '\t' || c == '\n' || c == '*' || c == '?' || (c == '[' && d.len() > 1) { return true } }
+    false
+}
+
+/// The text of a word that is one plain text or variable, without a copy.
+priv fn glance(sh: Shell, w: Word) -> Option<view str> from { sh, w } {
+    if w.parts.len() != 1 { return .None }
+    match w.parts[0] {
+        .Text { text, .. } => .Some(text)
+        .Var { name, op, .. } => if op == "" && is_name(name.byte(0), true) { sh.values.get_view_str(name) } else { .None }
+        _ => .None
+    }
+}
+
+/// `[ NUMBER -lt NUMBER ]` and the like, which loops ask at every turn.
+priv fn glance_test(sh: Shell, words: Vec<Word>) -> Option<bool> {
+    if words.len() != 5 || !(words[0].parts[0] is .Text { text: "[", .. }) || !(words[4].parts[0] is .Text { text: "]", .. }) { return .None }
+    let .Some(a) = glance(sh, words[1]) else { return .None }
+    let .Some(x) = short_number(a) else { return .None }
+    let .Some(b) = glance(sh, words[3]) else { return .None }
+    let .Some(y) = short_number(b) else { return .None }
+    let .Some(op) = glance(sh, words[2]) else { return .None }
+    compare(x, op, y)
+}
+
 priv fn expand(mut sh: Shell, words: Vec<Word>, fds: Fds) -> Vec<str> needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
     let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: true }
     for w in words {
+        if plainly(sh, w, true) is .Some(x) {
+            f.done.push(x)
+            continue
+        }
         expand_into(mut sh, w, mut f, fds, false)?
         close_field(mut f)
     }
@@ -207,9 +291,16 @@ priv fn expand(mut sh: Shell, words: Vec<Word>, fds: Fds) -> Vec<str> needs { Os
 
 /// One word that is never cut, as after `=` and `>`.
 priv fn expand_one(mut sh: Shell, w: Word, fds: Fds) -> str needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if plainly(sh, w, false) is .Some(x) { return x }
     let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false }
     expand_into(mut sh, w, mut f, fds, false)?
     move f.plain
+}
+
+priv fn open_pipe(mut ends: std.sys.PipePair) -> bool needs { Os, std.sys.ProcSys } {
+    if !std.os.linux() { return Os.pipe(mut ends) == 0 }
+    let made: Option<i32> = try std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)
+    made is .Some(_)
 }
 
 /// A file without a name, for output that is read again. A pipe could fill up with nobody reading.
@@ -218,13 +309,14 @@ priv fn scratch() -> i32 needs { Os } {
     path.push_str("/tmp/gsh.XXXXXXXX")
     path.push_byte(0)
     let n = path.len()
-    let fd = Os.mkstemp(mut path.slice_mut(0, n))
+    let fd = if std.os.linux() { Os.mkostemp(mut path.slice_mut(0, n), std.os.O_CLOEXEC) } else { Os.mkstemp(mut path.slice_mut(0, n)) }
     if fd >= 0 { let _ = Os.unlink(path.view_of()) }
     fd
 }
 
 /// Runs a list and undoes what it did to the shell itself.
 priv fn apart(mut sh: Shell, list: Vec<Item>, fds: Fds, tested: bool) -> u8 needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    settle(mut sh)
     let inner = copy_of(sh)
     inner.loops = 0
     let code = try {
@@ -234,16 +326,41 @@ priv fn apart(mut sh: Shell, list: Vec<Item>, fds: Fds, tested: bool) -> u8 need
         Stop.Exit { code } => code,
         _ => inner.status,
     }
+    settle(mut inner)
     if inner.folder != sh.folder { let _ = enter(sh.folder) }
     if inner.found.len() > sh.found.len() { sh.found = inner.found.clone() }
     code
 }
 
 priv fn copy_of(sh: Shell) -> Shell {
-    Shell { values: sh.values.clone(), exported: sh.exported.clone(), args: sh.args.clone(), status: sh.status, folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, pipefail: sh.pipefail, loops: sh.loops, started: 0, feeding: -1, handed: -1, found: sh.found.clone() }
+    Shell { values: sh.values.clone(), exported: sh.exported.clone(), args: sh.args.clone(), status: sh.status, folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, pipefail: sh.pipefail, loops: sh.loops, started: 0, feeding: -1, handed: -1, found: sh.found.clone(), memory: "", ahead: Ahead { fd: -1, text: std.bytes.Bytes.new(), at: 0 } }
+}
+
+/// The words of a list that is only an `echo` or `pwd`. Those change nothing in the shell, so they need no copy of it.
+priv fn told(list: Vec<Item>) -> Option<Vec<Word>> {
+    if list.len() != 1 || list[0].not || list[0].stages.len() != 1 || list[0].stages[0].redirects.len() > 0 { return .None }
+    let .Simple { sets, words } = list[0].stages[0].body else { return .None }
+    if sets.len() > 0 || words.is_empty() || words[0].parts.len() != 1 { return .None }
+    if words[0].parts[0] is .Text { text, .. } && (text == "echo" || text == "pwd") { .Some(words.clone()) } else { .None }
 }
 
 priv fn capture(mut sh: Shell, list: Vec<Item>, fds: Fds) -> str needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if told(list) is .Some(words) {
+        let outside = sh.memory.clone()
+        sh.memory = ""
+        try {
+            let argv = expand(mut sh, words, fds)?
+            builtin(mut sh, argv, Fds { read: fds.read, write: MEMORY, errors: fds.errors })?
+        } catch {
+            Stop.Exit { code } => sh.status = code,
+            _ => (),
+        }
+        let end = sh.memory.len()
+        while end > 0 && sh.memory.byte(end - 1) == '\n' { end -= 1 }
+        let text = sh.memory[0..end].clone()
+        sh.memory = outside
+        return text
+    }
     let file = scratch()
     if file < 0 {
         complain(fds, "cannot write to /tmp")
@@ -286,6 +403,7 @@ pub fn run_list(mut sh: Shell, list: Vec<Item>, fds: Fds, tested: bool) needs { 
 
 priv fn run_pipe(mut sh: Shell, stages: Vec<Command>, fds: Fds, tested: bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
     if stages.len() == 1 { return run_command(mut sh, stages[0], fds, tested, false)? }
+    settle(mut sh)
     let pids: Vec<i32> = []
     let codes: Vec<u8> = []
     let input = fds.read
@@ -295,7 +413,7 @@ priv fn run_pipe(mut sh: Shell, stages: Vec<Command>, fds: Fds, tested: bool) ne
         let next: i32 = -1
         if !last {
             let ends = std.sys.PipePair { read: -1, write: -1 }
-            if Os.pipe(mut ends) != 0 {
+            if !open_pipe(mut ends) {
                 complain(fds, "cannot open a pipe")
                 sh.status = 1
                 break
@@ -313,6 +431,7 @@ priv fn run_pipe(mut sh: Shell, stages: Vec<Command>, fds: Fds, tested: bool) ne
             Stop.Exit { code } => code,
             _ => inner.status,
         }
+        settle(mut inner)
         if inner.folder != sh.folder { let _ = enter(sh.folder) }
         if inner.found.len() > sh.found.len() { sh.found = inner.found.clone() }
         pids.push(inner.started)
@@ -358,11 +477,10 @@ priv fn redirect(mut sh: Shell, list: Vec<Redirect>, fds: Fds) -> Option<Opened>
             continue
         }
         let path = expand_one(mut sh, r.to, fds)?
-        // On macOS: create 0x200, empty 0x400, append 8, write 1, and don't hand it to programs 0x1000000.
         let flags: i32 = match r.way {
-            .Read => 0x100_0000
-            .Append => 0x100_0209
-            _ => 0x100_0601
+            .Read => std.os.O_CLOEXEC
+            .Append => std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND
+            _ => std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
         }
         let fd = try { std.os.Libc.open(path, flags, 0o666)? } catch {
             std.os.Errno { code } => {
@@ -397,6 +515,7 @@ priv fn run_command(mut sh: Shell, c: Command, outer: Fds, tested: bool, staged:
         Stop.Break { levels } => .Some(.Break { levels }),
         Stop.Continue { levels } => .Some(.Continue { levels }),
     }
+    if o.files.len() > 0 { settle(mut sh) }
     close_all(o.files)
     match stop {
         .Some(.Exit { code }) => fail Stop.Exit { code }
@@ -469,9 +588,20 @@ priv fn turn(mut sh: Shell, body: Vec<Item>, fds: Fds, tested: bool) -> bool nee
 }
 
 priv fn run_simple(mut sh: Shell, sets: Vec<(str, Word)>, words: Vec<Word>, redirects: Vec<Redirect>, outer: Fds, staged: bool) needs { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if sets.is_empty() && redirects.is_empty() && glance_test(sh, words) is .Some(yes) {
+        sh.status = if yes { 0 } else { 1 }
+        return ()
+    }
     let argv = expand(mut sh, words, outer)?
     let .Some(o) = redirect(mut sh, redirects, outer)? else {
         sh.status = 1
+        return ()
+    }
+    if argv.is_empty() && sets.len() == 1 && words.is_empty() && !(sets[0].1.parts[0] is .Run { .. }) && sets[0].1.parts.len() == 1 {
+        let value = expand_one(mut sh, sets[0].1, o.fds)?
+        put_value(mut sh, sets[0].0, value)
+        sh.status = 0
+        close_all(o.files)
         return ()
     }
     let given: Vec<(str, str)> = []
@@ -483,6 +613,11 @@ priv fn run_simple(mut sh: Shell, sets: Vec<(str, Word)>, words: Vec<Word>, redi
         for w in words { for part in w.parts { if part is .Run { .. } { runs = true } } }
         if !runs { sh.status = 0 }
         for (name, v) in given { sh.values.insert(name.clone(), v.clone()) }
+        close_all(o.files)
+        return ()
+    }
+    if quick_test(argv) is .Some(yes) && given.is_empty() {
+        sh.status = if yes { 0 } else { 1 }
         close_all(o.files)
         return ()
     }
@@ -501,6 +636,7 @@ priv fn run_simple(mut sh: Shell, sets: Vec<(str, Word)>, words: Vec<Word>, redi
             Stop.Continue { levels } => .Some(.Continue { levels }),
         }
         for (name, v) in old { if v is .Some(x) { sh.values.insert(name.clone(), x.clone()) } else { let _ = sh.values.remove(name) } }
+        if o.files.len() > 0 { settle(mut sh) }
         close_all(o.files)
         return match stop {
             .Some(.Exit { code }) => fail Stop.Exit { code }
@@ -509,6 +645,7 @@ priv fn run_simple(mut sh: Shell, sets: Vec<(str, Word)>, words: Vec<Word>, redi
             .None => ()
         }
     }
+    settle(mut sh)
     let pid = start(mut sh, argv, given, o.fds)
     close_all(o.files)
     if pid < 0 { sh.status = (0 - pid).to_u8() } else if staged { sh.started = pid } else { sh.status = wait_for(pid) }
@@ -538,11 +675,12 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<(str, str)>, fds: Fds) -
     let _ = std.sys.ProcSys.actions_dup(mut acts, fds.errors, 202)
     for i: i32 in 0..3 { let _ = std.sys.ProcSys.actions_dup(mut acts, 200 + i, i) }
     for i: i32 in 0..3 { let _ = Os.close_in(mut acts, 200 + i) }
-    // SIGPIPE ends programs again, and nothing else that is open here reaches them (4 and 0x4000).
+    // SIGPIPE ends programs again, and nothing else that is open here reaches them (4, and on macOS
+    // 0x4000). On Linux every file is opened so that it doesn't.
     let set = std.sys.SigSet { words: [0; 16] }
     set.words[0] = 1u64 << 12
     let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut set)
-    let _ = std.sys.ProcSys.attrs_flags(mut attrs, 0x4004)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, if std.os.linux() { 4 } else { 0x4004 })
     let pid = std.sys.SpawnPid { value: 0 }
     let code = try { std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(acts), .Some(attrs), argv, env)? } catch { std.os.Errno { code } => code }
     let _ = std.sys.ProcSys.actions_destroy(mut acts)
@@ -558,7 +696,7 @@ priv fn find_program(mut sh: Shell, name: str) -> Option<str> needs { std.sys.Fs
     if look(sh.found, key) is .Some(known_path) { return .Some(known_path) }
     for dir in path.split(":") {
         let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
-        if (try std.sys.Fs.stat(full)) is .Ok(s) && s.kind is .File && s.mode & 0o111 != 0 {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && s.kind is .File && s.mode & 0o111 != 0 {
             // A relative folder means another place after cd.
             if full.starts_with("/") { sh.found.insert(key, full.clone()) }
             return .Some(full)

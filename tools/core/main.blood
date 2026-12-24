@@ -81,8 +81,10 @@ pub fn read_options(words: [str], known: str, valued: str) -> Options fails { Re
     move o
 }
 
-/// Where each line starts and ends, without its line end.
-pub fn lines_of(d: [u8]) -> Vec<(u64, u64)> {
+/// How much `cat` and `sha256` read at a time.
+const PIECE: u64 = 262_144
+
+priv fn whole_lines(d: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let at: u64 = 0
     while at < d.len() {
@@ -118,114 +120,104 @@ pub fn tail_start(d: [u8], n: u64) -> u64 {
     0
 }
 
-priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
-
-pub fn count_words(d: [u8], mut inside: bool) -> u64 {
+/// The words of a text and whether it ends inside one. `inside` says so for what came before.
+pub fn count_words(d: [u8], inside: bool) -> (u64, bool) {
     let n: u64 = 0
-    for c in d {
-        let space = is_space(c)
-        if !space && !inside { n += 1 }
-        inside = !space
+    let before: u32 = if inside { 1 } else { 0 }
+    let blank = std.simd.u8x32.splat(' ')
+    let tab = std.simd.u8x32.splat(9)
+    let five = std.simd.u8x32.splat(5)
+    let at: u64 = 0
+    while at + 32 <= d.len() {
+        let v = std.simd.u8x32.load(d, at)
+        // Tab to carriage return are five bytes in a row. Lower ones wrap around to large numbers.
+        let word = ((v == blank) | (std.simd.u8x32.wrapping_sub(v, tab) < five)).bitmask() ^ 0xffff_ffff
+        n += (word & ((word << 1 | before) ^ 0xffff_ffff)).popcount().to_u64()
+        before = word >> 31
+        at += 32
     }
-    n
+    for i in at..d.len() {
+        let word: u32 = if d[i] == ' ' || (d[i] >= 9 && d[i] <= 13) { 0 } else { 1 }
+        if word == 1 && before == 0 { n += 1 }
+        before = word
+    }
+    (n, before == 1)
 }
 
-/// The number a line starts with, as `sort -n` reads it: blanks, a minus, digits and a decimal part.
-@derive(Copy)
-struct Number { negative: bool, from: u64, dot: u64, end: u64 }
-
-priv fn number_at(d: [u8], from: u64, to: u64) -> Number {
-    let i = from
-    while i < to && (d[i] == ' ' || d[i] == '\t') { i += 1 }
-    let negative = i < to && d[i] == '-'
-    if negative { i += 1 }
-    while i < to && d[i] == '0' { i += 1 }
-    let start = i
-    while i < to && d[i] >= '0' && d[i] <= '9' { i += 1 }
-    let dot = i
-    let end = i
-    if i < to && d[i] == '.' {
-        i += 1
-        while i < to && d[i] >= '0' && d[i] <= '9' {
-            i += 1
-            if d[i - 1] != '0' { end = i }
+pub fn sorted(d: [u8], reverse: bool, numeric: bool, once: bool) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let order: lines.Order = if !numeric { .Bytes } else if once { .NumberOnly } else { .Number }
+    let parts = lines.sort(d, lines.split(d), order)
+    let out = std.tasks.par_map_dynamic(parts, 1) { rows =>
+        let size: u64 = 0
+        for r in rows { size += r.to - r.from + 1 }
+        let text = std.bytes.Bytes.with_capacity(size)
+        for k in 0..rows.len() {
+            let i = if reverse { rows.len() - 1 - k } else { k }
+            let r = rows[i]
+            // Of equal lines, only the first.
+            if once && i > 0 && (if numeric { lines.same_number(d, rows[i - 1], r) } else { std.bytes.eq(d[rows[i - 1].from..rows[i - 1].to], d[r.from..r.to]) }) { continue }
+            text.push_bytes(d[r.from..r.to])
+            text.push_byte('\n')
         }
+        text
     }
-    Number { negative: negative && (dot > start || end > dot), from: start, dot, end }
-}
-
-/// Compares digit by digit, so no number is too long.
-priv fn compare_numbers(d: [u8], a: Number, b: Number) -> Ordering {
-    if a.negative != b.negative { return if a.negative { .Less } else { .Greater } }
-    let (x, y) = if a.negative { (b, a) } else { (a, b) }
-    let (p, q) = (x.dot - x.from, y.dot - y.from)
-    if p != q { return p.cmp(q) }
-    let whole = std.bytes.cmp(d[x.from..x.dot], d[y.from..y.dot])
-    if !(whole is .Equal) { return whole }
-    std.bytes.cmp(d[x.dot..x.end], d[y.dot..y.end])
-}
-
-/// One line to sort. `head` settles most comparisons: the line's first eight bytes, or its number cut to three
-/// decimals. Both order as the lines do.
-@derive(Copy)
-struct Row { head: u64, from: u64, to: u64 }
-
-priv fn head_of(d: [u8], from: u64, to: u64, numeric: bool) -> u64 {
-    let head: u64 = 0
-    if !numeric {
-        for i in 0..8 { head = (head << 8) | (if from + i < to { d[from + i].to_u64() } else { 0 }) }
-        return head
-    }
-    let n = number_at(d, from, to)
-    // Longer numbers all count as the largest here and are compared digit by digit.
-    if n.dot - n.from > 15 { head = 1u64 << 62 } else {
-        for i in n.from..n.dot { head = head * 10 + (d[i] - '0').to_u64() }
-        for i in 1..4 { head = head * 10 + (if n.dot + i < n.end { (d[n.dot + i] - '0').to_u64() } else { 0 }) }
-    }
-    if n.negative { (1u64 << 63) - head } else { (1u64 << 63) + head }
-}
-
-priv fn by_key(d: [u8], numeric: bool, a: Row, b: Row) -> Ordering {
-    if a.head != b.head { a.head.cmp(b.head) } else if numeric { compare_numbers(d, number_at(d, a.from, a.to), number_at(d, b.from, b.to)) } else { std.bytes.cmp(d[a.from..a.to], d[b.from..b.to]) }
-}
-
-pub fn sorted(d: [u8], reverse: bool, numeric: bool, once: bool) -> std.bytes.Bytes {
-    let rows = Vec.with_capacity<Row>(std.bytes.count_byte(d, '\n') + 1)
-    for (from, to) in lines_of(d) { rows.push(Row { head: head_of(d, from, to, numeric), from, to }) }
-    rows.sort_by { x, y =>
-        let (a, b) = if reverse { (y, x) } else { (x, y) }
-        if a.head != b.head { a.head.cmp(b.head) } else {
-            let k = by_key(d, numeric, a, b)
-            if !(k is .Equal) { k } else if once || !numeric { x.from.cmp(y.from) } else { std.bytes.cmp(d[a.from..a.to], d[b.from..b.to]) }
-        }
-    }
-    let out = std.bytes.Bytes.with_capacity(d.len() + 1)
-    for i in 0..rows.len() {
-        if once && i > 0 && by_key(d, numeric, rows[i - 1], rows[i]) is .Equal { continue }
-        out.push_bytes(d[rows[i].from..rows[i].to])
-        out.push_byte('\n')
-    }
+    if reverse { out.reverse() }
     out
 }
 
-pub fn joined(d: [u8], count: bool, repeated: bool, single: bool) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    let rows = lines_of(d)
-    let i: u64 = 0
-    while i < rows.len() {
-        let line = d[rows[i].0..rows[i].1]
-        let n: u64 = 1
-        while i + n < rows.len() && std.bytes.eq(line, d[rows[i + n].0..rows[i + n].1]) { n += 1 }
-        i += n
-        if (repeated && n == 1) || (single && n > 1) { continue }
-        if count {
-            for _k in std.text.decimal_len(n)..4 { out.push_byte(' ') }
-            out.push_u64(n)
-            out.push_byte(' ')
-        }
-        out.push_bytes(line)
-        out.push_byte('\n')
+/// Equal lines that follow each other: one of them, and how many.
+@derive(Copy)
+struct Run { from: u64, to: u64, count: u64 }
+
+struct Joined { first: Run, last: Run, middle: std.bytes.Bytes, single: bool }
+
+priv fn put_run(mut out: std.bytes.Bytes, d: [u8], r: Run, count: bool, repeated: bool, single: bool) {
+    if r.count == 0 || (repeated && r.count == 1) || (single && r.count > 1) { return }
+    if count {
+        for _k in std.text.decimal_len(r.count)..4 { out.push_byte(' ') }
+        out.push_u64(r.count)
+        out.push_byte(' ')
     }
+    out.push_bytes(d[r.from..r.to])
+    out.push_byte('\n')
+}
+
+/// Joins each piece by itself. Only the runs at its two ends can go on in the next.
+pub fn joined(d: [u8], count: bool, repeated: bool, single: bool) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(lines.pieces(d, lines.share(d.len())), 1) { p =>
+        let none = Run { from: 0, to: 0, count: 0 }
+        let j = Joined { first: none, last: none, middle: std.bytes.Bytes.with_capacity(p.1 - p.0), single: true }
+        let run = none
+        let at = p.0
+        while at < p.1 {
+            let end = std.bytes.find_byte(d, at, p.1, '\n')
+            if run.count > 0 && std.bytes.eq(d[run.from..run.to], d[at..end]) { run.count += 1 } else {
+                if run.count > 0 { if j.single { j.first = run; j.single = false } else { put_run(mut j.middle, d, run, count, repeated, single) } }
+                run = Run { from: at, to: end, count: 1 }
+            }
+            at = end + 1
+        }
+        if j.single { j.first = run } else { j.last = run }
+        j
+    }
+    let out: Vec<std.bytes.Bytes> = []
+    let open = Run { from: 0, to: 0, count: 0 }
+    for p in move parts {
+        let edge = std.bytes.Bytes.new()
+        if open.count > 0 && std.bytes.eq(d[open.from..open.to], d[p.first.from..p.first.to]) { open.count += p.first.count } else {
+            put_run(mut edge, d, open, count, repeated, single)
+            open = p.first
+        }
+        if !p.single {
+            put_run(mut edge, d, open, count, repeated, single)
+            open = p.last
+        }
+        out.push(move edge)
+        out.push(move p.middle)
+    }
+    let edge = std.bytes.Bytes.new()
+    put_run(mut edge, d, open, count, repeated, single)
+    out.push(move edge)
     out
 }
 
@@ -242,31 +234,51 @@ pub fn read_list(list: str) -> Vec<(u64, u64)> fails { Refused } {
     out
 }
 
-pub fn cut(d: [u8], list: Vec<(u64, u64)>, fields: bool, sep: u8) -> std.bytes.Bytes {
+pub fn cut(d: [u8], list: Vec<(u64, u64)>, fields: bool, sep: u8) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(lines.pieces(d, lines.share(d.len())), 1) { p => cut_piece(d[p.0..p.1], list, fields, sep) }
+}
+
+priv fn meant(list: Vec<(u64, u64)>, k: u64) -> bool {
+    for (a, b) in list { if k >= a && k <= b { return true } }
+    false
+}
+
+priv fn cut_piece(d: [u8], list: Vec<(u64, u64)>, fields: bool, sep: u8) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(d.len() + 1)
-    for (from, to) in lines_of(d) {
-        if fields && std.bytes.find_byte(d, from, to, sep) == to {
-            out.push_bytes(d[from..to])
+    let last: u64 = 0
+    for (_a, b) in list { last = std.num.max(last, b) }
+    let from: u64 = 0
+    while from < d.len() {
+        if !fields {
+            let to = std.bytes.find_byte(d, from, d.len(), '\n')
+            for k in 1..std.num.min(last, to - from) + 1 { if meant(list, k) { out.push_byte(d[from + k - 1]) } }
             out.push_byte('\n')
+            from = to + 1
             continue
         }
-        let at = from
         let k: u64 = 1
+        let at = from
         let any = false
-        while at <= to {
-            let end = if fields { std.bytes.find_byte(d, at, to, sep) } else { at + 1 }
-            if !fields && at == to { break }
-            let meant = false
-            for (a, b) in list { if k >= a && k <= b { meant = true } }
-            if meant {
-                if any && fields { out.push_byte(sep) }
+        loop {
+            let end = at
+            while end < d.len() && d[end] != sep && d[end] != '\n' { end += 1 }
+            let ends = end >= d.len() || d[end] == '\n'
+            // A line without the separator is printed whole.
+            if meant(list, k) || (ends && k == 1) {
+                if any { out.push_byte(sep) }
                 out.push_bytes(d[at..end])
                 any = true
             }
+            at = end + 1
+            if ends { break }
             k += 1
-            at = if fields { end + 1 } else { end }
+            if k > last {
+                at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+                break
+            }
         }
         out.push_byte('\n')
+        from = at
     }
     out
 }
@@ -311,6 +323,14 @@ priv fn load_all(files: Vec<str>, lines: bool) -> std.bytes.Bytes needs { std.sy
     text
 }
 
+priv fn say_all(parts: Vec<std.bytes.Bytes>) needs { std.sys.Stdio } fails { std.sys.IoError } { for p in parts { if p.len() > 0 { say(p.view_of())? } } }
+
+/// The input as one text of whole lines: a single file as it is, several joined.
+priv fn input(files: Vec<str>) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if files.len() == 1 && files[0] != "-" { return lines.open(files[0])? }
+    std.ReadMap.from_bytes(load_all(files, true)?)
+}
+
 priv fn or_input(files: Vec<str>) -> Vec<str> { if files.is_empty() { ["-"] } else { files.clone() } }
 
 priv fn say(d: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } { let _ = std.sys.Stdio.write_out_or_broken_pipe(d)? }
@@ -343,17 +363,60 @@ priv fn head(files: Vec<str>, n: u64) needs { std.sys.Fs, std.sys.Stdio } fails 
     }
 }
 
-/// Adds a piece's lines, words and bytes, and empties it.
-priv fn count(mut text: std.bytes.Bytes, mut sums: (u64, u64, u64), mut inside: bool, words_too: bool) {
-    sums.0 += std.bytes.count_byte(text.view_of(), '\n')
-    if words_too { sums.1 += count_words(text.view_of(), mut inside) }
-    sums.2 += text.len()
-    text.clear()
+/// Counts a file's lines, words and bytes. A piece starts and ends anywhere, so a word cut in two is counted once.
+priv fn count_file(path: str, words_too: bool, lines_too: bool) -> (u64, u64, u64) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let about = std.sys.Fs.stat_fd(fd)?
+    let sums: (u64, u64, u64) = (0, 0, 0)
+    if !(about.kind is .File) || about.len < lines.LARGE {
+        let text = std.bytes.Bytes.new()
+        let inside = false
+        while std.sys.Fs.read_some(fd, mut text)? > 0 {
+            let (n, open) = count_words(text.view_of(), inside)
+            inside = open
+            sums = (sums.0 + std.bytes.count_byte(text.view_of(), '\n'), sums.1 + n, sums.2 + text.len())
+            text.clear()
+        }
+        return sums
+    }
+    // More than a few readers wait for each other.
+    let n = std.num.min<u64>(lines.share(about.len), 6)
+    let size = about.len / n + 1
+    let starts: Vec<u64> = [i * size for i in 0..n]
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let sum: (u64, u64, u64) = (0, 0, 0)
+        let text = std.bytes.Bytes.with_capacity(PIECE)
+        let to = std.num.min(from + size, about.len)
+        let inside = false
+        if from > 0 && words_too {
+            if (std.sys.Fs.read_at(fd, from - 1, 1, mut text) ?? 0) == 1 { inside = count_words(text.view_of(), false).1 }
+            text.clear()
+        }
+        let at = from
+        while at < to {
+            let got = std.sys.Fs.read_at(fd, at, std.num.min(PIECE, to - at), mut text) ?? 0
+            if got == 0 { break }
+            if lines_too { sum.0 += std.bytes.count_byte(text.view_of(), '\n') }
+            if words_too {
+                let (words, open) = count_words(text.view_of(), inside)
+                sum.1 += words
+                inside = open
+            }
+            sum.2 += got
+            at += got
+            text.clear()
+        }
+        sum
+    }
+    for (a, b, c) in parts { sums = (sums.0 + a, sums.1 + b, sums.2 + c) }
+    if sums.2 != about.len { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    sums
 }
 
 /// Reads a file from its end.
 priv fn tail_file(path: str, n: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let size = std.sys.Fs.stat(path)?.len
+    let size = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let piece: u64 = 65_536
@@ -367,18 +430,22 @@ priv fn tail_file(path: str, n: u64) needs { std.sys.Fs, std.sys.Stdio } fails {
     }
 }
 
-priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
     match tool {
         "cat" => {
             let o = read_options(words, "", "")?
+            let text = std.bytes.Bytes.with_capacity(PIECE)
             for f in or_input(o.files) {
-                let text = std.bytes.Bytes.new()
                 if f == "-" { while std.sys.Stdio.read_in(mut text)? > 0 {
                     say(text.view_of())?
                     text.clear()
                 } } else {
-                    std.sys.Fs.read_into(f, mut text)?
-                    say(text.view_of())?
+                    let fd = std.sys.Fs.open(f, .Read)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    while std.sys.Fs.read_some_max(fd, mut text, PIECE)? > 0 {
+                        say(text.view_of())?
+                        text.clear()
+                    }
                 }
             }
         }
@@ -414,12 +481,13 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails {
                     let text = std.bytes.Bytes.new()
                     let words_too = !some || o.flags.contains("w")
                     if all[i] == "-" {
-                        while std.sys.Stdio.read_in(mut text)? > 0 { count(mut text, mut sums, mut inside, words_too) }
-                    } else {
-                        let fd = std.sys.Fs.open(all[i], .Read)?
-                        defer std.sys.Fs.close_quiet(move fd)
-                        while std.sys.Fs.read_some(fd, mut text)? > 0 { count(mut text, mut sums, mut inside, words_too) }
-                    }
+                        while std.sys.Stdio.read_in(mut text)? > 0 {
+                            let (n, open): (u64, bool) = if words_too { count_words(text.view_of(), inside) } else { (0, false) }
+                            inside = open
+                            sums = (sums.0 + std.bytes.count_byte(text.view_of(), '\n'), sums.1 + n, sums.2 + text.len())
+                            text.clear()
+                        }
+                    } else { sums = count_file(all[i], words_too, !some || o.flags.contains("l"))? }
                     totals = (totals.0 + sums.0, totals.1 + sums.1, totals.2 + sums.2)
                 }
                 for (letter, n) in [("l", sums.0), ("w", sums.1), ("c", sums.2)] {
@@ -434,26 +502,29 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails {
         }
         "sort" => {
             let o = read_options(words, "rnu", "")?
-            let text = load_all(o.files, true)?
-            say(sorted(text.view_of(), o.flags.contains("r"), o.flags.contains("n"), o.flags.contains("u")).view_of())?
+            let text = input(o.files)?
+            defer lines.close(move text)
+            say_all(sorted(text.view_of(), o.flags.contains("r"), o.flags.contains("n"), o.flags.contains("u")))?
         }
         "uniq" => {
             let o = read_options(words, "cdu", "")?
             if o.files.len() > 1 { fail Refused { why: "uniq reads one file and writes none" } }
-            let text = load_all(o.files, false)?
-            say(joined(text.view_of(), o.flags.contains("c"), o.flags.contains("d"), o.flags.contains("u")).view_of())?
+            let text = input(o.files)?
+            defer lines.close(move text)
+            say_all(joined(text.view_of(), o.flags.contains("c"), o.flags.contains("d"), o.flags.contains("u")))?
         }
         "cut" => {
             let o = read_options(words, "", "dfc")?
             if o.flags != "f" && o.flags != "c" { fail Refused { why: "cut needs -f LIST or -c LIST" } }
             let list = read_list(o.list)?
-            let text = load_all(o.files, true)?
-            say(cut(text.view_of(), list, o.flags == "f", o.separator).view_of())?
+            let text = input(o.files)?
+            defer lines.close(move text)
+            say_all(cut(text.view_of(), list, o.flags == "f", o.separator))?
         }
         "tac" => {
             let o = read_options(words, "", "")?
             let text = load_all(o.files, true)?
-            let rows = lines_of(text.view_of())
+            let rows = whole_lines(text.view_of())
             let out = std.bytes.Bytes.with_capacity(text.len())
             for i in 0..rows.len() {
                 let (from, to) = rows[rows.len() - 1 - i]
@@ -466,7 +537,7 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails {
             let o = read_options(words, "", "")?
             let text = load_all(o.files, true)?
             let out = std.bytes.Bytes.with_capacity(text.len())
-            for (from, to) in lines_of(text.view_of()) {
+            for (from, to) in whole_lines(text.view_of()) {
                 for i in 0..to - from { out.push_byte(text.view_of()[to - 1 - i]) }
                 out.push_byte('\n')
             }
@@ -499,10 +570,21 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio } fails {
         "sha256" => {
             let o = read_options(words, "", "")?
             for f in or_input(o.files) {
-                let text = std.bytes.Bytes.new()
-                load(f, mut text)?
+                let h = std.crypto.Sha256.new()
+                let text = std.bytes.Bytes.with_capacity(PIECE)
+                if f == "-" { while std.sys.Stdio.read_in(mut text)? > 0 {
+                    h.update(text.view_of())
+                    text.clear()
+                } } else {
+                    let fd = std.sys.Fs.open(f, .Read)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    while std.sys.Fs.read_some_max(fd, mut text, PIECE)? > 0 {
+                        h.update(text.view_of())
+                        text.clear()
+                    }
+                }
                 let line = ""
-                for b in std.crypto.sha256(text.view_of()) {
+                for b in h.finish() {
                     line.push("0123456789abcdef"[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
                     line.push("0123456789abcdef"[(b & 15).to_u64()..(b & 15).to_u64() + 1])
                 }
@@ -525,7 +607,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let words = std.os.args()
     let tool: str = if words.is_empty() { "--help" } else { words[0].clone() }
     try {
-        if tool == "--help" || tool == "-h" { say(HELP)? } else if tool == "--version" { say("core 0.1.0\n")? } else { run(tool, words[1..])? }
+        if tool == "--help" || tool == "-h" { say(HELP)? } else if tool == "--version" { say("core 0.1.0\n")? } else { provide { std.os.Libc, std.tasks.PoolTasks } { run(tool, words[1..])? } }
         0
     } catch {
         Refused { why } => {

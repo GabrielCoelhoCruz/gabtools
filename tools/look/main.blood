@@ -104,6 +104,9 @@ pub fn search(text: [u8], m: regex.Matcher, keep: u64, width: u64) -> (u64, Vec<
     (total, move hits)
 }
 
+/// The text after a byte order mark, which some Windows editors put first.
+priv fn unmarked(d: [u8]) -> [u8] { if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { d[3..d.len()] } else { d } }
+
 /// A zero byte near the start marks a file that isn't text.
 priv fn is_binary(text: [u8]) -> bool {
     let near = std.num.min<u64>(text.len(), 8_192)
@@ -114,21 +117,35 @@ pub fn search_file(path: str, m: regex.Matcher, keep: u64, width: u64) -> Found 
     let text = std.bytes.Bytes.new()
     let read = try { std.sys.Fs.read_into(path, mut text)?; true } catch { std.sys.IoError { .. } => false }
     if !read || is_binary(text.view_of()) { return Found { path: path.clone(), total: 0, hits: [], unreadable: !read } }
-    let (total, hits) = search(text.view_of(), m, keep, width)
-    Found { path: path.clone(), total, hits, unreadable: false }
+    let (total, hits) = search(unmarked(text.view_of()), m, keep, width)
+    Found { path: if total > 0 { path.clone() } else { "" }, total, hits, unreadable: false }
 }
 
-pub fn list_files(roots: Vec<str>, all: bool) -> Vec<str> needs { std.sys.Fs } {
-    let opts = walk.Options.new(roots)
-    opts.hidden = all
-    opts.no_ignore = all
-    let w = walk.Walk.new(opts)
-    let files: Vec<str> = []
-    while w.next() is .Some(e) {
-        if !(e.kind is .File) { continue }
-        files.push(if e.path.starts_with("./") { e.path[2..e.path.len()].clone() } else { e.path.clone() })
+pub fn list_files(roots: Vec<str>, all: bool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    [f.path.clone() for f in tree.files(roots, all)]
+}
+
+/// One large file, its pieces side by side. The lines before a piece are only counted if one of its hits is shown.
+pub fn search_large(path: str, m: regex.Matcher, keep: u64, width: u64) -> Found needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let text = lines.open(path)?
+    defer lines.close(move text)
+    let d = unmarked(text.view_of())
+    let out = Found { path: path.clone(), total: 0, hits: [], unreadable: false }
+    if is_binary(d) { return out }
+    let pieces = lines.pieces(d, lines.share(d.len()))
+    let parts = std.tasks.par_map_dynamic(pieces, 1) { p => search(d[p.0..p.1], m, keep, width) }
+    let before: u64 = 0
+    let counted: u64 = 0
+    for i in 0..parts.len() {
+        out.total += parts[i].0
+        for h in parts[i].1 {
+            if out.hits.len() >= keep { break }
+            before += std.bytes.count_byte(d[counted..pieces[i].0], '\n')
+            counted = pieces[i].0
+            out.hits.push(Hit { line: before + h.line, text: h.text.clone() })
+        }
     }
-    files
+    out
 }
 
 /// The files with matches, and one line that says what is missing.
@@ -195,7 +212,7 @@ priv fn print_ranges(ranges: Vec<Range>, width: u64) needs { std.sys.Fs, std.sys
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("look", "look 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("look", "look 0.2.0", std.os.args())?
         if args.words.is_empty() {
             std.sys.Stdio.eprintln("look: name a pattern, or FILE:FROM-TO. See look --help")
             return 2
@@ -210,10 +227,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         for p in roots { let _ = std.sys.Fs.stat(p)? }
         if roots.is_empty() { roots.push(".") }
         let m = regex.Matcher.compile(regex_text(args.words[0], args.fixed, args.ignore_case), regex.CompileOptions { budget: .Runtime })?
-        let files = list_files(roots, args.all)
-        let found = provide { std.tasks.PoolTasks } {
-            std.tasks.par_map_dynamic(files, 8) { path => search_file(path, m, args.per_file, args.width) }
+        let found = provide { std.os.Libc, std.tasks.PoolTasks } {
+            let files = list_files(roots, args.all)
+            if files.len() == 1 { let one: Vec<Found> = [search_large(files[0], m, args.per_file, args.width)?]; one } else { std.tasks.par_map_dynamic(files, 8) { path => search_file(path, m, args.per_file, args.width) } }
         }
+        found.retain { f => f.total > 0 || f.unreadable }
+        found.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(render(found, args.lines))?
         if (found.any { f => f.total > 0 }) { 0 } else { 1 }
     } catch {
