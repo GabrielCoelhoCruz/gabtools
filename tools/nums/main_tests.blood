@@ -1,0 +1,24 @@
+namespace nums
+
+test "a small list" {
+    let out = report(read("1\n2\n3\n4\n", 0, .None))
+    for want in ["count   4\n", "sum     10\n", "min     1\n", "max     4\n", "mean    2.5\n", "median  2.5\n"] { assert out.contains(want) }
+}
+
+test "a column of a table" {
+    assert read("a 1  5\nb 2  7\n", 3, .None).values == [5.0f64, 7.0f64]
+    assert read("a,1,5\nb,,7\n", 2, .Some(',')).values == [1.0f64]
+}
+
+test "words that aren't numbers are counted" {
+    let r = read("x 1 nan 2e3\n", 0, .None)
+    assert r.values == [1.0f64, 2000.0f64] && r.skipped == 2
+}
+
+test "small numbers survive beside large ones" {
+    assert report(read("1e16\n1\n-1e16\n", 0, .None)).contains("sum     1\n")
+}
+
+test "nothing to count" {
+    assert report(read("", 0, .None)) == "no numbers, 0 other words\n"
+}

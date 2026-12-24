@@ -1,0 +1,60 @@
+/// `fetch`: gets a page or file over https and follows redirects.
+///
+/// Its TLS is Blood's own, which nobody has audited. Don't send passwords or tokens with it.
+namespace fetch
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "o", help: "Write to this new file", default: "")
+    out: str,
+    @cli.Command(short: "i", help: "Print the reply's headers too")
+    headers: bool,
+    @cli.Command(positional: true, help: "https://...")
+    urls: Vec<str>,
+}
+
+/// The reply as text: status and headers only when asked for.
+pub fn render(r: http.ClientResponse, headers: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if headers {
+        out.push_str("${r.status} ${r.url}\n")
+        for h in r.headers.entries() { out.push_str("${h.name}: ${std.text.from_utf8_lossy(h.value)}\n") }
+        out.push_byte('\n')
+    }
+    out.push_bytes(r.body)
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let args = cli.parse_versioned<Args>("fetch", "fetch 0.1.0", std.os.args())?
+        if args.urls.len() != 1 {
+            std.sys.Stdio.eprintln("fetch: name one https address")
+            return 2
+        }
+        if args.out != "" && std.sys.Fs.exists(args.out)? {
+            std.sys.Stdio.eprintln("fetch: ${args.out} is already there")
+            return 1
+        }
+        let r = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            try { http.execute_with_redirects(http.ClientRequest.get(args.urls[0]).with_header("User-Agent", "fetch/0.1")?, http.RedirectConfig {})? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("fetch: no reply. Is the address right, and https?")
+                    return 1
+                }
+            }
+        }
+        if args.out == "" { let _ = std.sys.Stdio.write_out_or_broken_pipe(render(r, args.headers).view_of())? } else { std.sys.Fs.write(args.out, r.body)? }
+        if r.status >= 400 {
+            std.sys.Stdio.eprintln("fetch: the server answered ${r.status}")
+            return 1
+        }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("fetch: cannot write ${path}")
+            1
+        }
+        u => cli.report(u),
+    }
+}

@@ -1,0 +1,60 @@
+/// `shrink`: gzip files, or unpack them with `-d`. It keeps the original and never replaces a file.
+namespace shrink
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "d", help: "Unpack")
+    unpack: bool,
+    @cli.Command(short: "l", help: "Level, 1 to 9", default: "6")
+    level: u64,
+    @cli.Command(positional: true, help: "Files")
+    paths: Vec<str>,
+}
+
+/// The most that a file may unpack to.
+const MOST: u64 = 8_589_934_592
+
+pub enum Refusal { NotGz { path: str }, There { path: str }, Broken { path: str } }
+
+/// Where the result goes.
+pub fn target(path: str, unpack: bool) -> str fails { Refusal } {
+    if !unpack { return "${path}.gz" }
+    if !path.ends_with(".gz") || path.ends_with("/.gz") || path == ".gz" { fail .NotGz { path: path.clone() } }
+    path[0..path.len() - 3].clone()
+}
+
+/// Packs or unpacks one file and says what that did to its size.
+pub fn convert(path: str, unpack: bool, level: u64) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let to = target(path, unpack)?
+    if std.sys.Fs.exists(to)? { fail Refusal.There { path: to } }
+    let from = std.sys.Fs.read(path)?
+    let made: Vec<u8> = if unpack {
+        try { std.compress.gzip.decompress(from, MOST)? } catch { _ => fail Refusal.Broken { path: path.clone() } }
+    } else { std.compress.gzip.compress_level(from, std.num.clamp<u64>(level, 1, 9).to_u8()) }
+    let after = made.len()
+    std.sys.Fs.write(to, made)?
+    "${to}  ${from.len()} -> ${after} bytes\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("shrink", "shrink 0.1.0", std.os.args())?
+        if args.paths.is_empty() {
+            std.sys.Stdio.eprintln("shrink: name a file. See shrink --help")
+            return 2
+        }
+        for p in args.paths { std.sys.Stdio.write_out(convert(p, args.unpack, args.level)?)? }
+        0
+    } catch {
+        Refusal.NotGz { path } => complain("${path} doesn't end in .gz")
+        Refusal.There { path } => complain("${path} is already there")
+        Refusal.Broken { path } => complain("${path} isn't a whole gzip file")
+        std.sys.IoError { path, .. } => complain("cannot read or write ${path}")
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("shrink: ${what}")
+    1
+}

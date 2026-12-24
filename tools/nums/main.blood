@@ -1,0 +1,104 @@
+/// `nums`: what a list of numbers looks like: count, sum, range, mean, middle and tails.
+namespace nums
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "c", help: "Read only this column, from 1 (0 = every word)", default: "0")
+    column: u64,
+    @cli.Command(short: "s", help: "What separates columns (default: blanks)", default: "")
+    separator: str,
+    @cli.Command(positional: true, help: "Files (default: standard input)")
+    paths: Vec<str>,
+}
+
+pub struct Read {
+    values: Vec<f64>
+    skipped: u64
+}
+
+priv fn take(mut r: Read, word: [u8]) {
+    if word.len() == 0 { return }
+    try {
+        let x = std.num.parse_f64_bytes(word)?
+        // `nan` and `inf` are words in a log, not measurements.
+        if x - x == 0.0 { r.values.push(x) } else { r.skipped += 1 }
+    } catch { std.Malformed { .. } => r.skipped += 1 }
+}
+
+/// Reads the numbers of `text`. Without a separator, any run of blanks separates.
+pub fn read(text: [u8], column: u64, separator: Option<u8>) -> Read {
+    let r = Read { values: [], skipped: 0 }
+    let from: u64 = 0
+    let field: u64 = 1
+    for i in 0..text.len() + 1 {
+        let c = if i < text.len() { text[i] } else { '\n' }
+        let cut = c == '\n' || c == '\r' || (if separator is .Some(s) { c == s } else { c == ' ' || c == '\t' })
+        if !cut { continue }
+        let empty = i == from
+        if column == 0 || field == column { take(mut r, text[from..i]) }
+        if c == '\n' { field = 1 } else if !empty || separator is .Some(_) { field += 1 }
+        from = i + 1
+    }
+    r
+}
+
+/// The value below which `share` of the sorted values lie, between the two nearest.
+pub fn quantile(sorted: [f64], share: f64) -> f64 {
+    let place = share * (sorted.len() - 1).to_f64()
+    let low = std.num.min<u64>(place.to_u64(), sorted.len() - 1)
+    let high = std.num.min<u64>(low + 1, sorted.len() - 1)
+    sorted[low] + (sorted[high] - sorted[low]) * (place - low.to_f64())
+}
+
+pub fn report(move r: Read) -> str {
+    if r.values.is_empty() { return "no numbers, ${r.skipped} other words\n" }
+    let v = r.values
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = v.len().to_f64()
+    let sum: f64 = 0.0
+    // Neumaier's sum keeps what a plain one rounds away.
+    let lost: f64 = 0.0
+    for x in v {
+        let t = sum + x
+        lost += if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum }
+        sum = t
+    }
+    sum += lost
+    let mean = sum / n
+    let spread: f64 = 0.0
+    for x in v { spread += (x - mean) * (x - mean) }
+    let out = "count   ${v.len()}\n"
+    for (name, x) in [("sum", sum), ("min", v[0]), ("max", v[v.len() - 1]), ("mean", mean), ("median", quantile(v, 0.5)), ("p90", quantile(v, 0.9)), ("p99", quantile(v, 0.99)), ("stddev", (spread / n).sqrt())] {
+        out.push(name)
+        for _i in name.len()..8 { out.push(" ") }
+        std.text.push_f64_trimmed(mut out, x, 6)
+        out.push("\n")
+    }
+    if r.skipped > 0 { out.push("skipped ${r.skipped} words\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("nums", "nums 0.1.0", std.os.args())?
+        if args.separator.len() > 1 {
+            std.sys.Stdio.eprintln("nums: a separator is one byte")
+            return 2
+        }
+        let text = std.bytes.Bytes.new()
+        if args.paths.is_empty() { while std.sys.Stdio.read_in(mut text)? > 0 {} }
+        for p in args.paths {
+            std.sys.Fs.read_into(p, mut text)?
+            text.push_byte('\n')
+        }
+        let sep: Option<u8> = if args.separator.is_empty() { .None } else { .Some(args.separator.byte(0)) }
+        std.sys.Stdio.write_out(report(read(text.view_of(), args.column, sep)))?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("nums: cannot read ${path}")
+            1
+        }
+        u => cli.report(u),
+    }
+}

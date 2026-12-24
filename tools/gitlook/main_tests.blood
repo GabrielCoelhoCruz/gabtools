@@ -1,0 +1,19 @@
+namespace gitlook
+
+test "a clean checkout says so" {
+    assert render_changes([], 10) == "clean\n"
+}
+
+test "changes add up and long lists are cut" {
+    let list: Vec<Change> = []
+    for p in ["a", "b"] { list.push(Change { code: " M", path: p.clone(), added: 2, deleted: 1, counted: true }) }
+    assert render_changes(list, 1) == "2 changed, +4 -2\n   M a  +2 -1\n  (1 more)\n"
+}
+
+test "a folder without git is refused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/x")?
+        let said: Option<str> = try answer("/x", 5, 5)
+        assert said is .None
+    }
+}

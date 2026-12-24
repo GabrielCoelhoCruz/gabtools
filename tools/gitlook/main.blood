@@ -1,0 +1,120 @@
+/// `gitlook`: where a git checkout stands, in one short answer: branch, changed files with their line counts, and
+/// the last commits. It only reads, and starts no other program.
+namespace gitlook
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "n", help: "Commits shown", default: "5")
+    commits: u64,
+    @cli.Command(short: "f", help: "Files shown", default: "40")
+    files: u64,
+    @cli.Command(positional: true, help: "Folder (default: this one)")
+    paths: Vec<str>,
+}
+
+pub struct Change {
+    code: str
+    path: str
+    added: u64
+    deleted: u64
+    counted: bool
+}
+
+/// Larger files are listed without their lines being counted.
+const LARGE: u64 = 4_000_000
+
+/// The file as the last commit has it, or nothing.
+priv fn before(mut store: git.object.Store, tree: Option<git.Oid>, path: str) -> Vec<u8> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(t) = tree else { return [] }
+    let found: Option<git.object.TreeEntry> = try store.read_tree_path(t, path)
+    let .Some(entry) = found else { return [] }
+    store.read_blob(entry.oid)?
+}
+
+priv fn is_text(d: [u8]) -> bool {
+    let near = std.num.min<u64>(d.len(), 8_000)
+    d.len() <= LARGE && std.bytes.find_byte(d, 0, near, 0) == near
+}
+
+/// The changes since the last commit, staged or not.
+pub fn changes(repo: git.Repo, mut store: git.object.Store, tree: Option<git.Oid>) -> Vec<Change> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let opts = git.status.Options.default()
+    opts.recurse_untracked_dirs = false
+    let out: Vec<Change> = []
+    for e in git.status.status(repo, opts)? {
+        let c = Change { code: e.xy(), path: e.path.clone(), added: 0, deleted: 0, counted: false }
+        if !e.path.ends_with("/") {
+            let old = try { before(mut store, tree, e.path)? } catch { _ => [] }
+            let new = try { std.sys.Fs.read(std.path.join(repo.root, e.path))? } catch { std.sys.IoError { .. } => [] }
+            if is_text(old) && is_text(new) {
+                let s = diff.stats(diff.diff_lines(old, new))
+                c.added = s.added
+                c.deleted = s.deleted
+                c.counted = true
+            }
+        }
+        out.push(c)
+    }
+    out
+}
+
+pub fn render_changes(list: Vec<Change>, most: u64) -> str {
+    if list.is_empty() { return "clean\n" }
+    let added: u64 = 0
+    let deleted: u64 = 0
+    for c in list {
+        added += c.added
+        deleted += c.deleted
+    }
+    let out = "${list.len()} changed, +${added} -${deleted}\n"
+    for i in 0..std.num.min(most, list.len()) {
+        let c = list[i]
+        out.push("  ${c.code} ${c.path}")
+        if c.counted { out.push("  +${c.added} -${c.deleted}") }
+        out.push("\n")
+    }
+    if list.len() > most { out.push("  (${list.len() - most} more)\n") }
+    out
+}
+
+pub fn answer(folder: str, commits: u64, files: u64) -> str needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(folder)?
+    let store = git.object.Store.open(repo)?
+    let head = git.refs.resolve_head(repo)?
+    let branch = git.refs.head_branch(repo)? ?? "no branch"
+    let tree: Option<git.Oid> = if head is .Some(h) { .Some(store.read_commit(h)?.tree) } else { .None }
+    let out = "${repo.root}  ${branch}\n${render_changes(changes(repo, mut store, tree)?, files)}"
+    if head is .Some(h) {
+        if commits > 0 {
+            let w = git.rev.Walk.new(git.rev.WalkOptions { max_count: commits })
+            w.push(h)
+            for c in w.walk(mut store)? {
+                let day = std.time.format_rfc3339(std.time.Timestamp { ns: c.commit.committer.timestamp * 1_000_000_000 })
+                out.push("${c.oid.short_hex(8)} ${day[0..10]} ${c.commit.author.name}: ${c.commit.summary}\n")
+            }
+        }
+    } else { out.push("no commits yet\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("gitlook", "gitlook 0.1.0", std.os.args())?
+        let folder: str = if args.paths.is_empty() { "." } else { args.paths[0].clone() }
+        let text = try { answer(folder, args.commits, args.files)? } catch {
+            git.Error.NotARepo => return complain("not a git checkout")
+            std.sys.IoError { path, .. } => return complain("cannot read ${path}")
+            _ => return complain("this checkout has something I can't read. Use git")
+        }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read ${path}")
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gitlook: ${what}")
+    1
+}

@@ -1,0 +1,7 @@
+namespace fetch
+
+test "headers are printed only when asked for" {
+    let r = http.ClientResponse { status: 200, body: b"hi", url: "https://x" }
+    assert render(r, false).to_str()? == "hi"
+    assert render(r, true).to_str()? == "200 https://x\n\nhi"
+}

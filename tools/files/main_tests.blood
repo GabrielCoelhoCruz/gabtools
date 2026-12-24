@@ -1,0 +1,21 @@
+namespace files
+
+test "a glob meets the name, a word any part of the path" {
+    assert wanted("src/app.ts", "app.ts", "*.ts") && !wanted("src/app.tsx", "app.tsx", "*.ts")
+    assert wanted("src/App.ts", "App.ts", "src/app")
+    assert wanted("src/a/b.ts", "b.ts", "src/**/*.ts") && !wanted("lib/b.ts", "b.ts", "src/**/*.ts")
+    assert wanted("x", "x", "")
+}
+
+test "the largest comes first and the rest is counted" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        std.sys.write_text("/r/small", "1")?
+        std.sys.write_text("/r/large", "12345")?
+        std.sys.write_text("/r/.hidden", "123")?
+        let found = list(["/r"], "", false, .Size)
+        assert render(found, .Size, 0) == "5\t/r/large\n1\t/r/small\n"
+        assert render(found, .Size, 1) == "5\t/r/large\n(1 of 2 files; -n 0 shows all)\n"
+        assert list(["/r"], "", true, .Name).len() == 3
+    }
+}

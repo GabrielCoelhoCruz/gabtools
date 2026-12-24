@@ -1,0 +1,92 @@
+/// `files`: lists files by name, largest or newest first, and says how many there are.
+namespace files
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "a", help: "Also hidden and git-ignored files")
+    all: bool,
+    @cli.Command(short: "b", help: "Largest first, with sizes")
+    big: bool,
+    @cli.Command(short: "t", help: "Newest first, with times")
+    recent: bool,
+    @cli.Command(short: "n", help: "Files shown (0 = all)", default: "100")
+    lines: u64,
+    @cli.Command(positional: true, help: "[GLOB or part of a name] [FOLDER]...")
+    words: Vec<str>,
+}
+
+pub struct File {
+    path: str
+    size: u64
+    changed: i64
+}
+
+pub enum Order { Name, Size, Time }
+
+/// Whether a file is meant: a glob if there is a star or question mark, else a part of its path, in any case.
+pub fn wanted(rel: str, name: str, pattern: str) -> bool {
+    if pattern == "" { return true }
+    if !pattern.contains("*") && !pattern.contains("?") { return std.text.lower(rel).contains(std.text.lower(pattern)) }
+    walk.glob_at(pattern, 0, if pattern.contains("/") { rel } else { name }, 0, .Sensitive)
+}
+
+pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File> needs { std.sys.Fs } {
+    let opts = walk.Options.new(roots)
+    opts.hidden = all
+    opts.no_ignore = all
+    let w = walk.Walk.new(opts)
+    let found: Vec<File> = []
+    while w.next() is .Some(e) {
+        if !(e.kind is .File) || !wanted(e.rel, e.name, pattern) { continue }
+        let f = File { path: if e.path.starts_with("./") { e.path[2..e.path.len()].clone() } else { e.path.clone() }, size: 0, changed: 0 }
+        if !(order is .Name) {
+            if (try std.sys.Fs.stat(f.path)) is .Ok(s) {
+                f.size = s.len
+                f.changed = s.modified.ns
+            }
+        }
+        found.push(f)
+    }
+    match order {
+        .Name => {}
+        .Size => found.sort_by { a, b => b.size.cmp(a.size) }
+        .Time => found.sort_by { a, b => b.changed.cmp(a.changed) }
+    }
+    found
+}
+
+pub fn render(found: Vec<File>, order: Order, lines: u64) -> str {
+    let shown = if lines == 0 { found.len() } else { std.num.min(lines, found.len()) }
+    let out = ""
+    for i in 0..shown {
+        match order {
+            .Name => {}
+            .Size => out.push("${found[i].size}\t")
+            .Time => out.push("${std.time.format_rfc3339(std.time.Timestamp { ns: found[i].changed / 1_000_000_000 * 1_000_000_000 })}\t")
+        }
+        out.push("${found[i].path}\n")
+    }
+    if shown < found.len() { out.push("(${shown} of ${found.len()} files; -n 0 shows all)\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("files", "files 0.1.0", std.os.args())?
+        // One word that names a folder is where to look, not what for.
+        let only_folder = args.words.len() == 1 && (std.sys.Fs.exists(args.words[0]) ?? false) && std.sys.Fs.stat(args.words[0])?.kind is .Dir
+        let pattern: str = if args.words.is_empty() || only_folder { "" } else { args.words[0].clone() }
+        let roots: Vec<str> = if only_folder { args.words.clone() } else if args.words.len() > 1 { args.words[1..].to_vec() } else { ["."] }
+        for r in roots { let _ = std.sys.Fs.stat(r)? }
+        let order: Order = if args.big { .Size } else if args.recent { .Time } else { .Name }
+        let found = list(roots, pattern, args.all, order)
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(render(found, order, args.lines))?
+        if found.is_empty() { 1 } else { 0 }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("files: cannot read ${path}")
+            2
+        }
+        u => cli.report(u),
+    }
+}

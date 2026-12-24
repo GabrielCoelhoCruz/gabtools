@@ -1,0 +1,139 @@
+/// `weigh`: which folders and files are large. It adds up file lengths, so sparse and cloned files count in full.
+namespace weigh
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "n", help: "Folders and files shown", default: "15")
+    lines: u64,
+    @cli.Command(positional: true, help: "Folder (default: this one)")
+    paths: Vec<str>,
+}
+
+pub struct Item {
+    path: str
+    size: u64
+}
+
+/// What one folder holds itself, without the folders in it.
+pub struct Listed {
+    folders: Vec<str>
+    files: Vec<Item>
+    unreadable: bool
+}
+
+pub struct Total {
+    folders: Vec<Item>
+    files: Vec<Item>
+    size: u64
+    count: u64
+    unreadable: u64
+}
+
+priv fn list(folder: str) -> Listed needs { std.sys.Fs } {
+    let l = Listed { folders: [], files: [], unreadable: false }
+    let .Ok(entries) = (try std.sys.Fs.list(folder)) else {
+        l.unreadable = true
+        return l
+    }
+    for e in entries {
+        let path = std.path.join(folder, e.name)
+        if e.kind is .Dir { l.folders.push(move path) } else if e.kind is .File {
+            if (try std.sys.Fs.stat(path)) is .Ok(s) { l.files.push(Item { path, size: s.len }) } else { l.unreadable = true }
+        }
+    }
+    l
+}
+
+/// Reads a tree level by level, each on all processors, and adds every file to all folders above it.
+pub fn measure(root: str) -> Total needs { std.sys.Fs, std.tasks.Tasks } {
+    let t = Total { folders: [], files: [], size: 0, count: 0, unreadable: 0 }
+    let parents: Vec<u64> = []
+    let level: Vec<str> = [root.clone()]
+    let above: Vec<u64> = [0]
+    while !level.is_empty() {
+        let lists = std.tasks.par_map_dynamic(level, 4) { path => list(path) }
+        let next: Vec<str> = []
+        let next_above: Vec<u64> = []
+        for i in 0..lists.len() {
+            let own = t.folders.len()
+            let size: u64 = 0
+            for f in lists[i].files {
+                size += f.size
+                t.count += 1
+                t.files.push(Item { path: f.path.clone(), size: f.size })
+            }
+            if lists[i].unreadable { t.unreadable += 1 }
+            t.folders.push(Item { path: level[i].clone(), size })
+            parents.push(above[i])
+            for d in lists[i].folders {
+                next.push(d.clone())
+                next_above.push(own)
+            }
+        }
+        level = move next
+        above = move next_above
+        // Only the largest files are ever shown.
+        if t.files.len() > 100_000 { t.files.sort_by { a, b => b.size.cmp(a.size) }; t.files.truncate(1_000) }
+    }
+    // Folders come after the one they are in, so from the end each is complete when it is added on.
+    let i = t.folders.len()
+    while i > 1 {
+        i -= 1
+        let size = t.folders[i].size
+        t.folders[parents[i]].size += size
+    }
+    t.size = t.folders[0].size
+    t.folders.sort_by { a, b => b.size.cmp(a.size) }
+    t.files.sort_by { a, b => b.size.cmp(a.size) }
+    t
+}
+
+pub fn human(n: u64) -> str {
+    let units = ["B", "KB", "MB", "GB", "TB"]
+    let x = n.to_f64()
+    let u: u64 = 0
+    while x >= 999.5 && u < 4 {
+        x = x / 1000.0
+        u += 1
+    }
+    let out = ""
+    std.text.push_f64(mut out, x, if u == 0 || x >= 99.95 { 0 } else { 1 })
+    "${out} ${units[u]}"
+}
+
+pub fn render(t: Total, lines: u64) -> str {
+    let out = "${human(t.size)} in ${t.count} files"
+    if t.unreadable > 0 { out.push(", ${t.unreadable} folders not fully readable") }
+    out.push("\n\nFOLDERS\n")
+    for i in 1..std.num.max<u64>(std.num.min(lines + 1, t.folders.len()), 1) { push_item(mut out, t.folders[i]) }
+    out.push("\nFILES\n")
+    for i in 0..std.num.min(lines, t.files.len()) { push_item(mut out, t.files[i]) }
+    out
+}
+
+priv fn push_item(mut out: str, x: Item) {
+    let size = human(x.size)
+    for _i in std.num.min<u64>(size.len(), 9)..9 { out.push(" ") }
+    out.push("${size}  ${x.path}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("weigh", "weigh 0.1.0", std.os.args())?
+        if args.paths.len() > 1 {
+            std.sys.Stdio.eprintln("weigh: name one folder")
+            return 2
+        }
+        let root: str = if args.paths.is_empty() { "." } else { args.paths[0].clone() }
+        let _ = std.sys.Fs.list(root)?
+        let t = provide { std.tasks.PoolTasks } { measure(root) }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(render(t, args.lines))?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("weigh: cannot read ${path}")
+            1
+        }
+        u => cli.report(u),
+    }
+}

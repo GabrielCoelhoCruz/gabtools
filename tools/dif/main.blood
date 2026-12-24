@@ -1,0 +1,40 @@
+/// `dif`: what changed between two files, as a unified diff. It ends with 0 if they are the same, 1 if not.
+namespace dif
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "s", help: "Only count the changed lines")
+    short: bool,
+    @cli.Command(short: "U", help: "Unchanged lines around a change", default: "3")
+    around: u64,
+    @cli.Command(positional: true, help: "OLD NEW")
+    paths: Vec<str>,
+}
+
+pub fn count(old: [u8], new: [u8]) -> str {
+    let s = diff.stats(diff.diff_lines(old, new))
+    "+${s.added} -${s.deleted}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("dif", "dif 0.1.0", std.os.args())?
+        if args.paths.len() != 2 {
+            std.sys.Stdio.eprintln("dif: name two files")
+            return 2
+        }
+        let old = std.sys.Fs.read(args.paths[0])?
+        let new = std.sys.Fs.read(args.paths[1])?
+        if std.bytes.eq(old, new) { return 0 }
+        if args.short { std.sys.Stdio.write_out(count(old, new))? } else {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(diff.format_unified(old, new, args.paths[0], args.paths[1], args.around).view_of())?
+        }
+        1
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("dif: cannot read ${path}")
+            2
+        }
+        u => cli.report(u),
+    }
+}

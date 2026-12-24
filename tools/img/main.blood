@@ -1,0 +1,96 @@
+/// `img`: says what pictures are, or makes one smaller or another format.
+///
+/// `img a.png b.jpg` prints size and format. `img a.png -o b.jpg -m 1200` writes a copy.
+namespace img
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "o", help: "Write the picture here: .png .jpg .webp .gif .bmp .qoi", default: "")
+    out: str,
+    @cli.Command(short: "m", help: "Longest side of the copy (0 = as it is)", default: "0")
+    most: u64,
+    @cli.Command(short: "q", help: "JPEG quality, 1 to 100", default: "85")
+    quality: u64,
+    @cli.Command(positional: true, help: "Pictures")
+    paths: Vec<str>,
+}
+
+pub enum Refusal { Kind { path: str }, There { path: str } }
+
+priv fn name_of(f: image.Format) -> str {
+    match f { .Png => "png", .Jpeg => "jpeg", .Gif => "gif", .Webp => "webp", .Bmp => "bmp", .Qoi => "qoi", .Ppm => "ppm" }
+}
+
+pub fn describe(path: str, bytes: [u8]) -> str fails { image.Error } {
+    let h = image.inspect(bytes, image.Caps.default())?
+    let alpha = if h.has_alpha { ", transparent" } else { "" }
+    "${path}  ${h.w}x${h.h} ${name_of(h.format)}${alpha}, ${bytes.len()} bytes\n"
+}
+
+/// The size that fits into a square of `most`, never larger than the picture.
+pub fn fit(w: u32, h: u32, most: u64) -> (u32, u32) {
+    let long = std.num.max<u32>(w, h).to_u64()
+    if most == 0 || long <= most { return (w, h) }
+    let (a, b) = ((w.to_u64() * most + long / 2) / long, (h.to_u64() * most + long / 2) / long)
+    (std.num.max<u64>(a, 1).to_u32(), std.num.max<u64>(b, 1).to_u32())
+}
+
+pub fn convert(bytes: [u8], to: str, most: u64, quality: u64) -> Vec<u8> fails { image.Error, Refusal } {
+    let src = image.decode(bytes, image.Caps.default())?
+    let (w, h) = fit(src.w, src.h, most)
+    let made = if w == src.w && h == src.h { move src } else { image.resample(src, w, h, .Lanczos)? }
+    let name = std.text.ascii_lower_str(to)
+    if name.ends_with(".png") { return image.png_encode(made)? }
+    if name.ends_with(".jpg") || name.ends_with(".jpeg") {
+        // JPEG has no transparency, so what shines through is white.
+        return image.jpeg_encode_420(image.flatten_rgba(made, 0xffffff)?, std.num.clamp<u64>(quality, 1, 100).to_u32())?
+    }
+    if name.ends_with(".webp") { return image.webp_encode(made)? }
+    if name.ends_with(".gif") { return image.gif_encode(made)? }
+    if name.ends_with(".bmp") { return image.bmp_encode(made)? }
+    if name.ends_with(".qoi") { return image.qoi_encode(made)? }
+    fail Refusal.Kind { path: to.clone() }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("img", "img 0.1.0", std.os.args())?
+        if args.paths.is_empty() || (args.out != "" && args.paths.len() != 1) {
+            std.sys.Stdio.eprintln("img: name pictures, or one picture and -o FILE. See img --help")
+            return 2
+        }
+        if args.out != "" {
+            if std.sys.Fs.exists(args.out)? { fail Refusal.There { path: args.out.clone() } }
+            let from = std.sys.Fs.read(args.paths[0])?
+            let made = convert(from, args.out, args.most, args.quality)?
+            let line = describe(args.out, made)?
+            std.sys.Fs.write(args.out, made)?
+            std.sys.Stdio.write_out(line)?
+            return 0
+        }
+        let code: u8 = 0
+        for p in args.paths {
+            let bytes = std.sys.Fs.read(p)?
+            let line = try { describe(p, bytes)? } catch { _ => "" }
+            if line == "" {
+                std.sys.Stdio.eprintln("img: ${p} isn't a picture that I know")
+                code = 1
+            }
+            std.sys.Stdio.write_out(line)?
+        }
+        code
+    } catch {
+        Refusal.Kind { path } => complain("I can't write ${path}: use .png .jpg .webp .gif .bmp or .qoi")
+        Refusal.There { path } => complain("${path} is already there")
+        image.Error.PixelLimit { w, h } => complain("${w}x${h} is too large for me")
+        image.Error.Malformed => complain("the picture is damaged")
+        image.Error.Unsupported => complain("this picture, or this conversion, is of a kind that I don't know")
+        std.sys.IoError { path, .. } => complain("cannot read or write ${path}")
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("img: ${what}")
+    1
+}

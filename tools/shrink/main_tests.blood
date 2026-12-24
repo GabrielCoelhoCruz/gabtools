@@ -1,0 +1,31 @@
+namespace shrink
+
+test "a file comes back as it was" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a", "hello ".repeat(1000))?
+        let _ = convert("/a", false, 6)?
+        assert std.sys.Fs.read("/a.gz")?.len() < 200
+        std.sys.Fs.rename("/a", "/b")?
+        let _ = convert("/a.gz", true, 6)?
+        assert std.sys.Fs.read_text("/a")? == "hello ".repeat(1000)
+    }
+}
+
+test "a file that is there is kept" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a", "new")?
+        std.sys.write_text("/a.gz", "old")?
+        let done: Option<str> = try convert("/a", false, 6)
+        assert done is .None
+        assert std.sys.Fs.read_text("/a.gz")? == "old"
+    }
+}
+
+test "damage is refused and leaves nothing behind" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.gz", "not gzip")?
+        let done: Option<str> = try convert("/a.gz", true, 6)
+        assert done is .None
+        assert !std.sys.Fs.exists("/a")?
+    }
+}

@@ -1,0 +1,31 @@
+namespace jslook
+
+priv fn shown(text: str, under: str, lines: u64) -> str fails { std.json.Bad } {
+    let s = Seen { shapes: Map.new(), records: 0 }
+    read(mut s, text)?
+    render(s, under, lines)
+}
+
+test "every path is shown once with its count" {
+    assert shown("{\"a\":[{\"b\":1},{\"b\":2}]}", "", 0)? == "1 records, 4 paths\n.  object x1\n.a  array x1\n.a[]  object x2\n.a[].b  number x2  1\n"
+}
+
+test "lines of JSONL are records, and types add up" {
+    let out = shown("{\"a\":1}\n{\"a\":\"x\"}\n{\"a\":null}\n", "", 0)?
+    assert out.starts_with("3 records")
+    assert out.contains(".a  number|string|null x3  1\n")
+}
+
+test "odd keys are quoted and long values cut" {
+    let out = shown("{\"a b\":\"${"x".repeat(500)}\"}", "", 0)?
+    assert out.contains(".\"a b\"  string x1  \"xxx") && out.contains("...\n") && out.len() < 200
+}
+
+test "one part, and a limit" {
+    assert shown("{\"a\":{\"b\":1},\"c\":2}", ".a", 0)? == "1 records, 4 paths\n.a  object x1\n.a.b  number x1  1\n"
+    assert shown("{\"a\":1,\"c\":2}", "", 1)?.contains("(2 more paths")
+}
+
+test "broken JSON is refused" {
+    assert (try shown("{\"a\":", "", 0)) is .Err(_)
+}

@@ -1,0 +1,122 @@
+/// `jslook`: shows what is in a JSON or JSONL file without printing it: every path once, its type, how often it
+/// occurs and one example.
+namespace jslook
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "n", help: "Paths shown (0 = all)", default: "80")
+    lines: u64,
+    @cli.Command(short: "p", help: "Only paths that start like this, such as .items[]", default: "")
+    under: str,
+    @cli.Command(positional: true, help: "Files (default: standard input)")
+    paths: Vec<str>,
+}
+
+pub struct Shape {
+    kinds: str
+    count: u64
+    example: str
+}
+
+pub struct Seen {
+    shapes: Map<str, Shape>
+    records: u64
+}
+
+/// Deeper values are counted with their parents but not opened.
+const DEEPEST: u64 = 64
+const EXAMPLE: u64 = 60
+
+priv fn kind_name(k: std.json.Kind) -> str {
+    match k { .Null => "null", .Bool => "bool", .Number => "number", .Str => "string", .Array => "array", .Object => "object" }
+}
+
+/// The start of a value as it is written.
+priv fn example_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let raw = c.raw()?
+    let short = std.text.from_utf8_lossy(raw[..std.num.min<u64>(raw.len(), EXAMPLE)])
+    if raw.len() > EXAMPLE { short.push("...") }
+    short
+}
+
+/// A key as a path writes it. One with other characters than a name's is quoted.
+priv fn step(key: str) -> str {
+    let d: [u8] = key
+    let plain = d.len() > 0
+    for c in d { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { plain = false } }
+    if plain { ".${key}" } else { ".${std.json.encode<str>(key)}" }
+}
+
+pub fn visit(mut s: Seen, path: str, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    let kind = c.kind()?
+    let name = kind_name(kind)
+    let i = s.shapes.ensure_str(path, Shape { kinds: "", count: 0, example: "" })
+    let example = if kind is .Object || kind is .Array || !s.shapes.values_view()[i].example.is_empty() || kind is .Null { "" } else { example_of(c)? }
+    s.shapes.with_value_mut(i) { mut x =>
+        x.count += 1
+        if !x.kinds.contains(name) {
+            if x.kinds != "" { x.kinds.push("|") }
+            x.kinds.push(name)
+        }
+        if example != "" { x.example = example.clone() }
+    }
+    if depth >= DEEPEST { return }
+    let inside = c
+    if kind is .Object {
+        while inside.next_field()? is .Some(f) { visit(mut s, "${path}${step(f.key_str()?)}", f.value, depth + 1)? }
+    }
+    if kind is .Array {
+        while inside.next_elem()? is .Some(e) { visit(mut s, "${path}[]", e, depth + 1)? }
+    }
+}
+
+/// Every value of `text`, one after the other, as in JSONL.
+pub fn read(mut s: Seen, text: [u8]) fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(text)
+    while docs.next_doc()? is .Some(d) {
+        s.records += 1
+        visit(mut s, "", d, 0)?
+    }
+}
+
+pub fn render(s: Seen, under: str, lines: u64) -> str {
+    let out = "${s.records} records, ${s.shapes.len()} paths\n"
+    let left: u64 = 0
+    let shown: u64 = 0
+    s.shapes.for_each { path, x =>
+        if path.starts_with(under) {
+            if lines > 0 && shown >= lines { left += 1 } else {
+                shown += 1
+                let name = if path == "" { "." } else { path.clone() }
+                let example = if x.example == "" { "" } else { "  ${x.example}" }
+                out.push("${name}  ${x.kinds} x${x.count}${example}\n")
+            }
+        }
+    }
+    if left > 0 { out.push("(${left} more paths; -n 0 shows all, -p PATH one part)\n") }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("jslook", "jslook 0.1.0", std.os.args())?
+        let s = Seen { shapes: Map.new(), records: 0 }
+        if args.paths.is_empty() {
+            let text = std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut text)? > 0 {}
+            read(mut s, text.view_of())?
+        }
+        for p in args.paths { read(mut s, std.sys.Fs.read(p)?)? }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(render(s, args.under, args.lines))?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read ${path}")
+        std.json.Bad { at, expected, .. } => complain("not JSON at byte ${at}: expected ${expected}")
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("jslook: ${what}")
+    1
+}

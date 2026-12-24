@@ -1,0 +1,6 @@
+namespace dif
+
+test "changed lines are counted" {
+    assert count("a\nb\nc\n", "a\nx\nc\nd\n") == "+2 -1\n"
+    assert count("a\n", "a\n") == "+0 -0\n"
+}

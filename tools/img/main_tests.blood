@@ -1,0 +1,33 @@
+namespace img
+
+/// A picture of one color.
+priv fn plain(w: u32, h: u32, rgba: [u8; 4]) -> image.Image {
+    let pixels: Vec<u8> = []
+    for _i in 0..w.to_u64() * h.to_u64() { for c in rgba { pixels.push(c) } }
+    image.Image { w, h, pixels }
+}
+
+test "the long side is cut, and nothing grows" {
+    assert fit(4000, 3000, 1200) == (1200u32, 900u32)
+    assert fit(3000, 4000, 1200) == (900u32, 1200u32)
+    assert fit(100, 50, 1200) == (100u32, 50u32)
+    assert fit(5000, 1, 100) == (100u32, 1u32)
+}
+
+test "a copy has the size and format that were asked for" {
+    let png = image.png_encode(plain(40, 20, [200, 10, 10, 255]))?
+    let made = convert(png, "x.JPG", 10, 90)?
+    assert describe("x", made)?.starts_with("x  10x5 jpeg, ")
+}
+
+test "what is transparent becomes white in a JPEG" {
+    let png = image.png_encode(plain(16, 16, [0, 0, 0, 0]))?
+    let back = image.decode(convert(png, "x.jpg", 0, 95)?, image.Caps.default())?
+    assert back.pixels[0] > 250 && back.pixels[1] > 250
+}
+
+test "an unknown format is refused" {
+    let png = image.png_encode(plain(2, 2, [1, 2, 3, 255]))?
+    let made: Option<Vec<u8>> = try convert(png, "x.tiff", 0, 90)
+    assert made is .None
+}
