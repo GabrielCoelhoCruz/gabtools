@@ -1,0 +1,189 @@
+/// Writing values as JSON, byte for byte as jq 1.7.1 does.
+namespace gabjq
+
+@derive(Copy)
+pub struct Style {
+    /// Blanks for each level. 0 keeps everything on one line.
+    indent: u64 = 2
+    tab: bool = false
+    sorted: bool = false
+    ascii: bool = false
+}
+
+pub const COMPACT: Style = Style { indent: 0, tab: false, sorted: false, ascii: false }
+
+pub fn write(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64, mut out: std.bytes.Bytes) {
+    if depth > DEEPEST { h.too_deep = true; return }
+    match v.kind {
+        .Null => out.push_str("null")
+        .False => out.push_str("false")
+        .True => out.push_str("true")
+        .Num => {
+            let x = std.f64.from_bits(v.b)
+            if x - x != 0.0 { h.changed = true }
+            push_f64(mut out, x)
+        }
+        .Digits => out.push_bytes(h.text.view_range(v.b, v.b + v.a.to_u64()))
+        .DocDigits => push_digits(mut out, bytes(h, doc, v))
+        .Str | .DocStr => std.json.push_str_bytes_with(mut out, bytes(h, doc, v), std.json.PutStrOptions { escape_del: true, escape_non_ascii: s.ascii })
+        .DocEscaped => {
+            let from = h.text.len()
+            let x = plain(mut h, doc, v)
+            std.json.push_str_bytes_with(mut out, bytes(h, doc, x), std.json.PutStrOptions { escape_del: true, escape_non_ascii: s.ascii })
+            h.text.truncate(from)
+        }
+        .DocList | .DocObject => {
+            let n = doc.node(v.b)
+            if !n.odd && s.indent == 0 && !s.sorted && !s.ascii { out.push_bytes(doc.text[n.at.to_u64()..n.end.to_u64()]) } else if n.kind is .DocList { write_node_list(mut h, doc, v, s, depth, mut out) } else if s.sorted || n.slow { write_members(mut h, doc, v, s, depth, mut out) } else { write_node_object(mut h, doc, v, s, depth, mut out) }
+        }
+        .List => {
+            if v.a == 0 { out.push_str("[]"); return }
+            out.push_byte('[')
+            for i in 0..size(v) {
+                if i > 0 { out.push_byte(',') }
+                line(mut out, s, depth + 1)
+                write(mut h, doc, h.cells[v.b + i], s, depth + 1, mut out)
+            }
+            line(mut out, s, depth)
+            out.push_byte(']')
+        }
+        .Object => write_members(mut h, doc, v, s, depth, mut out)
+    }
+}
+
+@inline
+priv fn line(mut out: std.bytes.Bytes, s: Style, depth: u64) {
+    if s.indent == 0 { return }
+    out.push_byte('\n')
+    for _i in 0..depth * s.indent { out.push_byte(if s.tab { '\t' } else { ' ' }) }
+}
+
+priv fn write_node_list(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64, mut out: std.bytes.Bytes) {
+    if v.a == 0 { out.push_str("[]"); return }
+    out.push_byte('[')
+    let at = v.b + 1
+    for i in 0..v.a {
+        if i > 0 { out.push_byte(',') }
+        line(mut out, s, depth + 1)
+        write(mut h, doc, at_node(doc, at), s, depth + 1, mut out)
+        at = doc.behind(at)
+    }
+    line(mut out, s, depth)
+    out.push_byte(']')
+}
+
+priv fn write_node_object(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64, mut out: std.bytes.Bytes) {
+    if v.a == 0 { out.push_str("{}"); return }
+    out.push_byte('{')
+    let at = v.b + 1
+    for i in 0..v.a {
+        if i > 0 { out.push_byte(',') }
+        line(mut out, s, depth + 1)
+        write(mut h, doc, at_node(doc, at), s, depth + 1, mut out)
+        out.push_byte(':')
+        if s.indent > 0 { out.push_byte(' ') }
+        write(mut h, doc, at_node(doc, at + 1), s, depth + 1, mut out)
+        at = doc.behind(at + 1)
+    }
+    line(mut out, s, depth)
+    out.push_byte('}')
+}
+
+priv fn write_members(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64, mut out: std.bytes.Bytes) {
+    if v.a == 0 { out.push_str("{}"); return }
+    let all = if s.sorted { sorted_members(mut h, doc, v) } else { members(mut h, doc, v) }
+    out.push_byte('{')
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte(',') }
+        line(mut out, s, depth + 1)
+        write(mut h, doc, all[i].0, s, depth + 1, mut out)
+        out.push_byte(':')
+        if s.indent > 0 { out.push_byte(' ') }
+        write(mut h, doc, all[i].1, s, depth + 1, mut out)
+    }
+    line(mut out, s, depth)
+    out.push_byte('}')
+}
+
+/// A double with as few digits as tell it from its neighbours.
+pub fn push_f64(mut out: std.bytes.Bytes, x: f64) {
+    if x != x { out.push_str("null"); return }
+    if x == std.f64.trunc(x) && x < 1e15 && x > -1e15 {
+        if x == 0.0 && x.to_bits() != 0 { out.push_byte('-') }
+        out.push_i64(x.to_i64())
+        return
+    }
+    let y = if x > std.f64.MAX { std.f64.MAX } else if x < std.f64.MIN { std.f64.MIN } else { x }
+    let text = ""
+    std.text.push_f64_shortest(mut text, y)
+    let (digits, e) = decimal(text)
+    let n = digits.len().to_i64()
+    // How many digits stand before the point.
+    let point = n + e
+    if y < 0.0 { out.push_byte('-') }
+    if point <= -4 || point > n + 15 {
+        out.push_byte(digits[0])
+        if n > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits.view_of()[1..])
+        }
+        out.push_byte('e')
+        out.push_byte(if point > 0 { '+' } else { '-' })
+        let power = if point > 0 { point - 1 } else { 1 - point }
+        if power < 10 { out.push_byte('0') }
+        out.push_i64(power)
+    } else if point <= 0 {
+        out.push_str("0.")
+        for _i in 0..(0 - point).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits)
+    } else if point >= n {
+        out.push_bytes(digits)
+        for _i in 0..(point - n).to_u64() { out.push_byte('0') }
+    } else {
+        out.push_bytes(digits.view_of()[..point.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(digits.view_of()[point.to_u64()..])
+    }
+}
+
+/// A number as it was written. jq keeps its digits but has its own way to write the exponent.
+pub fn push_digits(mut out: std.bytes.Bytes, d: [u8]) {
+    let usual = true
+    let start: u64 = if d[0] == '-' { 1 } else { 0 }
+    for c in d { if c == 'e' || c == 'E' || c == '.' { usual = false } }
+    if usual && (d.len() == start + 1 || d[start] != '0') { out.push_bytes(d); return }
+    let digits: Vec<u8> = []
+    let e: i64 = 0
+    let point = false
+    let at = start
+    while at < d.len() && d[at] != 'e' && d[at] != 'E' {
+        if d[at] == '.' { point = true } else {
+            if d[at] == '0' && digits.is_empty() {} else { digits.push(d[at]) }
+            if point { e -= 1 }
+        }
+        at += 1
+    }
+    if at < d.len() { e += exponent_at(d, at + 1) }
+    if digits.is_empty() { digits.push('0') }
+    if start == 1 { out.push_byte('-') }
+    let n = digits.len().to_i64()
+    let first = e + n - 1
+    if e > 0 || first < -6 {
+        out.push_byte(digits[0])
+        if n > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits.view_of()[1..])
+        }
+        out.push_byte('E')
+        out.push_byte(if first < 0 { '-' } else { '+' })
+        out.push_i64(if first < 0 { 0 - first } else { first })
+    } else if e == 0 { out.push_bytes(digits) } else if n + e > 0 {
+        out.push_bytes(digits.view_of()[..(n + e).to_u64()])
+        out.push_byte('.')
+        out.push_bytes(digits.view_of()[(n + e).to_u64()..])
+    } else {
+        out.push_str("0.")
+        for _i in 0..(0 - n - e).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits)
+    }
+}

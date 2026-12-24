@@ -1,0 +1,567 @@
+/// Values that a filter makes, kept side by side in a heap that is emptied after each input.
+///
+/// Nothing in it changes once a value points to it. A longer list or object may use the room behind an old one: the
+/// old value doesn't see it. So adding to what a `reduce` builds costs no copy.
+namespace gabjq
+
+const NONE: u32 = 0xffff_ffff
+
+/// One member of an object, or a later value for a key that the object had: then `before` is the row it replaces.
+@derive(Copy)
+pub struct Row { key: Value, value: Value, hash: u32, before: u32 }
+
+/// Where the rows of an object lie, and a table from hashes to its newest rows once it is large.
+@derive(Copy)
+struct Rows { start: u32, used: u32, cap: u32, table: u32, mask: u32 }
+
+@derive(Copy)
+pub struct Mark { text: u64, cells: u64, rows: u64, objects: u64, slots: u64 }
+
+pub struct Heap {
+    text: std.bytes.Bytes
+    cells: Vec<Value>
+    rows: Vec<Row>
+    objects: Vec<Rows>
+    slots: Vec<u32>
+    /// The number of the update at hand. A list that it made itself is changed in place.
+    stamp: u64
+    /// The list in the input that was last copied into the heap, to index it.
+    opened: u64
+    opened_as: Value
+    /// How many functions that go down into values are inside each other.
+    deep: u64
+    /// A value was too deep for them or to be written as text. Nothing that came of it may be shown.
+    too_deep: bool
+    /// A number was written that isn't the same when read again: one that is infinite or none.
+    changed: bool
+}
+
+const NOTHING: Value = Value { kind: .Null, a: 0, b: 0 }
+
+pub fn Heap.new() -> Heap { Heap { text: std.bytes.Bytes.new(), cells: [], rows: [], objects: [], slots: [], stamp: 1, opened: std.u64.MAX, opened_as: NOTHING, deep: 0, too_deep: false, changed: false } }
+
+pub fn Heap.mark(h: Heap) -> Mark { Mark { text: h.text.len(), cells: h.cells.len(), rows: h.rows.len(), objects: h.objects.len(), slots: h.slots.len() } }
+
+pub fn Heap.back_to(mut h: Heap, m: Mark) {
+    h.text.truncate(m.text)
+    h.cells.truncate(m.cells)
+    h.rows.truncate(m.rows)
+    h.objects.truncate(m.objects)
+    h.slots.truncate(m.slots)
+    h.opened = std.u64.MAX
+}
+
+@inline
+pub fn yes(b: bool) -> Value { Value { kind: if b { .True } else { .False }, a: 0, b: 0 } }
+
+@inline
+pub fn is_true(v: Value) -> bool { !(v.kind is .Null | .False) }
+
+@inline
+pub fn is_number(v: Value) -> bool { v.kind is .Num | .Digits | .DocDigits }
+
+@inline
+pub fn is_text(v: Value) -> bool { v.kind is .Str | .DocStr | .DocEscaped }
+
+@inline
+pub fn is_list(v: Value) -> bool { v.kind is .List | .DocList }
+
+@inline
+pub fn is_object(v: Value) -> bool { v.kind is .Object | .DocObject }
+
+pub fn kind_name(v: Value) -> str {
+    match v.kind {
+        .Null => "null"
+        .False | .True => "boolean"
+        .Num | .Digits | .DocDigits => "number"
+        .Str | .DocStr | .DocEscaped => "string"
+        .List | .DocList => "array"
+        .Object | .DocObject => "object"
+    }
+}
+
+// Text
+
+/// Puts bytes into the heap as text.
+pub fn Heap.str(mut h: Heap, d: [u8]) -> Value {
+    let from = h.text.len()
+    h.text.push_bytes(d)
+    Value { kind: .Str, a: d.len().to_u32(), b: from }
+}
+
+/// The text from `from` to the end of what was written last.
+pub fn Heap.str_since(h: Heap, from: u64) -> Value { Value { kind: .Str, a: (h.text.len() - from).to_u32(), b: from } }
+
+/// The same text without escapes, so that `bytes` can show it.
+@inline
+pub fn plain(mut h: Heap, doc: Doc, v: Value) -> Value { if v.kind is .DocEscaped { decode(mut h, doc.text[v.b..v.b + v.a.to_u64()]) } else { v } }
+
+/// The bytes of a text without escapes, or of a number as it was written.
+@inline
+pub fn bytes(h: Heap, doc: Doc, v: Value) -> [u8] from { h, doc } {
+    if v.kind is .DocStr | .DocDigits | .DocEscaped { doc.text[v.b..v.b + v.a.to_u64()] } else { h.text.view_range(v.b, v.b + v.a.to_u64()) }
+}
+
+priv fn decode(mut h: Heap, d: [u8]) -> Value {
+    let from = h.text.len()
+    unescape(d, mut h.text)
+    h.str_since(from)
+}
+
+/// Adds a text to the end of the heap's text.
+pub fn push_text(mut h: Heap, doc: Doc, v: Value) {
+    if v.kind is .DocEscaped { let _ = plain(mut h, doc, v) } else if v.kind is .DocStr | .DocDigits { h.text.push_bytes(doc.text[v.b..v.b + v.a.to_u64()]) } else {
+        let to = h.text.len()
+        h.text.resize(to + v.a.to_u64(), 0)
+        h.text.copy_within(to, v.b, v.a.to_u64())
+    }
+}
+
+/// `a` and `b` as one text. If `a` is the last in the heap, `b` just follows.
+pub fn joined(mut h: Heap, doc: Doc, a: Value, b: Value) -> Value {
+    let second = plain(mut h, doc, b)
+    let first = plain(mut h, doc, a)
+    if second.a == 0 { return first }
+    if first.kind is .Str && first.b + first.a.to_u64() == h.text.len() {
+        push_text(mut h, doc, second)
+        return Value { kind: .Str, a: first.a + second.a, b: first.b }
+    }
+    let from = h.text.len()
+    push_text(mut h, doc, first)
+    push_text(mut h, doc, second)
+    h.str_since(from)
+}
+
+/// How many characters a text has.
+pub fn characters(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d { if c & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+// Numbers
+
+/// The number as a double. As in jq, one with more than 17 digits is first cut to 17.
+pub fn to_f64(h: Heap, doc: Doc, v: Value) -> f64 {
+    if v.kind is .Num { return std.f64.from_bits(v.b) }
+    parse_number(bytes(h, doc, v))
+}
+
+pub fn parse_number(d: [u8]) -> f64 {
+    let at: u64 = 0
+    let negative = d.len() > 0 && d[0] == '-'
+    if negative { at = 1 }
+    let first = at
+    let x: u64 = 0
+    while at < d.len() && d[at] >= '0' && d[at] <= '9' && at - first < 16 {
+        x = x * 10 + (d[at] - '0').to_u64()
+        at += 1
+    }
+    if at == d.len() && at - first <= 15 { return if negative { -x.to_f64() } else { x.to_f64() } }
+    let (digits, exponent) = decimal(d)
+    if digits.is_empty() { return if negative { -0.0 } else { 0.0 } }
+    if digits.len() <= 17 { return std.num.parse_f64_bytes(d) ?? 0.0 }
+    // Half to even, on the digits behind the 17th.
+    let up = digits[17] > '5' || (digits[17] == '5' && (digits.len() > 18 || digits[16] % 2 == 1))
+    let e = exponent + (digits.len() - 17).to_i64()
+    let head = std.num.parse_u64(std.text.from_utf8_lossy(digits[..17])) ?? 0
+    if up { head += 1 }
+    let text = "${head}e${e}"
+    let y = std.num.parse_f64(text) ?? std.f64.INFINITY
+    if negative { -y } else { y }
+}
+
+/// The digits of a decimal number without zeros at either end, and the power of ten of the last one.
+pub fn decimal(d: [u8]) -> (Vec<u8>, i64) {
+    let digits: Vec<u8> = []
+    let e: i64 = 0
+    let point = false
+    let at: u64 = if d.len() > 0 && d[0] == '-' { 1 } else { 0 }
+    while at < d.len() && d[at] != 'e' && d[at] != 'E' {
+        if d[at] == '.' { point = true } else {
+            if d[at] != '0' || !digits.is_empty() { digits.push(d[at]) }
+            if point { e -= 1 }
+        }
+        at += 1
+    }
+    if at < d.len() { e += exponent_at(d, at + 1) }
+    while !digits.is_empty() && digits[digits.len() - 1] == '0' {
+        digits.truncate(digits.len() - 1)
+        e += 1
+    }
+    (move digits, e)
+}
+
+priv fn exponent_at(d: [u8], from: u64) -> i64 {
+    let at = from
+    let negative = at < d.len() && d[at] == '-'
+    if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
+    let x: i64 = 0
+    while at < d.len() {
+        x = x * 10 + (d[at] - '0').to_i64()
+        at += 1
+    }
+    if negative { -x } else { x }
+}
+
+priv fn compare_numbers(h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
+    let (x, y) = (to_f64(h, doc, a), to_f64(h, doc, b))
+    if x != x { return .Less }
+    if y != y { return .Greater }
+    if x < y { return .Less }
+    if x > y { return .Greater }
+    // Two written numbers can differ in digits that a double doesn't hold.
+    if a.kind is .Num || b.kind is .Num || (a.a <= 15 && b.a <= 15) { return .Equal }
+    let (p, q) = (bytes(h, doc, a), bytes(h, doc, b))
+    let (m, e) = decimal(p)
+    let (n, f) = decimal(q)
+    if m.is_empty() && n.is_empty() { return .Equal }
+    let up = p[0] != '-'
+    if up != (q[0] != '-') { return if up { .Greater } else { .Less } }
+    let k = if m.len().to_i64() + e != n.len().to_i64() + f { (m.len().to_i64() + e).cmp(n.len().to_i64() + f) } else { std.bytes.cmp(m, n) }
+    if up { k } else { k.reverse() }
+}
+
+// Lists
+
+/// A list of the cells from `from` on, with their head in front.
+priv fn Heap.new_list(mut h: Heap, len: u64, cap: u64) -> Value {
+    h.cells.push(Value { kind: .Null, a: len.to_u32(), b: cap })
+    Value { kind: .List, a: len.to_u32(), b: h.cells.len() }
+}
+
+pub fn Heap.list(mut h: Heap, items: [Value]) -> Value {
+    let v = h.new_list(items.len(), items.len())
+    h.cells.reserve(items.len())
+    for x in items { h.cells.push(x) }
+    v
+}
+
+@inline
+pub fn size(v: Value) -> u64 { v.a.to_u64() }
+
+/// A list as cells of the heap. One from the input is copied, but what it holds is not.
+pub fn open_list(mut h: Heap, doc: Doc, v: Value) -> Value {
+    if v.kind is .List { return v }
+    if h.opened == v.b { return h.opened_as }
+    let out = h.new_list(size(v), size(v))
+    let i = v.b + 1
+    for _k in 0..size(v) {
+        h.cells.push(at_node(doc, i))
+        i = doc.behind(i)
+    }
+    h.opened = v.b
+    h.opened_as = out
+    out
+}
+
+/// Element `i` of a list, which must have one.
+pub fn element(mut h: Heap, doc: Doc, v: Value, i: u64) -> Value {
+    if v.kind is .List { return h.cells[v.b + i] }
+    if i > 8 { return h.cells[open_list(mut h, doc, v).b + i] }
+    let at = v.b + 1
+    for _k in 0..i { at = doc.behind(at) }
+    at_node(doc, at)
+}
+
+/// `a` with the elements of `b` behind it.
+pub fn appended(mut h: Heap, doc: Doc, a: Value, b: Value) -> Value {
+    let more = open_list(mut h, doc, b)
+    if a.a == 0 { return more }
+    if more.a == 0 { return a }
+    let first = open_list(mut h, doc, a)
+    let (n, m) = (size(first), size(more))
+    let head = h.cells[first.b - 1]
+    let to = first
+    if head.a != first.a || head.b & 0xffff_ffff < n + m {
+        let cap = (n + m) * 2
+        to = h.new_list(n, cap)
+        h.cells.reserve(cap)
+        for i in 0..n { h.cells.push(h.cells[first.b + i]) }
+        for _i in n..cap { h.cells.push(NOTHING) }
+    }
+    for i in 0..m { h.cells[to.b + n + i] = h.cells[more.b + i] }
+    h.cells[to.b - 1].a = (n + m).to_u32()
+    Value { kind: .List, a: (n + m).to_u32(), b: to.b }
+}
+
+/// `v` with element `i` changed. Beyond its end the list grows by nulls. One that this update made is changed itself.
+pub fn with_element(mut h: Heap, doc: Doc, v: Value, i: u64, x: Value) -> Value {
+    let old = open_list(mut h, doc, v)
+    let n = size(old)
+    if i < n && h.cells[old.b - 1].b >> 32 == h.stamp && v.kind is .List && h.cells[old.b - 1].a == old.a {
+        h.cells[old.b + i] = x
+        return old
+    }
+    let len = std.num.max<u64>(n, i + 1)
+    let out = h.new_list(len, len)
+    h.cells[out.b - 1].b |= h.stamp << 32
+    h.cells.reserve(len)
+    for k in 0..n { h.cells.push(h.cells[old.b + k]) }
+    for _k in n..len { h.cells.push(NOTHING) }
+    h.cells[out.b + i] = x
+    out
+}
+
+// Objects
+
+@inline
+priv fn seen(v: Value) -> u64 { v.b & 0xffff_ffff }
+
+/// An empty object with room for `cap` members.
+pub fn Heap.object(mut h: Heap, cap: u64) -> Value {
+    let room = std.num.max<u64>(cap, 2)
+    let start = h.rows.len()
+    for _i in 0..room { h.rows.push(Row { key: NOTHING, value: NOTHING, hash: 0, before: NONE }) }
+    let (table, mask): (u32, u32) = if room > 8 {
+        let wide: u64 = 32
+        while wide < room * 2 { wide *= 2 }
+        let from = h.slots.len()
+        h.slots.reserve(wide)
+        for _i in 0..wide { h.slots.push(0) }
+        (from.to_u32(), (wide - 1).to_u32())
+    } else { (NONE, 0) }
+    h.objects.push(Rows { start: start.to_u32(), used: 0, cap: room.to_u32(), table, mask })
+    Value { kind: .Object, a: 0, b: (h.objects.len() - 1) << 32 }
+}
+
+/// The row that holds the key's newest value among the first `n` rows.
+priv fn row_of(h: Heap, doc: Doc, o: Rows, n: u64, key: [u8], hash: u32) -> Option<u64> {
+    let start = o.start.to_u64()
+    if o.table == NONE {
+        let i = n
+        while i > 0 {
+            i -= 1
+            let r = h.rows[start + i]
+            if r.hash == hash && std.bytes.eq(bytes(h, doc, r.key), key) { return .Some(i) }
+        }
+        return .None
+    }
+    let slot = hash & o.mask
+    loop {
+        let got = h.slots[o.table + slot]
+        if got == 0 { return .None }
+        let i = got.to_u64() - 1
+        let r = h.rows[start + i]
+        if r.hash == hash && std.bytes.eq(bytes(h, doc, r.key), key) {
+            while i >= n {
+                let before = h.rows[start + i].before
+                if before == NONE { return .None }
+                i = before.to_u64()
+            }
+            return .Some(i)
+        }
+        slot = (slot + 1) & o.mask
+    }
+}
+
+/// The value of a key in an object.
+pub fn member(mut h: Heap, doc: Doc, v: Value, key: [u8], hash: u32) -> Option<Value> {
+    if v.kind is .DocObject {
+        if doc.node(v.b).slow { return member_in(h, doc, open_object(mut h, doc, v), key, hash) }
+        let at = v.b + 1
+        for _k in 0..v.a {
+            let n = doc.node(at)
+            if n.next == hash && std.bytes.eq(doc.text[n.at.to_u64()..n.end.to_u64()], key) { return .Some(at_node(doc, at + 1)) }
+            at = doc.behind(at + 1)
+        }
+        return .None
+    }
+    member_in(h, doc, v, key, hash)
+}
+
+priv fn member_in(h: Heap, doc: Doc, v: Value, key: [u8], hash: u32) -> Option<Value> {
+    let o = h.objects[v.b >> 32]
+    let .Some(i) = row_of(h, doc, o, seen(v), key, hash) else { return .None }
+    .Some(h.rows[o.start.to_u64() + i].value)
+}
+
+/// The value of a key that is itself a value.
+pub fn member_named(mut h: Heap, doc: Doc, v: Value, key: Value) -> Option<Value> {
+    let k = plain(mut h, doc, key)
+    let object = if v.kind is .DocObject && doc.node(v.b).slow { open_object(mut h, doc, v) } else { v }
+    if object.kind is .Object { return member_in(h, doc, object, bytes(h, doc, k), hash_of(bytes(h, doc, k))) }
+    let hash = hash_of(bytes(h, doc, k))
+    let at = v.b + 1
+    for _i in 0..v.a {
+        let n = doc.node(at)
+        if n.next == hash && std.bytes.eq(doc.text[n.at.to_u64()..n.end.to_u64()], bytes(h, doc, k)) { return .Some(at_node(doc, at + 1)) }
+        at = doc.behind(at + 1)
+    }
+    .None
+}
+
+/// An object of the heap. One from the input is copied, but what it holds is not.
+pub fn open_object(mut h: Heap, doc: Doc, v: Value) -> Value {
+    if v.kind is .Object { return v }
+    let out = h.object(size(v))
+    let at = v.b + 1
+    // It may have more keys than different ones.
+    while at < doc.behind(v.b) {
+        out = with_member(mut h, doc, out, at_node(doc, at), at_node(doc, at + 1))
+        at = doc.behind(at + 1)
+    }
+    out
+}
+
+/// `v` with a key set to a value.
+pub fn with_member(mut h: Heap, doc: Doc, v: Value, name: Value, x: Value) -> Value {
+    let key = plain(mut h, doc, name)
+    let to = open_object(mut h, doc, v)
+    let hash = hash_of(bytes(h, doc, key))
+    let o = h.objects[to.b >> 32]
+    if o.used.to_u64() != seen(to) || o.used == o.cap {
+        to = copied(mut h, doc, to, .None)
+        o = h.objects[to.b >> 32]
+    }
+    let n = seen(to)
+    let old = row_of(h, doc, o, n, bytes(h, doc, key), hash)
+    let place = o.start.to_u64() + n
+    h.rows[place] = if old is .Some(i) { Row { key: h.rows[o.start.to_u64() + i].key, value: x, hash, before: i.to_u32() } } else { Row { key, value: x, hash, before: NONE } }
+    if o.table != NONE {
+        let slot = hash & o.mask
+        loop {
+            let got = h.slots[o.table + slot]
+            if got == 0 || (old is .Some(_) && is_same_key(h, doc, o, got - 1, n)) { break }
+            slot = (slot + 1) & o.mask
+        }
+        h.slots[o.table + slot] = (n + 1).to_u32()
+    }
+    h.objects[to.b >> 32].used += 1
+    Value { kind: .Object, a: if old is .Some(_) { to.a } else { to.a + 1 }, b: to.b + 1 }
+}
+
+priv fn is_same_key(h: Heap, doc: Doc, o: Rows, i: u32, j: u64) -> bool {
+    let (p, q) = (h.rows[(o.start + i).to_u64()], h.rows[o.start.to_u64() + j])
+    p.hash == q.hash && std.bytes.eq(bytes(h, doc, p.key), bytes(h, doc, q.key))
+}
+
+/// A copy with twice the room, without the key `drop`.
+priv fn copied(mut h: Heap, doc: Doc, v: Value, drop: Option<Value>) -> Value {
+    let out = h.object(size(v) * 2 + 2)
+    let n = seen(v)
+    for i in 0..n {
+        let start = h.objects[v.b >> 32].start.to_u64()
+        let r = h.rows[start + i]
+        if r.before != NONE { continue }
+        if drop is .Some(k) { if std.bytes.eq(bytes(h, doc, k), bytes(h, doc, r.key)) { continue } }
+        let x = if n == size(v) { r.value } else { member_in(h, doc, v, bytes(h, doc, r.key), r.hash) ?? NOTHING }
+        out = with_member(mut h, doc, out, r.key, x)
+    }
+    out
+}
+
+pub fn without_member(mut h: Heap, doc: Doc, v: Value, key: Value) -> Value {
+    let k = plain(mut h, doc, key)
+    if member_named(mut h, doc, v, k) is .None { return v }
+    let from = open_object(mut h, doc, v)
+    copied(mut h, doc, from, .Some(k))
+}
+
+/// The members in the order they came in.
+pub fn members(mut h: Heap, doc: Doc, v: Value) -> Vec<(Value, Value)> {
+    let out: Vec<(Value, Value)> = Vec.with_capacity(size(v))
+    if v.kind is .DocObject && !doc.node(v.b).slow {
+        let at = v.b + 1
+        for _k in 0..size(v) {
+            out.push((at_node(doc, at), at_node(doc, at + 1)))
+            at = doc.behind(at + 1)
+        }
+        return out
+    }
+    let o = open_object(mut h, doc, v)
+    let start = h.objects[o.b >> 32].start.to_u64()
+    let n = seen(o)
+    for i in 0..n {
+        let r = h.rows[start + i]
+        if r.before != NONE { continue }
+        out.push((r.key, if n == size(o) { r.value } else { member_in(h, doc, o, bytes(h, doc, r.key), r.hash) ?? NOTHING }))
+    }
+    out
+}
+
+/// The members by key.
+pub fn sorted_members(mut h: Heap, doc: Doc, v: Value) -> Vec<(Value, Value)> {
+    let out = members(mut h, doc, v)
+    for m in mut out { m.0 = plain(mut h, doc, m.0) }
+    out.sort_by { x, y => std.bytes.cmp(bytes(h, doc, x.0), bytes(h, doc, y.0)) }
+    out
+}
+
+/// The elements of a list, or the values of an object.
+pub fn children(mut h: Heap, doc: Doc, v: Value) -> Vec<Value> {
+    if is_object(v) { return [m.1 for m in members(mut h, doc, v)] }
+    let out: Vec<Value> = Vec.with_capacity(size(v))
+    if v.kind is .List { for i in 0..size(v) { out.push(h.cells[v.b + i]) } } else {
+        let at = v.b + 1
+        for _k in 0..size(v) {
+            out.push(at_node(doc, at))
+            at = doc.behind(at)
+        }
+    }
+    out
+}
+
+// Order
+
+priv fn rank(v: Value) -> u8 {
+    match v.kind { .Null => 0, .False => 1, .True => 2, .Num | .Digits | .DocDigits => 3, .Str | .DocStr | .DocEscaped => 4, .List | .DocList => 5, .Object | .DocObject => 6 }
+}
+
+/// jq's order: null, false, true, numbers, texts, lists, objects.
+/// Goes one level down into a value. After a yes, `deep` has to be counted down again.
+pub fn Heap.down(mut h: Heap) -> bool {
+    if h.deep >= DEEPEST { h.too_deep = true }
+    if h.too_deep { return false }
+    h.deep += 1
+    true
+}
+
+pub fn compare(mut h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
+    let (x, y) = (rank(a), rank(b))
+    if x != y { return x.cmp(y) }
+    if x < 3 { return .Equal }
+    if x == 3 { return compare_numbers(h, doc, a, b) }
+    if x == 4 {
+        let p = plain(mut h, doc, a)
+        let q = plain(mut h, doc, b)
+        return std.bytes.cmp(bytes(h, doc, p), bytes(h, doc, q))
+    }
+    if !h.down() { return .Equal }
+    let k = compare_inside(mut h, doc, a, b)
+    h.deep -= 1
+    k
+}
+
+/// Compares two lists or two objects.
+priv fn compare_inside(mut h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
+    if is_list(a) {
+        let p = children(mut h, doc, a)
+        let q = children(mut h, doc, b)
+        for i in 0..std.num.min(p.len(), q.len()) {
+            let k = compare(mut h, doc, p[i], q[i])
+            if !(k is .Equal) { return k }
+        }
+        return p.len().cmp(q.len())
+    }
+    let p = sorted_members(mut h, doc, a)
+    let q = sorted_members(mut h, doc, b)
+    for i in 0..std.num.min(p.len(), q.len()) {
+        let k = std.bytes.cmp(bytes(h, doc, p[i].0), bytes(h, doc, q[i].0))
+        if !(k is .Equal) { return k }
+    }
+    if p.len() != q.len() { return p.len().cmp(q.len()) }
+    for i in 0..p.len() {
+        let k = compare(mut h, doc, p[i].1, q[i].1)
+        if !(k is .Equal) { return k }
+    }
+    .Equal
+}
+
+pub fn same(mut h: Heap, doc: Doc, a: Value, b: Value) -> bool {
+    if is_number(a) && is_number(b) {
+        let x = to_f64(h, doc, a)
+        if x != x { return false }
+    }
+    compare(mut h, doc, a, b) is .Equal
+}

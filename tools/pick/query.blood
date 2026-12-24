@@ -1,0 +1,92 @@
+/// What to look for, in the words fzf understands.
+namespace pick
+
+@derive(Copy, Eq)
+pub enum Kind { Fuzzy, Exact, Boundary, Prefix, Suffix, Equal }
+
+/// One word of a query. `unless`: a line with it is out.
+pub struct Term { kind: Kind, unless: bool, text: Vec<u32>, ascii: bool, cased: bool }
+
+@derive(Copy, Eq)
+pub enum Case { Smart, Respect, Ignore }
+
+/// A query as groups, all of which must match. A group matches if one of its terms does.
+///
+/// Words between blanks: `foo` its letters in this order, `'foo` just so, `'foo'` as a whole word, `^foo` at the start,
+/// `foo$` at the end, `!foo` not at all. `a | b` is either. `\ ` is a blank inside of a word.
+pub fn parse(query: str, exact: bool, case: Case) -> Vec<Vec<Term>> {
+    let from: u64 = 0
+    let to = query.len()
+    while from < to && query.byte(from) == ' ' { from += 1 }
+    while to > from && query.byte(to - 1) == ' ' && !(to - from > 1 && query.byte(to - 2) == '\\') { to -= 1 }
+    let out: Vec<Vec<Term>> = []
+    let group: Vec<Term> = []
+    // Whether the next word starts a group, and whether a bar stood before it.
+    let (next, bar) = (false, false)
+    let trimmed = query[from..to].clone()
+    for w in trimmed.replace("\\ ", "\t").split(" ") {
+        let text = w.replace("\t", " ")
+        let low = std.text.lower(text)
+        let cased = case is .Respect || (case is .Smart && text != low)
+        if !cased { text = low }
+        if !group.is_empty() && !bar && text == "|" {
+            next = false
+            bar = true
+            continue
+        }
+        bar = false
+        let t = Term { kind: if exact { .Exact } else { .Fuzzy }, unless: false, text: [], ascii: true, cased }
+        if text.starts_with("!") {
+            t.unless = true
+            t.kind = .Exact
+            text = text[1..].clone()
+        }
+        if text != "$$" && text.ends_with("$$") {
+            t.kind = .Suffix
+            text = text[..text.len() - 1].clone()
+        }
+        if text.len() > 2 && text.starts_with("'") && text.ends_with("'") {
+            t.kind = .Boundary
+            text = text[1..text.len() - 1].clone()
+        } else if text.starts_with("'") {
+            t.kind = if !exact && !t.unless { .Exact } else { .Fuzzy }
+            text = text[1..].clone()
+        } else if text.starts_with("^") {
+            t.kind = if t.kind is .Suffix { .Equal } else { .Prefix }
+            text = text[1..].clone()
+        }
+        if text == "" { continue }
+        if next {
+            out.push(move group)
+            group = []
+        }
+        t.ascii = decode(text, mut t.text)
+        group.push(move t)
+        next = true
+    }
+    if !group.is_empty() { out.push(move group) }
+    out
+}
+
+/// The characters of a text. A byte that isn't UTF-8 counts as one that nothing else is. Says if all are ASCII.
+pub fn decode(d: [u8], mut out: Vec<u32>) -> bool {
+    out.clear()
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i].to_u32()
+        i += 1
+        if c < 128 { out.push(c); continue }
+        let more: u64 = if c >= 0xc2 && c < 0xe0 { 1 } else if c >= 0xe0 && c < 0xf0 { 2 } else if c >= 0xf0 && c < 0xf5 { 3 } else { 0 }
+        let x = if more == 1 { c & 31 } else if more == 2 { c & 15 } else { c & 7 }
+        let good = more > 0 && i + more <= d.len()
+        if good { for k in 0..more {
+            if d[i + k] & 0xc0 != 0x80 { good = false }
+            x = x << 6 | (d[i + k] & 63).to_u32()
+        } }
+        // Written longer than needed, half of a pair, or too large.
+        if good && ((more == 2 && x < 0x800) || (more == 3 && (x < 0x10000 || x > 0x10ffff)) || (x >= 0xd800 && x < 0xe000)) { good = false }
+        out.push(if good { x } else { 0xfffd })
+        if good { i += more }
+    }
+    out.len() == d.len()
+}

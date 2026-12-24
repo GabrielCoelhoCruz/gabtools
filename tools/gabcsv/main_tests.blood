@@ -1,0 +1,79 @@
+namespace gabcsv
+
+/// All that a plan prints, but for the brackets of an array.
+priv fn done(t: Table, move work: Work) -> str needs { std.tasks.Tasks } fails { Bad } {
+    let p = Plan.new(t, move work)?
+    let parts: Vec<std.bytes.Bytes> = [p.start(t)]
+    for k in 0..p.count {
+        let out = std.bytes.Bytes.new()
+        p.piece(t, k, mut out)
+        parts.push(move out)
+    }
+    text_of(parts)
+}
+
+priv fn sorted(t: Table, numbers: bool, reverse: bool) -> str needs { std.tasks.Tasks } fails { Bad } { done(t, .Sort { dealt: deal(t, cut(t.text, t.rows, t.sep), 0, numbers, reverse)? })? }
+
+priv fn text_of(parts: Vec<std.bytes.Bytes>) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_bytes(p) }
+    std.text.from_utf8_lossy(out)
+}
+
+const PEOPLE: str = "name,age\n\"Ann, B\",9\nBob,10\r\n\"C \"\"x\"\"\",\n"
+
+test "a quoted field may hold the separator, quotes and line ends" {
+    provide { std.tasks.PoolTasks } {
+        let t = Table.open(PEOPLE, ',', true)?
+        assert done(t, .Select { columns: [1, 0] })? == "age,name\n9,\"Ann, B\"\n10,Bob\n,\"C \"\"x\"\"\"\n"
+        assert done(t, .Filter { rule: test_of(0, .Same, "C \"x\"")? })? == "name,age\n\"C \"\"x\"\"\",\n"
+        assert done(t, .Convert { to: '\t' })? == "name\tage\nAnn, B\t9\nBob\t10\n\"C \"\"x\"\"\"\t\n"
+    }
+}
+
+test "numbers sort by size only when asked, and an empty field comes first" {
+    provide { std.tasks.PoolTasks } {
+        let t = Table.open("n,k\n9,a\n10,b\n,c\n9.0,d\n", ',', true)?
+        assert sorted(t, false, false)? == "n,k\n,c\n10,b\n9,a\n9.0,d\n"
+        assert sorted(t, true, false)? == "n,k\n,c\n9,a\n9.0,d\n10,b\n"
+        assert sorted(t, true, true)? == "n,k\n10,b\n9,a\n9.0,d\n,c\n"
+    }
+}
+
+test "JSON and back" {
+    provide { std.tasks.PoolTasks } {
+        let t = Table.open(PEOPLE, ',', true)?
+        let json = done(t, .Json { keys: json_keys(t)?, numbers: true, each_line: true })?
+        assert json == "{\"name\":\"Ann, B\",\"age\":9}\n{\"name\":\"Bob\",\"age\":10}\n{\"name\":\"C \\\"x\\\"\",\"age\":\"\"}\n"
+        assert text_of(from_json(json, ',')?) == PEOPLE.replace("\r", "")
+        assert text_of(from_json("[ {\"a\":1}, {\"b\":null,\"a\":\"x\"} ]", ',')?) == "a,b\n1,\nx,\n"
+    }
+}
+
+test "empty lines are no rows" {
+    provide { std.tasks.PoolTasks } {
+        assert count_rows("a\n\n1\r\n\r\n2", 2, ',')? == 2
+        assert count_rows("a\n\"\n\n\"\n", 2, ',')? == 1
+    }
+}
+
+test "a column goes by name before number, and a name must be the only one" {
+    let t = Table.open("2,a,b,b\n", ',', true)?
+    assert t.column("2")? == 0
+    assert t.column("3")? == 2
+    assert (try t.column("b")) is .Err(_)
+    assert (try t.column("5")) is .Err(_)
+}
+
+test "a row of another length or a loose quote is refused" {
+    provide { std.tasks.PoolTasks } {
+        for text in ["a,b\n1\n", "a,b\n1,2,3\n", "a,b\n1,x\"y\n", "a,b\n1,\"x\n", "a,b\n1,\"x\"y\n"] {
+            let t = Table.open(text, ',', true)?
+            assert (try done(t, .Select { columns: [0] })) is .Err(_)
+        }
+    }
+}
+
+test "a negative value is a word, not an option" {
+    assert sorted_out(["filter", "a", "<", "-1", "-d", ";", "-H", "f.csv"]) == ["-d", ";", "-H", "--", "filter", "a", "<", "-1", "f.csv"]
+}

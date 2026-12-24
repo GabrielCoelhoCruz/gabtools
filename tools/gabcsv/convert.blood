@@ -1,0 +1,396 @@
+/// Tables as JSON, with other separators, and sorted.
+namespace gabcsv
+
+/// Some rows with another separator. Only fields that need quotes have them.
+priv fn converted(mut out: std.bytes.Bytes, t: Table, p: (u64, u64), to: u8) {
+    let d = t.text
+    if is_simple(d[p.0..p.1], to) {
+        // Every separator is one, so the text can be copied whole.
+        out.push_bytes(d[p.0..p.1])
+        if d[p.1 - 1] != '\n' { out.push_byte('\n') }
+        let n = out.len()
+        swap(mut out.slice_mut(0, n), t.sep, to)
+        return
+    }
+    let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+    while rows.next(d) { push_converted(mut out, d, rows.fields, to) }
+}
+
+priv fn push_converted(mut out: std.bytes.Bytes, d: [u8], fields: [Span], to: u8) {
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte(to) }
+        let f = fields[i]
+        if is_plain(d, f) { push_field(mut out, d[f.from..f.to], to) } else if fields.len() == 1 && f.to - f.from == 2 {
+            // A line with nothing on it would be no row.
+            out.push_str("\"\"")
+        } else { push_field(mut out, value(d, f), to) }
+    }
+    out.push_byte('\n')
+}
+
+/// Whether rows hold no quotes, carriage returns, empty lines or the byte `c`.
+priv fn is_simple(d: [u8], c: u8) -> bool {
+    if d[0] == '\n' { return false }
+    let special: [u8; 3] = ['"', '\r', c]
+    for b in special { if std.bytes.find_byte(d, 0, d.len(), b) < d.len() { return false } }
+    std.bytes.find(d, 0, d.len(), "\n\n") >= d.len()
+}
+
+@overflow(wrap)
+priv fn swap(mut d: [u8], a: u8, b: u8) {
+    let i: u64 = 0
+    let (old, new) = (std.simd.u8x32.splat(a), std.simd.u8x32.splat(b))
+    while i + 32 <= d.len() {
+        let v = std.simd.u8x32.load(d, i)
+        std.simd.u8x32.store(std.simd.u8x32.select(v == old, new, v), mut d, i)
+        i += 32
+    }
+    while i < d.len() {
+        if d[i] == a { d[i] = b }
+        i += 1
+    }
+}
+
+/// Whether a field is a number as JSON writes them, so that it can go out without quotes.
+priv fn is_json_number(d: [u8]) -> bool {
+    let i: u64 = if d.len() > 0 && d[0] == '-' { 1 } else { 0 }
+    let start = i
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+    if i == start || (i - start > 1 && d[start] == '0') { return false }
+    if i < d.len() && d[i] == '.' {
+        let point = i
+        i += 1
+        while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+        if i == point + 1 { return false }
+    }
+    if i < d.len() && (d[i] == 'e' || d[i] == 'E') {
+        i += 1
+        if i < d.len() && (d[i] == '+' || d[i] == '-') { i += 1 }
+        let power = i
+        while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+        if i == power { return false }
+    }
+    i == d.len()
+}
+
+/// What stands before each value in an object, from the names in the header.
+priv fn json_keys(t: Table) -> Vec<std.bytes.Bytes> fails { Complaint } {
+    let keys: Vec<std.bytes.Bytes> = []
+    for i in 0..t.wide {
+        let name = if i < t.names.len() { t.names[i].clone() } else { "${i + 1}" }
+        for k in 0..i { if i < t.names.len() && t.names[k] == name { fail Complaint { what: "two columns are called ${name}, which an object can't have" } } }
+        let key = std.bytes.Bytes.new()
+        key.push_byte(if i == 0 { '{' } else { ',' })
+        std.json.push_str_bytes(mut key, name)
+        key.push_byte(':')
+        keys.push(move key)
+    }
+    keys
+}
+
+/// An object for each row. All values are texts, unless `numbers` asks for numbers where a field is one. In an array
+/// every row starts with the comma behind the one before, so the first has one too many.
+priv fn objects_of(mut out: std.bytes.Bytes, t: Table, p: (u64, u64), keys: Vec<std.bytes.Bytes>, numbers: bool, each_line: bool) {
+    let d = t.text
+    let scratch = std.bytes.Bytes.new()
+    let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+    while rows.next(d) {
+        if !each_line { out.push_str(",\n") }
+        for i in 0..rows.fields.len() {
+            out.push_bytes(keys[i])
+            let f = rows.fields[i]
+            if is_plain(d, f) {
+                let v = d[f.from..f.to]
+                if numbers && is_json_number(v) { out.push_bytes(v) } else { std.json.push_str_bytes(mut out, v) }
+            } else {
+                scratch.clear()
+                push_value(mut scratch, d, f)
+                if numbers && is_json_number(scratch) { out.push_bytes(scratch) } else { std.json.push_str_bytes(mut out, scratch) }
+            }
+        }
+        out.push_byte('}')
+        if each_line { out.push_byte('\n') }
+    }
+}
+
+/// A row to sort: a number that orders as its field does or starts to, where the row lies, and where the field lies in it.
+@derive(Copy)
+priv struct Row { head: u64, from: u64, long: u32, field: u32, size: u32 }
+
+/// Rows dealt out to buckets, each of which can be sorted by itself: `spread[part][bucket]`.
+pub struct Dealt { spread: Vec<Vec<Vec<Row>>>, buckets: u64, numbers: bool, reverse: bool }
+
+/// A double as a number that orders as doubles do.
+priv fn ordered(x: f64) -> u64 {
+    let bits = (if x == 0.0 { 0.0 } else { x }).to_bits()
+    if bits >> 63 == 1 { ~bits } else { bits | 1u64 << 63 }
+}
+
+/// The double that `ordered` made this of.
+priv fn unordered(k: u64) -> f64 { std.f64.from_bits(if k >> 63 == 1 { k ^ 1u64 << 63 } else { ~k }) }
+
+priv fn compare(d: [u8], a: Row, b: Row) -> Ordering {
+    if a.head != b.head || (a.size <= 8 && b.size <= 8 && is_plain(d, field_of(a)) && is_plain(d, field_of(b)) && a.size == b.size) { return a.head.cmp(b.head) }
+    let (f, g) = (field_of(a), field_of(b))
+    if is_plain(d, f) && is_plain(d, g) { return std.bytes.cmp(d[f.from..f.to], d[g.from..g.to]) }
+    std.bytes.cmp(value(d, f), value(d, g))
+}
+
+@inline
+priv fn field_of(r: Row) -> Span { Span { from: r.from + r.field.to_u64(), to: r.from + r.field.to_u64() + r.size.to_u64() } }
+
+/// Deals the rows out by one column. Limits between the buckets come from a sample of the whole text.
+priv fn deal(t: Table, parts: Vec<(u64, u64)>, column: u64, numbers: bool, reverse: bool) -> Dealt needs { std.tasks.Tasks } fails { Bad } {
+    let d = t.text
+    let wanted = if parts.len() < 2 { 1 } else { std.tasks.Tasks.width() * 4 }
+    let samples = std.tasks.par_map_dynamic(parts, 1) { p =>
+        let some: Vec<u64> = []
+        let rows = Rows.new(p.0, std.num.min<u64>(p.0 + 8_192, p.1), t.sep, t.wide)
+        while wanted > 1 && rows.next(d) { some.push(head_of(d, rows.fields[column], numbers) ?? 0) }
+        some
+    }
+    let sample: Vec<u64> = []
+    for s in samples { sample.append_copy(s) }
+    std.slice.sort_u64(mut sample)
+    let limits: Vec<u64> = []
+    for k in 1..wanted { if !sample.is_empty() {
+        let x = sample[k * sample.len() / wanted]
+        if limits.is_empty() || x > limits[limits.len() - 1] { limits.push(x) }
+    } }
+    let dealt = std.tasks.par_map_dynamic(parts, 1) { p =>
+        let hands: Vec<Vec<Row>> = [[] for _i in 0..limits.len() + 1]
+        let wrong: Option<u64> = .None
+        let table = Rows.new(p.0, p.1, t.sep, t.wide)
+        while table.next(d) {
+            let f = table.fields[column]
+            let from = table.fields[0].from
+            let head = head_of(d, f, numbers)
+            if head is .None && wrong is .None { wrong = .Some(f.from) }
+            let h = head ?? 0
+            hands[bucket_of(limits, h)].push(Row { head: h, from, long: (table.end - from).to_u32(), field: (f.from - from).to_u32(), size: (f.to - f.from).to_u32() })
+        }
+        (move hands, move table.bad, wrong)
+    }
+    let spread: Vec<Vec<Vec<Row>>> = []
+    for p in dealt { if p.1 is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } } }
+    for p in move dealt {
+        let (hands, _bad, wrong) = move p
+        if wrong is .Some(at) { fail Bad { what: "a field that is no number", at } }
+        spread.push(move hands)
+    }
+    Dealt { spread, buckets: limits.len() + 1, numbers, reverse }
+}
+
+/// The first eight bytes of a field, or its number. An empty field is the least number. `None`: it is none.
+@inline
+priv fn head_of(d: [u8], f: Span, numbers: bool) -> Option<u64> {
+    if !numbers {
+        if is_plain(d, f) { return .Some(lines.eight(d, f.from, f.to)) }
+        let v = value(d, f)
+        return .Some(lines.eight(v, 0, v.len()))
+    }
+    if f.from == f.to || (f.to - f.from == 2 && d[f.from] == '"') { return .Some(0) }
+    let x = if is_plain(d, f) { number(d[f.from..f.to]) } else { number(value(d, f)) }
+    if x is .Some(y) { .Some(ordered(y)) } else { .None }
+}
+
+/// How many limits a head reaches.
+@inline
+priv fn bucket_of(limits: Vec<u64>, head: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, limits.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if limits[middle] <= head { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The rows of one bucket in order. Rows with equal fields stay as they are, also backwards.
+priv fn push_bucket(mut out: std.bytes.Bytes, d: [u8], all: Dealt, number: u64) {
+    let k = if all.reverse { all.buckets - 1 - number } else { number }
+    let rows: Vec<Row> = []
+    for p in all.spread { rows.append_copy(p[k]) }
+    if all.numbers {
+        if all.reverse { rows.sort_by { a, b => b.head.cmp(a.head) } } else { rows.sort_by { a, b => a.head.cmp(b.head) } }
+    } else if all.reverse { rows.sort_by { a, b => compare(d, b, a) } } else { rows.sort_by { a, b => compare(d, a, b) } }
+    for r in rows {
+        out.push_bytes(d[r.from..r.from + r.long.to_u64()])
+        out.push_byte('\n')
+    }
+}
+
+/// Where the objects of a JSON text start, in one array or one after the other.
+priv fn objects(d: [u8]) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let docs = std.json.Cursor.new(d)
+    // A cursor counts from the start of its own value, and the one it came from then stands at the value's end.
+    while docs.next_doc()? is .Some(c) {
+        let size = c.raw()?.len()
+        let first = out.len()
+        let list = c.kind()? is .Array
+        if list {
+            let inside = c
+            while inside.next_elem()? is .Some(e) {
+                let long = e.raw()?.len()
+                out.push(inside.offset() - long)
+            }
+        }
+        let start = docs.offset() - size
+        if list { for i in first..out.len() { out[i] += start } } else { out.push(start) }
+    }
+    out
+}
+
+priv fn skip_blank(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && (d[at] == ' ' || d[at] == '\n' || d[at] == '\r' || d[at] == '\t') { at += 1 }
+    at
+}
+
+/// Where the values from `from` to `to` start, and where they stop. In a list there is a comma between them.
+priv fn starts_in(d: [u8], from: u64, to: u64, listed: bool) -> (Vec<u64>, u64) fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let at = from
+    while at < to {
+        out.push(at)
+        at = skip_blank(d, at + std.json.Cursor.new(d[at..]).raw()?.len())
+        if !listed { continue }
+        if at >= d.len() || d[at] != ',' { break }
+        at = skip_blank(d, at + 1)
+    }
+    (move out, at)
+}
+
+/// What `objects` gives, found by all processors. `None` says that the text has to be read in one go.
+///
+/// The text is cut where it looks as it does before the second object, up to its first key. That may be inside of a
+/// text. But the part before a cut starts at an object and is read object by object. If it doesn't stop just at the
+/// cut, the cut was wrong, and nothing of this is used.
+priv fn objects_apart(d: [u8]) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
+    let count = lines.share(d.len())
+    let first = skip_blank(d, 0)
+    if count < 2 || first >= d.len() { return .None }
+    let listed = d[first] == '['
+    if listed { first = skip_blank(d, first + 1) }
+    if first >= d.len() || d[first] != '{' { return .None }
+    let size = try std.json.Cursor.new(d[first..]).raw()
+    let end = if size is .Ok(v) { first + v.len() } else { return .None }
+    let second = skip_blank(d, end)
+    if listed && second < d.len() && d[second] == ',' { second = skip_blank(d, second + 1) }
+    let known = std.num.min<u64>(std.bytes.find_byte(d, second, d.len(), ':'), second + 40)
+    if known >= d.len() { return .None }
+    let mark = d[end..known]
+    let from: Vec<u64> = [first]
+    for k in 1..count {
+        let near = first + k * ((d.len() - first) / count + 1)
+        if near <= from[from.len() - 1] { continue }
+        let hit = std.bytes.find(d, std.num.min<u64>(near, d.len()), d.len(), mark)
+        if hit >= d.len() { break }
+        from.push(hit + (second - end))
+    }
+    from.push(d.len())
+    let numbers: Vec<u64> = [i for i in 0..from.len() - 1]
+    let parts = std.tasks.par_map_dynamic(numbers, 1) { i =>
+        let got: Option<(Vec<u64>, u64)> = try starts_in(d, from[i], from[i + 1], listed)
+        got
+    }
+    let out: Vec<u64> = []
+    for i in 0..parts.len() {
+        let .Some(p) = parts[i] else { return .None }
+        out.append_copy(p.0)
+        let last = i + 1 == parts.len()
+        if last && listed { if p.1 >= d.len() || d[p.1] != ']' || skip_blank(d, p.1 + 1) < d.len() { return .None } } else if p.1 != from[i + 1] { return .None }
+    }
+    .Some(out)
+}
+
+/// A table from JSON objects. The columns are all keys in the order in which they first occur, a missing one is empty.
+pub fn from_json(d: [u8], sep: u8) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad } {
+    try {
+        let all = objects_apart(d) ?? objects(d)?
+        let size = std.num.max<u64>(all.len() / (std.tasks.Tasks.width() * 4) + 1, 256)
+        let pieces: Vec<u64> = [i for i in 0..(all.len() + size - 1) / size]
+        let found = std.tasks.par_map_dynamic(pieces, 1) { i => keys_in(d, all[i * size..std.num.min<u64>((i + 1) * size, all.len())]) }
+        let keys: Map<str, u64> = Map.new()
+        for f in found {
+            if f.1 is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
+            for k in f.0 { if !keys.contains(k) { keys.insert(k.clone(), keys.len()) } }
+        }
+        let first = std.bytes.Bytes.new()
+        let names = keys.keys_view()
+        for i in 0..names.len() {
+            if i > 0 { first.push_byte(sep) }
+            if names.len() == 1 && names[0] == "" { first.push_str("\"\"") } else { push_field(mut first, names[i], sep) }
+        }
+        if names.len() > 0 { first.push_byte('\n') }
+        let rows = std.tasks.par_map_dynamic(pieces, 1) { i =>
+            let out = std.bytes.Bytes.new()
+            let cells: Vec<std.bytes.Bytes> = []
+            for _k in 0..keys.len() { cells.push(std.bytes.Bytes.new()) }
+            let bad: Option<Bad> = .None
+            for start in all[i * size..std.num.min<u64>((i + 1) * size, all.len())] {
+                try { row_of(std.json.Cursor.new(d[start..]), keys, mut cells)? } catch {
+                    std.json.Bad { at, expected, .. } => bad = .Some(Bad { what: "not JSON, expected ${expected}", at: start + at })
+                    Bad { what, at } => bad = .Some(Bad { what: what.clone(), at: start + at })
+                }
+                if bad is .Some(_) { break }
+                for k in 0..cells.len() {
+                    if k > 0 { out.push_byte(sep) }
+                    if cells.len() == 1 && cells[0].len() == 0 { out.push_str("\"\"") } else { push_field(mut out, cells[k], sep) }
+                }
+                if !cells.is_empty() { out.push_byte('\n') }
+            }
+            Part { out, bad }
+        }
+        let parts: Vec<std.bytes.Bytes> = [first]
+        parts.append_move(joined(move rows)?)
+        parts
+    } catch {
+        std.json.Bad { at, expected, .. } => fail Bad { what: "not JSON, expected ${expected}", at }
+        _ => ?
+    }
+}
+
+/// The keys of some objects, in the order in which they first occur.
+priv fn keys_in(d: [u8], some: [u64]) -> (Vec<str>, Option<Bad>) {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for at in some {
+        let c = std.json.Cursor.new(d[at..])
+        try {
+            if !(c.kind()? is .Object) { return (move out, .Some(Bad { what: "a value that is no object", at })) }
+            let inside = c
+            let i: u64 = 0
+            while inside.next_field()? is .Some(f) {
+                // Mostly the keys are the same as before, in the same order.
+                if i >= out.len() || !f.key_eq(out[i]) {
+                    let k = f.key_str()?
+                    if !seen.contains(k) {
+                        out.push(k.clone())
+                        let _ = seen.insert(k)
+                    }
+                }
+                i += 1
+            }
+        } catch { std.json.Bad { at: more, expected, .. } => return (move out, .Some(Bad { what: "not JSON, expected ${expected}", at: at + more })) }
+    }
+    (move out, .None)
+}
+
+priv fn row_of(c: std.json.Cursor, keys: Map<str, u64>, mut cells: Vec<std.bytes.Bytes>) fails { std.json.Bad, Bad } {
+    for x in mut cells { x.clear() }
+    let names = keys.keys_view()
+    let inside = c
+    let i: u64 = 0
+    while inside.next_field()? is .Some(f) {
+        let at = if i < names.len() && f.key_eq(names[i]) { i } else { keys.lookup(f.key_str()?) ?? 0 }
+        i += 1
+        cells[at].clear()
+        match f.value.kind()? {
+            .Null => {}
+            .Str => cells[at].push_str(f.value.as_str()?)
+            .Array | .Object => fail Bad { what: "a list or object can't be a field", at: f.value.offset() }
+            _ => cells[at].push_bytes(f.value.raw()?)
+        }
+    }
+}

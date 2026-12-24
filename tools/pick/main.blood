@@ -1,0 +1,176 @@
+/// `pick`: a fuzzy filter. It prints the lines that fit a query, the best first, in the order of `fzf --literal --filter`.
+///
+/// Of lines that fit equally well the shorter goes first, then the one that came first. An accent makes another letter:
+/// `e` doesn't find `é`.
+namespace pick
+
+const WORDS: str = "Words in a query, all of which must fit:
+  foo    these letters in this order, also with others between them
+  'foo   just so          'foo'  as a whole word
+  ^foo   at the start     foo$$   at the end
+  !foo   not at all       a | b  either
+Capitals count only if the word has one. The status is 1 if no line fits."
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "n", help: "Print only so many, the best")
+    limit: Option<u64>,
+    @cli.Command(short: "e", help: "Words stand for themselves. 'foo finds the letters in this order")
+    exact: bool,
+    @cli.Command(short: "i", help: "Capitals never count")
+    ignore_case: bool,
+    @cli.Command(short: "c", help: "Capitals always count")
+    case: bool,
+    @cli.Command(short: "u", help: "Leave the lines in the order they came in")
+    unsorted: bool,
+    @cli.Command(short: "s", help: "Print the points of every line and a tab before it")
+    scores: bool,
+    @cli.Command(short: "0", help: "A zero byte ends every line, read and printed")
+    zero: bool,
+    @cli.Command(positional: true, help: "QUERY and a file. Without one, standard input")
+    words: Vec<str>,
+}
+
+/// A line that fits. `rank` is lower for a better one: its points turned around, and its length below them.
+@derive(Copy)
+priv struct Hit { rank: u32, long: u32, from: u64 }
+
+pub struct Job { query: Vec<Vec<Term>>, sorted: bool, limit: u64, scores: bool, end: u8 }
+
+/// Cuts a text behind line ends into about `count` pieces.
+priv fn pieces_of(d: [u8], count: u64, end: u8) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < d.len() {
+        let to = std.num.min<u64>(from + d.len() / count + 1, d.len())
+        to = std.num.min<u64>(std.bytes.find_byte(d, to - 1, d.len(), end) + 1, d.len())
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// The lines of a piece that fit.
+priv fn hits_in(d: [u8], from: u64, to: u64, job: Job) -> Vec<Hit> {
+    let s = Scorer.new()
+    let ascii = std.bytes.is_ascii(d[from..to])
+    let out: Vec<Hit> = []
+    let at = from
+    while at < to {
+        let end = std.bytes.find_byte(d, at, to, job.end)
+        let line = d[at..end]
+        s.take(line, ascii)
+        if s.all(line, job.query) is .Some(x) {
+            let points = std.num.min<i32>(std.num.max<i32>(x, 0), 65_535).to_u32()
+            out.push(Hit { rank: (65_535 - points) << 16 | std.num.min<u64>(s.length(line), 65_535).to_u32(), long: (end - at).to_u32(), from: at })
+        }
+        at = end + 1
+    }
+    out
+}
+
+priv fn print_hits(mut out: std.bytes.Bytes, d: [u8], hits: [Hit], job: Job) {
+    for h in hits {
+        if job.scores { out.push_str("${65_535 - (h.rank >> 16)}\t") }
+        out.push_bytes(d[h.from..h.from + h.long.to_u64()])
+        out.push_byte(job.end)
+    }
+}
+
+/// The lines that fit, ready to print.
+pub fn pick(d: [u8], job: Job) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(pieces_of(d, lines.share(d.len()), job.end), 1) { p =>
+        let hits = hits_in(d, p.0, p.1, job)
+        if job.sorted { hits.sort_by { a, b => a.rank.cmp(b.rank) } }
+        hits.truncate(job.limit)
+        hits
+    }
+    let count: u64 = 0
+    for p in parts { count += p.len() }
+    if !job.sorted && job.limit >= count {
+        return std.tasks.par_map_dynamic(parts, 1) { p =>
+            let out = std.bytes.Bytes.new()
+            print_hits(mut out, d, p, job)
+            out
+        }
+    }
+    if job.limit < count {
+        let few: Vec<Hit> = []
+        for p in parts { few.append_copy(p) }
+        if job.sorted { few.sort_by { a, b => a.rank.cmp(b.rank) } }
+        few.truncate(job.limit)
+        parts = [few]
+    }
+    // Every part is in order. The lines between two limits, from all parts, are put in order and written by themselves.
+    let sample: Vec<u32> = []
+    for p in parts {
+        let step = p.len() / 64 + 1
+        let i = step / 2
+        while i < p.len() {
+            sample.push(p[i].rank)
+            i += step
+        }
+    }
+    sample.sort()
+    let wanted = if parts.len() == 1 { 1 } else { std.tasks.Tasks.width() * 4 }
+    let limits: Vec<u32> = []
+    for k in 1..wanted { if !sample.is_empty() { limits.push(sample[k * sample.len() / wanted]) } }
+    let numbers: Vec<u64> = [k for k in 0..limits.len() + 1]
+    std.tasks.par_map_dynamic(numbers, 1) { k =>
+        let mine: Vec<Hit> = []
+        for p in parts {
+            let from = if k == 0 { 0 } else { place(p, limits[k - 1]) }
+            let to = if k == limits.len() { p.len() } else { place(p, limits[k]) }
+            for h in p[from..std.num.max<u64>(from, to)] { mine.push(h) }
+        }
+        if parts.len() > 1 { mine.sort_by { a, b => a.rank.cmp(b.rank) } }
+        let out = std.bytes.Bytes.new()
+        print_hits(mut out, d, mine, job)
+        out
+    }
+}
+
+/// How many of the sorted hits come before `limit`.
+priv fn place(hits: Vec<Hit>, limit: u32) -> u64 {
+    let (from, to): (u64, u64) = (0, hits.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if hits[middle].rank < limit { from = middle + 1 } else { to = middle }
+    }
+    from
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("pick"), "pick 0.1.0"), WORDS)
+        let args = cli.Command.decode<Args>(cli.matches(move spec, std.os.args())?, cli.ROOT_CMD)?
+        if args.words.is_empty() || args.words.len() > 2 || (args.case && args.ignore_case) {
+            std.sys.Stdio.eprintln(if args.case { "pick: -i and -c exclude each other" } else { "pick: name a query and at most one file. See pick --help" })
+            return 2
+        }
+        let query = parse(args.words[0], args.exact, if args.case { .Respect } else if args.ignore_case { .Ignore } else { .Smart })
+        // A query that only says what not to have gives no order.
+        let sorted = !args.unsorted && (query.any { g => g.any { t => !t.unless } })
+        let job = Job { query, sorted, limit: args.limit ?? std.u64.MAX, scores: args.scores, end: if args.zero { 0 } else { '\n' } }
+        let any = false
+        provide { std.os.Libc, std.tasks.PoolTasks } {
+            let map = if args.words.len() > 1 && args.words[1] != "-" { lines.open(args.words[1])? } else {
+                let all = std.bytes.Bytes.new()
+                while std.sys.Stdio.read_in(mut all)? > 0 {}
+                std.ReadMap.from_bytes(move all)
+            }
+            defer lines.close(move map)
+            for p in pick(map.view_of(), job) { if p.len() > 0 {
+                any = true
+                if !std.sys.Stdio.write_out_or_broken_pipe(p.view_of())? { break }
+            } }
+        }
+        if any { 0 } else { 1 }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("pick: cannot read or write ${path}")
+            2
+        }
+        u => cli.report(u),
+    }
+}

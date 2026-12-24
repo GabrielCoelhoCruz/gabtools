@@ -1,0 +1,44 @@
+/// Running a command and taking its time.
+namespace race
+
+/// One run. The status of a program that a signal ended is 128 and the signal's number, as in a shell.
+@derive(Copy)
+pub struct Run { time: u64, user: u64, system: u64, status: u8 }
+
+/// What to start: words for the system, or a line for the shell.
+pub struct Command { line: str, words: Vec<str> }
+
+/// Whether a line needs a shell to be understood.
+pub fn needs_shell(line: str) -> bool {
+    for i in 0..line.len() { if "|&;<>()$$`\\\"'*?[]{}#~=%!\n".contains(line[i..i + 1]) { return true } }
+    // Words that only a shell knows.
+    let first = line.trim().split(" ")
+    first[0] is "" | "exit" | "cd" | "." | "source" | "eval" | "exec" | "export" | "ulimit" | "umask" | "set" | "alias" | "command" | "type" | "wait"
+}
+
+pub fn command_of(line: str, shell: bool) -> Command {
+    if shell { return Command { line: line.clone(), words: ["/bin/sh", "-c", line.clone()] } }
+    Command { line: line.clone(), words: [w.clone() for w in line.split(" ") if w != ""] }
+}
+
+/// Runs a command to its end, without input, and throws away what it prints. `None` says that it can't be started.
+pub fn run(c: Command, env: Vec<str>) -> Option<Run> needs { std.sys.Process, std.sys.ProcSys } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 { return .None }
+    let ready = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0) == 0
+        && std.sys.ProcSys.actions_open(mut actions, 1, "/dev/null", std.os.O_WRONLY, 0) == 0
+        && std.sys.ProcSys.actions_open(mut actions, 2, "/dev/null", std.os.O_WRONLY, 0) == 0
+    let pid = std.sys.SpawnPid { value: 0 }
+    let start = std.perf.now_ns()
+    let failed: Option<i32> = if ready { try std.sys.ProcSys.spawn_attrs(mut pid, c.words[0], .Some(actions), .None, c.words, env) } else { .None }
+    let out: Option<Run> = .None
+    if failed is .Some(0) {
+        if (try std.perf.wait4_rusage(pid.value)) is .Ok(end) {
+            let time = std.perf.now_ns() - start
+            let status: u8 = match end.0 { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 255 }
+            out = .Some(Run { time, user: end.1.user_ns, system: end.1.sys_ns, status })
+        }
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    out
+}

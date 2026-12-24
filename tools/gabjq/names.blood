@@ -1,0 +1,100 @@
+/// The functions of jq's language that gabjq has.
+namespace gabjq
+
+@derive(Copy, Eq)
+pub enum Native {
+    Negate, Empty, Error, Not, Length, Utf8Length, Keys, KeysUnsorted, ToString, ToNumber, Type, Add, Floor, Ceil, Round, Trunc, Sqrt, Fabs, Abs,
+    Pow, Log, Log2, Log10, Exp, Exp2, Exp10,
+    Sort, SortBy, GroupBy, UniqueBy, Unique, Min, Max, MinBy, MaxBy, Flatten, FlattenTo, Reverse, ToEntries, FromEntries, Explode, Implode, Lower, Upper,
+    ToJson, FromJson, CutStart, CutEnd, StartsWith, EndsWith, Split, Join, Contains, Has, Indices, First, Last, Limit, Until, While, Repeat, Recurse, Below,
+    Range, IsEmpty, Path, GetPath, SetPath, DelPaths, Infinite, Nan, IsInfinite, IsNan, IsNormal, Now, Input, Inputs, Halt, HaltError, Debug, Stderr,
+    Match, Test, Replace, Tojson, Yes,
+}
+
+pub fn native_of(name: str) -> Option<Native> {
+    let n: Native = match name {
+        "empty/0" => .Empty, "error/0" | "error/1" => .Error, "not/0" => .Not, "length/0" => .Length, "utf8bytelength/0" => .Utf8Length
+        "keys/0" => .Keys, "keys_unsorted/0" => .KeysUnsorted, "tostring/0" => .ToString, "tonumber/0" => .ToNumber, "type/0" => .Type, "add/0" => .Add
+        "floor/0" => .Floor, "ceil/0" => .Ceil, "round/0" => .Round, "trunc/0" => .Trunc, "sqrt/0" => .Sqrt, "fabs/0" => .Fabs, "abs/0" => .Abs
+        "pow/2" => .Pow, "log/0" => .Log, "log2/0" => .Log2, "log10/0" => .Log10, "exp/0" => .Exp, "exp2/0" => .Exp2, "exp10/0" => .Exp10
+        "sort/0" => .Sort, "sort_by/1" => .SortBy, "group_by/1" => .GroupBy, "unique_by/1" => .UniqueBy, "unique/0" => .Unique
+        "min/0" => .Min, "max/0" => .Max, "min_by/1" => .MinBy, "max_by/1" => .MaxBy, "flatten/0" => .Flatten, "flatten/1" => .FlattenTo, "reverse/0" => .Reverse
+        "to_entries/0" => .ToEntries, "from_entries/0" => .FromEntries, "explode/0" => .Explode, "implode/0" => .Implode, "ascii_downcase/0" => .Lower, "ascii_upcase/0" => .Upper
+        "tojson/0" => .ToJson, "fromjson/0" => .FromJson, "ltrimstr/1" => .CutStart, "rtrimstr/1" => .CutEnd, "startswith/1" => .StartsWith, "endswith/1" => .EndsWith
+        "split/1" => .Split, "join/1" => .Join, "contains/1" => .Contains, "has/1" => .Has, "indices/1" => .Indices
+        "first/1" => .First, "last/1" => .Last, "limit/2" => .Limit, "until/2" => .Until, "while/2" => .While, "repeat/1" => .Repeat, "recurse/1" => .Recurse, "recurse/0" => .Below
+        "range/1" | "range/2" | "range/3" => .Range, "isempty/1" => .IsEmpty, "path/1" => .Path, "getpath/1" => .GetPath, "setpath/2" => .SetPath, "delpaths/1" => .DelPaths
+        "infinite/0" => .Infinite, "nan/0" => .Nan, "isinfinite/0" => .IsInfinite, "isnan/0" => .IsNan, "isnormal/0" => .IsNormal, "now/0" => .Now
+        "input/0" => .Input, "inputs/0" => .Inputs, "halt/0" => .Halt, "halt_error/0" | "halt_error/1" => .HaltError, "debug/0" => .Debug, "stderr/0" => .Stderr
+        "_match/2" => .Match, "_test/2" => .Test, "sub/3" => .Replace
+        _ => return .None
+    }
+    .Some(n)
+}
+
+/// Whether a function gives exactly one value or an error.
+pub fn gives_one(n: Native) -> bool { !(n is .Empty | .First | .Limit | .Until | .While | .Repeat | .Recurse | .Below | .Range | .Path | .Input | .Inputs | .Halt | .Match) }
+
+/// Whether a function runs what it is given itself, on other values than the input at hand.
+pub fn takes_filter(n: Native) -> bool { n is .Last | .SortBy | .GroupBy | .UniqueBy | .MinBy | .MaxBy | .IsEmpty | .Replace }
+
+/// Functions written in jq's language, as jq 1.7.1 has them.
+pub const LIBRARY: [(str, str); 57] = [
+    ("values/0", r"def values: select(. != null);"),
+    ("nulls/0", r"def nulls: select(. == null);"),
+    ("booleans/0", r#"def booleans: select(type == "boolean");"#),
+    ("numbers/0", r#"def numbers: select(type == "number");"#),
+    ("strings/0", r#"def strings: select(type == "string");"#),
+    ("arrays/0", r#"def arrays: select(type == "array");"#),
+    ("objects/0", r#"def objects: select(type == "object");"#),
+    ("iterables/0", r#"def iterables: select(type | . == "array" or . == "object");"#),
+    ("scalars/0", r#"def scalars: select(type | . != "array" and . != "object");"#),
+    ("transpose/0", r"def transpose: [range(0; map(length) | max // 0) as $i | [.[][$i]]];"),
+    ("pick/1", r"def pick(pathexps): . as $top | reduce path(pathexps) as $p (null; setpath($p; $top | getpath($p)));"),
+    ("debug/1", r"def debug(msg): (msg | debug | empty), .;"),
+    ("finites/0", r"def finites: select(isinfinite or isnan | not);"),
+    ("normals/0", r"def normals: select(isnormal);"),
+    ("del/1", r"def del(f): delpaths([path(f)]);"),
+    ("paths/0", r"def paths: path(..) | select(length > 0);"),
+    ("paths/1", r"def paths(node_filter): . as $dot | paths | select(. as $p | $dot | getpath($p) | node_filter);"),
+    ("with_entries/1", r"def with_entries(f): to_entries | map(f) | from_entries;"),
+    ("walk/1", r#"def walk(f): def w: if type == "object" then map_values(w) elif type == "array" then map(w) else . end | f; w;"#),
+    ("in/1", r"def in(xs): . as $x | xs | has($x);"),
+    ("inside/1", r"def inside(xs): . as $x | xs | contains($x);"),
+    ("combinations/0", r"def combinations: if length == 0 then [] else .[0][] as $x | (.[1:] | combinations) as $w | [$x] + $w end;"),
+    ("combinations/1", r"def combinations(n): . as $dot | [range(n)] | map($dot) | combinations;"),
+    ("first/0", r"def first: .[0];"),
+    ("last/0", r"def last: .[-1];"),
+    ("nth/1", r"def nth($n): .[$n];"),
+    ("nth/2", r#"def nth($n; f): if $n < 0 then error("Out of bounds negative array index") else last(limit($n + 1; f)) end;"#),
+    ("any/0", r"def any: any(.[]; .);"),
+    ("any/1", r"def any(f): any(.[]; f);"),
+    ("any/2", r"def any(generator; condition): isempty(first(generator | condition or empty)) | not;"),
+    ("all/0", r"def all: all(.[]; .);"),
+    ("all/1", r"def all(f): all(.[]; f);"),
+    ("all/2", r"def all(generator; condition): isempty(first(generator | condition and empty));"),
+    ("recurse/2", r"def recurse(f; cond): def r: ., (f | select(cond) | r); r;"),
+    ("tostream/0", r"def tostream: path(def r: (.[]?|r), .; r) as $p | getpath($p) | reduce path(.[]?) as $q ([$p, .]; [$p+$q]);"),
+    ("fromstream/1", r#"def fromstream(f): { x: null, e: false } as $init | foreach f as $i ($init; if .e then $init else . end | if $i | length == 2 then setpath(["e"]; $i[0] | length == 0) | setpath(["x"] + $i[0]; $i[1]) else setpath(["e"]; $i[0] | length == 1) end; if .e then .x else empty end);"#),
+    ("truncate_stream/1", r"def truncate_stream(stream): . as $n | null | stream | . as $input | if (.[0]|length) > $n then setpath([0];.[0][$n:]) else empty end;"),
+    ("match/1", r#"def match($val): ($val|type) as $vt | if $vt == "string" then match($val; null) elif $vt == "array" and ($val | length) > 1 then match($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then match($val[0]; null) else error( $vt + " not a string or array") end;"#),
+    ("match/2", r"def match($re; $flags): _match($re; $flags);"),
+    ("test/1", r#"def test($val): ($val|type) as $vt | if $vt == "string" then test($val; null) elif $vt == "array" and ($val | length) > 1 then test($val[0]; $val[1]) elif $vt == "array" and ($val | length) > 0 then test($val[0]; null) else error( $vt + " not a string or array") end;"#),
+    ("test/2", r"def test($re; $flags): _test($re; $flags);"),
+    ("capture/1", r"def capture($val): match($val) | [.captures | .[] | select(.name != null) | { key: .name, value: .string }] | from_entries;"),
+    ("capture/2", r"def capture($re; $flags): match($re; $flags) | [.captures | .[] | select(.name != null) | { key: .name, value: .string }] | from_entries;"),
+    ("scan/1", r"def scan($re): scan($re; null);"),
+    ("scan/2", r#"def scan($re; $flags): match($re; "g" + $flags) | if (.captures | length > 0) then [.captures | .[] | .string] else .string end;"#),
+    ("split/2", r#"def split($re; $flags): . as $s | [0, (match($re; "g" + $flags) | (.offset, .offset + .length)), ($s | length)] as $n | [range(0; $n | length; 2) | $s[$n[.]:$n[. + 1]]];"#),
+    ("splits/1", r"def splits($re): splits($re; null);"),
+    ("splits/2", r"def splits($re; $flags): split($re; $flags) | .[];"),
+    ("sub/2", r#"def sub(re; str): sub(re; str; "");"#),
+    ("gsub/2", r#"def gsub(re; str): sub(re; str; "g");"#),
+    ("gsub/3", r#"def gsub(re; str; $flags): sub(re; str; $flags + "g");"#),
+    ("index/1", r"def index($i): indices($i) | .[0];"),
+    ("rindex/1", r"def rindex($i): indices($i) | .[-1:][0];"),
+    ("INDEX/2", r"def INDEX(stream; idx_expr): reduce stream as $row ({}; .[$row | idx_expr | tostring] |= $row);"),
+    ("INDEX/1", r"def INDEX(idx_expr): INDEX(.[]; idx_expr);"),
+    ("IN/1", r"def IN(s): any(s == .; .);"),
+    ("IN/2", r"def IN(src; s): any(src == s; .);"),
+]

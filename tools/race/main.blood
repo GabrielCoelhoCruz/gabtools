@@ -1,0 +1,177 @@
+/// `race`: which of some commands is the fastest.
+///
+/// They take turns, forwards and then backwards, so that whatever else the machine does hits all of them alike. It says
+/// how much longer the others take than the fastest, and whether that is more than noise.
+namespace race
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "r", help: "Rounds (default: at least 10, until 3 seconds are over)")
+    rounds: Option<u64>,
+    @cli.Command(short: "w", help: "Rounds before that don't count", default: "1")
+    warmup: u64,
+    @cli.Command(short: "p", help: "Run this before every run, without taking its time")
+    prepare: Option<str>,
+    @cli.Command(short: "i", help: "Go on if a command fails")
+    ignore_failure: bool,
+    @cli.Command(help: "Print JSON, times in seconds")
+    json: bool,
+    @cli.Command(positional: true, help: "Commands, each in quotes. If one needs a shell, all get one")
+    commands: Vec<str>,
+}
+
+pub struct Failed { what: str, status: u8 }
+
+/// Without a number of rounds, it goes on until both of these are reached, but not for ever.
+priv const FEWEST: u64 = 10
+priv const LONG_ENOUGH: u64 = 3_000_000_000
+priv const MOST: u64 = 1_000
+
+/// Runs one command, and `before` ahead of it.
+priv fn one(c: Command, before: Option<Command>, env: Vec<str>, lenient: bool) -> Run needs { std.sys.Process, std.sys.ProcSys } fails { Failed } {
+    if before is .Some(b) {
+        let .Some(r) = run(b, env) else { fail Failed { what: "cannot start ${b.line}", status: 1 } }
+        if r.status != 0 { fail Failed { what: "${b.line} ended with status ${r.status}", status: 1 } }
+    }
+    let .Some(r) = run(c, env) else { fail Failed { what: "cannot start ${c.line}", status: 1 } }
+    if r.status != 0 && !lenient { fail Failed { what: "${c.line} ended with status ${r.status}. Use -i to go on", status: 1 } }
+    r
+}
+
+/// Runs all commands in turns. Gives the runs of each.
+pub fn race(commands: Vec<Command>, before: Option<Command>, warmup: u64, rounds: Option<u64>, lenient: bool) -> Vec<Vec<Run>> needs { std.sys.Process, std.sys.ProcSys } fails { Failed } {
+    let env = std.sys.inherited_env()
+    let out: Vec<Vec<Run>> = [[] for _c in commands]
+    for _i in 0..warmup { for c in commands { let _ = one(c, before, env, lenient)? } }
+    let start = std.perf.now_ns()
+    let n: u64 = 0
+    while if rounds is .Some(r) { n < r } else { n < FEWEST || (n < MOST && std.perf.now_ns() - start < LONG_ENOUGH) } {
+        for k in 0..commands.len() {
+            let i = if n % 2 == 0 { k } else { commands.len() - 1 - k }
+            out[i].push(one(commands[i], before, env, lenient)?)
+        }
+        n += 1
+    }
+    out
+}
+
+/// A time with three digits that count.
+pub fn shown(seconds: f64) -> str {
+    let (x, unit) = if seconds >= 1.0 { (seconds, "s") } else if seconds >= 0.001 { (seconds * 1000.0, "ms") } else { (seconds * 1000000.0, "us") }
+    "${digits(x)} ${unit}"
+}
+
+priv fn digits(x: f64) -> str {
+    let places: u64 = if x >= 100.0 { 0 } else if x >= 10.0 { 1 } else { 2 }
+    let size: u64 = if places == 0 { 1 } else if places == 1 { 10 } else { 100 }
+    let whole = (x * size.to_f64() + 0.5).to_u64()
+    if places == 0 { return "${whole}" }
+    let rest = "${whole % size}"
+    "${whole / size}.${if rest.len() < places { "0" } else { "" }}${rest}"
+}
+
+/// All times of a command in seconds, and what they come to.
+pub struct Result { line: str, times: Vec<f64>, median: f64, mean: f64, low: f64, high: f64, user: f64, system: f64, statuses: Vec<u8> }
+
+pub fn result_of(line: str, runs: Vec<Run>) -> Result {
+    let times: Vec<f64> = [r.time.to_f64() / 1000000000.0 for r in runs]
+    let user: Vec<f64> = [r.user.to_f64() / 1000000000.0 for r in runs]
+    let system: Vec<f64> = [r.system.to_f64() / 1000000000.0 for r in runs]
+    let (low, high) = (times[0], times[0])
+    for t in times {
+        if t < low { low = t }
+        if t > high { high = t }
+    }
+    Result { line: line.clone(), median: median(times), mean: mean(times), low, high, user: mean(user), system: mean(system), statuses: [r.status for r in runs], times }
+}
+
+pub fn fastest(all: Vec<Result>) -> u64 {
+    let best: u64 = 0
+    for i in 0..all.len() { if all[i].median < all[best].median { best = i } }
+    best
+}
+
+priv fn push_left(mut out: str, x: str, wide: u64) {
+    for _i in std.num.min<u64>(x.len(), wide)..wide { out.push(" ") }
+    out.push(x)
+}
+
+pub fn render(all: Vec<Result>) -> str {
+    let out = ""
+    for x in ["median", "min", "max", "user", "system"] { push_left(mut out, x, 10) }
+    out.push("   command\n")
+    for r in all {
+        for x in [r.median, r.low, r.high, r.user, r.system] { push_left(mut out, shown(x), 10) }
+        out.push("   ${r.line}\n")
+    }
+    let rounds = all[0].times.len()
+    out.push("${rounds} rounds")
+    let failed: u64 = 0
+    for r in all { for s in r.statuses { if s != 0 { failed += 1 } } }
+    if failed > 0 { out.push(", ${failed} runs failed") }
+    out.push("\n")
+    if all.len() < 2 { return out }
+    let best = fastest(all)
+    out.push("fastest: ${all[best].line}\n")
+    for i in 0..all.len() {
+        if i == best { continue }
+        let v = compare(all[best].times, all[i].times)
+        if v.range is .Some(r) {
+            let range = "${digits(r.0)} to ${digits(r.1)}"
+            out.push(if v.differs() { "  ${digits(v.ratio)} times as long (${range}): ${all[i].line}\n" } else { "  no difference, it is within the noise (${range} times as long): ${all[i].line}\n" })
+        } else { out.push("  too few rounds to tell, about ${digits(v.ratio)} times as long: ${all[i].line}\n") }
+    }
+    out
+}
+
+priv fn push_text(mut out: str, x: str) {
+    let quoted = std.bytes.Bytes.new()
+    std.json.push_str_bytes(mut quoted, x)
+    out.push(std.text.from_utf8_lossy(quoted))
+}
+
+pub fn render_json(all: Vec<Result>) -> str {
+    let out = "{\"results\":["
+    for i in 0..all.len() {
+        let r = all[i]
+        out.push(if i > 0 { ",{\"command\":" } else { "{\"command\":" })
+        push_text(mut out, r.line)
+        for (name, x) in [("median", r.median), ("mean", r.mean), ("min", r.low), ("max", r.high), ("user", r.user), ("system", r.system)] { out.push(",\"${name}\":${x}") }
+        out.push(",\"times\":[${std.text.join(["${t}" for t in r.times], ",")}],\"statuses\":[${std.text.join(["${s}" for s in r.statuses], ",")}]}")
+    }
+    let best = fastest(all)
+    out.push("],\"fastest\":${best},\"comparisons\":[")
+    let any = false
+    for i in 0..all.len() {
+        if i == best { continue }
+        let v = compare(all[best].times, all[i].times)
+        if any { out.push(",") }
+        any = true
+        let (low, high) = if v.range is .Some(r) { ("${r.0}", "${r.1}") } else { ("null", "null") }
+        out.push("{\"index\":${i},\"ratio\":${v.ratio},\"low\":${low},\"high\":${high},\"differs\":${v.differs()}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    try {
+        let args = cli.parse_versioned<Args>("race", "race 0.1.0", std.os.args())?
+        if args.commands.is_empty() { fail Failed { what: "name some commands, each in quotes. See race --help", status: 2 } }
+        if args.rounds is .Some(0) { fail Failed { what: "it needs at least one round", status: 2 } }
+        let shell = args.commands.any { c => needs_shell(c) }
+        let commands: Vec<Command> = [command_of(c, shell) for c in args.commands]
+        let before: Option<Command> = if args.prepare is .Some(p) { .Some(command_of(p, true)) } else { .None }
+        let runs = provide { std.sys.ProcSys } { race(commands, before, args.warmup, args.rounds, args.ignore_failure)? }
+        let all: Vec<Result> = [result_of(args.commands[i], runs[i]) for i in 0..runs.len()]
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(if args.json { render_json(all) } else { render(all) })?
+        0
+    } catch {
+        Failed { what, status } => {
+            std.sys.Stdio.eprintln("race: ${what}")
+            status
+        }
+        std.sys.IoError { .. } => 2
+        u => cli.report(u),
+    }
+}

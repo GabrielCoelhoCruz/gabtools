@@ -1,0 +1,86 @@
+namespace gabjq
+
+/// What a filter prints for some JSON, on one line per value, and errors behind it.
+priv fn ran(filter: str, input: str) -> str needs { Maths } fails { Refused } {
+    let h = Heap.new()
+    let (program, root) = parse(filter, [], mut h)?
+    let job = Job { program, root, h, style: COMPACT, raw: 0, now: 0.0 }
+    let at: u64 = 0
+    let d = run_all(job, input, std.u64.MAX, mut at)
+    "${std.text.from_utf8_lossy(d.out)}${d.errors}${if d.bad is .Some(b) { b.what } else { "" }}"
+}
+
+test "parts, pipes and commas" {
+    provide { Maths } {
+        assert ran(".a[1:] | .[0], length", "{\"a\":[1,2,3]}")? == "2\n2\n"
+        assert ran("[.[] | select(. > 1)]", "[1,2,3]")? == "[2,3]\n"
+        assert ran(".a?.b, 3", "1")? == "3\n"
+    }
+}
+
+test "numbers keep their digits until they are used" {
+    provide { Maths } {
+        assert ran("., . + 0", "1.10 100000000000000000001 1e2")? == "1.10\n1.1\n100000000000000000001\n1e+20\n1E+2\n100\n"
+    }
+}
+
+test "a key that occurs twice has its last value" {
+    provide { Maths } { assert ran("., .a, length", "{\"a\":1,\"b\":2,\"\\u0061\":3}")? == "{\"a\":3,\"b\":2}\n3\n2\n" }
+}
+
+test "a generator without an end stops when enough is known" {
+    provide { Maths } {
+        assert ran("[limit(3; repeat(1))], first(range(5; infinite))", "null")? == "[1,1,1]\n5\n"
+        assert ran("def f: if . > 100000 then . else . + 1 | f end; f", "0")? == "100001\n"
+    }
+}
+
+test "a try catches what is raised in it, not what comes after it" {
+    provide { Maths } {
+        assert ran("try error(\"x\") catch .", "null")? == "\"x\"\n"
+        assert ran("(1, 2 | try . catch 9) | error", "null")?.starts_with("gabjq: error: (not a string): 1")
+    }
+}
+
+test "an update doesn't change what a variable holds" {
+    provide { Maths } {
+        assert ran(". as $$x | .[0] = 9 | ., $$x", "[1,2]")? == "[9,2]\n[1,2]\n"
+        assert ran("reduce range(20) as $$i ({}; .[\"\\($$i % 3)\"] += 1) | ., length", "null")? == "{\"0\":7,\"1\":7,\"2\":6}\n3\n"
+        assert ran("(.[0], .[0][0], .[0]) |= [., .]", "[[1]]")? == "[[[[[1],[1]],[1]],[[[1],[1]],[1]]]]\n"
+    }
+}
+
+test "what isn't known is refused before anything runs" {
+    provide { Maths } {
+        for f in ["1, foo(2)", "1, $$x", "1, @base32", "{", ". as [$$a] ?// $$a | $$a", "1, input_line_number"] { assert (try ran(f, "null")) is .Err(_) }
+    }
+}
+
+test "broken input is named, and what came before it is printed" {
+    provide { Maths } { assert ran(".", "1 [2,")? == "1\nthe input ends inside a value" }
+}
+
+test "filters inside filters end with an error before the stack does" {
+    provide { Maths } { assert ran("def f: [f]; f", "null")?.contains("aren't supported") }
+}
+
+test "the way back out of deep filters is as deep again" {
+    provide { Maths } { assert ran("def f: if . == 0 then 0 else (. - 1 | f) + 1 end; f", "2900")?.contains("aren't supported") }
+}
+
+test "a list is cut into pieces only where an element starts" {
+    let text = "["
+    for i in 0..40_000 { text.push("${if i > 0 { "," } else { "" }}{\"id\":${i},\"s\":\",{\\\"id\\\":\",\"in\":[{\"id\":1},{\"id\":2}]}") }
+    text.push("] 5")
+    provide { std.tasks.PoolTasks } {
+        let at: u64 = 0
+        let from = list_cuts(text, 0) ?? []
+        assert from.len() > 0
+        let got = read_list(text, from, mut at)
+        assert at == 0 || got is .Some(_)
+        if got is .Some(all) {
+            assert all.starts.len() == 40_000
+            assert at == text.len() - 2
+        }
+    }
+}

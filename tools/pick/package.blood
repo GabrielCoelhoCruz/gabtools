@@ -1,0 +1,9 @@
+Package {
+    name: "pick"
+    version: "0.1.0"
+    entry: "pick.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "lines", caps: [.Fs] }
+    ]
+}

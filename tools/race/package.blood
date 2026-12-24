@@ -1,0 +1,7 @@
+Package {
+    name: "race"
+    version: "0.1.0"
+    entry: "race.main"
+    ffi: Ffi { symbols: [] }
+    deps: []
+}

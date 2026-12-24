@@ -1,0 +1,498 @@
+/// `gabcsv`: counts, picks, filters, sorts and sums up CSV files, and converts them to and from JSON and TSV.
+///
+/// It reads what RFC 4180 describes. A file with a quote in the wrong place, or rows of different lengths, is refused
+/// before anything is printed. Fields go out as they are written.
+namespace gabcsv
+
+const COMMANDS: str = "Commands:
+  count                  how many rows there are below the header
+  headers                the columns with their numbers
+  select A,B             only these columns, by name or number, in this order
+  filter COL OP VALUE    rows where it holds: ==, !=, contains, or for numbers <, <=, >, >=
+  sort COL               rows by a column (-g as numbers, -r backwards)
+  stats COL              count, sum, range, mean and middle of the numbers in a column
+  to-json                an array with an object for each row (-l one per line, -g numbers as numbers)
+  from-json              a table from objects, in an array or one after the other
+  to-tsv, from-tsv       with tabs between the fields, or from that"
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "d", help: "What separates fields", default: ",")
+    delimiter: str,
+    @cli.Command(short: "t", help: "Tabs separate fields")
+    tabs: bool,
+    @cli.Command(short: "H", help: "There is no header. Columns go by number")
+    no_header: bool,
+    @cli.Command(short: "g", help: "sort: compare numbers. to-json: write numbers as numbers")
+    numbers: bool,
+    @cli.Command(short: "r", help: "sort: the last first")
+    reverse: bool,
+    @cli.Command(short: "l", help: "to-json: one object per line")
+    lines: bool,
+    @cli.Command(positional: true, help: "COMMAND, what it needs, and a file. Without one, standard input")
+    words: Vec<str>,
+}
+
+pub struct Complaint { what: str }
+
+/// A table: its text, where the rows start, and what the header says.
+pub struct Table {
+    text: [u8]
+    sep: u8
+    /// Where the rows behind the header start.
+    rows: u64
+    /// The end of the header, without its line end. 0 if there is none.
+    head: Vec<Span>
+    names: Vec<str>
+    wide: u64
+}
+
+pub fn Table.open(text: [u8], sep: u8, header: bool) -> Table fails { Bad } {
+    let (first, next) = first_row(text, sep)?
+    let names: Vec<str> = []
+    if header { for f in first { names.push(std.text.from_utf8_lossy(value(text, f))) } }
+    Table { text, sep, rows: if header { next } else { 0 }, wide: first.len(), head: if header { first } else { [] }, names }
+}
+
+/// The place of a column, counted from 0. A name goes before a number.
+pub fn Table.column(t: Table, name: str) -> u64 fails { Complaint } {
+    let place: Option<u64> = .None
+    for i in 0..t.names.len() {
+        if t.names[i] != name { continue }
+        if place is .Some(_) { fail Complaint { what: "two columns are called ${name}. Use the number" } }
+        place = .Some(i)
+    }
+    if place is .Some(i) { return i }
+    let n = std.num.parse_u64(name) ?? 0
+    if n == 0 || n > t.wide { fail Complaint { what: "there is no column ${name}" } }
+    n - 1
+}
+
+/// What a worker made of its rows.
+pub struct Part { out: std.bytes.Bytes, bad: Option<Bad> }
+
+/// The parts one after the other, if all rows are right.
+priv fn joined(move parts: Vec<Part>) -> Vec<std.bytes.Bytes> fails { Bad } {
+    let out: Vec<std.bytes.Bytes> = []
+    for p in move parts {
+        if p.bad is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
+        out.push(move p.out)
+    }
+    out
+}
+
+/// Some fields of a row, as they are written.
+priv fn push_row(mut out: std.bytes.Bytes, d: [u8], fields: [Span], columns: [u64], sep: u8) {
+    for i in 0..columns.len() {
+        if i > 0 { out.push_byte(sep) }
+        let f = fields[columns[i]]
+        // A line with nothing on it would be no row.
+        if columns.len() == 1 && f.from == f.to { out.push_str("\"\"") } else { out.push_bytes(d[f.from..f.to]) }
+    }
+    out.push_byte('\n')
+}
+
+/// Only some columns of some rows.
+priv fn selected(mut out: std.bytes.Bytes, t: Table, p: (u64, u64), columns: Vec<u64>) {
+    let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+    while rows.next(t.text) { push_row(mut out, t.text, rows.fields, columns, t.sep) }
+}
+
+@derive(Copy, Eq)
+pub enum Rule { Same, Differs, Contains, Less, AtMost, More, AtLeast }
+
+pub fn rule_of(op: str) -> Option<Rule> {
+    match op {
+        "==" | "=" => .Some(.Same), "!=" => .Some(.Differs), "contains" => .Some(.Contains)
+        "<" => .Some(.Less), "<=" => .Some(.AtMost), ">" => .Some(.More), ">=" => .Some(.AtLeast)
+        _ => .None
+    }
+}
+
+/// The number that a field is, if it is one.
+pub fn number(d: [u8]) -> Option<f64> {
+    if d.len() == 0 || d.len() > 400 { return .None }
+    let digits: u64 = 0
+    let i: u64 = if d[0] == '-' { 1 } else { 0 }
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' && i < 16 {
+        digits = digits * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i == d.len() && i < 16 && d[i - 1] != '-' { return .Some(if d[0] == '-' { -digits.to_f64() } else { digits.to_f64() }) }
+    // Only what is written like a number: no `inf`, no `0x10`.
+    for c in d { if !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E') { return .None } }
+    let x: Option<f64> = try std.num.parse_f64_bytes(d)
+    let .Some(y) = x else { return .None }
+    if y - y == 0.0 { .Some(y) } else { .None }
+}
+
+priv fn holds(v: [u8], rule: Rule, want: [u8], limit: f64) -> bool {
+    if rule is .Same { return std.bytes.eq(v, want) }
+    if rule is .Differs { return !std.bytes.eq(v, want) }
+    if rule is .Contains { return std.text.from_utf8_lossy(v).contains(std.text.from_utf8_lossy(want)) }
+    let .Some(x) = number(v) else { return false }
+    match rule { .Less => x < limit, .AtMost => x <= limit, .More => x > limit, _ => x >= limit }
+}
+
+/// What a field must be. For numbers, `limit` is what it is compared with.
+pub struct Test { column: u64, rule: Rule, want: str, limit: f64 }
+
+pub fn test_of(column: u64, rule: Rule, want: str) -> Test fails { Complaint } {
+    let limit: f64 = 0.0
+    if !(rule is .Same | .Differs | .Contains) {
+        let .Some(x) = number(want) else { fail Complaint { what: "${want} is not a number" } }
+        limit = x
+    }
+    Test { column, rule, want: want.clone(), limit }
+}
+
+/// The rows for which a test holds. A field that is no number is neither more nor less than one.
+priv fn filtered(mut out: std.bytes.Bytes, t: Table, p: (u64, u64), x: Test) {
+    let d = t.text
+    let scratch = std.bytes.Bytes.new()
+    let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+    while rows.next(d) {
+        let f = rows.fields[x.column]
+        let yes = if is_plain(d, f) { holds(d[f.from..f.to], x.rule, x.want, x.limit) } else {
+            scratch.clear()
+            push_value(mut scratch, d, f)
+            holds(scratch, x.rule, x.want, x.limit)
+        }
+        if yes { push_whole(mut out, d, rows.fields) }
+    }
+}
+
+priv fn push_whole(mut out: std.bytes.Bytes, d: [u8], fields: [Span]) {
+    out.push_bytes(d[fields[0].from..fields[fields.len() - 1].to])
+    out.push_byte('\n')
+}
+
+/// The numbers of a column in some rows, as `ordered` has them and in order, and how many fields were empty or something else.
+priv struct Found { keys: Vec<u64>, sum: Sum, empty: u64, other: u64, bad: Option<Bad> }
+
+/// Neumaier's sum keeps what a plain one rounds away.
+@derive(Copy)
+priv struct Sum { all: f64, lost: f64 }
+
+priv fn Sum.add(mut s: Sum, x: f64) {
+    let y = s.all + x
+    s.lost += if s.all.abs() >= x.abs() { (s.all - y) + x } else { (x - y) + s.all }
+    s.all = y
+}
+
+pub fn stats(t: Table, column: u64) -> str needs { std.tasks.Tasks } fails { Bad } {
+    let d = t.text
+    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
+        let r = Found { keys: [], sum: Sum { all: 0.0, lost: 0.0 }, empty: 0, other: 0, bad: .None }
+        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+        while rows.next(d) {
+            let f = rows.fields[column]
+            let x = if is_plain(d, f) { number(d[f.from..f.to]) } else { number(value(d, f)) }
+            if x is .Some(y) {
+                r.keys.push(ordered(y))
+                r.sum.add(y)
+            } else if f.from == f.to || (f.to - f.from == 2 && d[f.from] == '"') { r.empty += 1 } else { r.other += 1 }
+        }
+        std.slice.sort_u64(mut r.keys)
+        r.bad = move rows.bad
+        r
+    }
+    let sum = Sum { all: 0.0, lost: 0.0 }
+    let (count, empty, other): (u64, u64, u64) = (0, 0, 0)
+    let (low, high): (u64, u64) = (std.u64.MAX, 0)
+    for p in parts {
+        if p.bad is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
+        sum.add(p.sum.all)
+        sum.add(p.sum.lost)
+        count += p.keys.len()
+        empty += p.empty
+        other += p.other
+        if p.keys.is_empty() { continue }
+        low = std.num.min<u64>(low, p.keys[0])
+        high = std.num.max<u64>(high, p.keys[p.keys.len() - 1])
+    }
+    let out = "count   ${count}\n"
+    if count > 0 {
+        let total = if sum.all - sum.all == 0.0 { sum.all + sum.lost } else { sum.all }
+        let mean = total / count.to_f64()
+        let spreads = std.tasks.par_map_dynamic(parts, 1) { p =>
+            let all: f64 = 0.0
+            for k in p.keys { all += (unordered(k) - mean) * (unordered(k) - mean) }
+            all
+        }
+        let spread: f64 = 0.0
+        for x in spreads { spread += x }
+        let median = unordered(nth(parts, count / 2, low, high))
+        if count % 2 == 0 { median = (unordered(nth(parts, count / 2 - 1, low, high)) + median) / 2.0 }
+        for (name, x) in [("sum", total), ("min", unordered(low)), ("max", unordered(high)), ("mean", mean), ("median", median), ("stddev", (spread / count.to_f64()).sqrt())] {
+            out.push(name)
+            for _i in name.len()..8 { out.push(" ") }
+            std.text.push_f64_shortest_compact(mut out, x)
+            out.push("\n")
+        }
+    }
+    if empty > 0 { out.push("empty   ${empty}\n") }
+    if other > 0 { out.push("other   ${other}\n") }
+    out
+}
+
+/// The key with `n` others before it when all parts are put in order: the least that has more than `n` keys up to it.
+priv fn nth(parts: Vec<Found>, n: u64, least: u64, most: u64) -> u64 {
+    let (low, high) = (least, most)
+    while low < high {
+        let middle = low + (high - low) / 2
+        let upto: u64 = 0
+        for p in parts {
+            let (from, to): (u64, u64) = (0, p.keys.len())
+            while from < to {
+                let m = (from + to) / 2
+                if p.keys[m] <= middle { from = m + 1 } else { to = m }
+            }
+            upto += from
+        }
+        if upto > n { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+priv fn columns_of(t: Table, list: str) -> Vec<u64> fails { Complaint, Bad } {
+    let out: Vec<u64> = []
+    // The list is itself a row of CSV, so a name may hold a comma.
+    let (names, _next) = first_row(list, ',')?
+    for f in names { out.push(t.column(std.text.from_utf8_lossy(value(list, f)))?) }
+    out
+}
+
+/// What makes rows of rows, piece by piece.
+pub enum Work {
+    Select { columns: Vec<u64> },
+    Filter { rule: Test },
+    Convert { to: u8 },
+    Json { keys: Vec<std.bytes.Bytes>, numbers: bool, each_line: bool },
+    Sort { dealt: Dealt },
+}
+
+/// Work on a table that was found to be right, cut into pieces.
+pub struct Plan { work: Work, cuts: Vec<(u64, u64)>, count: u64 }
+
+pub fn Plan.new(t: Table, move work: Work) -> Plan needs { std.tasks.Tasks } fails { Bad } {
+    // Small pieces, so that what is made of one stays in the processor's cache until it is printed.
+    let long = t.text.len() - t.rows
+    let count = lines.share(long)
+    let cuts = cut_into(t.text, t.rows, t.sep, if count < 2 { count } else { std.num.max<u64>(count, long / 262_144) })
+    // Sorting has already read all rows.
+    if work is .Sort { dealt } { return Plan { count: dealt.buckets, work, cuts } }
+    let wrong = std.tasks.par_map_dynamic(cuts, 1) { p =>
+        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+        while rows.next(t.text) {}
+        move rows.bad
+    }
+    for w in wrong { if w is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } } }
+    Plan { count: cuts.len(), work, cuts }
+}
+
+/// Makes one piece, in place of what `out` held.
+pub fn Plan.piece(p: Plan, t: Table, k: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    match p.work {
+        .Select { columns } => selected(mut out, t, p.cuts[k], columns)
+        .Filter { rule: x } => filtered(mut out, t, p.cuts[k], x)
+        .Convert { to } => converted(mut out, t, p.cuts[k], to)
+        .Json { keys, numbers, each_line } => objects_of(mut out, t, p.cuts[k], keys, numbers, each_line)
+        .Sort { dealt } => push_bucket(mut out, t.text, dealt, k)
+    }
+}
+
+/// What comes before all pieces.
+pub fn Plan.start(p: Plan, t: Table) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if p.work is .Json { each_line, .. } {
+        if !each_line { out.push_byte('[') }
+        return out
+    }
+    if t.head.is_empty() { return out }
+    match p.work {
+        .Select { columns } => push_row(mut out, t.text, t.head, columns, t.sep)
+        .Convert { to } => push_converted(mut out, t.text, t.head, to)
+        _ => push_whole(mut out, t.text, t.head)
+    }
+    out
+}
+
+/// Prints the pieces in their order while others are still being made.
+priv fn print_plan(p: Plan, t: Table) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !std.sys.Stdio.write_out_or_broken_pipe(p.start(t).view_of())? { return }
+    let listed = p.work is .Json { each_line: false, .. }
+    if p.count < 2 {
+        let first = true
+        if p.count == 1 {
+            let out = std.bytes.Bytes.new()
+            p.piece(t, 0, mut out)
+            let _ = print_piece(out, listed, mut first)?
+        }
+        if listed { std.sys.Stdio.write_out(if first { "]\n" } else { "\n]\n" })? }
+        return
+    }
+    let done: std.sync.Channel<(u64, std.bytes.Bytes)> = std.sync.Channel.unbounded()
+    // Room for a few pieces goes round. A worker takes some before it takes a number, so the next piece to print always
+    // has room, and nobody runs far ahead.
+    let room: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.unbounded()
+    let workers = std.num.min<u64>(std.tasks.Tasks.width(), p.count)
+    for _i in 0..workers * 2 { let _ = room.send(std.bytes.Bytes.new()) }
+    let taken = std.sync.Atomic.new<u64>(0)
+    let ended = std.tasks.run_workers(workers + 1) { w =>
+        if w == 0 {
+            let failed = print_in_order(done, room, p.count, listed)
+            room.close()
+            failed
+        } else {
+            while (try room.recv()) is .Ok(empty) {
+                let k = taken.fetch_add(1, .Relaxed)
+                if k >= p.count { break }
+                let out = empty
+                p.piece(t, k, mut out)
+                let _ = done.send((k, out))
+            }
+            Option<std.sys.IoError>.None
+        }
+    }
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move room)
+    for e in move ended { if e is .Some(x) { fail x } }
+}
+
+/// Prints one piece. The first row of a JSON array loses the comma before it. False says that nobody reads any more.
+priv fn print_piece(out: std.bytes.Bytes, listed: bool, mut first: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() == 0 { return true }
+    let from: u64 = if listed && first { 1 } else { 0 }
+    first = false
+    std.sys.Stdio.write_out_or_broken_pipe(out.view_range(from, out.len()))?
+}
+
+/// Prints `count` pieces by their numbers, in whatever order they come, and gives their room back.
+priv fn print_in_order(texts: std.sync.Channel<(u64, std.bytes.Bytes)>, room: std.sync.Channel<std.bytes.Bytes>, count: u64, listed: bool) -> Option<std.sys.IoError> needs { std.sys.Stdio } {
+    let waiting: Vec<Option<std.bytes.Bytes>> = [.None for _i in 0..count]
+    let next: u64 = 0
+    let failed: Option<std.sys.IoError> = .None
+    let (open, first) = (true, true)
+    while next < count {
+        let got: Option<(u64, std.bytes.Bytes)> = try texts.recv()
+        let .Some((k, text)) = got else { break }
+        waiting[k] = .Some(text)
+        while next < count && waiting[next] is .Some(_) {
+            let ready = std.mem.replace(mut waiting[next], .None) ?? std.bytes.Bytes.new()
+            if open {
+                let wrote = try print_piece(ready, listed, mut first)
+                open = wrote is .Ok(true)
+                if wrote is .Err(e) { failed = .Some(e) }
+            }
+            let _ = room.send(ready)
+            next += 1
+        }
+    }
+    if open && listed { if (try std.sys.Stdio.write_out(if first { "]\n" } else { "\n]\n" })) is .Err(e) { failed = .Some(e) } }
+    failed
+}
+
+priv fn print_all(parts: Vec<std.bytes.Bytes>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for p in parts { if p.len() > 0 { if !std.sys.Stdio.write_out_or_broken_pipe(p.view_of())? { return } } }
+}
+
+/// How many words a command needs, itself included. A file may follow.
+priv fn words_of(command: str) -> u64 {
+    match command {
+        "count" | "headers" | "to-json" | "from-json" | "to-tsv" | "from-tsv" => 1
+        "select" | "sort" | "stats" => 2
+        "filter" => 4
+        _ => 0
+    }
+}
+
+priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Bad, Complaint } {
+    let w: [str] = args.words
+    let need = words_of(w[0])
+    if need == 0 { fail Complaint { what: "there is no command ${w[0]}. See gabcsv --help" } }
+    if w.len() < need || w.len() > need + 1 { fail Complaint { what: "${w[0]} takes ${need - 1} words and a file. See gabcsv --help" } }
+    if !args.tabs && args.delimiter.len() != 1 { fail Complaint { what: "a delimiter is one byte" } }
+    let sep = if args.tabs || w[0] == "from-tsv" { '\t' } else { args.delimiter.byte(0) }
+    if sep == '"' || sep == '\n' || sep == '\r' { fail Complaint { what: "a quote or line end can't separate fields" } }
+    let map = if w.len() > need && w[need] != "-" { lines.open(w[need])? } else {
+        let all = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut all)? > 0 {}
+        std.ReadMap.from_bytes(move all)
+    }
+    defer lines.close(move map)
+    let d = map.view_of()
+    if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { d = d[3..] }
+    if w[0] == "from-json" { print_all(from_json(d, sep)?)?; return }
+    let t = Table.open(d, sep, !args.no_header)?
+    match w[0] {
+        "count" => std.sys.Stdio.write_out("${count_rows(d, t.rows, sep)?}\n")?
+        "headers" => {
+            let out = ""
+            for i in 0..t.wide { out.push("${i + 1}\t${if i < t.names.len() { t.names[i].clone() } else { "" }}\n") }
+            std.sys.Stdio.write_out(out)?
+        }
+        "stats" => std.sys.Stdio.write_out(stats(t, t.column(w[1])?)?)?
+        _ => print_plan(Plan.new(t, work_of(t, args)?)?, t)?
+    }
+}
+
+/// The work that a command asks for.
+priv fn work_of(t: Table, args: Args) -> Work needs { std.tasks.Tasks } fails { Bad, Complaint } {
+    let w: [str] = args.words
+    match w[0] {
+        "select" => .Select { columns: columns_of(t, w[1])? }
+        "filter" => {
+            let .Some(rule) = rule_of(w[2]) else { fail Complaint { what: "there is no comparison ${w[2]}. See gabcsv --help" } }
+            .Filter { rule: test_of(t.column(w[1])?, rule, w[3])? }
+        }
+        "sort" => .Sort { dealt: deal(t, cut(t.text, t.rows, t.sep), t.column(w[1])?, args.numbers, args.reverse)? }
+        "to-json" => {
+            if !std.bytes.is_valid_utf8(t.text) { fail Complaint { what: "the text isn't UTF-8, so it can't become JSON" } }
+            .Json { keys: json_keys(t)?, numbers: args.numbers, each_line: args.lines }
+        }
+        "to-tsv" => .Convert { to: '\t' }
+        _ => .Convert { to: ',' }
+    }
+}
+
+/// The options first, then `--` and the words, so that a value like `-1` is not taken for an option.
+priv fn sorted_out(all: Vec<str>) -> Vec<str> {
+    let options: Vec<str> = []
+    let words: Vec<str> = ["--"]
+    let i: u64 = 0
+    while i < all.len() {
+        let a = all[i]
+        i += 1
+        if a == "--" {
+            while i < all.len() { words.push(all[i].clone()); i += 1 }
+        } else if a.len() < 2 || a.byte(0) != '-' || number(a) is .Some(_) { words.push(a.clone()) } else {
+            options.push(a.clone())
+            // The delimiter is the word behind it.
+            if (a == "--delimiter" || (a.byte(1) != '-' && a.ends_with("d"))) && i < all.len() { options.push(all[i].clone()); i += 1 }
+        }
+    }
+    options.append_move(move words)
+    options
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("gabcsv"), "gabcsv 0.1.0"), COMMANDS)
+        let args = cli.Command.decode<Args>(cli.matches(move spec, sorted_out(std.os.args()))?, cli.ROOT_CMD)?
+        if args.words.is_empty() { fail Complaint { what: "which command? See gabcsv --help" } }
+        provide { std.os.Libc, std.tasks.PoolTasks } { run(args)? }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read or write ${path}")
+        Bad { what, at } => complain("${what}, at byte ${at}")
+        Complaint { what } => complain(what)
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gabcsv: ${what}")
+    2
+}

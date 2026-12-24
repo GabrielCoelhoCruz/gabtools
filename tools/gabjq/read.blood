@@ -1,0 +1,348 @@
+/// Reading JSON: one pass over the text that checks it and notes where every value lies. No value is copied.
+namespace gabjq
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Null, False, True,
+    /// A number that was computed, its bits in `b`.
+    Num,
+    /// A number as it was written: `a` bytes from `b` on in the heap's text.
+    Digits,
+    /// Text: `a` bytes from `b` on in the heap's text.
+    Str,
+    /// `a` values from `b` on in the heap's cells.
+    List,
+    /// Object `a` of the heap. `b` says how much of it this value sees.
+    Object,
+    /// The same as they lie in the input. A list or object is its place among the nodes, in `b`.
+    DocDigits, DocStr, DocList, DocObject,
+    /// Text with escapes, which has to be decoded first.
+    DocEscaped,
+}
+
+/// A JSON value. It only points to what is long, so copying one is cheap.
+@derive(Copy)
+pub struct Value { kind: Kind, a: u32, b: u64 }
+
+/// A value in the input, or a key. `next` is the node behind it and all it holds; for a key it is the key's hash.
+@derive(Copy)
+pub struct Node { at: u32, end: u32, next: u32, count: u32, kind: Kind, odd: bool, slow: bool }
+
+/// Input and what was read of it. Several workers can read, so the nodes come in parts. The number of a node has its part
+/// in the high 32 bits, and `next` counts within a part. `odd` marks a value that can't be printed as it stands, `slow` an object with keys
+/// that are escaped or occur twice.
+pub struct Doc { text: [u8], parts: Vec<Vec<Node>> }
+
+@inline
+pub fn Doc.node(doc: Doc, i: u64) -> Node { doc.parts[i >> 32][i & 0xffff_ffff] }
+
+/// The number of the node behind a value and all it holds.
+@inline
+pub fn Doc.behind(doc: Doc, i: u64) -> u64 { i >> 32 << 32 | doc.node(i).next.to_u64() }
+
+/// What is wrong with the input, and where.
+pub struct Bad { what: str, at: u64 }
+
+const DEEPEST: u64 = 10_000
+
+@derive(Copy)
+struct Open { node: u32, odd: u64, seen: u64, twins: bool }
+
+/// Memory for reading that is used again for each text.
+pub struct Reader { open: Vec<Open>, table: Vec<u32> }
+
+pub fn Reader.new() -> Reader { Reader { open: [], table: [] } }
+
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+@inline
+pub fn skip_blank(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && is_blank(d[at]) { at += 1 }
+    at
+}
+
+@inline
+@overflow(wrap)
+pub fn hash_of(d: [u8]) -> u32 {
+    let n = d.len()
+    let h: u64 = n * 0x9e37_79b9_7f4a_7c15
+    if n >= 8 {
+        h = (h ^ std.bytes.load_u64_le(d, 0)) * 0xff51_afd7_ed55_8ccd
+        h = (h ^ (h >> 32) ^ std.bytes.load_u64_le(d, n - 8)) * 0xff51_afd7_ed55_8ccd
+        if n > 16 {
+            let at: u64 = 8
+            while at + 8 < n {
+                h = (h ^ (h >> 29) ^ std.bytes.load_u64_le(d, at)) * 0xff51_afd7_ed55_8ccd
+                at += 8
+            }
+        }
+    } else {
+        let x: u64 = 0
+        for c in d { x = (x << 8) | c.to_u64() }
+        h = (h ^ x) * 0xff51_afd7_ed55_8ccd
+    }
+    (h >> 32).to_u32()
+}
+
+/// Where the text that starts at `from` ends, at its closing quote, and whether anything in it needs care.
+@inline
+priv fn text_end(d: [u8], from: u64) -> (u64, bool) fails { Bad } {
+    let at = from
+    let odd = false
+    loop {
+        let c: u8 = 0
+        if at + 32 <= d.len() {
+            let v = std.simd.u8x32.load(d, at)
+            let hits = ((v == std.simd.u8x32.splat('"')) | (v == std.simd.u8x32.splat('\\')) | (v < std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat(127))).bitmask()
+            if hits == 0 { at += 32; continue }
+            at += hits.trailing_zeros().to_u64()
+            c = d[at]
+        } else {
+            while at < d.len() && d[at] != '"' && d[at] != '\\' && d[at] >= ' ' && d[at] != 127 { at += 1 }
+            if at >= d.len() { fail Bad { what: "text without an end", at: from } }
+            c = d[at]
+        }
+        if c == '"' { return (at, odd) }
+        odd = true
+        if c == '\\' { at = escape_end(d, at)? } else if c == 127 { at += 1 } else { fail Bad { what: "a control character in text", at } }
+    }
+}
+
+priv fn escape_end(d: [u8], at: u64) -> u64 fails { Bad } {
+    let c: u8 = if at + 1 < d.len() { d[at + 1] } else { 0 }
+    if c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't' { return at + 2 }
+    if c != 'u' || (std.json.decode_hex4(d, at + 2)) is .None { fail Bad { what: "a bad escape", at } }
+    let .Some(unit) = std.json.decode_hex4(d, at + 2) else { return at }
+    if unit >= 0xdc00 && unit < 0xe000 { fail Bad { what: "half of a surrogate pair", at } }
+    if unit < 0xd800 || unit >= 0xdc00 { return at + 6 }
+    // jq takes half of a pair in some places and not in others. Here it is refused.
+    if at + 12 <= d.len() && d[at + 6] == '\\' && d[at + 7] == 'u' && std.json.decode_hex4(d, at + 8) is .Some(low) && low >= 0xdc00 && low < 0xe000 { return at + 12 }
+    fail Bad { what: "half of a surrogate pair", at }
+}
+
+/// Where a number ends, and whether jq writes it in another way.
+@inline
+priv fn number_end(d: [u8], from: u64) -> (u64, bool) fails { Bad } {
+    let at = from
+    if d[at] == '-' { at += 1 }
+    let start = at
+    while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
+    let whole = at - start
+    let odd = whole == 0 || (whole > 1 && d[start] == '0')
+    if at < d.len() && (d[at] == '.' || d[at] == 'e' || d[at] == 'E' || d[at] == '+' || d[at] == '-') {
+        let digits = whole
+        if d[at] == '.' {
+            at += 1
+            let point = at
+            while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
+            digits += at - point
+            if at == point || (d[start] == '0' && at - point > 5) { odd = true }
+        }
+        if digits == 0 { fail Bad { what: "a bad number", at: from } }
+        if at < d.len() && (d[at] == 'e' || d[at] == 'E') {
+            odd = true
+            at += 1
+            if at < d.len() && (d[at] == '+' || d[at] == '-') { at += 1 }
+            let first = at
+            while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
+            if at == first || at - first > 9 { fail Bad { what: "a bad number", at: from } }
+        }
+    } else if whole == 0 { fail Bad { what: "a bad number", at: from } }
+    if at < d.len() && !ends_word(d[at]) { fail Bad { what: "a bad number", at: from } }
+    (at, odd)
+}
+
+@inline
+priv fn ends_word(c: u8) -> bool { is_blank(c) || c == ',' || c == ']' || c == '}' || c == ':' || c == '"' || c == '[' || c == '{' }
+
+priv fn plain_word(d: [u8], at: u64) -> (Kind, u64) fails { Bad } {
+    let rest = d[at..std.num.min<u64>(at + 6, d.len())]
+    let (kind, n): (Kind, u64) = if std.bytes.starts_with(rest, "true") { (.True, 4) } else if std.bytes.starts_with(rest, "false") { (.False, 5) } else if std.bytes.starts_with(rest, "null") { (.Null, 4) } else if std.bytes.starts_with(rest, "nan") { (.Num, 3) } else { fail Bad { what: "not JSON", at } }
+    if at + n < d.len() && !ends_word(d[at + n]) { fail Bad { what: "not JSON", at } }
+    (kind, at + n)
+}
+
+/// Reads the value at `at`, which is no blank, to the end of `nodes`.
+pub fn read_value(d: [u8], mut at: u64, mut r: Reader, mut nodes: Vec<Node>) fails { Bad } {
+    r.open.clear()
+    // How many things so far that jq writes in another way.
+    let odd: u64 = 0
+    // Inside an object a key comes before the value.
+    let keyed = false
+    loop {
+        at = skip_blank_counted(d, at, mut odd)
+        if at >= d.len() { fail Bad { what: "the input ends inside a value", at } }
+        if keyed {
+            if d[at] != '"' { fail Bad { what: "an object key must be text", at } }
+            let (end, care) = text_end(d, at + 1)?
+            let hash = hash_of(d[at + 1..end])
+            nodes.push(Node { at: (at + 1).to_u32(), end: end.to_u32(), next: hash, count: 0, kind: if care { .DocEscaped } else { .DocStr }, odd: care, slow: false })
+            if care { odd += 1 }
+            let bit = 1u64 << (hash >> 26).to_u64()
+            let top = r.open.len() - 1
+            if care || r.open[top].seen & bit != 0 { r.open[top].twins = true }
+            r.open[top].seen |= bit
+            at = skip_blank_counted(d, end + 1, mut odd)
+            if at >= d.len() || d[at] != ':' { fail Bad { what: "a colon is missing", at } }
+            at = skip_blank_counted(d, at + 1, mut odd)
+            if at >= d.len() { fail Bad { what: "the input ends inside a value", at } }
+        }
+        let c = d[at]
+        let place = nodes.len().to_u32()
+        if c == '{' || c == '[' {
+            if r.open.len() >= DEEPEST { fail Bad { what: "more than 10000 levels", at } }
+            let object = c == '{'
+            nodes.push(Node { at: at.to_u32(), end: 0, next: 0, count: 0, kind: if object { .DocObject } else { .DocList }, odd: false, slow: false })
+            r.open.push(Open { node: place, odd, seen: 0, twins: false })
+            let inner = skip_blank_counted(d, at + 1, mut odd)
+            if inner >= d.len() || d[inner] != (if object { '}' } else { ']' }) {
+                at = inner
+                keyed = object
+                continue
+            }
+            at = inner
+        } else {
+            if c == '"' {
+                let (end, care) = text_end(d, at + 1)?
+                if care { odd += 1 }
+                nodes.push(Node { at: (at + 1).to_u32(), end: end.to_u32(), next: place + 1, count: 0, kind: if care { .DocEscaped } else { .DocStr }, odd: care, slow: false })
+                at = end + 1
+            } else if (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '+' {
+                let from = if c == '+' { at + 1 } else { at }
+                if from >= d.len() { fail Bad { what: "a bad number", at } }
+                let (end, care) = number_end(d, from)?
+                if care || c == '+' { odd += 1 }
+                nodes.push(Node { at: from.to_u32(), end: end.to_u32(), next: place + 1, count: 0, kind: .DocDigits, odd: care, slow: false })
+                at = end
+            } else {
+                let (kind, end) = plain_word(d, at)?
+                if kind is .Num { odd += 1 }
+                nodes.push(Node { at: at.to_u32(), end: end.to_u32(), next: place + 1, count: 0, kind, odd: kind is .Num, slow: false })
+                at = end
+            }
+            if r.open.is_empty() { return }
+            nodes[r.open[r.open.len() - 1].node].count += 1
+        }
+        // Behind a value: close what ends here.
+        loop {
+            at = skip_blank_counted(d, at, mut odd)
+            let top = r.open.len() - 1
+            let object = nodes[r.open[top].node].kind is .DocObject
+            if at >= d.len() { fail Bad { what: "the input ends inside a value", at } }
+            if d[at] == ',' {
+                at += 1
+                keyed = object
+                break
+            }
+            if d[at] != (if object { '}' } else { ']' }) { fail Bad { what: "a comma or a closing bracket is missing", at } }
+            at += 1
+            let o = r.open[top]
+            let me = o.node.to_u64()
+            if o.twins {
+                let different = twins(d, nodes, me, mut r.table)
+                if different > 0 {
+                    nodes[me].slow = true
+                    nodes[me].count = different
+                    odd += 1
+                }
+            }
+            nodes[me].next = nodes.len().to_u32()
+            nodes[me].end = at.to_u32()
+            nodes[me].odd = odd != o.odd
+            r.open.truncate(top)
+            if top == 0 { return }
+            nodes[r.open[top - 1].node].count += 1
+        }
+    }
+}
+
+@inline
+priv fn skip_blank_counted(d: [u8], from: u64, mut odd: u64) -> u64 {
+    if from < d.len() && d[from] > ' ' { return from }
+    let at = skip_blank(d, from)
+    if at != from { odd += 1 }
+    at
+}
+
+/// How many different keys the object that ends the nodes has, if one occurs twice or has escapes. Else 0.
+priv fn twins(d: [u8], nodes: Vec<Node>, me: u64, mut table: Vec<u32>) -> u32 {
+    let count = nodes[me].count.to_u64()
+    let size: u64 = 16
+    while size < count * 2 { size *= 2 }
+    table.clear()
+    zeros(mut table, size)
+    let k = me + 1
+    while k < nodes.len() {
+        let key = nodes[k]
+        let slot = key.next.to_u64() & (size - 1)
+        let slow = key.kind is .DocEscaped
+        while !slow && table[slot] != 0 {
+            let other = nodes[table[slot]]
+            slow = other.next == key.next && std.bytes.eq(d[other.at.to_u64()..other.end.to_u64()], d[key.at.to_u64()..key.end.to_u64()])
+            slot = (slot + 1) & (size - 1)
+        }
+        if slow { return different_keys(d, nodes, me) }
+        table[slot] = k.to_u32()
+        k = nodes[k + 1].next.to_u64()
+    }
+    0
+}
+
+priv fn different_keys(d: [u8], nodes: Vec<Node>, me: u64) -> u32 {
+    let seen: Set<Vec<u8>> = Set.new()
+    let k = me + 1
+    while k < nodes.len() {
+        let key = std.bytes.Bytes.new()
+        unescape(d[nodes[k].at.to_u64()..nodes[k].end.to_u64()], mut key)
+        let _ = seen.insert(std.bytes.Bytes.into_vec(move key))
+        k = nodes[k + 1].next.to_u64()
+    }
+    seen.len().to_u32()
+}
+
+/// Writes the text that JSON with escapes stands for.
+pub fn unescape(d: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < d.len() {
+        let stop = std.bytes.find_byte(d, at, d.len(), '\\')
+        out.push_bytes(d[at..stop])
+        at = stop
+        if at >= d.len() { return }
+        let c = d[at + 1]
+        if c == 'u' {
+            let unit = std.json.decode_hex4(d, at + 2) ?? 0
+            at += 6
+            if unit >= 0xd800 && unit < 0xdc00 {
+                let low = std.json.decode_hex4(d, at + 2) ?? 0xdc00
+                unit = 0x1_0000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                at += 6
+            }
+            let _ = out.push_scalar(unit)
+        } else {
+            out.push_byte(match c { 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, _ => c })
+            at += 2
+        }
+    }
+}
+
+pub fn zeros(mut v: Vec<u32>, size: u64) {
+    v.reserve(size)
+    for _i in 0..size { v.push(0) }
+}
+
+/// The value at a node.
+@inline
+pub fn at_node(doc: Doc, i: u64) -> Value {
+    let n = doc.node(i)
+    match n.kind {
+        .DocList | .DocObject => Value { kind: n.kind, a: n.count, b: i }
+        .DocStr | .DocEscaped | .DocDigits => Value { kind: n.kind, a: n.end - n.at, b: n.at.to_u64() }
+        .Num => number(std.f64.NAN)
+        _ => Value { kind: n.kind, a: 0, b: 0 }
+    }
+}
+
+@inline
+pub fn number(x: f64) -> Value { Value { kind: .Num, a: 0, b: x.to_bits() } }

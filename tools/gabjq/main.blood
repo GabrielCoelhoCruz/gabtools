@@ -1,0 +1,355 @@
+/// `gabjq`: jq's filters on JSON and JSONL. It prints what jq 1.7.1 prints, and refuses what it doesn't know.
+///
+/// Many inputs are shared among all processors and printed in their order.
+namespace gabjq
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "r", help: "Print text without quotes")
+    raw_output: bool,
+    @cli.Command(short: "j", help: "Like -r, without line ends")
+    join_output: bool,
+    @cli.Command(short: "c", help: "One line for each value")
+    compact_output: bool,
+    @cli.Command(short: "n", help: "Run once with null. The filter can read with input and inputs")
+    null_input: bool,
+    @cli.Command(short: "s", help: "Read all inputs into one array")
+    slurp: bool,
+    @cli.Command(short: "R", help: "Read lines of text instead of JSON")
+    raw_input: bool,
+    @cli.Command(short: "S", help: "Print keys in order")
+    sort_keys: bool,
+    @cli.Command(short: "a", help: "Print only ASCII")
+    ascii_output: bool,
+    @cli.Command(short: "M", help: "No colors. There are none anyway")
+    monochrome_output: bool,
+    @cli.Command(short: "e", help: "Exit with 1 if the last value is false or null, 4 if there was none")
+    exit_status: bool,
+    @cli.Command(help: "Indent with tabs")
+    tab: bool,
+    @cli.Command(help: "Blanks for each level, 0 to 7", default: "2")
+    indent: u64,
+    @cli.Command(arity: 2, help: "NAME TEXT: set a variable to a text")
+    arg: Vec<(str, str)>,
+    @cli.Command(arity: 2, help: "NAME JSON: set a variable to a value")
+    argjson: Vec<(str, str)>,
+    @cli.Command(arity: 2, help: "NAME FILE: set a variable to the values in a file")
+    slurpfile: Vec<(str, str)>,
+    @cli.Command(arity: 2, help: "NAME FILE: set a variable to the text of a file")
+    rawfile: Vec<(str, str)>,
+    @cli.Command(short: "f", help: "Read the filter from a file", default: "")
+    from_file: str,
+    @cli.Command(positional: true, help: "FILTER [FILE]...")
+    words: Vec<str>,
+}
+
+/// What came of some inputs.
+pub struct Done {
+    out: std.bytes.Bytes
+    errors: str
+    printed: bool
+    last_true: bool
+    /// Whether the last input ended with an error, if there was any.
+    failed: Option<bool>
+    /// The filter asked to end with this status.
+    halted: Option<u8>
+    bad: Option<Bad>
+}
+
+/// The filter, ready to run, and how to print.
+pub struct Job { program: Program, root: u32, h: Heap, style: Style, raw: u64, now: f64 }
+
+priv struct Complaint { what: str, status: u8 }
+
+priv fn done_of(mut r: Run, failed: Option<bool>, halted: Option<u8>, move bad: Option<Bad>) -> Done {
+    Done { out: std.mem.replace(mut r.out, std.bytes.Bytes.new()), errors: std.mem.replace(mut r.errors, ""), printed: r.printed, last_true: r.last_true, failed, halted, bad }
+}
+
+priv fn runner(job: Job) -> Run {
+    let r = Run.new(job.h, job.style, job.raw)
+    r.now = job.now
+    r
+}
+
+/// Runs the filter on one value. False says that nothing more should run.
+priv fn step(mut r: Run, job: Job, doc: Doc, v: Value, mut failed: Option<bool>, mut halted: Option<u8>) -> bool needs { Maths } { run_step(mut r, job, doc, job.root, v, mut failed, mut halted) }
+
+/// The same for a part of the filter. `NONE` prints the value itself.
+priv fn run_step(mut r: Run, job: Job, doc: Doc, root: u32, v: Value, mut failed: Option<bool>, mut halted: Option<u8>) -> bool needs { Maths } {
+    failed = .Some(false)
+    let (printed, last_true) = (r.printed, r.last_true)
+    let got = try r.input(job.program, doc, root, v)
+    let .Err(f) = got else { return true }
+    // For -e, what an input printed before an error doesn't count.
+    r.printed = printed
+    r.last_true = last_true
+    failed = .Some(true)
+    match f.stop {
+        .Halt => {
+            failed = .Some(false)
+            halted = .Some(f.id.to_u8())
+            false
+        }
+        .Break => { r.errors.push("gabjq: error: break\n"); true }
+        _ => {
+            let out = std.bytes.Bytes.new()
+            if is_text(f.value) {
+                let x = plain(mut r.h, doc, f.value)
+                out.push_bytes(bytes(r.h, doc, x))
+            } else {
+                out.push_str("(not a string): ")
+                write(mut r.h, doc, f.value, COMPACT, 0, mut out)
+            }
+            r.errors.push("gabjq: error: ${std.text.from_utf8_lossy(out)}\n")
+            true
+        }
+    }
+}
+
+/// Runs the filter on every value of a text, up to the end or `most` values. `at` is where it stopped.
+pub fn run_all(job: Job, text: [u8], most: u64, mut at: u64) -> Done needs { Maths } {
+    let r = runner(job)
+    let mark = r.h.mark()
+    let doc = Doc { text, parts: [[]] }
+    let reader = Reader.new()
+    let failed: Option<bool> = .None
+    let halted: Option<u8> = .None
+    let left = most
+    if (try std.bytes.validate_utf8(text)) is .Err(e) { return done_of(mut r, .None, .None, .Some(Bad { what: "the input isn't UTF-8", at: e.at })) }
+    while left > 0 {
+        at = skip_blank(text, at)
+        if at >= text.len() { break }
+        doc.parts[0].clear()
+        let from = at
+        let got = try read_value(text, mut at, mut reader, mut doc.parts[0])
+        if got is .Err(e) {
+            at = from
+            return done_of(mut r, .None, .None, .Some(e))
+        }
+        if !step(mut r, job, doc, at_node(doc, 0), mut failed, mut halted) { break }
+        r.reset(mark)
+        left -= 1
+    }
+    done_of(mut r, failed, halted, .None)
+}
+
+/// Runs the filter with all inputs at hand: once with null or an array of them, or on each, where it may take more.
+pub fn run_whole(job: Job, args: Args, text: [u8]) -> Done needs { Maths, std.tasks.Tasks } {
+    let r = runner(job)
+    let all = if args.raw_input { read_lines(text, args.slurp) } else { read_values(text) }
+    let doc = Doc { text, parts: move all.parts }
+    let bad = move all.bad
+    let failed: Option<bool> = .None
+    let halted: Option<u8> = .None
+    let first = NOTHING
+    if bad is .Some(b) { r.broken = b.what.clone() }
+    if args.slurp {
+        if bad is .Some(_) { return done_of(mut r, .None, .None, move bad) }
+        if args.raw_input { first = if all.starts.is_empty() { r.h.str("") } else { at_node(doc, 0) } } else { first = list_of(mut r.h, doc, all.starts) }
+        all.starts.clear()
+    }
+    all.starts.reverse()
+    r.inputs = move all.starts
+    if args.null_input || args.slurp {
+        if args.null_input && args.slurp { r.waiting = .Some(first) }
+        let _ = step(mut r, job, doc, if args.null_input { NOTHING } else { first }, mut failed, mut halted)
+    } else {
+        let mark = r.h.mark()
+        while !r.inputs.is_empty() {
+            let next = r.inputs[r.inputs.len() - 1]
+            r.inputs.truncate(r.inputs.len() - 1)
+            if !step(mut r, job, doc, at_node(doc, next), mut failed, mut halted) { break }
+            r.reset(mark)
+        }
+    }
+    done_of(mut r, failed, halted, if halted is .None { move bad } else { .None })
+}
+
+/// What all inputs so far came to.
+priv struct Total { printed: bool, last_true: bool, failed: bool, halted: Option<u8>, bad: Option<Bad>, open: bool }
+
+priv fn show(mut t: Total, move d: Done) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if t.open && d.out.len() > 0 { t.open = std.sys.Stdio.write_out_or_broken_pipe(d.out.view_of())? }
+    if d.errors != "" { std.sys.Stdio.write_err_bytes(d.errors)? }
+    if d.printed { t.last_true = d.last_true }
+    t.printed = t.printed || d.printed
+    if d.failed is .Some(x) { t.failed = x }
+    t.halted = d.halted
+    t.bad = d.bad
+}
+
+/// Counts the place of an error from the start of the input.
+priv fn shift(mut t: Total, by: u64) {
+    let moved: Option<Bad> = if t.bad is .Some(b) { .Some(Bad { what: b.what.clone(), at: b.at + by }) } else { .None }
+    t.bad = move moved
+}
+
+/// Runs the filter on all values of a text and prints as it goes.
+priv fn stream(job: Job, text: [u8], mut t: Total) needs { Maths, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let at = skip_blank(text, 0)
+    if text.len() - at >= SPLIT && text[at] == '[' {
+        if on_list(job, text, mut at) is .Some(all) { for d in move all { show(mut t, move d)? } }
+    }
+    if at >= text.len() || !(t.halted is .None) || !t.open { return }
+    // The first value shows whether there are many.
+    show(mut t, run_all(job, text, 1, mut at))?
+    while at < text.len() && t.halted is .None && t.bad is .None && t.open {
+        let rest = text[at..]
+        let count = lines.share(rest.len())
+        if count < 2 {
+            let base = at
+            at = 0
+            show(mut t, run_all(job, rest, std.u64.MAX, mut at))?
+            shift(mut t, base)
+            return
+        }
+        let pieces = cuts(rest, count)
+        let wrong = side_by_side(job, rest, pieces, mut t)?
+        let .Some(k) = wrong else { return }
+        // A piece that can't be read may only be cut badly. From its start on the text is read in one go.
+        t.bad = .None
+        let from: u64 = 0
+        show(mut t, run_all(job, rest[pieces[k].0..], std.u64.MAX, mut from))?
+        shift(mut t, at + pieces[k].0)
+        return
+    }
+}
+
+/// Runs the pieces on all processors. Returns the first that can't be read, up to which all is printed.
+priv fn side_by_side(job: Job, text: [u8], pieces: Vec<(u64, u64)>, mut t: Total) -> Option<u64> needs { Maths, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    // As many pieces at a time as the processors can take, so that what waits for its turn stays small.
+    let group = std.num.max<u64>(std.tasks.Tasks.width() * 4, 1)
+    let first: u64 = 0
+    while first < pieces.len() {
+        let end = std.num.min<u64>(first + group, pieces.len())
+        let done = std.tasks.par_map_dynamic(pieces[first..end], 1) { p =>
+            let at: u64 = 0
+            run_all(job, text[p.0..p.1], std.u64.MAX, mut at)
+        }
+        let k = first
+        for d in move done {
+            if d.bad is .Some(_) { return .Some(k) }
+            show(mut t, move d)?
+            if t.halted is .Some(_) || !t.open { return .None }
+            k += 1
+        }
+        first = end
+    }
+    .None
+}
+
+priv fn read_all(paths: Vec<str>) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if paths.len() == 1 && paths[0] != "-" { return lines.open(paths[0])? }
+    let all = std.bytes.Bytes.new()
+    if paths.is_empty() { while std.sys.Stdio.read_in(mut all)? > 0 {} }
+    for p in paths { if p == "-" { while std.sys.Stdio.read_in(mut all)? > 0 {} } else { std.sys.Fs.read_into(p, mut all)? } }
+    std.ReadMap.from_bytes(move all)
+}
+
+/// Reads JSON for a variable into the heap: one value, or all as a list.
+priv fn value_of(mut h: Heap, text: [u8], many: bool) -> Option<Value> {
+    let doc = Doc { text, parts: [[]] }
+    let reader = Reader.new()
+    let all: Vec<Value> = []
+    let at = skip_blank(text, 0)
+    if !std.bytes.is_valid_utf8(text) { return .None }
+    while at < text.len() {
+        doc.parts[0].clear()
+        if (try read_value(text, mut at, mut reader, mut doc.parts[0])) is .Err(_) { return .None }
+        h.opened = std.u64.MAX
+        all.push(kept(mut h, doc, at_node(doc, 0)))
+        at = skip_blank(text, at)
+    }
+    if many { return .Some(h.list(all)) }
+    if all.len() == 1 { .Some(all[0]) } else { .None }
+}
+
+/// The variables that the command line and the environment set.
+priv fn globals_of(args: Args, filter: str, mut h: Heap) -> Vec<(str, Value)> needs { std.sys.Fs, std.sys.Env } fails { Complaint, std.sys.IoError } {
+    let out: Vec<(str, Value)> = []
+    let none = Doc { text: "", parts: [] }
+    let given: Vec<(str, Value)> = []
+    for x in args.arg { given.push((x.0.clone(), h.str(x.1))) }
+    for x in args.argjson {
+        let .Some(v) = value_of(mut h, x.1, false) else { fail Complaint { what: "the value for --argjson ${x.0} is not JSON", status: 2 } }
+        given.push((x.0.clone(), v))
+    }
+    for x in args.slurpfile {
+        let .Some(v) = value_of(mut h, std.sys.Fs.read(x.1)?, true) else { fail Complaint { what: "${x.1} is not JSON", status: 2 } }
+        given.push((x.0.clone(), v))
+    }
+    for x in args.rawfile { given.push((x.0.clone(), h.str(std.sys.Fs.read(x.1)?))) }
+    let named = h.object(given.len())
+    for g in given {
+        out.push(("$$${g.0}", g.1))
+        let key = h.str(g.0)
+        if member(mut h, none, named, g.0, hash_of(g.0)) is .None { named = with_member(mut h, none, named, key, g.1) }
+    }
+    if filter.contains("ARGS") {
+        let (key, positional) = (h.str("named"), h.str("positional"))
+        let empty = h.list([])
+        let all = h.object(2)
+        all = with_member(mut h, none, all, positional, empty)
+        out.push(("$$ARGS", with_member(mut h, none, all, key, named)))
+    }
+    if filter.contains("env") || filter.contains("ENV") {
+        let all = std.sys.Env.vars()
+        let o = h.object(all.len())
+        for x in all {
+            let (key, v) = (h.str(x.0), h.str(x.1))
+            o = with_member(mut h, none, o, key, v)
+        }
+        out.push(("$$ENV", o))
+    }
+    out
+}
+
+priv fn status_of(t: Total, exit_status: bool) -> u8 {
+    if t.halted is .Some(code) { return code }
+    if t.bad is .Some(_) { return 5 }
+    if t.failed { return 5 }
+    if !exit_status { return 0 }
+    if !t.printed { 4 } else if t.last_true { 0 } else { 1 }
+}
+
+priv fn run(args: Args) -> u8 needs { Maths, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Refused, Complaint } {
+    let paths = args.words.clone()
+    if args.from_file == "" && paths.is_empty() { fail Complaint { what: "name a filter. See gabjq --help", status: 2 } }
+    if args.indent > 7 { fail Complaint { what: "--indent takes 0 to 7", status: 2 } }
+    let filter = if args.from_file != "" { std.text.from_utf8_lossy(std.sys.Fs.read(args.from_file)?) } else { paths[0].clone() }
+    if args.from_file == "" { paths = paths[1..].to_vec() }
+    let h = Heap.new()
+    let globals = globals_of(args, filter, mut h)?
+    let (program, root) = parse(filter, globals, mut h)?
+    let style = Style { indent: if args.compact_output { 0 } else if args.tab { 1 } else { args.indent }, tab: args.tab, sorted: args.sort_keys, ascii: args.ascii_output }
+    let raw: u64 = if args.join_output { 2 } else if args.raw_output { 1 } else { 0 }
+    let job = Job { program, root, h, style, raw, now: std.sys.Clock.now().to_f64() / 1e9 }
+    let t = Total { printed: false, last_true: false, failed: false, halted: .None, bad: .None, open: true }
+    if args.null_input && !job.program.reads { show(mut t, run_whole(job, args, ""))? } else {
+        let map = read_all(paths)?
+        defer lines.close(move map)
+        let text = map.view_of()
+        if text.len() >= 0xffff_ffff { fail Complaint { what: "more than 4 GB of input isn't supported", status: 2 } }
+        if text.len() >= 3 && text[0] == 0xef && text[1] == 0xbb && text[2] == 0xbf { text = text[3..] }
+        if job.program.reads || args.null_input || args.slurp || args.raw_input { show(mut t, run_whole(job, args, text))? } else { stream(job, text, mut t)? }
+        if t.bad is .Some(b) { std.sys.Stdio.eprintln("gabjq: ${b.what} at byte ${b.at}") }
+    }
+    status_of(t, args.exit_status)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let args = cli.parse_versioned<Args>("gabjq", "gabjq 0.1.0", std.os.args())?
+        provide { Maths, std.os.Libc, std.tasks.PoolTasks } { run(args)? }
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read or write ${path}", 2)
+        Refused { what, at } => complain("${what}, at byte ${at} of the filter", 3)
+        Complaint { what, status } => complain(what, status)
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gabjq: ${what}")
+    status
+}

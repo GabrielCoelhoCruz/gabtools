@@ -1,0 +1,784 @@
+/// Reading a filter: from jq's language to nodes that point to each other by number.
+namespace gabjq
+
+/// The part of a filter. `NONE` stands for a part that was left out.
+@derive(Copy)
+pub enum Step {
+    Here,
+    Const { value: Value },
+    /// The four steps to a part. A `soft` one, which has a question mark, gives nothing where the others fail.
+    Field { of: u32, name: Value, hash: u32, soft: bool },
+    At { of: u32, key: u32, soft: bool },
+    Slice { of: u32, from: u32, to: u32, soft: bool },
+    Each { of: u32, soft: bool },
+    Try { body: u32, handler: u32 },
+    List { body: u32 },
+    /// An object: a key and a value for each member among the program's `parts`.
+    Make { first: u32, count: u32 },
+    Math { op: Op, left: u32, right: u32 },
+    And { left: u32, right: u32 },
+    Or { left: u32, right: u32 },
+    Else { left: u32, right: u32 },
+    Pipe { left: u32, right: u32 },
+    Comma { left: u32, right: u32 },
+    If { when: u32, yes: u32, no: u32 },
+    Reduce { from: u32, names: u32, start: u32, body: u32 },
+    Foreach { from: u32, names: u32, start: u32, body: u32, show: u32 },
+    Bind { from: u32, names: u32, body: u32 },
+    Var { up: u32 },
+    Call { body: u32, up: u32, first: u32, count: u32 },
+    Param { up: u32 },
+    Text { how: Format, first: u32, count: u32 },
+    Label { body: u32 },
+    Break { up: u32 },
+    Assign { path: u32, value: u32 },
+    Update { path: u32, body: u32 },
+    /// `path op= value`.
+    Change { op: Op, path: u32, value: u32 },
+    Native { name: Native, first: u32, count: u32 },
+}
+
+@derive(Copy, Eq)
+pub enum Op { Add, Sub, Mul, Div, Rem, Equal, Differ, Less, AtMost, More, AtLeast, Else }
+
+@derive(Copy, Eq)
+pub enum Format { Plain, Json, Csv, Tsv, Html, Uri, Sh, Base64, Base64d }
+
+/// How a value is taken apart into variables.
+pub enum Pattern {
+    Name,
+    List { items: Vec<Pattern> },
+    /// The variable for the whole member, if there is one, comes first.
+    Object { members: Vec<Member> },
+}
+pub struct Member { key: u32, own: bool, inner: Option<Pattern> }
+
+pub struct Program {
+    steps: Vec<Step>
+    /// Whether a part always gives exactly one value or an error.
+    single: Vec<bool>
+    parts: Vec<u32>
+    patterns: Vec<Pattern>
+    /// Whether it reads inputs itself, or can stop before the last, so that they can't be shared among workers.
+    reads: bool
+}
+
+pub struct Refused { what: str, at: u64 }
+
+@derive(Copy, Eq)
+priv enum Token { End, Name, Field, Var, Number, Quote, Format, Sign }
+
+@derive(Copy)
+priv enum Known { Var, Param, Label, Def { body: u32, count: u64 } }
+priv struct Name { text: str, known: Known, depth: u64 }
+
+priv struct Parser {
+    text: str
+    token: Token
+    from: u64
+    to: u64
+    program: Program
+    names: Vec<Name>
+    /// How many variables and parameters are bound at this place.
+    depth: u64
+    globals: Vec<(str, Value)>
+    library: Vec<(str, u32)>
+    levels: u64
+}
+
+/// Reads a filter. Constants go into the heap.
+pub fn parse(text: str, globals: Vec<(str, Value)>, mut h: Heap) -> (Program, u32) fails { Refused } {
+    let program = Program { steps: [], single: [], parts: [], patterns: [], reads: false }
+    let p = Parser { text: text.clone(), token: .End, from: 0, to: 0, program, names: [], depth: 0, globals: globals.clone(), library: [], levels: 0 }
+    advance(mut p)?
+    let root = pipe(mut p, mut h)?
+    if !(p.token is .End) { fail unexpected(p) }
+    (move p.program, root)
+}
+
+priv fn unexpected(p: Parser) -> Refused { Refused { what: if p.token is .End { "the filter ends too early" } else { "unexpected ${p.text[p.from..p.to]}" }, at: p.from } }
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn name_end(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && (is_letter(d[at]) || is_digit(d[at]) || (d[at] == ':' && at + 2 < d.len() && d[at + 1] == ':' && is_letter(d[at + 2]))) { at += if d[at] == ':' { 2 } else { 1 } }
+    at
+}
+
+/// Goes to the next token.
+priv fn advance(mut p: Parser) fails { Refused } {
+    let d: [u8] = p.text
+    let at = p.to
+    loop {
+        at = skip_blank(d, at)
+        if at >= d.len() || d[at] != '#' { break }
+        at = std.bytes.find_byte(d, at, d.len(), '\n')
+    }
+    p.from = at
+    if at >= d.len() {
+        p.token = .End
+        p.to = at
+        return
+    }
+    let c = d[at]
+    let next: u8 = if at + 1 < d.len() { d[at + 1] } else { 0 }
+    let (token, to): (Token, u64) = if is_letter(c) { (.Name, name_end(d, at)) }
+        else if c == '.' && is_letter(next) { (.Field, field_end(d, at + 1)) }
+        else if c == '$' && is_letter(next) { (.Var, name_end(d, at + 1)) }
+        else if c == '@' && is_letter(next) { (.Format, name_end(d, at + 1)) }
+        else if is_digit(c) || (c == '.' && is_digit(next)) { (.Number, literal_end(d, at)) }
+        else if c == '"' { (.Quote, at + 1) }
+        else {
+            let three = d[at..std.num.min<u64>(at + 3, d.len())]
+            if std.bytes.eq(three, "//=") { (.Sign, at + 3) } else {
+                let two = d[at..std.num.min<u64>(at + 2, d.len())]
+                let long = false
+                for x in ["|=", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "//", ".."] { if std.bytes.eq(two, x) { long = true } }
+                if !long && !".[]{}()|,:;=<>+-*/%?$".contains(std.text.from_utf8_lossy([c])) { fail Refused { what: "a character that has no meaning in a filter", at } }
+                (.Sign, at + if long { 2 } else { 1 })
+            }
+        }
+    p.token = token
+    p.to = to
+}
+
+priv fn field_end(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && (is_letter(d[at]) || is_digit(d[at])) { at += 1 }
+    at
+}
+
+priv fn literal_end(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && (is_digit(d[at]) || d[at] == '.') { at += 1 }
+    if at < d.len() && (d[at] == 'e' || d[at] == 'E') {
+        let e = at + 1
+        if e < d.len() && (d[e] == '+' || d[e] == '-') { e += 1 }
+        if e < d.len() && is_digit(d[e]) {
+            at = e
+            while at < d.len() && is_digit(d[at]) { at += 1 }
+        }
+    }
+    at
+}
+
+priv fn word(p: Parser) -> str { p.text[p.from..p.to].clone() }
+priv fn is_sign(p: Parser, s: str) -> bool { p.token is .Sign && std.bytes.eq(p.text[p.from..p.to], s) }
+priv fn is_name(p: Parser, s: str) -> bool { p.token is .Name && std.bytes.eq(p.text[p.from..p.to], s) }
+
+/// Goes on if the sign is next.
+priv fn take(mut p: Parser, s: str) -> bool fails { Refused } {
+    if !is_sign(p, s) && !is_name(p, s) { return false }
+    advance(mut p)?
+    true
+}
+
+priv fn expect(mut p: Parser, s: str) fails { Refused } {
+    if !take(mut p, s)? { fail Refused { what: "${unexpected(p).what}, expected ${s}", at: p.from } }
+}
+
+priv fn single(p: Parser, n: u32) -> bool { n == NONE || p.program.single[n] }
+
+priv fn add(mut p: Parser, s: Step) -> u32 {
+    let one = match s {
+        .Here | .Const { .. } | .Var { .. } | .List { .. } => true
+        .Field { of, soft, .. } => !soft && single(p, of)
+        .At { of, key, soft } => !soft && single(p, of) && single(p, key)
+        .Slice { of, from, to, soft } => !soft && single(p, of) && single(p, from) && single(p, to)
+        .Make { first, count } | .Text { first, count, .. } => all_single(p, first, count)
+        .Math { left, right, .. } | .And { left, right } | .Or { left, right } | .Else { left, right } | .Pipe { left, right } => single(p, left) && single(p, right)
+        .If { when, yes, no } => single(p, when) && single(p, yes) && single(p, no)
+        .Reduce { start, .. } => single(p, start)
+        .Bind { from, body, .. } => single(p, from) && single(p, body)
+        .Assign { value, .. } | .Change { value, .. } => single(p, value)
+        .Update { .. } => true
+        .Native { name, first, count } => gives_one(name) && (takes_filter(name) || all_single(p, first, count))
+        _ => false
+    }
+    p.program.steps.push(s)
+    p.program.single.push(one)
+    (p.program.steps.len() - 1).to_u32()
+}
+
+priv fn all_single(p: Parser, first: u32, count: u32) -> bool {
+    for i in first..first + count { if !single(p, p.program.parts[i]) { return false } }
+    true
+}
+
+/// Keeps a list of parts and returns where it starts.
+priv fn keep(mut p: Parser, parts: Vec<u32>) -> u32 {
+    let first = p.program.parts.len().to_u32()
+    p.program.parts.append_copy(parts)
+    first
+}
+
+priv fn bind_name(mut p: Parser, text: str, known: Known) {
+    let counts = !(known is .Def { .. })
+    if counts { p.depth += 1 }
+    p.names.push(Name { text: text.clone(), known, depth: p.depth })
+}
+
+priv fn unbind(mut p: Parser, names: u64, depth: u64) {
+    p.names.truncate(names)
+    p.depth = depth
+}
+
+/// A whole filter with pipes and commas.
+priv fn pipe(mut p: Parser, mut h: Heap) -> u32 fails { Refused } { pipe_of(mut p, mut h, true)? }
+
+priv fn pipe_of(mut p: Parser, mut h: Heap, commas: bool) -> u32 fails { Refused } {
+    p.levels += 1
+    if p.levels > 500 { fail Refused { what: "a filter this deep isn't supported", at: p.from } }
+    defer p.levels -= 1
+    if is_name(p, "def") {
+        let (names, depth) = (p.names.len(), p.depth)
+        define(mut p, mut h)?
+        let body = pipe_of(mut p, mut h, commas)?
+        unbind(mut p, names, depth)
+        return body
+    }
+    if is_name(p, "label") {
+        advance(mut p)?
+        if !(p.token is .Var) { fail unexpected(p) }
+        let (names, depth) = (p.names.len(), p.depth)
+        let name = word(p)
+        bind_name(mut p, name, .Label)
+        advance(mut p)?
+        expect(mut p, "|")?
+        let body = pipe_of(mut p, mut h, commas)?
+        unbind(mut p, names, depth)
+        return add(mut p, .Label { body })
+    }
+    let left = binary(mut p, mut h, 0)?
+    while commas && is_sign(p, ",") {
+        advance(mut p)?
+        let right = binary(mut p, mut h, 0)?
+        left = add(mut p, .Comma { left, right })
+    }
+    if !take(mut p, "|")? { return left }
+    let right = pipe_of(mut p, mut h, commas)?
+    add(mut p, .Pipe { left, right })
+}
+
+/// `def name(a; $b): body;`
+priv fn define(mut p: Parser, mut h: Heap) fails { Refused } {
+    advance(mut p)?
+    if !(p.token is .Name) { fail unexpected(p) }
+    let name = word(p)
+    let at = p.from
+    advance(mut p)?
+    let params: Vec<str> = []
+    if take(mut p, "(")? {
+        loop {
+            if !(p.token is .Name | .Var) { fail unexpected(p) }
+            params.push(word(p))
+            advance(mut p)?
+            if !take(mut p, ";")? { break }
+        }
+        expect(mut p, ")")?
+    }
+    expect(mut p, ":")?
+    // The body is known by the number of a step that stands for it, because it can call itself.
+    let place = add(mut p, .Here)
+    p.program.single[place] = false
+    let own = "${name}/${params.len()}"
+    bind_name(mut p, own, .Def { body: place, count: params.len() })
+    let (names, depth) = (p.names.len(), p.depth)
+    for x in params { bind_name(mut p, if x.starts_with("$$") { "${x[1..x.len()]}/0" } else { "${x}/0" }, .Param) }
+    // `$$a` is the value of filter `a`.
+    let values: Vec<u32> = []
+    for i in 0..params.len() { if params[i].starts_with("$$") {
+        values.push(add(mut p, .Param { up: (p.depth - depth - i - 1).to_u32() }))
+        bind_name(mut p, params[i], .Var)
+    } }
+    let body = pipe(mut p, mut h)?
+    while (try values.pop()) is .Ok(from) {
+        p.program.patterns.push(.Name)
+        body = add(mut p, .Bind { from, names: (p.program.patterns.len() - 1).to_u32(), body })
+    }
+    unbind(mut p, names, depth)
+    p.program.steps[place] = .Pipe { left: add(mut p, .Here), right: body }
+    if !take(mut p, ";")? { fail Refused { what: "a definition needs a semicolon at its end", at } }
+}
+
+/// The weight of an operator, whether it groups to the right, and whether it stands alone.
+priv fn weight(p: Parser) -> u64 {
+    if p.token is .Name { return if is_name(p, "or") { 3 } else if is_name(p, "and") { 4 } else { 0 } }
+    if !(p.token is .Sign) { return 0 }
+    match word(p) {
+        "//" => 1
+        "=" | "|=" | "+=" | "-=" | "*=" | "/=" | "%=" | "//=" => 2
+        "==" | "!=" | "<" | "<=" | ">" | ">=" => 5
+        "+" | "-" => 6
+        "*" | "/" | "%" => 7
+        _ => 0
+    }
+}
+
+priv fn op_of(s: str) -> Op {
+    match s {
+        "+" => .Add, "-" => .Sub, "*" => .Mul, "/" => .Div, "%" => .Rem
+        "==" => .Equal, "!=" => .Differ, "<" => .Less, "<=" => .AtMost, ">" => .More, ">=" => .AtLeast
+        _ => .Else
+    }
+}
+
+priv fn binary(mut p: Parser, mut h: Heap, least: u64) -> u32 fails { Refused } {
+    let left = if take(mut p, "-")? {
+        let x = binary(mut p, mut h, 7)?
+        let first = keep(mut p, [x])
+        add(mut p, .Native { name: .Negate, first, count: 1 })
+    } else { term(mut p, mut h)? }
+    let last: u64 = 0
+    loop {
+        let w = weight(p)
+        if w == 0 || w < least { return left }
+        if w == last && (w == 2 || w == 5) { fail unexpected(p) }
+        last = w
+        let sign = word(p)
+        advance(mut p)?
+        let right = binary(mut p, mut h, if w == 1 { 1 } else { w + 1 })?
+        left = add(mut p, match w {
+            1 => .Else { left, right }
+            2 => if sign == "=" { .Assign { path: left, value: right } } else if sign == "|=" { .Update { path: left, body: right } } else { .Change { op: op_of(sign[..sign.len() - 1]), path: left, value: right } }
+            3 => .Or { left, right }
+            4 => .And { left, right }
+            _ => .Math { op: op_of(sign), left, right }
+        })
+    }
+}
+
+/// A term with what hangs on it: `.a[0][]?`, `f as $x | ...`.
+priv fn term(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    let t = postfix(mut p, mut h)?
+    if !take(mut p, "as")? { return t }
+    let (names, depth) = (p.names.len(), p.depth)
+    let pattern = patterns(mut p, mut h)?
+    expect(mut p, "|")?
+    let body = pipe(mut p, mut h)?
+    unbind(mut p, names, depth)
+    add(mut p, .Bind { from: t, names: pattern, body })
+}
+
+priv fn postfix(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    let t = primary(mut p, mut h)?
+    loop {
+        if p.token is .Field {
+            t = field_after(mut p, mut h, t)?
+        } else if is_sign(p, ".") {
+            advance(mut p)?
+            if p.token is .Quote { t = named(mut p, mut h, t)? } else if !is_sign(p, "[") { fail unexpected(p) }
+        } else if is_sign(p, "[") { t = brackets(mut p, mut h, t)? } else if is_sign(p, "?") {
+            advance(mut p)?
+            t = add(mut p, match p.program.steps[t] {
+                .Field { of, name, hash, .. } => .Field { of, name, hash, soft: true }
+                .At { of, key, .. } => .At { of, key, soft: true }
+                .Slice { of, from, to, .. } => .Slice { of, from, to, soft: true }
+                .Each { of, .. } => .Each { of, soft: true }
+                _ => .Try { body: t, handler: NONE }
+            })
+        } else { return t }
+    }
+}
+
+priv fn field_after(mut p: Parser, mut h: Heap, of: u32) -> u32 fails { Refused } {
+    let name = p.text[p.from + 1..p.to]
+    advance(mut p)?
+    add(mut p, .Field { of, name: h.str(name), hash: hash_of(name), soft: false })
+}
+
+/// `."name"`, with the quote as the token at hand.
+priv fn named(mut p: Parser, mut h: Heap, of: u32) -> u32 fails { Refused } {
+    let key = text(mut p, mut h, .Plain)?
+    at_key(mut p, h, of, key)
+}
+
+/// A step to a key. A text that is known beforehand becomes a field.
+priv fn at_key(mut p: Parser, h: Heap, of: u32, key: u32) -> u32 {
+    if p.program.steps[key] is .Const(v) { if v.kind is .Str { return add(mut p, .Field { of, name: v, hash: hash_of(h.text.view_range(v.b, v.b + v.a.to_u64())), soft: false }) } }
+    add(mut p, .At { of, key, soft: false })
+}
+
+/// `[]`, `[key]`, `[from:to]`.
+priv fn brackets(mut p: Parser, mut h: Heap, of: u32) -> u32 fails { Refused } {
+    advance(mut p)?
+    if take(mut p, "]")? { return add(mut p, .Each { of, soft: false }) }
+    if take(mut p, ":")? {
+        let to = pipe(mut p, mut h)?
+        expect(mut p, "]")?
+        return add(mut p, .Slice { of, from: NONE, to, soft: false })
+    }
+    let from = pipe(mut p, mut h)?
+    if take(mut p, ":")? {
+        if take(mut p, "]")? { return add(mut p, .Slice { of, from, to: NONE, soft: false }) }
+        let to = pipe(mut p, mut h)?
+        expect(mut p, "]")?
+        return add(mut p, .Slice { of, from, to, soft: false })
+    }
+    expect(mut p, "]")?
+    at_key(mut p, h, of, from)
+}
+
+priv fn constant(mut p: Parser, v: Value) -> u32 { add(mut p, .Const { value: v }) }
+
+priv fn primary(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    match p.token {
+        .Number => {
+            let v = digits(mut h, word(p))
+            advance(mut p)?
+            constant(mut p, v)
+        }
+        .Quote => text(mut p, mut h, .Plain)?
+        .Format => {
+            let how = match word(p) {
+                "@text" => Format.Plain, "@json" => Format.Json, "@csv" => Format.Csv, "@tsv" => Format.Tsv, "@html" => Format.Html
+                "@uri" => Format.Uri, "@sh" => Format.Sh, "@base64" => Format.Base64, "@base64d" => Format.Base64d
+                _ => fail Refused { what: "${word(p)} isn't supported", at: p.from }
+            }
+            advance(mut p)?
+            if p.token is .Quote { text(mut p, mut h, how)? } else { add(mut p, .Text { how, first: 0, count: 0 }) }
+        }
+        .Field => {
+            let here = add(mut p, .Here)
+            field_after(mut p, mut h, here)?
+        }
+        .Var => variable(mut p, mut h)?
+        .Sign => signed(mut p, mut h)?
+        .Name => word_or_call(mut p, mut h)?
+        .End => fail unexpected(p)
+    }
+}
+
+priv fn variable(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    let name = word(p)
+    let at = p.from
+    advance(mut p)?
+    if name == "$$__loc__" { return constant(mut p, place_of(mut h, p.text, at)) }
+    let i = p.names.len()
+    while i > 0 {
+        i -= 1
+        if p.names[i].known is .Var && p.names[i].text == name { return add(mut p, .Var { up: (p.depth - p.names[i].depth).to_u32() }) }
+    }
+    for g in p.globals { if g.0 == name { return constant(mut p, g.1) } }
+    fail Refused { what: "${name} is not defined", at }
+}
+
+priv fn place_of(mut h: Heap, text: str, at: u64) -> Value {
+    let none = Doc { text: "", parts: [] }
+    let line = std.bytes.count_byte(text[..at], '\n') + 1
+    let (file, name, key) = (h.str("file"), h.str("<top-level>"), h.str("line"))
+    let v = h.object(2)
+    v = with_member(mut h, none, v, file, name)
+    with_member(mut h, none, v, key, number(line.to_f64()))
+}
+
+priv fn signed(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    if take(mut p, "..")? {
+        return add(mut p, .Native { name: .Below, first: 0, count: 0 })
+    }
+    if take(mut p, ".")? {
+        let here = add(mut p, .Here)
+        if p.token is .Quote { return named(mut p, mut h, here)? }
+        return here
+    }
+    if take(mut p, "(")? {
+        let body = pipe(mut p, mut h)?
+        expect(mut p, ")")?
+        // `(.a.b)?` is about all of it, `.a.b?` only about the last step.
+        if is_sign(p, "?") {
+            advance(mut p)?
+            return add(mut p, .Try { body, handler: NONE })
+        }
+        return body
+    }
+    if take(mut p, "[")? {
+        if take(mut p, "]")? { return add(mut p, .List { body: NONE }) }
+        let body = pipe(mut p, mut h)?
+        expect(mut p, "]")?
+        return add(mut p, .List { body })
+    }
+    if take(mut p, "{")? { return object(mut p, mut h)? }
+    fail unexpected(p)
+}
+
+priv fn object(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    let parts: Vec<u32> = []
+    while !take(mut p, "}")? {
+        if !parts.is_empty() {
+            expect(mut p, ",")?
+            if take(mut p, "}")? { break }
+        }
+        let at = p.from
+        let short: Option<u32> = .None
+        let key: u32 = 0
+        if p.token is .Var {
+            let name = p.text[p.from + 1..p.to]
+            key = constant(mut p, h.str(name))
+            short = .Some(variable(mut p, mut h)?)
+        } else if p.token is .Name {
+            let name = h.str(word(p))
+            let hash = hash_of(word(p))
+            advance(mut p)?
+            key = constant(mut p, name)
+            let here = add(mut p, .Here)
+            short = .Some(add(mut p, .Field { of: here, name, hash, soft: false }))
+        } else if p.token is .Quote | .Format {
+            key = primary(mut p, mut h)?
+            let here = add(mut p, .Here)
+            short = .Some(at_key(mut p, h, here, key))
+        } else {
+            expect(mut p, "(")?
+            key = pipe(mut p, mut h)?
+            expect(mut p, ")")?
+        }
+        parts.push(key)
+        if take(mut p, ":")? { parts.push(pipe_of(mut p, mut h, false)?) } else if short is .Some(x) { parts.push(x) } else { fail Refused { what: "a key in brackets needs a value", at } }
+    }
+    let first = keep(mut p, parts)
+    add(mut p, .Make { first, count: parts.len().to_u32() })
+}
+
+/// Patterns after `as`. They are kept in the program and bind their variables here.
+priv fn patterns(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    let one = pattern(mut p, mut h)?
+    if is_sign(p, "?") { fail Refused { what: "?// isn't supported", at: p.from } }
+    p.program.patterns.push(move one)
+    (p.program.patterns.len() - 1).to_u32()
+}
+
+priv fn pattern(mut p: Parser, mut h: Heap) -> Pattern fails { Refused } {
+    if p.token is .Var {
+        // jq has one variable for a name that a pattern uses twice.
+        let name = word(p)
+        bind_name(mut p, name, .Var)
+        advance(mut p)?
+        return .Name
+    }
+    if take(mut p, "[")? {
+        let items: Vec<Pattern> = []
+        loop {
+            items.push(pattern(mut p, mut h)?)
+            if !take(mut p, ",")? { break }
+        }
+        expect(mut p, "]")?
+        return .List { items }
+    }
+    expect(mut p, "{")?
+    let members: Vec<Member> = []
+    loop {
+        let own = p.token is .Var
+        let key: u32 = 0
+        if own {
+            key = constant(mut p, h.str(p.text[p.from + 1..p.to]))
+            let name = word(p)
+            bind_name(mut p, name, .Var)
+            advance(mut p)?
+        } else if p.token is .Name {
+            key = constant(mut p, h.str(word(p)))
+            advance(mut p)?
+        } else if p.token is .Quote { key = text(mut p, mut h, .Plain)? } else {
+            let at = p.from
+            expect(mut p, "(")?
+            // The key sees the variables from before the pattern, but those of the pattern lie between.
+            key = pipe(mut p, mut h)?
+            expect(mut p, ")")?
+            if !single(p, key) { fail Refused { what: "a key with several values isn't supported in a pattern", at } }
+        }
+        let inner: Option<Pattern> = .None
+        if take(mut p, ":")? { inner = .Some(pattern(mut p, mut h)?) } else if !own { fail unexpected(p) }
+        members.push(Member { key, own, inner })
+        if !take(mut p, ",")? { break }
+    }
+    expect(mut p, "}")?
+    .Object { members }
+}
+
+/// A text with what is inserted into it. The token at hand is its opening quote.
+priv fn text(mut p: Parser, mut h: Heap, how: Format) -> u32 fails { Refused } {
+    let open = p.from
+    let parts: Vec<u32> = []
+    let at = p.to
+    loop {
+        let from = h.text.len()
+        loop {
+            let d: [u8] = p.text
+            if at >= d.len() { fail Refused { what: "a text without an end", at: open } }
+            let c = d[at]
+            if c == '"' || (c == '\\' && at + 1 < d.len() && d[at + 1] == '(') { break }
+            if c == '\\' {
+                let end = escape_end(d, at) ?? 0
+                if end == 0 { fail Refused { what: "a bad escape", at } }
+                let _ = decode(mut h, d[at..end])
+                at = end
+            } else {
+                h.text.push_byte(c)
+                at += 1
+            }
+        }
+        let v = h.str_since(from)
+        parts.push(constant(mut p, v))
+        let closed = p.text.byte(at) == '"'
+        p.to = at + if closed { 1 } else { 2 }
+        advance(mut p)?
+        if closed { break }
+        parts.push(pipe(mut p, mut h)?)
+        if !is_sign(p, ")") { fail unexpected(p) }
+        at = p.to
+    }
+    if parts.len() == 1 { return parts[0] }
+    let first = keep(mut p, parts)
+    add(mut p, .Text { how, first, count: parts.len().to_u32() })
+}
+
+priv fn word_or_call(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    let name = word(p)
+    let at = p.from
+    advance(mut p)?
+    match name {
+        "null" => return constant(mut p, NOTHING)
+        "true" => return constant(mut p, yes(true))
+        "false" => return constant(mut p, yes(false))
+        "if" => return if_part(mut p, mut h)?
+        "try" => {
+            let body = if p.token is .Sign && is_sign(p, "-") { fail unexpected(p) } else { postfix(mut p, mut h)? }
+            let handler = if take(mut p, "catch")? { postfix(mut p, mut h)? } else { NONE }
+            return add(mut p, .Try { body, handler })
+        }
+        "reduce" => return fold_of(mut p, mut h, false)?
+        "foreach" => return fold_of(mut p, mut h, true)?
+        "break" => {
+            let label = word(p)
+            if !(p.token is .Var) { fail unexpected(p) }
+            advance(mut p)?
+            let i = p.names.len()
+            while i > 0 {
+                i -= 1
+                if p.names[i].known is .Label && p.names[i].text == label { return add(mut p, .Break { up: (p.depth - p.names[i].depth).to_u32() }) }
+            }
+            fail Refused { what: "there is no label ${label}", at }
+        }
+        "def" | "then" | "else" | "elif" | "end" | "as" | "and" | "or" | "catch" | "label" | "import" | "include" | "__loc__" => fail Refused { what: "unexpected ${name}", at }
+        _ => {}
+    }
+    let parts: Vec<u32> = []
+    if take(mut p, "(")? {
+        loop {
+            parts.push(pipe(mut p, mut h)?)
+            if !take(mut p, ";")? { break }
+        }
+        expect(mut p, ")")?
+    }
+    call(mut p, mut h, "${name}/${parts.len()}", parts, at)?
+}
+
+priv fn if_part(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
+    let when = pipe(mut p, mut h)?
+    expect(mut p, "then")?
+    let yes = pipe(mut p, mut h)?
+    let no = if take(mut p, "elif")? { if_part(mut p, mut h)? } else if take(mut p, "else")? {
+        let x = pipe(mut p, mut h)?
+        expect(mut p, "end")?
+        x
+    } else {
+        expect(mut p, "end")?
+        add(mut p, .Here)
+    }
+    add(mut p, .If { when, yes, no })
+}
+
+/// `reduce` and `foreach`.
+priv fn fold_of(mut p: Parser, mut h: Heap, each: bool) -> u32 fails { Refused } {
+    let from = postfix(mut p, mut h)?
+    expect(mut p, "as")?
+    let (names, depth) = (p.names.len(), p.depth)
+    // The start doesn't see the variables. It is read first, with them put aside.
+    let pattern = patterns(mut p, mut h)?
+    let bound: Vec<Name> = p.names[names..].to_vec()
+    let inner = p.depth
+    unbind(mut p, names, depth)
+    expect(mut p, "(")?
+    let start = pipe(mut p, mut h)?
+    expect(mut p, ";")?
+    p.names.append_cloned(bound)
+    p.depth = inner
+    let body = pipe(mut p, mut h)?
+    let show = if each && take(mut p, ";")? { pipe(mut p, mut h)? } else { NONE }
+    unbind(mut p, names, depth)
+    expect(mut p, ")")?
+    if each { add(mut p, .Foreach { from, names: pattern, start, body, show }) } else { add(mut p, .Reduce { from, names: pattern, start, body }) }
+}
+
+priv fn native_step(mut p: Parser, name: Native, parts: Vec<u32>) -> u32 {
+    let first = keep(mut p, parts)
+    add(mut p, .Native { name, first, count: parts.len().to_u32() })
+}
+
+priv fn call(mut p: Parser, mut h: Heap, name: str, parts: Vec<u32>, at: u64) -> u32 fails { Refused } {
+    let i = p.names.len()
+    while i > 0 {
+        i -= 1
+        if p.names[i].text != name { continue }
+        let up = (p.depth - p.names[i].depth).to_u32()
+        if p.names[i].known is .Param { return add(mut p, .Param { up }) }
+        if p.names[i].known is .Def { body, .. } {
+            let first = keep(mut p, parts)
+            return add(mut p, .Call { body, up, first, count: parts.len().to_u32() })
+        }
+    }
+    // Some of jq's functions are only another way to write a filter.
+    if name == "select/1" {
+        let here = add(mut p, .Here)
+        let none = native_step(mut p, .Empty, [])
+        return add(mut p, .If { when: parts[0], yes: here, no: none })
+    }
+    if name == "map/1" || name == "map_values/1" {
+        let here = add(mut p, .Here)
+        let each = add(mut p, .Each { of: here, soft: false })
+        if name == "map_values/1" { return add(mut p, .Update { path: each, body: parts[0] }) }
+        let body = add(mut p, .Pipe { left: each, right: parts[0] })
+        return add(mut p, .List { body })
+    }
+    if name == "env/0" { for g in p.globals { if g.0 == "$$ENV" { return constant(mut p, g.1) } } }
+    if native_of(name) is .Some(n) {
+        if n is .Input | .Inputs | .Halt | .HaltError { p.program.reads = true }
+        return native_step(mut p, n, parts)
+    }
+    let body = library(mut p, mut h, name)?
+    if body is .None { fail Refused { what: "${name} is not defined", at } }
+    let first = keep(mut p, parts)
+    add(mut p, .Call { body: body ?? 0, up: p.depth.to_u32(), first, count: parts.len().to_u32() })
+}
+
+/// The body of a function that is written in jq's language. It is read when it is first used.
+priv fn library(mut p: Parser, mut h: Heap, name: str) -> Option<u32> fails { Refused } {
+    for x in p.library { if x.0 == name { return .Some(x.1) } }
+    let source = ""
+    for x in LIBRARY { if x.0 == name { source = x.1.clone() } }
+    if source == "" { return .None }
+    let (old_text, token, from, to) = (p.text.clone(), p.token, p.from, p.to)
+    let (names, depth) = (std.mem.take(mut p.names), p.depth)
+    p.text = move source
+    p.to = 0
+    p.depth = 0
+    advance(mut p)?
+    define(mut p, mut h)?
+    let body: u32 = 0
+    if p.names[0].known is .Def { body: b, .. } { body = b }
+    p.library.push((name.clone(), body))
+    p.text = move old_text
+    p.token = token
+    p.from = from
+    p.to = to
+    p.names = move names
+    p.depth = depth
+    .Some(body)
+}
+
+/// A number from a filter, written as jq writes it.
+pub fn digits(mut h: Heap, d: [u8]) -> Value {
+    let from = h.text.len()
+    push_digits(mut h.text, d)
+    Value { kind: .Digits, a: (h.text.len() - from).to_u32(), b: from }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "loc"
+    version: "0.1.0"
+    entry: "loc.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "tree", caps: [.Env, .Fs] }
+        Dep { name: "walk", source: .Blood, caps: [.Fs, .Env], allow_ffi: true }
+    ]
+}
