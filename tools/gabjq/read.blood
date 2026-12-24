@@ -45,6 +45,7 @@ pub struct Bad { what: str, at: u64 }
 
 const DEEPEST: u64 = 10_000
 
+@derive(Copy)
 struct Open { node: u32, odd: u64, seen: u64, twins: bool }
 
 /// Memory for reading that is used again for each text.
