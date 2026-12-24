@@ -38,20 +38,59 @@ priv fn one_matches(pattern: [u8], p: u64, name: [u8], n: u64) -> Option<(u64, u
         let first = i
         let hit = false
         while i < pattern.len() && (pattern[i] != ']' || i == first) {
-            if pattern[i] == '\\' && i + 1 < pattern.len() { i += 1 }
-            let low = pattern[i]
-            let high = low
-            if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
-                high = pattern[i + 2]
-                i += 2
+            if pattern[i] == '[' && i + 1 < pattern.len() && pattern[i + 1] == ':' {
+                let end = std.bytes.find(pattern, i + 2, pattern.len(), ":]")
+                if end < pattern.len() {
+                    if in_class(pattern[i + 2..end], name[n]) { hit = true }
+                    i = end + 2
+                    continue
+                }
             }
-            if name[n] >= low && name[n] <= high { hit = true }
-            i += 1
+            if pattern[i] == '\\' && i + 1 < pattern.len() { i += 1 }
+            let low = char_at(pattern, i)
+            let high = low
+            i += char_len(pattern[i])
+            if i + 1 < pattern.len() && pattern[i] == '-' && pattern[i + 1] != ']' {
+                i += if pattern[i + 1] == '\\' && i + 2 < pattern.len() { 2 } else { 1 }
+                high = char_at(pattern, i)
+                i += char_len(pattern[i])
+            }
+            let c = char_at(name, n)
+            if c >= low && c <= high { hit = true }
         }
         if i < pattern.len() { return if hit != not { .Some((i + 1, n + width)) } else { .None } }
     }
     let at = if pattern[p] == '\\' && p + 1 < pattern.len() { p + 1 } else { p }
     if pattern[at] == name[n] { .Some((at + 1, n + 1)) } else { .None }
+}
+
+/// The character at a place, as a number.
+priv fn char_at(d: [u8], i: u64) -> u64 {
+    let x: u64 = 0
+    for k in i..std.num.min(i + char_len(d[i]), d.len()) { x = x * 256 + d[k].to_u64() }
+    x
+}
+
+priv fn in_class(class: [u8], c: u8) -> bool {
+    let lower = c >= 'a' && c <= 'z'
+    let upper = c >= 'A' && c <= 'Z'
+    let blank = c == ' ' || c == '\t'
+    // Letters beyond ASCII count as letters, whichever they are.
+    match std.text.from_utf8_lossy(class) {
+        "alpha" => lower || upper || c >= 128
+        "digit" => is_digit(c)
+        "alnum" => lower || upper || is_digit(c) || c >= 128
+        "lower" => lower
+        "upper" => upper
+        "blank" => blank
+        "space" => blank || (c >= 10 && c <= 13)
+        "punct" => c > 32 && c < 127 && !lower && !upper && !is_digit(c)
+        "print" => c >= 32 && c != 127
+        "graph" => c > 32 && c != 127
+        "cntrl" => c < 32 || c == 127
+        "xdigit" => is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        _ => false
+    }
 }
 
 /// The files a pattern names, sorted. Empty if there are none.
@@ -60,8 +99,12 @@ pub fn expand_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
     let pieces = pattern.split("/")
     for i in 0..pieces.len() {
         let piece = pieces[i]
-        if piece == "" { continue }
         let last = i + 1 == pieces.len()
+        if piece == "" {
+            // Two slashes in a row stay two.
+            if i > 0 && !last { for k in 0..found.len() { found[k].push("/") } }
+            continue
+        }
         let next: Vec<str> = []
         let d: [u8] = piece
         let special = false
@@ -99,10 +142,266 @@ pub fn expand_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
 /// The bytes of the character that starts with `c`.
 priv fn char_len(c: u8) -> u64 { if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
 
-priv fn trim_blanks(text: str) -> str {
-    let from: u64 = 0
-    let to = text.len()
-    while from < to && (text.byte(from) == ' ' || text.byte(from) == '\t') { from += 1 }
-    while to > from && (text.byte(to - 1) == ' ' || text.byte(to - 1) == '\t') { to -= 1 }
-    text[from..to].clone()
+// The operators of ${ }
+
+/// A pattern without anything special in it, as the text it stands for.
+priv fn unpatterned(pattern: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < pattern.len() {
+        if pattern[i] == '*' || pattern[i] == '?' || pattern[i] == '[' { return .None }
+        if pattern[i] == '\\' && i + 1 < pattern.len() { i += 1 }
+        out.push_byte(pattern[i])
+        i += 1
+    }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn starts_char(d: [u8], i: u64) -> bool { i >= d.len() || d[i] < 128 || d[i] >= 192 }
+
+/// Where the shortest or longest piece at the start ends that fits, or none.
+priv fn head_end(text: [u8], pattern: [u8], long: bool) -> Option<u64> {
+    if unpatterned(pattern) is .Some(p) { return if std.bytes.starts_with(text, p) { .Some(p.len()) } else { .None } }
+    // The commonest: ${x#*/} and ${x##*/}.
+    if pattern[0] == '*' && unpatterned(pattern[1..pattern.len()]) is .Some(p) && p != "" {
+        let last: Option<u64> = .None
+        let at = std.bytes.find(text, 0, text.len(), p)
+        while at < text.len() {
+            last = .Some(at + p.len())
+            if !long { return last }
+            at = std.bytes.find(text, at + 1, text.len(), p)
+        }
+        return last
+    }
+    for k in 0..text.len() + 1 {
+        let end = if long { text.len() - k } else { k }
+        if starts_char(text, end) && matches(pattern, text[0..end]) { return .Some(end) }
+    }
+    .None
+}
+
+/// Where the shortest or longest piece at the end starts that fits, or none.
+priv fn tail_start(text: [u8], pattern: [u8], long: bool) -> Option<u64> {
+    if unpatterned(pattern) is .Some(p) { return if std.bytes.ends_with(text, p) { .Some(text.len() - p.len()) } else { .None } }
+    // The commonest: ${x%.*} and ${x%%.*}.
+    let end = pattern.len() - 1
+    if pattern[end] == '*' && (end == 0 || pattern[end - 1] != '\\') && unpatterned(pattern[0..end]) is .Some(p) && p != "" {
+        let last: Option<u64> = .None
+        let at = std.bytes.find(text, 0, text.len(), p)
+        while at < text.len() {
+            last = .Some(at)
+            if long { return last }
+            at = std.bytes.find(text, at + 1, text.len(), p)
+        }
+        return last
+    }
+    for k in 0..text.len() + 1 {
+        let from = if long { k } else { text.len() - k }
+        if starts_char(text, from) && matches(pattern, text[from..text.len()]) { return .Some(from) }
+    }
+    .None
+}
+
+/// Puts what was found in place of each & that isn't quoted.
+priv fn put_new(mut out: std.bytes.Bytes, new: [u8], found: [u8]) {
+    let i: u64 = 0
+    while i < new.len() {
+        if new[i] == '&' { out.push_bytes(found) } else {
+            if new[i] == '\\' && i + 1 < new.len() { i += 1 }
+            out.push_byte(new[i])
+        }
+        i += 1
+    }
+}
+
+priv fn replace_in(op: Op, text: [u8], pattern: [u8], new: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    if pattern.len() == 0 && op != .ChangeHead && op != .ChangeTail { return std.text.from_utf8_lossy(text) }
+    if op == .ChangeHead {
+        let end = head_end(text, pattern, true)
+        let n = end ?? 0
+        if end is .Some(_) { put_new(mut out, new, text[0..n]) }
+        out.push_bytes(text[n..text.len()])
+        return std.text.from_utf8_lossy(out)
+    }
+    if op == .ChangeTail {
+        let from = tail_start(text, pattern, true)
+        let n = from ?? text.len()
+        out.push_bytes(text[0..n])
+        if from is .Some(_) { put_new(mut out, new, text[n..text.len()]) }
+        return std.text.from_utf8_lossy(out)
+    }
+    let plain = unpatterned(pattern)
+    let at: u64 = 0
+    while at < text.len() {
+        let from = at
+        let found: Option<u64> = .None
+        if plain is .Some(p) {
+            from = std.bytes.find(text, at, text.len(), p)
+            if from < text.len() { found = .Some(p.len()) }
+        } else { while from < text.len() {
+            if starts_char(text, from) && head_end(text[from..text.len()], pattern, true) is .Some(n) && n > 0 {
+                found = .Some(n)
+                break
+            }
+            from += 1
+        } }
+        out.push_bytes(text[at..from])
+        at = from
+        let .Some(n) = found else { break }
+        put_new(mut out, new, text[from..from + n])
+        at = from + n
+        if op == .Change { break }
+    }
+    out.push_bytes(text[at..text.len()])
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn change_case(op: Op, text: str, pattern: str) -> str {
+    let out = ""
+    let first = true
+    for c in text.chars() {
+        let one = ""
+        one.push_scalar(c)
+        if (first || op == .UpAll || op == .DownAll) && (pattern == "" || matches(pattern, one)) {
+            let new = if op == .Up || op == .UpAll { std.text.upper(one) } else { std.text.lower(one) }
+            // A letter that becomes two stays as it is.
+            out.push(if new.char_count() == 1 { new } else { one })
+        } else { out.push(one) }
+        first = false
+    }
+    out
+}
+
+/// What an operator with a pattern makes of a text.
+pub fn reshape(op: Op, text: str, pattern: str, new: str) -> str {
+    let d: [u8] = text
+    match op {
+        .Up => change_case(op, text, pattern)
+        .UpAll => change_case(op, text, pattern)
+        .Down => change_case(op, text, pattern)
+        .DownAll => change_case(op, text, pattern)
+        .Head => if pattern == "" { text.clone() } else { text[head_end(d, pattern, false) ?? 0..text.len()].clone() }
+        .HeadLong => if pattern == "" { text.clone() } else { text[head_end(d, pattern, true) ?? 0..text.len()].clone() }
+        .Tail => if pattern == "" { text.clone() } else { text[0..tail_start(d, pattern, false) ?? text.len()].clone() }
+        .TailLong => if pattern == "" { text.clone() } else { text[0..tail_start(d, pattern, true) ?? text.len()].clone() }
+        _ => replace_in(op, d, pattern, new)
+    }
+}
+
+// Lists in braces, which are taken apart as text before the words are read
+
+/// The byte behind the piece at `i`, which may be quoted or an expansion.
+priv fn step_over(d: [u8], i: u64) -> u64 {
+    let c = d[i]
+    if c == '\\' { return std.num.min(i + 2, d.len()) }
+    if c == '\'' || c == '"' || c == '`' {
+        let k = i + 1
+        while k < d.len() && d[k] != c { k = if c != '\'' { step_over(d, k) } else { k + 1 } }
+        return std.num.min(k + 1, d.len())
+    }
+    if c == '$' && i + 1 < d.len() && (d[i + 1] == '{' || d[i + 1] == '(') {
+        let open = d[i + 1]
+        let close: u8 = if open == '{' { '}' } else { ')' }
+        let depth: u64 = 1
+        let k = i + 2
+        while k < d.len() && depth > 0 {
+            if d[k] == open { depth += 1 } else if d[k] == close { depth -= 1 }
+            k = if d[k] == '\\' || d[k] == '\'' || d[k] == '"' || d[k] == '$' { step_over(d, k) } else { k + 1 }
+        }
+        return k
+    }
+    i + 1
+}
+
+/// The words a word with braces stands for: `a{b,c}` is ab and ac. One word if there is no list in it.
+pub fn braces(text: str) -> Vec<str> {
+    let d: [u8] = text
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '{' {
+            i = step_over(d, i)
+            continue
+        }
+        let cuts: Vec<u64> = [i]
+        let depth: u64 = 0
+        let k = i
+        while k < d.len() {
+            if d[k] == '{' { depth += 1 } else if d[k] == '}' {
+                depth -= 1
+                if depth == 0 { break }
+            } else if d[k] == ',' && depth == 1 { cuts.push(k) }
+            k = step_over(d, k)
+        }
+        let parts: Vec<str> = []
+        if k < d.len() {
+            if cuts.len() > 1 {
+                cuts.push(k)
+                for c in 0..cuts.len() - 1 { for x in braces(text[cuts[c] + 1..cuts[c + 1]].clone()) { parts.push(x.clone()) } }
+            } else { parts = series(text[i + 1..k].clone()) }
+        }
+        if parts.len() > 0 {
+            let out: Vec<str> = []
+            let rest = braces(text[k + 1..d.len()].clone())
+            for x in parts { for y in rest { out.push("${text[0..i]}${x}${y}") } }
+            return out
+        }
+        i += 1
+    }
+    [text.clone()]
+}
+
+/// The numbers of `{1..9}` or `{1..9..2}` as a whole word: from, to and the step.
+priv fn range_of(text: str) -> Option<(i64, i64, i64)> {
+    if !text.starts_with("{") || !text.ends_with("}") { return .None }
+    let inner = text[1..text.len() - 1].clone()
+    let p = inner.split("..")
+    if p.len() < 2 || p.len() > 3 { return .None }
+    let .Some(a) = plain_number(p[0]) else { return .None }
+    let .Some(b) = plain_number(p[1]) else { return .None }
+    let by: i64 = 1
+    if p.len() == 3 { if plain_number(p[2]) is .Some(n) { by = n } else { return .None } }
+    if by < 0 { by = 0 - by }
+    if by == 0 { by = 1 }
+    .Some((a, b, if a <= b { by } else { 0 - by }))
+}
+
+/// What stands between { and } with two dots in it, or nothing.
+priv fn series(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let p = text.split("..")
+    if p.len() < 2 || p.len() > 3 { return out }
+    let by: i64 = 1
+    if p.len() == 3 { if whole(p[2]) is .Some(n) && n != std.i64.MIN { by = if n < 0 { 0 - n } else { n } } else { return out } }
+    if by == 0 { by = 1 }
+    if whole(p[0]) is .Some(a) && whole(p[1]) is .Some(b) {
+        let zeros = is_padded(p[0]) || is_padded(p[1])
+        let width = if zeros { std.num.max(p[0].len(), p[1].len()) } else { 0 }
+        let n = a
+        while if a <= b { n <= b } else { n >= b } {
+            let digits = "${if n < 0 { 0 - n } else { n }}"
+            let sign: str = if n < 0 { "-" } else { "" }
+            while digits.len() + sign.len() < width { digits = "0${digits}" }
+            out.push("${sign}${digits}")
+            n += if a <= b { by } else { 0 - by }
+        }
+        return out
+    }
+    if p[0].len() != 1 || p[1].len() != 1 || !is_name(p[0].byte(0), true) || !is_name(p[1].byte(0), true) { return out }
+    let a = p[0].byte(0).to_i64()
+    let b = p[1].byte(0).to_i64()
+    let n = a
+    while if a <= b { n <= b } else { n >= b } {
+        // Between Z and a there are signs that mean something to the shell. bash loses the \.
+        let c = n.to_u8()
+        let one = std.text.from_utf8_lossy([c])
+        out.push(if is_name(c, true) { one } else if c == '\\' { "''" } else { "\\${one}" })
+        n += if a <= b { by } else { 0 - by }
+    }
+    out
+}
+
+priv fn is_padded(text: str) -> bool {
+    let i: u64 = if text.starts_with("-") { 1 } else { 0 }
+    text.len() > i + 1 && text.byte(i) == '0'
 }
