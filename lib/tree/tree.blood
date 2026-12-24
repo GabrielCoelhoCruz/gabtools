@@ -140,8 +140,8 @@ pub fn push_path(mut out: std.bytes.Bytes, w: Worker, f: Item) {
 /// What opening a file, or reading a folder, costs beside reading so many bytes.
 priv const A_FILE: u64 = 30_000
 /// A worker that has done so much alone gets help if there is more to do.
-priv const ENOUGH: u64 = 3_000_000
-/// So many jobs that wait are worth help at once.
+priv const ENOUGH: u64 = 1_500_000
+/// So many folders that wait are worth help at once, or a third as many jobs with files.
 priv const MANY: u64 = 12
 
 /// How many workers are worth it.
@@ -222,7 +222,7 @@ priv fn give_files(mut me: Worker, n: u64) {
 /// Gives the worker its next folder. False says that there are no more, or that others should go on.
 pub fn Walk.next(w: Walk, mut me: Worker) -> bool needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
     leave(mut me)
-    if me.alone && !me.mine.is_empty() && (me.done >= ENOUGH || me.mine.len() >= MANY) {
+    if me.alone && !me.mine.is_empty() && (me.done >= ENOUGH || me.mine.len() + (me.mine.count { j => j.files is .Some(_) }) * 2 >= MANY) {
         while (try me.mine.pop()) is .Ok(j) { let _ = w.jobs.send(j) }
         return false
     }
