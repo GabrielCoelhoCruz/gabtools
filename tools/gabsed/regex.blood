@@ -1,0 +1,895 @@
+/// Regular expressions as POSIX has them, for `gabsed` and `gabawk`.
+///
+/// A pattern is parsed here, once. The package `regex` gets it in its own notation and finds the leftmost longest match.
+/// What the groups of a match hold, which that package answers by other rules, is found by a small matcher of our own.
+/// It also takes the patterns the package can't: those with `\1`, `\<` or `\>`.
+namespace gabsed
+
+/// How a pattern is written: `sed`, `sed -E` or `awk`.
+@derive(Copy, Eq)
+pub enum Dialect { Basic, Extended, Awk }
+
+@derive(Copy)
+pub struct Options {
+    fold: bool = false
+    /// Characters are UTF-8, not single bytes.
+    wide: bool = false
+    /// `^` and `$` also match beside a line end inside the text.
+    each_line: bool = false
+}
+
+/// Why a pattern or script is refused.
+pub struct Bad { why: str }
+
+/// A set of characters. The first 256 entries of `kinds` answer for a byte: no, yes, or decode it and ask `far`.
+struct Chars {
+    text: str
+    kinds: Vec<u8>
+    far: Option<regex.Matcher>
+    any: bool
+}
+
+const NO: u8 = 0
+const YES: u8 = 1
+const ASK: u8 = 2
+
+enum Node {
+    Empty,
+    One { set: u32 },
+    Cat { of: Vec<u32> },
+    Alt { of: Vec<u32> },
+    Repeat { node: u32, min: u32, max: u32 },
+    Group { node: u32, number: u32 },
+    At { place: Place },
+    Back { group: u32 },
+}
+
+@derive(Copy, Eq)
+enum Place { Start, End, TextStart, TextEnd, Edge, Inside, WordStart, WordEnd }
+
+/// No upper limit, or no place.
+const NONE: u64 = std.u64.MAX
+const ENDLESS: u32 = std.u32.MAX
+
+/// A step of our own matcher.
+@derive(Copy)
+enum Step {
+    One { set: u32 },
+    /// As many as there are, then fewer. `sure` if fewer never helps.
+    Many { set: u32, min: u32, max: u32, sure: bool },
+    /// Goes on with the next step, and later with `other`.
+    Split { other: u32 },
+    Jump { to: u32 },
+    Save { slot: u32 },
+    Clear { from: u32, to: u32 },
+    Moved { slot: u32 },
+    At { place: Place },
+    Back { group: u32 },
+    Done,
+}
+
+pub struct Regex {
+    find: Option<regex.Matcher>
+    /// The pattern for a text of many lines, in the notation of the package `regex`. A match never leaves its line.
+    lined: Option<str>
+    priv sets: Vec<Chars>
+    priv steps: Vec<Step>
+    priv slots: u64
+    /// How many groups there are.
+    groups: u64
+    /// Several ways through may fit, so all are tried and the best one counts.
+    priv unsure: bool
+    /// Whether it may match nothing at all.
+    empty: bool
+    priv wide: bool
+    priv each_line: bool
+    priv first: Vec<bool>
+}
+
+/// Room to match in. `at[2 * n]` and `at[2 * n + 1]` are where group `n` starts and ends.
+pub struct Work {
+    at: Vec<u64>
+    priv best: Vec<u64>
+    priv trail: Vec<(u32, u64)>
+    priv todo: Vec<Later>
+    priv scratch: regex.Scratch
+    /// A pattern had too many ways to match.
+    lost: bool
+    /// The text is many lines, and `^` and `$` stand for the ends of each.
+    lines: bool
+}
+
+@derive(Copy)
+struct Later { step: u32, trail: u32, at: u64, least: u64 }
+
+pub fn Work.new() -> Work { Work { at: [], best: [], trail: [], todo: [], scratch: regex.Scratch.new(), lost: false, lines: false } }
+
+struct Parser {
+    p: Vec<u8>
+    at: u64
+    how: Dialect
+    options: Options
+    nodes: Vec<Node>
+    sets: Vec<Chars>
+    groups: u32
+    depth: u64
+    own: bool
+}
+
+pub fn wrong(why: str) -> Bad { Bad { why: why.clone() } }
+
+priv fn Parser.peek(s: Parser, by: u64) -> u8 { if s.at + by < s.p.len() { s.p[s.at + by] } else { 0 } }
+
+priv fn Parser.add(mut s: Parser, move n: Node) -> u32 {
+    s.nodes.push(move n)
+    (s.nodes.len() - 1).to_u32()
+}
+
+/// The next character, as a number.
+priv fn Parser.char(mut s: Parser) -> u32 fails { Bad } {
+    let b = s.p[s.at]
+    if b < 128 || !s.options.wide {
+        s.at += 1
+        return b.to_u32()
+    }
+    let got = std.bytes.decode_utf8_at(s.p, s.at) catch { std.Malformed { .. } => { fail wrong("the pattern isn't valid UTF-8") } }
+    s.at += got.len
+    got.c
+}
+
+/// Whether a `|` stands here, and a `)`.
+priv fn Parser.bar(s: Parser) -> bool { if s.how is .Basic { s.peek(0) == '\\' && s.peek(1) == '|' } else { s.at < s.p.len() && s.peek(0) == '|' } }
+
+priv fn Parser.close(s: Parser) -> bool { if s.how is .Basic { s.peek(0) == '\\' && s.peek(1) == ')' } else { s.at < s.p.len() && s.peek(0) == ')' } }
+
+priv fn Parser.either(mut s: Parser) -> u32 fails { Bad } {
+    s.depth += 1
+    if s.depth > 200 { fail wrong("the pattern is nested too deeply") }
+    let of: Vec<u32> = [s.row()?]
+    while s.bar() {
+        s.at += if s.how is .Basic { 2 } else { 1 }
+        of.push(s.row()?)
+    }
+    s.depth -= 1
+    if of.len() == 1 { of[0] } else { s.add(.Alt { of }) }
+}
+
+/// Atoms one after the other, up to a `|`, a `)` or the end.
+priv fn Parser.row(mut s: Parser) -> u32 fails { Bad } {
+    let of: Vec<u32> = []
+    // At the start, `*` is a plain character in a basic pattern.
+    let fresh = true
+    while s.at < s.p.len() && !s.bar() {
+        if s.close() {
+            if s.depth > 1 { break }
+            fail wrong("a ) has no (")
+        }
+        let start = fresh
+        fresh = false
+        let c = s.peek(0)
+        if s.how is .Basic {
+            if c == '^' && start {
+                s.at += 1
+                of.push(s.add(.At { place: .Start }))
+                fresh = true
+                continue
+            }
+            if c == '*' && start {
+                s.at += 1
+                of.push(s.plain('*')?)
+            } else if c == '\\' && s.peek(1) == '(' {
+                of.push(s.group(2)?)
+            } else { of.push(s.atom()?) }
+        } else if c == '(' { of.push(s.group(1)?) } else if c == '*' || c == '+' || c == '?' {
+            fail wrong("nothing stands before ${std.text.from_utf8_lossy([c])}")
+        } else if c == '{' && !(s.how is .Awk) { fail wrong("nothing stands before {") } else { of.push(s.atom()?) }
+        s.repeats(mut of)?
+    }
+    if of.len() == 1 { of[0] } else if of.is_empty() { s.add(.Empty) } else { s.add(.Cat { of }) }
+}
+
+priv fn Parser.group(mut s: Parser, skip: u64) -> u32 fails { Bad } {
+    s.at += skip
+    s.groups += 1
+    let number = s.groups
+    let node = s.either()?
+    if !s.close() { fail wrong("a ( isn't closed") }
+    s.at += skip
+    s.add(.Group { node, number })
+}
+
+/// `*`, `+`, `?` and `{2,5}` behind an atom, however many.
+priv fn Parser.repeats(mut s: Parser, mut of: Vec<u32>) fails { Bad } {
+    loop {
+        let basic = s.how is .Basic
+        let c = s.peek(0)
+        let e = s.peek(1)
+        let min: u32 = 0
+        let max = ENDLESS
+        if c == '*' { s.at += 1 } else if !basic && c == '+' {
+            s.at += 1
+            min = 1
+        } else if !basic && c == '?' {
+            s.at += 1
+            max = 1
+        } else if basic && c == '\\' && e == '+' {
+            s.at += 2
+            min = 1
+        } else if basic && c == '\\' && e == '?' {
+            s.at += 2
+            max = 1
+        } else if if basic { c == '\\' && e == '{' } else { c == '{' } {
+            let back = s.at
+            s.at += if basic { 2 } else { 1 }
+            let got = s.count()
+            let closed = if basic { s.peek(0) == '\\' && s.peek(1) == '}' } else { s.peek(0) == '}' }
+            if !closed || !(got is .Some(_)) {
+                // In awk a brace that isn't a count is a brace.
+                if s.how is .Awk {
+                    s.at = back
+                    return
+                }
+                fail wrong("bad count in {}")
+            }
+            s.at += if basic { 2 } else { 1 }
+            if got is .Some((a, b)) {
+                min = a
+                max = b
+            }
+            if min > max { fail wrong("bad count in {}") }
+            if min > 32_767 || (max != ENDLESS && max > 32_767) { fail wrong("the count in {} is too large") }
+        } else { return }
+        let node = of[of.len() - 1]
+        let last = of.len() - 1
+        of[last] = s.add(.Repeat { node, min, max })
+    }
+}
+
+/// `2`, `2,`, `,5` or `2,5`.
+priv fn Parser.count(mut s: Parser) -> Option<(u32, u32)> {
+    let min = s.digits()
+    if s.peek(0) != ',' { return if min is .Some(n) { .Some((n, n)) } else { .None } }
+    s.at += 1
+    let max = s.digits()
+    if min is .None && max is .None { return .None }
+    .Some((min ?? 0, max ?? ENDLESS))
+}
+
+priv fn Parser.digits(mut s: Parser) -> Option<u32> {
+    let from = s.at
+    let n: u32 = 0
+    while s.peek(0) >= '0' && s.peek(0) <= '9' {
+        n = std.num.min<u32>(n * 10 + (s.peek(0) - '0').to_u32(), 100_000)
+        s.at += 1
+    }
+    if s.at == from { .None } else { .Some(n) }
+}
+
+priv fn Parser.atom(mut s: Parser) -> u32 fails { Bad } {
+    let c = s.peek(0)
+    if c == '[' { return s.bracket()? }
+    if c == '.' {
+        s.at += 1
+        return s.set([], [], true)?
+    }
+    if c == '^' && !(s.how is .Basic) {
+        s.at += 1
+        return s.add(.At { place: .Start })
+    }
+    if c == '$' {
+        let last = s.at + 1 == s.p.len() || (s.how is .Basic && s.peek(1) == '\\' && (s.peek(2) == ')' || s.peek(2) == '|'))
+        if last || !(s.how is .Basic) {
+            s.at += 1
+            return s.add(.At { place: .End })
+        }
+    }
+    if c != '\\' {
+        let x = s.char()?
+        return s.plain(x)?
+    }
+    if s.at + 1 == s.p.len() { fail wrong("the pattern ends with a \\") }
+    s.at += 1
+    let e = s.peek(0)
+    if e >= '1' && e <= '9' && !(s.how is .Awk) {
+        s.at += 1
+        let group = (e - '0').to_u32()
+        if group > s.groups { fail wrong("\\${group} has no group") }
+        s.own = true
+        return s.add(.Back { group })
+    }
+    let place: Option<Place> = match e {
+        'b' => .Some(.Edge),
+        'y' => if s.how is .Awk { .Some(.Edge) } else { .None },
+        'B' => .Some(.Inside),
+        '<' => .Some(.WordStart),
+        '>' => .Some(.WordEnd),
+        '`' => .Some(.TextStart),
+        '\'' => .Some(.TextEnd),
+        _ => .None,
+    }
+    if place is .Some(at) {
+        s.at += 1
+        if at is .WordStart || at is .WordEnd { s.own = true }
+        return s.add(.At { place: at })
+    }
+    if e == 'w' || e == 'W' {
+        s.at += 1
+        return s.set([('_', '_')], ["alnum"], e == 'W')?
+    }
+    if e == 's' || e == 'S' {
+        s.at += 1
+        return s.set([], ["space"], e == 'S')?
+    }
+    let x = s.escaped()?
+    s.plain(x)?
+}
+
+/// The character that a `\` and what follows it stand for. `at` is behind the `\`.
+priv fn Parser.escaped(mut s: Parser) -> u32 fails { Bad } {
+    let e = s.peek(0)
+    let known: u32 = match e {
+        'n' => 10,
+        't' => 9,
+        'r' => 13,
+        'f' => 12,
+        'v' => 11,
+        'a' => 7,
+        _ => 0,
+    }
+    if known > 0 {
+        s.at += 1
+        return known
+    }
+    if !(s.how is .Awk) {
+        if number_escape(s.p, s.at) is .Some((x, next)) {
+            s.at = next
+            return x.to_u32()
+        }
+        if std.text.is_ascii_alnum(e) { fail wrong("\\${std.text.from_utf8_lossy([e])} means nothing here") }
+    }
+    s.char()?
+}
+
+/// `x41`, `o101`, `d065` and `cA`, which stand for one byte, and where they end.
+pub fn number_escape(p: [u8], at: u64) -> Option<(u8, u64)> {
+    if at + 1 >= p.len() { return .None }
+    if p[at] == 'c' { return .Some((std.text.ascii_upper(p[at + 1]) ^ 64, at + 2)) }
+    let (base, most): (u32, u64) = match p[at] {
+        'x' => (16, 2),
+        'o' => (8, 3),
+        'd' => (10, 3),
+        _ => { return .None }
+    }
+    let n: u32 = 0
+    let k = at + 1
+    while k < p.len() && k - at <= most {
+        let c = std.text.ascii_lower(p[k])
+        let digit: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { 99 }
+        if digit >= base { break }
+        n = n * base + digit
+        k += 1
+    }
+    if k == at + 1 { return .None }
+    .Some(((n & 255).to_u8(), k))
+}
+
+priv fn Parser.bracket(mut s: Parser) -> u32 fails { Bad } {
+    s.at += 1
+    let except = s.peek(0) == '^'
+    if except { s.at += 1 }
+    let ranges: Vec<(u32, u32)> = []
+    let classes: Vec<str> = []
+    let first = true
+    loop {
+        if s.at >= s.p.len() { fail wrong("a [ isn't closed") }
+        if s.peek(0) == ']' && !first {
+            s.at += 1
+            break
+        }
+        first = false
+        if s.peek(0) == '[' && s.peek(1) == ':' {
+            let end = std.bytes.find(s.p, s.at + 2, s.p.len(), ":]")
+            if end == s.p.len() { fail wrong("a [: isn't closed") }
+            let name = std.text.from_utf8_lossy(s.p[s.at + 2..end])
+            if class_text(name, true) == "" { fail wrong("[:${name}:] isn't a class") }
+            classes.push(name)
+            s.at = end + 2
+            continue
+        }
+        let from = s.member()?
+        if s.peek(0) == '-' && s.at + 1 < s.p.len() && s.peek(1) != ']' {
+            s.at += 1
+            let to = s.member()?
+            if to < from { fail wrong("a range in [] runs backwards") }
+            ranges.push((from, to))
+        } else { ranges.push((from, from)) }
+    }
+    s.set(ranges, classes, except)?
+}
+
+/// One character inside `[]`.
+priv fn Parser.member(mut s: Parser) -> u32 fails { Bad } {
+    if s.peek(0) == '[' && (s.peek(1) == '.' || s.peek(1) == '=') {
+        let mark = s.peek(1)
+        s.at += 2
+        let x = s.char()?
+        if s.peek(0) != mark || s.peek(1) != ']' { fail wrong("[. and [= take one character") }
+        s.at += 2
+        return x
+    }
+    if s.peek(0) == '\\' && s.at + 1 < s.p.len() {
+        if s.how is .Awk {
+            s.at += 1
+            return s.escaped()?
+        }
+        let e = s.peek(1)
+        if e == 'n' || e == 't' || e == 'r' || e == 'f' || e == 'v' || e == 'a' {
+            s.at += 1
+            return s.escaped()?
+        }
+        if number_escape(s.p, s.at + 1) is .Some((x, next)) {
+            s.at = next
+            return x.to_u32()
+        }
+    }
+    s.char()?
+}
+
+/// A class in the notation of the package `regex`, or nothing if there is none of that name.
+priv fn class_text(name: str, wide: bool) -> str {
+    match name {
+        "alpha" => if wide { "\\p{Alphabetic}" } else { "a-zA-Z" },
+        "digit" => "0-9",
+        "alnum" => if wide { "\\p{Alphabetic}0-9" } else { "a-zA-Z0-9" },
+        "upper" => if wide { "\\p{Uppercase}" } else { "A-Z" },
+        "lower" => if wide { "\\p{Lowercase}" } else { "a-z" },
+        "space" => if wide { "\\p{White_Space}" } else { "\\x09-\\x0d\\x20" },
+        "blank" => "\\x20\\x09",
+        "punct" => if wide { "\\p{P}\\p{S}" } else { "\\x21-\\x2f\\x3a-\\x40\\x5b-\\x60\\x7b-\\x7e" },
+        "cntrl" => "\\x00-\\x1f\\x7f",
+        "xdigit" => "0-9a-fA-F",
+        "print" => if wide { "\\x20-\\x7e\\x{a0}-\\x{10ffff}" } else { "\\x20-\\x7e" },
+        "graph" => if wide { "\\x21-\\x7e\\x{a1}-\\x{10ffff}" } else { "\\x21-\\x7e" },
+        _ => "",
+    }
+}
+
+priv fn Parser.plain(mut s: Parser, c: u32) -> u32 fails { Bad } { s.set([(c, c)], [], false)? }
+
+priv fn hex(c: u32, wide: bool) -> str {
+    let digits = ""
+    std.text.push_hex_u64_upper(mut digits, c.to_u64(), if wide { 1 } else { 2 })
+    if wide { "\\x{${digits}}" } else { "\\x${digits}" }
+}
+
+/// Adds a set and a node for it.
+priv fn Parser.set(mut s: Parser, ranges: Vec<(u32, u32)>, classes: Vec<str>, except: bool) -> u32 fails { Bad } {
+    let wide = s.options.wide
+    let any = ranges.is_empty() && classes.is_empty()
+    let text = if any { "(?s:.)" } else {
+        let t = if except { "[^" } else { "[" }
+        for (a, b) in ranges {
+            t.push(hex(a, wide))
+            if b > a {
+                t.push("-")
+                t.push(hex(b, wide))
+            }
+        }
+        for c in classes { t.push(class_text(c, wide)) }
+        t.push("]")
+        t
+    }
+    for i in 0..s.sets.len() { if s.sets[i].text == text { return s.add(.One { set: i.to_u32() }) } }
+    let far = any || except || !classes.is_empty()
+    for (_a, b) in ranges { if b > 127 { far = true } }
+    // Ignoring case, the Kelvin sign is a k and the long s an s.
+    if wide && s.options.fold { far = true }
+    let probe = matcher(text, s.options)?
+    let kinds: Vec<u8> = []
+    for b in 0u32..256 { kinds.push(if b < 128 || !wide { if regex.matches_bytes(probe, [b.to_u8()]) { YES } else { NO } } else if far { ASK } else { NO }) }
+    s.sets.push(Chars { text, kinds, far: if wide && far && !any { .Some(probe) } else { .None }, any })
+    s.add(.One { set: (s.sets.len() - 1).to_u32() })
+}
+
+fn matcher(text: str, options: Options) -> regex.Matcher fails { Bad } {
+    let whole = if options.fold { "(?i)" } else { "" }
+    whole.push(text)
+    regex.Matcher.compile(whole, regex.CompileOptions { unicode: options.wide, budget: .Runtime, longest: true }) catch { regex.Refused { why, .. } => { fail wrong("${why}") } }
+}
+
+/// Compiles a pattern.
+pub fn compile(p: [u8], how: Dialect, options: Options) -> Regex fails { Bad } {
+    let s = Parser { p: p.to_vec(), at: 0, how, options, nodes: [], sets: [], groups: 0, depth: 0, own: false }
+    let top = s.either()?
+    if s.at < s.p.len() { fail wrong("a ) has no (") }
+    let steps: Vec<Step> = []
+    let slots = (s.groups.to_u64() + 1) * 2
+    s.write_steps(top, mut steps, mut slots)?
+    steps.push(.Done)
+    sure_runs(s.sets, mut steps)
+    let text = ""
+    s.write_text(top, false, mut text)
+    let lined = ""
+    s.write_text(top, true, mut lined)
+    let find: Option<regex.Matcher> = if s.own { .None } else { .Some(matcher(text, options)?) }
+    // In a set that is left empty, or beside a text's own start, lines can't be searched together.
+    let lined: Option<str> = if s.own || lined.contains("\\A") || lined.contains("\\z") { .None } else { .Some(if options.fold { "(?mi)${lined}" } else { "(?m)${lined}" }) }
+    let (first, empty) = s.first_of(top)
+    let unsure = s.own || s.unsure()
+    Regex { find, lined, sets: move s.sets, steps, slots, groups: s.groups.to_u64(), unsure, empty, wide: options.wide, each_line: options.each_line, first }
+}
+
+/// Writes a node in the notation of the package `regex`. In `lines`, nothing but `^` and `$` meets a line end.
+priv fn Parser.write_text(s: Parser, node: u32, lines: bool, mut out: str) {
+    match s.nodes[node.to_u64()] {
+        .Empty => out.push("(?:)"),
+        .One { set } => {
+            let t = s.sets[set.to_u64()]
+            if !lines || t.kinds[10] == NO { out.push(t.text) } else if t.any { out.push("[^\\n]") } else { out.push("[${t.text}&&[^\\n]]") }
+        }
+        .Cat { of } => for n in of { s.write_text(n, lines, mut out) }
+        .Alt { of } => {
+            out.push("(?:")
+            for i in 0..of.len() {
+                if i > 0 { out.push("|") }
+                s.write_text(of[i], lines, mut out)
+            }
+            out.push(")")
+        }
+        .Repeat { node, min, max } => {
+            out.push("(?:")
+            s.write_text(node, lines, mut out)
+            out.push(")")
+            out.push(if max == ENDLESS { if min == 0 { "*" } else if min == 1 { "+" } else { "{${min},}" } } else if min == 0 && max == 1 { "?" } else { "{${min},${max}}" })
+        }
+        .Group { node, .. } => {
+            out.push("(?:")
+            s.write_text(node, lines, mut out)
+            out.push(")")
+        }
+        .At { place } => out.push(match place {
+            .Start => if lines { "^" } else if s.options.each_line { "(?m:^)" } else { "\\A" },
+            .End => if lines { "$" } else if s.options.each_line { "(?m:$)" } else { "\\z" },
+            .TextStart => "\\A",
+            .TextEnd => "\\z",
+            .Inside => "\\B",
+            _ => "\\b",
+        }),
+        .Back { .. } => {}
+    }
+}
+
+/// With which bytes a node can start, and whether it can match nothing.
+priv fn Parser.first_of(s: Parser, node: u32) -> (Vec<bool>, bool) {
+    match s.nodes[node.to_u64()] {
+        .Empty | .At { .. } => (Vec.filled<bool>(256, false), true),
+        .Back { .. } => (Vec.filled<bool>(256, true), true),
+        .One { set } => {
+            let out: Vec<bool> = []
+            for k in s.sets[set.to_u64()].kinds { out.push(k != NO) }
+            (move out, false)
+        }
+        .Cat { of } => {
+            let all = Vec.filled<bool>(256, false)
+            for n in of {
+                let (some, empty) = s.first_of(n)
+                for i in 0..256u64 { if some[i] { all[i] = true } }
+                if !empty { return (move all, false) }
+            }
+            (move all, true)
+        }
+        .Alt { of } => {
+            let all = Vec.filled<bool>(256, false)
+            let any = false
+            for n in of {
+                let (some, empty) = s.first_of(n)
+                for i in 0..256u64 { if some[i] { all[i] = true } }
+                if empty { any = true }
+            }
+            (move all, any)
+        }
+        .Repeat { node, min, .. } => {
+            let (some, empty) = s.first_of(node)
+            (move some, empty || min == 0)
+        }
+        .Group { node, .. } => s.first_of(node),
+    }
+}
+
+/// Whether two choices of some `|` can start alike.
+priv fn Parser.unsure(s: Parser) -> bool {
+    for n in s.nodes {
+        let .Alt { of } = n else { continue }
+        let seen = Vec.filled<bool>(256, false)
+        for o in of {
+            let (some, empty) = s.first_of(o)
+            if empty { return true }
+            for i in 0..256u64 { if some[i] {
+                if seen[i] { return true }
+                seen[i] = true
+            } }
+        }
+    }
+    false
+}
+
+/// The groups inside a node: the first and the one behind the last.
+priv fn Parser.inside(s: Parser, node: u32) -> (u32, u32) {
+    match s.nodes[node.to_u64()] {
+        .Group { node, number } => (number, std.num.max<u32>(number + 1, s.inside(node).1)),
+        .Repeat { node, .. } => s.inside(node),
+        .Cat { of } | .Alt { of } => {
+            let (from, to) = (0u32, 0u32)
+            for n in of {
+                let (a, b) = s.inside(n)
+                if b == 0 { continue }
+                if to == 0 { from = a }
+                to = std.num.max<u32>(to, b)
+            }
+            (from, to)
+        }
+        _ => (0, 0),
+    }
+}
+
+priv fn Parser.write_steps(s: Parser, node: u32, mut out: Vec<Step>, mut slots: u64) fails { Bad } {
+    if out.len() > 60_000 { fail wrong("the pattern is too large") }
+    match s.nodes[node.to_u64()] {
+        .Empty => {}
+        .One { set } => out.push(.One { set }),
+        .Cat { of } => for n in of { s.write_steps(n, mut out, mut slots)? }
+        .At { place } => out.push(.At { place }),
+        .Back { group } => out.push(.Back { group }),
+        .Group { node, number } => {
+            out.push(.Save { slot: number * 2 })
+            s.write_steps(node, mut out, mut slots)?
+            out.push(.Save { slot: number * 2 + 1 })
+        }
+        .Alt { of } => {
+            let ends: Vec<u64> = []
+            for i in 0..of.len() {
+                let split = out.len()
+                if i + 1 < of.len() { out.push(.Done) }
+                s.write_steps(of[i], mut out, mut slots)?
+                if i + 1 < of.len() {
+                    ends.push(out.len())
+                    out.push(.Done)
+                    out[split] = .Split { other: out.len().to_u32() }
+                }
+            }
+            for e in ends { out[e] = .Jump { to: out.len().to_u32() } }
+        }
+        .Repeat { node, min, max } => {
+            if s.nodes[node.to_u64()] is .One { set } {
+                out.push(.Many { set, min, max, sure: false })
+                return
+            }
+            let (from, to) = s.inside(node)
+            for _i in 0..min {
+                if to > 0 { out.push(.Clear { from, to }) }
+                s.write_steps(node, mut out, mut slots)?
+            }
+            if max == ENDLESS {
+                let top = out.len()
+                out.push(.Done)
+                let slot = slots.to_u32()
+                slots += 1
+                out.push(.Save { slot })
+                if to > 0 { out.push(.Clear { from, to }) }
+                s.write_steps(node, mut out, mut slots)?
+                out.push(.Moved { slot })
+                out.push(.Jump { to: top.to_u32() })
+                out[top] = .Split { other: out.len().to_u32() }
+                return
+            }
+            let splits: Vec<u64> = []
+            for _i in min..max {
+                splits.push(out.len())
+                out.push(.Done)
+                if to > 0 { out.push(.Clear { from, to }) }
+                s.write_steps(node, mut out, mut slots)?
+            }
+            for k in splits { out[k] = .Split { other: out.len().to_u32() } }
+        }
+    }
+}
+
+/// Marks runs that are followed by something they can't hold themselves: giving some back never helps.
+priv fn sure_runs(sets: Vec<Chars>, mut steps: Vec<Step>) {
+    for i in 0..steps.len() {
+        let .Many { set, min, max, .. } = steps[i] else { continue }
+        let k = i + 1
+        while steps[k] is .Save { .. } { k += 1 }
+        let other = match steps[k] {
+            .One { set } => set,
+            .Many { set, min, .. } => if min > 0 { set } else { continue },
+            _ => continue,
+        }
+        let apart = true
+        for b in 0..256u64 { if sets[set.to_u64()].kinds[b] != NO && sets[other.to_u64()].kinds[b] != NO { apart = false } }
+        if apart { steps[i] = .Many { set, min, max, sure: true } }
+    }
+}
+
+/// Where the character at `at` ends if the set has it, else `at`.
+@inline
+priv fn Chars.take(c: Chars, d: [u8], at: u64) -> u64 {
+    let kind = c.kinds[d[at].to_u64()]
+    if kind == YES { at + 1 } else if kind == NO { at } else { c.take_far(d, at) }
+}
+
+@inline(never)
+priv fn Chars.take_far(c: Chars, d: [u8], at: u64) -> u64 {
+    let got = std.bytes.decode_utf8_at(d, at) catch { std.Malformed { .. } => { return at } }
+    if c.far is .Some(m) { if !regex.matches_bytes(m, d[at..at + got.len]) { return at } }
+    at + got.len
+}
+
+@inline
+priv fn is_word(d: [u8], at: u64) -> bool { std.text.is_ascii_alnum(d[at]) || d[at] == '_' || d[at] >= 128 }
+
+priv fn holds(d: [u8], at: u64, place: Place, lines: bool) -> bool {
+    match place {
+        .Start => at == 0 || (lines && d[at - 1] == '\n'),
+        .End => at == d.len() || (lines && d[at] == '\n'),
+        .TextStart => at == 0,
+        .TextEnd => at == d.len(),
+        _ => {
+            let before = at > 0 && is_word(d, at - 1)
+            let after = at < d.len() && is_word(d, at)
+            match place {
+                .Edge => before != after,
+                .Inside => before == after,
+                .WordStart => !before && after,
+                _ => before && !after,
+            }
+        }
+    }
+}
+
+/// How many steps a match may take where many ways through are tried.
+const PATIENCE: u64 = 20_000_000
+
+/// Follows the steps from `from`. With a `to`, the match has to end there. The places of the groups are in `w.at`.
+priv fn Regex.walk(r: Regex, d: [u8], from: u64, to: u64, mut w: Work) -> Option<u64> {
+    w.at.clear()
+    for _i in 0..r.slots { w.at.push(NONE) }
+    w.trail.clear()
+    w.todo.clear()
+    let end = if to == NONE { d.len() } else { to }
+    let found: Option<u64> = .None
+    let at = from
+    let k: u64 = 0
+    let taken: u64 = 0
+    loop {
+        taken += 1
+        let ok = true
+        match r.steps[k] {
+            .One { set } => {
+                let next = if at < end { r.sets[set.to_u64()].take(d, at) } else { at }
+                ok = next > at
+                at = next
+            }
+            .Many { set, min, max, sure } => {
+                let n: u32 = 0
+                let least = at
+                let c = r.sets[set.to_u64()]
+                while at < end && n < max {
+                    let next = c.take(d, at)
+                    if next == at { break }
+                    at = next
+                    n += 1
+                    if n == min { least = at }
+                }
+                ok = n >= min
+                if ok && n > min && !sure { w.todo.push(Later { step: (k + 1).to_u32(), trail: w.trail.len().to_u32(), at, least }) }
+            }
+            .Split { other } => w.todo.push(Later { step: other, trail: w.trail.len().to_u32(), at, least: NONE }),
+            .Jump { to } => {
+                k = to.to_u64()
+                continue
+            }
+            .Save { slot } => {
+                w.trail.push((slot, w.at[slot.to_u64()]))
+                w.at[slot.to_u64()] = at
+            }
+            .Clear { from, to } => for g in from * 2..to * 2 {
+                if w.at[g.to_u64()] != NONE {
+                    w.trail.push((g, w.at[g.to_u64()]))
+                    w.at[g.to_u64()] = NONE
+                }
+            }
+            .Moved { slot } => ok = at > w.at[slot.to_u64()],
+            .At { place } => ok = holds(d, at, place, r.each_line || w.lines),
+            .Back { group } => {
+                let a = w.at[group.to_u64() * 2]
+                let b = w.at[group.to_u64() * 2 + 1]
+                ok = b != NONE && at + (b - a) <= end && std.bytes.eq(d[a..b], d[at..at + (b - a)])
+                if ok { at += b - a }
+            }
+            .Done => {
+                ok = to == NONE || at == to
+                if ok {
+                    if !r.unsure { return .Some(at) }
+                    let old = found ?? 0
+                    if found is .None || at > old || (at == old && better(w.at, w.best, r.groups)) {
+                        found = .Some(at)
+                        w.best.clear()
+                        w.best.append_copy(w.at)
+                    }
+                    ok = false
+                }
+            }
+        }
+        if ok {
+            k += 1
+            continue
+        }
+        // This way is closed. The last one that was left open comes next.
+        if taken > PATIENCE {
+            w.lost = true
+            return found
+        }
+        if w.todo.is_empty() { break }
+        let last = w.todo.len() - 1
+        let l = w.todo[last]
+        while w.trail.len() > l.trail.to_u64() {
+            let (slot, old) = w.trail[w.trail.len() - 1]
+            w.at[slot.to_u64()] = old
+            w.trail.truncate(w.trail.len() - 1)
+        }
+        at = l.at
+        k = l.step.to_u64()
+        if l.least != NONE {
+            at -= 1
+            if r.wide { while at > l.least && d[at] & 0xc0 == 0x80 { at -= 1 } }
+            if at > l.least {
+                w.todo[last].at = at
+                continue
+            }
+        }
+        w.todo.truncate(last)
+    }
+    if found is .Some(_) {
+        w.at.clear()
+        w.at.append_copy(w.best)
+    }
+    found
+}
+
+/// Whether the groups in `a` are the ones POSIX wants rather than those in `b`: from the left, each as long as it can be.
+priv fn better(a: Vec<u64>, b: Vec<u64>, groups: u64) -> bool {
+    for g in 1..groups + 1 {
+        let (x, y) = (a[g * 2], b[g * 2])
+        if x != y { return x < y }
+        let (p, q) = (a[g * 2 + 1], b[g * 2 + 1])
+        if p != q { return q == NONE || (p != NONE && p > q) }
+    }
+    false
+}
+
+/// The leftmost longest match from `from` on.
+@inline
+pub fn Regex.find(r: Regex, d: [u8], from: u64, mut w: Work) -> Option<regex.Span> {
+    if r.find is .Some(m) { return m.find_bytes_at_scratch(d, from, mut w.scratch) }
+    r.find_slowly(d, from, mut w)
+}
+
+priv fn Regex.find_slowly(r: Regex, d: [u8], from: u64, mut w: Work) -> Option<regex.Span> {
+    let at = from
+    while at <= d.len() {
+        if r.empty || (at < d.len() && r.first[d[at].to_u64()]) {
+            if r.walk(d, at, NONE, mut w) is .Some(hi) { return .Some(regex.Span { lo: at, hi }) }
+        }
+        at += 1
+        if r.wide { while at < d.len() && d[at] & 0xc0 == 0x80 { at += 1 } }
+    }
+    .None
+}
+
+/// Where the groups of a match that was found are, in `w.at`.
+pub fn Regex.groups_of(r: Regex, d: [u8], m: regex.Span, mut w: Work) {
+    let _ = r.walk(d, m.lo, m.hi, mut w)
+    w.at[0] = m.lo
+    w.at[1] = m.hi
+}

@@ -1,0 +1,49 @@
+namespace gabsed
+
+/// The match and its groups, each in `<>`.
+priv fn shown(p: str, how: Dialect, text: str) -> str {
+    let r = compile(p, how, Options { wide: true }) catch { Bad { why } => { return "bad: ${why}" } }
+    let w = Work.new()
+    let .Some(m) = r.find(text, 0, mut w) else { return "no" }
+    r.groups_of(text, m, mut w)
+    let out = ""
+    for g in 0..r.groups + 1 { out.push(if w.at[g * 2 + 1] == NONE { "<->" } else { "<${std.text.from_utf8_lossy(std.bytes.of_str(text)[w.at[g * 2]..w.at[g * 2 + 1]])}>" }) }
+    out
+}
+
+test "groups are the longest from the left" {
+    assert shown("(a|ab)(c|bcd)(d*)", .Extended, "abcd") == "<abcd><ab><c><d>"
+    assert shown("(f|fo|foo)*(o*)(b|bar)?", .Extended, "foobar") == "<foobar><foo><><bar>"
+    assert shown("([^,]*),(.*)", .Extended, "x,y,z") == "<x,y,z><x><y,z>"
+}
+
+test "a group in a loop holds the last round" {
+    assert shown("((a)|b)*", .Extended, "aab") == "<aab><b><->"
+    assert shown("(ab){2,3}", .Extended, "abababab") == "<ababab><ab>"
+}
+
+test "basic patterns" {
+    assert shown("*a\\{2\\}", .Basic, "b*aa") == "<*aa>"
+    assert shown("\\(.\\)\\1", .Basic, "abccd") == "<cc><c>"
+    assert shown("a+b", .Basic, "a+b") == "<a+b>"
+    assert shown("x\\|\\(y\\)", .Basic, "zy") == "<y><y>"
+    assert shown("a^b$$c", .Basic, "a^b$$c") == "<a^b$$c>"
+}
+
+test "word edges" {
+    assert shown("\\<b.", .Basic, "ab bc") == "<bc>"
+    assert shown("[a-z]\\>", .Extended, "ab-cd") == "<b>"
+}
+
+test "characters beyond ASCII" {
+    assert shown("a.b", .Extended, "aéb") == "<aéb>"
+    assert shown("[é-ü]+(.)", .Extended, "xéüñ!") == "<éüñ!><!>"
+    assert shown("[[:alpha:]]+", .Extended, "1éa2") == "<éa>"
+}
+
+test "bad patterns are refused" {
+    assert shown("(a", .Extended, "") == "bad: a ( isn't closed"
+    assert shown("a\\)", .Basic, "") == "bad: a ) has no ("
+    assert shown("[a", .Basic, "") == "bad: a [ isn't closed"
+    assert shown("\\(a\\)\\2", .Basic, "") == "bad: \\2 has no group"
+}
