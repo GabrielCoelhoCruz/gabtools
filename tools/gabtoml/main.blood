@@ -11,15 +11,15 @@ Prints a TOML file as JSON on one line. Without a file, or with -, it reads stan
   --set-str PATH=TEXT  the same with a text, without quotes
   --del PATH         print the file without a value or table
   -i                 with the three above and fmt: change the file itself
-  fmt                print the file with even spaces, indents and empty lines
+  fmt                print the file with even spaces, indents and empty lines, and \\n at line ends
   fmt --check        exit 1 if fmt would change the file
   --toml 1.0|1.1     the version to read. 1.0 is the usual one
   -h, --help         this text
   --version          the version
 
-Changes can be given several times and are made in order. They keep comments, order and every line they don't concern.
+Changes can be given several times and are made in order. A table that only what was deleted made exist goes too. They keep comments, order and every line they don't concern.
 
-JSON has no dates and no inf or nan: they become text, dates as they are written. Other numbers keep all digits.
+JSON has no dates and no inf or nan: they become text, dates as they are written. Other numbers keep all digits. A line end in text is \\n.
 Numbers beyond 64 bits, more than 500 levels and files from 4 GB on are refused.
 
 Exit status: 0 fine, 1 nothing at that path or fmt --check found something, 2 not valid or not possible."
@@ -110,7 +110,7 @@ pub fn place_of(d: [u8], at: u64) -> (u64, u64) {
 }
 
 /// Puts `text` in place of a file in one step and keeps who may read it. A link stays, and what it leads to changes.
-priv fn save(name: str, text: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn save(name: str, text: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let path = std.path.resolve(name)?
     let mode = (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode & 511).to_u32()
     let folder = std.path.parent(path) catch { NotFound { .. } => "." }
@@ -120,12 +120,13 @@ priv fn save(name: str, text: [u8]) needs { std.sys.Fs, std.os.Libc } fails { st
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
     let wrote = try {
         defer std.sys.Fs.close_quiet(move fd)
-        let _ = try std.os.fchmod(fd.borrow().raw_fd(), mode)
+        std.os.fchmod(fd.borrow().raw_fd(), mode) catch { std.os.Errno { code } => { fail std.sys.io_of(code, temp) } }
         std.sys.Fs.write_all(fd, text)?
         std.sys.Fs.rename(temp, path)?
     }
     if wrote is .Err(e) {
-        let _ = try std.sys.Fs.remove(temp)
+        // If this fails too, the first failure is the one to tell.
+        std.sys.Fs.remove(temp) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("gabtoml: ${temp} is left over") }
         fail std.sys.IoError { kind: e.kind, path: name.clone() }
     }
 }

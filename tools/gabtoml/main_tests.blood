@@ -1,0 +1,109 @@
+namespace gabtoml
+
+/// The document as JSON, or what is wrong with it and where.
+priv fn json(text: str) -> str needs { std.tasks.Tasks, std.sys.Stdio } {
+    try {
+        let pieces = read(text, Rules {})
+        let trees = trees_of(pieces)?
+        let o = Out.new(false)
+        trees[0].write(pieces, 0, mut o)?
+        std.text.from_utf8_lossy(o.text)
+    } catch {
+        Bad { what, at } => {
+            let (line, column) = place_of(text, at)
+            "${line}:${column} ${what}"
+        }
+        std.sys.IoError { path, .. } => "cannot write ${path}"
+    }
+}
+
+/// The document after some changes, given as on the command line.
+priv fn edited(text: str, words: Vec<str>) -> str needs { std.tasks.Tasks } {
+    try {
+        let a = args_of(words)?
+        let now = text.clone()
+        for c in a.changes {
+            let next = changed(now, c, a.rules)?
+            let .Some(new) = next else { return "nothing" }
+            now = std.text.from_utf8_lossy(new)
+        }
+        now
+    } catch {
+        Bad { what, .. } => what.clone()
+        Complaint { what } => what.clone()
+    }
+}
+
+test "values become JSON, and tables keep the order in which they first appear" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        assert json("a = 1_000\nb.c = 0xff\nd = 'x\"\\'\n[t]\ne = [1.5, +2, {f = -0}]\n") == "{\"a\":1000,\"b\":{\"c\":255},\"d\":\"x\\\"\\\\\",\"t\":{\"e\":[1.5,2,{\"f\":0}]}}"
+        assert json("[a.b]\nx = 1\n[c]\n[a]\ny = 2\n") == "{\"a\":{\"b\":{\"x\":1},\"y\":2},\"c\":{}}"
+        assert json("[[p]]\n[[p]]\nx = 1\n[p.q]\n[[p]]\n") == "{\"p\":[{},{\"x\":1,\"q\":{}},{}]}"
+        assert json("a = {b.c = 1, d = 2, b.e = 3}") == "{\"a\":{\"b\":{\"c\":1,\"e\":3},\"d\":2}}"
+    }
+}
+
+test "dates, inf and nan become text" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        assert json("a = 1979-05-27 07:32:00Z\nb = [inf, -inf, +nan, 07:32:00.5]") == "{\"a\":\"1979-05-27 07:32:00Z\",\"b\":[\"inf\",\"-inf\",\"nan\",\"07:32:00.5\"]}"
+        assert is_date("2000-02-29", false) && !is_date("1900-02-29", false)
+        assert is_date("07:32", true) && !is_date("07:32", false)
+    }
+}
+
+test "text with several lines" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        assert json("a = \"\"\"\nx \\\n   y\"\"\"\"\nb = '''\r\n'q'\r\n'''") == "{\"a\":\"x y\\\"\",\"b\":\"'q'\\n\"}"
+    }
+}
+
+test "what is wrong is named with its line and column" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        assert json("a = 1\n\"é\" = 'é' x") == "2:11 expected the end of the line"
+        assert json("a = 1\n[b]\n[a]") == "3:2 a key for the second time"
+        assert json("a.b = 1\n[a]") == "2:2 a key for the second time"
+        assert json("a = 9223372036854775808") == "1:5 a whole number beyond 64 bits"
+        assert json("a = {b = 1,}") == "1:12 a comma before }, which TOML 1.0 doesn't have"
+        assert json("[a]\nb = 1\n[a.b.c]") == "3:4 a value can't have tables"
+    }
+}
+
+test "a changed value leaves the rest of its line" {
+    provide { std.tasks.PoolTasks } {
+        assert edited("a   =  1 # one\nb = [1, {c = 2}]\n", ["--set", "a=2", "--set", "b.1.c=[]", "--set-str", "b.0=x\"y"]) == "a   =  2 # one\nb = [\"x\\\"y\", {c = []}]\n"
+    }
+}
+
+test "a new value goes where its table is" {
+    provide { std.tasks.PoolTasks } {
+        assert edited("# top\n\n# of a\n[a]\n  b = 1\n\n[c]\n", ["--set", "a.d=2", "--set", "x=0"]) == "# top\n\nx = 0\n\n# of a\n[a]\n  b = 1\n  d = 2\n\n[c]\n"
+        assert edited("a.b = 1\nc = {}\n", ["--set", "a.d=2", "--set", "c.e.f=3", "--set", "n.m=4"]) == "a.b = 1\na.d = 2\nc = { e.f = 3 }\n\n[n]\nm = 4\n"
+        assert edited("[[p]]\n[[p]]\n[p.q.r]\n", ["--set", "p.0.x=1", "--set", "p.1.q.y=2"]) == "[[p]]\nx = 1\n[[p]]\n[p.q]\ny = 2\n\n[p.q.r]\n"
+    }
+}
+
+test "what is deleted takes its commas and lines along" {
+    provide { std.tasks.PoolTasks } {
+        assert edited("a = [\n  1, # one\n  2,\n  3\n]\n", ["--del", "a.1"]) == "a = [\n  1, # one\n  3\n]\n"
+        assert edited("a = {b = 1, c = 2}\n", ["--del", "a.c"]) == "a = {b = 1}\n"
+        assert edited("x = 1\n\n[a]\nb = 1\n\n[a.c]\n\n[d]\n", ["--del", "a"]) == "x = 1\n\n[d]\n"
+        assert edited("a = 1\n", ["--del", "b"]) == "nothing"
+    }
+}
+
+test "a table doesn't become a value, and a value has nothing inside" {
+    provide { std.tasks.PoolTasks } {
+        assert edited("[a]\n", ["--set", "a=1"]) == "a is a table"
+        assert edited("a = 1\n", ["--set", "a.b=1"]) == "a.b: there is a value on the way, not a table"
+        assert edited("a = 1\n", ["--set", "a=1 2"]) == "the value for a: something follows it"
+    }
+}
+
+test "fmt evens out spaces and empty lines and changes nothing the second time" {
+    provide { std.tasks.PoolTasks } {
+        let text = "\n\na=1   # x  \n\n\n# of b\n[ b . 'c' ]\nd=[1,2 ,{e=3}]\nf=[\n1,\n# two\n2 ]\n"
+        let once = formatted(text, read(text, Rules {}), Rules {})?
+        assert std.text.from_utf8_lossy(once) == "a = 1 # x\n\n# of b\n[b.'c']\nd = [1, 2, { e = 3 }]\nf = [\n    1,\n    # two\n    2]\n"
+        assert std.bytes.eq(formatted(once, read(once, Rules {}), Rules {})?, once)
+    }
+}

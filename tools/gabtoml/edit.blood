@@ -4,7 +4,8 @@ namespace gabtoml
 /// A key with its value in the source: the parts of the key, and where the value is.
 struct Member { out: std.bytes.Bytes, names: Vec<Key>, from: u64, to: u64 }
 
-/// Parts of the text to take out, in order, and what comes in place of the first.
+/// A part of the text to take out.
+@derive(Copy)
 struct Cut { from: u64, to: u64 }
 
 /// The member whose key starts at `at`: a statement, or one of an inline table.

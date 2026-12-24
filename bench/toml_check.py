@@ -186,6 +186,19 @@ def check_reading():
         out, status, err = run(data=text, version=["--toml", "1.1"])
         check("rules", "%r in 1.1: %s" % (text, err), json.loads(out or "0"), value)
     for text, value in known: check("rules", repr(text), json.loads(run(data=text)[0] or "0"), value)
+    # Depth: 500 levels are read, more are refused, alone and far into a large text that several processors read.
+    front = "".join("[t%d]\nv = %d\n" % (i, i) for i in range(30000))
+    path = lambda n: ".".join(["k"] * n)
+    chain = "".join("[[%s]]\n" % path(n) for n in range(1, 501))
+    for text, fine in [("[z]\na = " + "[" * 500 + "]" * 500, True), ("[z]\na = " + "[" * 501 + "]" * 501, False), ("[z]\na = " + "{b = " * 500 + "1" + "}" * 500, True), ("[z]\na = " + "[" * 100000, False),
+            ("[%s]\n%s = 1\n" % (path(500), path(500)), True), ("[%s]" % path(501), False), ("[z]\n%s = 1" % path(501), False), (chain + path(500) + " = {%s = 1}" % path(500), True)]:
+        for data in (text, front + text):
+            out, status, err = run(data=data)
+            check("rules", "%.60r with depth: %s" % (text, err[:200]), status, 0 if fine else 2)
+            if fine:
+                check("rules", "%.60r with depth is whole" % text, (out.count(b"["), out.count(b"{")), (out.count(b"]"), out.count(b"}")))
+                check("rules", "fmt of %.60r" % text, run("fmt", data=data)[1], 0)
+                check("rules", "--del in %.60r" % text, run("--del", "z" if text[1] == "z" else "k", data=data)[1], 0)
     for text, place in [("a=1\nb = @", "2:5"), ("'é' = 'é' x", "1:11"), ("a=1\n\n[b]\na=1\na=2", "5:1"), ("a='x", "1:3"), ("[a]\nx=1\n[a]", "3:2"), ("a=1\r\nb=2 2", "2:5")]:
         check("rules", "the place in %r" % text, run("--check", data=text)[2].split(": ")[1].split(":", 1)[1:], [place])
     for k in range(ROUNDS):

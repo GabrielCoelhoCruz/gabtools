@@ -135,6 +135,9 @@ priv fn second(p: Piece, k: Key) -> Bad { Bad { what: "a key for the second time
 pub fn Tree.find(t: Tree, pieces: Vec<Piece>, n: u64, out: std.bytes.Bytes, k: Key) -> Option<Found> {
     let node = t.nodes[n]
     if node.indexed {
+        // `[a.b]` often follows `[a]`, so the last one is worth a look before the table is.
+        let last = t.entries[node.last]
+        if last.node != NONE && same_key(pieces[last.piece].out, last.key, out, k) { return .Some(Found { entry: node.last, key: NONE }) }
         let mask = t.slots.len() - 1
         let i = slot_of(n, k.hash) & mask
         while t.slots[i].node != NONE {
@@ -429,7 +432,8 @@ pub fn print_all(trees: Vec<Tree>, pieces: Vec<Piece>) needs { std.sys.Stdio, st
                 let o = empty
                 o.text.clear()
                 let before = false
-                let _ = try write_tops(trees, pieces, p, mut before, mut o)
+                // This goes to memory, so it can't fail. If it ever did, nothing more would be printed.
+                write_tops(trees, pieces, p, mut before, mut o) catch { std.sys.IoError { .. } => o.open = false }
                 let _ = done.send((p, o))
             }
             Option<std.sys.IoError>.None
@@ -455,6 +459,7 @@ priv fn print_in_order(texts: std.sync.Channel<(u64, Out)>, room: std.sync.Chann
             let ready = std.mem.replace(mut waiting[next], .None) ?? Out.new(false)
             next += 1
             if next == count { ready.text.push_str("}\n") }
+            open = open && ready.open
             if open && ready.text.len() > 0 {
                 let from: u64 = if first && ready.text.byte(0) == ',' { 1 } else { 0 }
                 if from == 1 || next == count { first = false }
