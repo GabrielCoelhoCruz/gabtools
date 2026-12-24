@@ -1,0 +1,409 @@
+/// The small pieces of the syntax: HTML tags, links, titles, labels, named characters.
+///
+/// Those that take `from` and `end` give the place behind what they found, or 0 if it isn't there.
+namespace gabmd
+
+@inline
+pub fn is_letter(b: u8) -> bool { (b | 32) >= 'a' && (b | 32) <= 'z' }
+
+@inline
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+@inline
+pub fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+@inline
+pub fn is_mark(b: u8) -> bool { (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~') }
+
+/// Whether `what`, in small letters, stands at `at` in letters of any size.
+pub fn has(d: [u8], at: u64, end: u64, what: str) -> bool {
+    if at + what.len() > end { return false }
+    for k in 0..what.len() {
+        let b = d[at + k]
+        if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != what.byte(k) { return false }
+    }
+    true
+}
+
+pub fn spaces(d: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && is_space(d[i]) { i += 1 }
+    i
+}
+
+priv const BLOCK_TAGS: str = " address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul "
+
+/// Which of the seven kinds of HTML block starts with the `<` at `at`, or 0.
+pub fn html_starts(d: [u8], at: u64, end: u64, any_tag: bool) -> u8 {
+    let i = at + 1
+    if i >= end { return 0 }
+    if d[i] == '?' { return 3 }
+    if d[i] == '!' {
+        if has(d, i, end, "!--") { return 2 }
+        if i + 1 < end && is_letter(d[i + 1]) { return 4 }
+        return if i + 8 <= end && std.bytes.eq(d[i..i + 8], "![CDATA[") { 5 } else { 0 }
+    }
+    let close = d[i] == '/'
+    if close { i += 1 }
+    let k = i
+    let name: [u8; 16] = [' '; 16]
+    while k < end && k - i < 12 && (is_letter(d[k]) || is_digit(d[k])) {
+        name[k - i + 1] = d[k] | 32
+        k += 1
+    }
+    if k == i || !is_letter(d[i]) { return 0 }
+    let n = k - i
+    if !close && (k >= end || is_space(d[k]) || d[k] == '>') {
+        let word: [u8] = name[1..n + 1]
+        if std.bytes.eq(word, "script") || std.bytes.eq(word, "pre") || std.bytes.eq(word, "textarea") || std.bytes.eq(word, "style") { return 1 }
+    }
+    if (k >= end || is_space(d[k]) || d[k] == '>' || (d[k] == '/' && k + 1 < end && d[k + 1] == '>')) && std.bytes.find(BLOCK_TAGS, 0, BLOCK_TAGS.len(), name[0..n + 2]) < BLOCK_TAGS.len() { return 6 }
+    if !any_tag { return 0 }
+    let behind = tag(d, at, end)
+    if behind > 0 && spaces(d, behind, end) == end { 7 } else { 0 }
+}
+
+/// Whether an HTML block of a kind ends with this line.
+pub fn html_ends(d: [u8], from: u64, end: u64, kind: u8) -> bool {
+    match kind {
+        1 => {
+            let i = from
+            loop {
+                i = std.bytes.find_byte(d, i, end, '<')
+                if i >= end { return false }
+                if has(d, i, end, "</script>") || has(d, i, end, "</pre>") || has(d, i, end, "</style>") || has(d, i, end, "</textarea>") { return true }
+                i += 1
+            }
+        }
+        2 => std.bytes.find(d, from, end, "-->") < end
+        3 => std.bytes.find(d, from, end, "?>") < end
+        4 => std.bytes.find_byte(d, from, end, '>') < end
+        5 => std.bytes.find(d, from, end, "]]>") < end
+        _ => false
+    }
+}
+
+/// An opening or closing tag, from its `<` on.
+pub fn tag(d: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    let close = i < end && d[i] == '/'
+    if close { i += 1 }
+    if i >= end || !is_letter(d[i]) { return 0 }
+    while i < end && (is_letter(d[i]) || is_digit(d[i]) || d[i] == '-') { i += 1 }
+    if close {
+        i = spaces(d, i, end)
+        return if i < end && d[i] == '>' { i + 1 } else { 0 }
+    }
+    loop {
+        let k = spaces(d, i, end)
+        if k >= end { return 0 }
+        if d[k] == '>' { return k + 1 }
+        if d[k] == '/' { return if k + 1 < end && d[k + 1] == '>' { k + 2 } else { 0 } }
+        if k == i || !(is_letter(d[k]) || d[k] == '_' || d[k] == ':') { return 0 }
+        while k < end && (is_letter(d[k]) || is_digit(d[k]) || d[k] == '_' || d[k] == ':' || d[k] == '.' || d[k] == '-') { k += 1 }
+        i = k
+        k = spaces(d, k, end)
+        if k >= end || d[k] != '=' { continue }
+        k = spaces(d, k + 1, end)
+        if k >= end { return 0 }
+        if d[k] == '"' || d[k] == '\'' {
+            k = std.bytes.find_byte(d, k + 1, end, d[k])
+            if k >= end { return 0 }
+            i = k + 1
+        } else {
+            i = k
+            while i < end && !is_space(d[i]) && d[i] != '"' && d[i] != '\'' && d[i] != '=' && d[i] != '<' && d[i] != '>' && d[i] != '`' { i += 1 }
+            if i == k { return 0 }
+        }
+    }
+}
+
+/// `<scheme:address>`, from its `<` on.
+pub fn address(d: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    if i >= end || !is_letter(d[i]) { return 0 }
+    while i < end && i - at < 34 && (is_letter(d[i]) || is_digit(d[i]) || d[i] == '+' || d[i] == '.' || d[i] == '-') { i += 1 }
+    if i >= end || d[i] != ':' || i - at < 3 || i - at > 33 { return 0 }
+    while i < end && d[i] > 32 && d[i] != '<' && d[i] != '>' { i += 1 }
+    if i < end && d[i] == '>' { i + 1 } else { 0 }
+}
+
+/// `<name@host>`, from its `<` on.
+pub fn mail(d: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end && (is_letter(d[i]) || is_digit(d[i]) || std.bytes.find_byte(".!#$$%&'*+/=?^_`{|}~-", 0, 20, d[i]) < 20) { i += 1 }
+    if i == at + 1 || i >= end || d[i] != '@' { return 0 }
+    loop {
+        i += 1
+        let from = i
+        while i < end && (is_letter(d[i]) || is_digit(d[i]) || d[i] == '-') { i += 1 }
+        if i == from || i - from > 63 || d[from] == '-' || d[i - 1] == '-' || i >= end { return 0 }
+        if d[i] == '>' { return i + 1 }
+        if d[i] != '.' { return 0 }
+    }
+}
+
+/// Where a link goes, in `<>` or bare. A bare one may be empty: then `from` comes back.
+pub fn destination(d: [u8], from: u64, end: u64) -> Option<u64> {
+    let i = from
+    if i < end && d[i] == '<' {
+        i += 1
+        while i < end {
+            let b = d[i]
+            if b == '>' { return .Some(i + 1) }
+            if b == '\n' || b == '<' { return .None }
+            i += if b == '\\' && i + 1 < end && is_mark(d[i + 1]) { 2 } else { 1 }
+        }
+        return .None
+    }
+    let deep: u64 = 0
+    while i < end {
+        let b = d[i]
+        if b == '\\' && i + 1 < end && is_mark(d[i + 1]) { i += 2; continue }
+        if b == '(' {
+            deep += 1
+            // The specification asks for three at least. Without a limit, many open ones would each go to the end.
+            if deep > 32 { return .None }
+        } else if b == ')' {
+            if deep == 0 { break }
+            deep -= 1
+        } else if b <= 32 || b == 127 { break }
+        i += 1
+    }
+    if deep == 0 { .Some(i) } else { .None }
+}
+
+/// A title in quotes or round brackets.
+pub fn title(d: [u8], from: u64, end: u64) -> u64 {
+    if from >= end { return 0 }
+    let close: u8 = match d[from] { '"' => '"', '\'' => '\'', '(' => ')', _ => 0 }
+    if close == 0 { return 0 }
+    let i = from + 1
+    while i < end {
+        if d[i] == close { return i + 1 }
+        if d[i] == '(' && close == ')' { return 0 }
+        i += if d[i] == '\\' && i + 1 < end { 2 } else { 1 }
+    }
+    0
+}
+
+/// A label, from its `[` on. It has at most 999 letters.
+pub fn label(d: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end && i - at < 4000 {
+        if d[i] == ']' { return if i - at <= 1000 || letters(d[at + 1..i]) < 1000 { i + 1 } else { 0 } }
+        if d[i] == '[' { return 0 }
+        i += if d[i] == '\\' && i + 1 < end && is_mark(d[i + 1]) { 2 } else { 1 }
+    }
+    0
+}
+
+priv fn letters(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in d { if b & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// What a label stands for: where the link goes and its title, ready to be written.
+pub struct Target { name: std.bytes.Bytes, link: std.bytes.Bytes, title: std.bytes.Bytes, titled: bool }
+
+/// Reads a definition, `[name]: link "title"`, and gives the place behind its line, or `from` if there is none.
+pub fn definition(d: [u8], from: u64, mut targets: Vec<Target>) -> u64 {
+    let end = d.len()
+    let i = label(d, from, end)
+    if i == 0 || i >= end || d[i] != ':' { return from }
+    let name = std.bytes.Bytes.new()
+    push_name(mut name, d[from + 1..i - 1])
+    if name.is_empty() { return from }
+    let start = over_line(d, i + 1, end)
+    let .Some(stop) = destination(d, start, end) else { return from }
+    if stop == start { return from }
+    let next = over_line(d, stop, end)
+    let behind = if next > stop { title(d, next, end) } else { 0 }
+    let out = line_done(d, if behind > 0 { behind } else { stop }, end)
+    if out == 0 && behind > 0 {
+        // What looked like a title belongs to the text below, if it has a line of its own.
+        behind = 0
+        out = line_done(d, stop, end)
+    }
+    if out == 0 { return from }
+    let link = std.bytes.Bytes.new()
+    push_clean(mut link, bare(d, start, stop))
+    let words = std.bytes.Bytes.new()
+    if behind > 0 { push_clean(mut words, d[next + 1..behind - 1]) }
+    targets.push(Target { name: move name, link: move link, title: move words, titled: behind > 0 })
+    out
+}
+
+/// A destination without its `<>`.
+@inline
+pub fn bare(d: [u8], from: u64, to: u64) -> [u8] { if to > from && d[from] == '<' { d[from + 1..to - 1] } else { d[from..to] } }
+
+/// Goes over blanks with at most one line end between them.
+priv fn over_line(d: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    let seen = false
+    while i < end && (d[i] == ' ' || d[i] == '\t' || (d[i] == '\n' && !seen)) {
+        if d[i] == '\n' { seen = true }
+        i += 1
+    }
+    i
+}
+
+/// Behind the end of the line, if there are only blanks up to there.
+priv fn line_done(d: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+    if i >= end { end } else if d[i] == '\n' { i + 1 } else { 0 }
+}
+
+/// A label as labels are compared: letters folded, and one space for any blanks between words.
+pub fn push_name(mut out: std.bytes.Bytes, d: [u8]) {
+    let i: u64 = 0
+    let gap = false
+    let start = out.len()
+    while i < d.len() {
+        let b = d[i]
+        if is_space(b) { gap = true; i += 1; continue }
+        if gap && out.len() > start { out.push_byte(' ') }
+        gap = false
+        if b < 128 {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            i += 1
+        } else {
+            let (c, next) = char_at(d, i)
+            i = next
+            push_fold(mut out, c)
+        }
+    }
+}
+
+priv fn push_fold(mut out: std.bytes.Bytes, c: u32) {
+    let (low, high): (u64, u64) = (0, LONG_FOLDS.len())
+    while low < high {
+        let m = (low + high) / 2
+        if LONG_FOLDS[m].0 < c { low = m + 1 } else { high = m }
+    }
+    if low < LONG_FOLDS.len() && LONG_FOLDS[low].0 == c { out.push_str(LONG_FOLDS[low].1); return }
+    let _ = out.push_scalar(std.text.fold_char(std.text.Char.check(c) ?? std.text.Char('x')))
+}
+
+/// The character at `i`, and the place behind it.
+pub fn char_at(d: [u8], i: u64) -> (u32, u64) {
+    let b = d[i]
+    let n: u64 = if b < 0xc0 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    let c = if n == 1 { b.to_u32() } else { (b & (0xffu8 >> (n + 1).to_u8())).to_u32() }
+    for k in 1..n { if i + k < d.len() { c = c << 6 | (d[i + k] & 0x3f).to_u32() } }
+    (c, std.num.min<u64>(i + n, d.len()))
+}
+
+/// What a character is to the `*` or `_` beside it.
+@derive(Copy, Eq)
+pub enum Beside { Blank, Mark, Letter }
+
+pub fn beside(c: u32) -> Beside {
+    if c < 128 {
+        let b = c.to_u8()
+        return if b == ' ' || b == '\t' || b == '\n' || b == 12 || b == 13 { .Blank } else if is_mark(b) { .Mark } else { .Letter }
+    }
+    if c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x202f || c == 0x205f || c == 0x3000 { return .Blank }
+    let (low, high): (u64, u64) = (0, MARKS.len() / 2)
+    while low < high {
+        let m = (low + high) / 2
+        if MARKS[2 * m + 1] < c { low = m + 1 } else { high = m }
+    }
+    if low < MARKS.len() / 2 && MARKS[2 * low] <= c { .Mark } else { .Letter }
+}
+
+/// Writes the character that the `&` at `at` names, and gives the place behind its name, or 0.
+pub fn named(mut out: std.bytes.Bytes, d: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    if i < end && d[i] == '#' {
+        i += 1
+        let hex = i < end && (d[i] == 'x' || d[i] == 'X')
+        if hex { i += 1 }
+        let from = i
+        let c: u32 = 0
+        while i < end && i - from < 8 {
+            let b = d[i]
+            let digit = if is_digit(b) { b - '0' } else if hex && (b | 32) >= 'a' && (b | 32) <= 'f' { (b | 32) - 'a' + 10 } else { break }
+            c = c * (if hex { 16 } else { 10 }) + digit.to_u32()
+            i += 1
+        }
+        if i == from || i - from > (if hex { 6 } else { 7 }) || i >= end || d[i] != ';' { return 0 }
+        let _ = out.push_scalar(if c == 0 || c > 0x10ffff || (c >= 0xd800 && c < 0xe000) { 0xfffd } else { c })
+        return i + 1
+    }
+    while i < end && i - at < 40 && (is_letter(d[i]) || is_digit(d[i])) { i += 1 }
+    if i == at + 1 || i >= end || d[i] != ';' { return 0 }
+    let name = d[at + 1..i]
+    let all: [u8] = ENTITIES
+    let (low, high): (u64, u64) = (0, all.len() - 1)
+    while low < high {
+        // `low` and `high` stand on a byte 1.
+        let from = (low + high) / 2
+        while all[from] != 1 { from -= 1 }
+        let equal = std.bytes.find_byte(all, from, all.len(), '=')
+        match std.bytes.cmp(all[from + 1..equal], name) {
+            .Equal => {
+                out.push_bytes(all[equal + 1..std.bytes.find_byte(all, equal, all.len(), 1)])
+                return i + 1
+            }
+            .Less => low = std.bytes.find_byte(all, equal, all.len(), 1)
+            .Greater => high = from
+        }
+    }
+    0
+}
+
+/// Writes a link or title with its backslashes and named characters resolved.
+pub fn push_clean(mut out: std.bytes.Bytes, d: [u8]) { push_resolved(mut out, d, true) }
+
+pub fn push_resolved(mut out: std.bytes.Bytes, d: [u8], backslashes: bool) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        if backslashes && d[i] == '\\' && i + 1 < d.len() && is_mark(d[i + 1]) {
+            out.push_bytes(d[from..i])
+            from = i + 1
+            i += 2
+        } else if d[i] == '&' {
+            out.push_bytes(d[from..i])
+            from = i
+            let behind = named(mut out, d, i, d.len())
+            if behind > 0 { from = behind; i = behind } else { i += 1 }
+        } else { i += 1 }
+    }
+    out.push_bytes(d[from..])
+}
+
+/// The definitions of a document, in the order of their names, the first of each name only.
+pub struct Targets { priv sorted: Vec<Target> }
+
+pub fn Targets.new(move all: Vec<Target>) -> Targets {
+    // Sorting keeps the order of equal ones.
+    all.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    all.dedup_by { a, b => std.bytes.eq(a.name, b.name) }
+    Targets { sorted: all }
+}
+
+/// The length of the longest link with its title.
+pub fn Targets.longest(t: Targets) -> u64 {
+    let most: u64 = 0
+    for x in t.sorted { most = std.num.max<u64>(most, x.link.len() + x.title.len()) }
+    most
+}
+
+pub fn Targets.is_empty(t: Targets) -> bool { t.sorted.is_empty() }
+
+/// The place of a name that `push_name` made.
+pub fn Targets.find(t: Targets, name: [u8]) -> Option<u64> {
+    let (low, high): (u64, u64) = (0, t.sorted.len())
+    while low < high {
+        let m = (low + high) / 2
+        match std.bytes.cmp(t.sorted[m].name, name) { .Equal => return .Some(m), .Less => low = m + 1, .Greater => high = m }
+    }
+    .None
+}
+
+pub fn Targets.at(t: Targets, i: u64) -> view Target { t.sorted[i] }

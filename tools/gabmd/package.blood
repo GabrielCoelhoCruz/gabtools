@@ -1,0 +1,7 @@
+Package {
+    name: "gabmd"
+    version: "0.1.0"
+    entry: "gabmd.main"
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "lines", caps: [.Fs] }]
+}

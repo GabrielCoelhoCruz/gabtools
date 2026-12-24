@@ -1,0 +1,393 @@
+/// What is inside of a paragraph, a heading or a cell: emphasis, links, code and so on, as a row of small pieces.
+namespace gabmd
+
+@derive(Copy, Eq)
+pub enum Is {
+    Text
+    /// A line end with blanks around it, and one that must stay a line end.
+    Soft, Hard
+    Code, Html
+    /// `*`, `_` or `~`. What became of each byte is in `marks` from `more` on.
+    Run
+    /// `more` is the place in `links`.
+    Link, LinkEnd, Image, ImageEnd
+    /// A link that is its own text. `more` holds `MAIL`, `WEB` and `NAMED`.
+    Plain
+}
+
+/// `mailto:` or `http://` belongs in front of the link.
+pub const MAIL: u64 = 1
+pub const WEB: u64 = 2
+/// Named characters in it count, as in all between `<` and `>`.
+pub const NAMED: u64 = 4
+
+/// A piece: a part of the text that was read, or of `made`.
+@derive(Copy)
+pub struct Piece { is: Is, from: u64 = 0, to: u64 = 0, more: u64 = 0, made: bool = false }
+
+/// Where a link goes. Without a `target`, link and title stand in the text.
+@derive(Copy)
+pub struct Link { target: Option<u64>, from: u64 = 0, to: u64 = 0, title: u64 = 0, title_end: u64 = 0 }
+
+/// What became of a byte of a run.
+pub const PLAIN: u8 = 0
+pub const EM: u8 = 1
+pub const STRONG: u8 = 2
+pub const STRUCK: u8 = 3
+/// Behind the first of two.
+pub const USED: u8 = 4
+/// Added where something ends.
+pub const END: u8 = 8
+
+/// A run that may open or close emphasis.
+@derive(Copy)
+priv struct Delim { piece: u64, byte: u8, opens: bool, closes: bool, size: u64, left: u64, shut: u64, before: u64, next: u64 }
+
+@derive(Copy)
+priv struct Bracket { piece: u64, image: bool, at: u64, delims: u64, holds: bool }
+
+pub struct Reader {
+    pieces: Vec<Piece>
+    marks: Vec<u8>
+    links: Vec<Link>
+    made: std.bytes.Bytes
+    /// How many bytes came from definitions, and after how many no more names are looked up.
+    spent: u64
+    budget: u64
+    priv gfm: bool
+    priv delims: Vec<Delim>
+    priv brackets: Vec<Bracket>
+    /// Brackets below this one hold a link, so they can't be links themselves.
+    priv dead: u64
+    /// The last place where so many backticks stand together, good once the whole text was looked through.
+    priv ticks: Vec<u64>
+    priv ticks_done: bool
+    /// These ends aren't in the rest of the text: `-->`, `?>`, `>`, `]]>`.
+    priv missing: [bool; 4]
+    priv name: std.bytes.Bytes
+    priv low: [u8; 16]
+    priv high: [u8; 16]
+}
+
+pub fn Reader.new(gfm: bool) -> Reader {
+    // Which bytes mean something, by their low and high four bits. Each high half has a bit of its own.
+    let low: [u8; 16] = [0; 16]
+    let high: [u8; 16] = [0; 16]
+    let some: [u8] = if gfm { "\n!&*<[\\]_`~:w" } else { "\n!&*<[\\]_`" }
+    for b in some {
+        let bit = 1u8 << (b >> 4)
+        low[(b & 15).to_u64()] |= bit
+        high[(b >> 4).to_u64()] |= bit
+    }
+    Reader { pieces: [], marks: [], links: [], made: std.bytes.Bytes.new(), spent: 0, budget: std.u64.MAX, gfm, delims: [], brackets: [], dead: 0, ticks: [], ticks_done: false, missing: [false; 4], name: std.bytes.Bytes.new(), low, high }
+}
+
+@inline
+priv fn Reader.text(mut r: Reader, from: u64, to: u64) { if to > from { r.pieces.push(Piece { is: .Text, from, to }) } }
+
+/// Reads all of `s`, which has no blanks at its ends and none at the start of a line.
+pub fn Reader.read(mut r: Reader, s: [u8], targets: Targets) {
+    r.pieces.clear()
+    r.marks.clear()
+    r.links.clear()
+    r.made.clear()
+    r.delims.clear()
+    r.brackets.clear()
+    r.dead = 0
+    r.ticks.clear()
+    r.ticks_done = false
+    r.missing = [false; 4]
+    let end = s.len()
+    // Text from `from` to `at` is read, but not yet a piece.
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_stop_nibble(s, at, end, r.low, r.high)
+        if at >= end { break }
+        match s[at] {
+            '\n' => {
+                let k = at
+                while k > from && is_space(s[k - 1]) { k -= 1 }
+                // Without blanks before it, a line end is a byte like others.
+                if k == at { at += 1; continue }
+                r.text(from, k)
+                r.pieces.push(Piece { is: if at >= 2 && s[at - 1] == ' ' && s[at - 2] == ' ' { .Hard } else { .Soft } })
+                at += 1
+                from = at
+            }
+            '\\' => {
+                if at + 1 < end && is_mark(s[at + 1]) {
+                    r.text(from, at)
+                    from = at + 1
+                    at += 2
+                } else if at + 1 < end && s[at + 1] == '\n' {
+                    r.text(from, at)
+                    r.pieces.push(Piece { is: .Hard })
+                    at += 2
+                    from = at
+                } else { at += 1 }
+            }
+            '&' => {
+                let start = r.made.len()
+                let behind = named(mut r.made, s, at, end)
+                if behind == 0 { at += 1; continue }
+                r.text(from, at)
+                r.pieces.push(Piece { is: .Text, from: start, to: r.made.len(), made: true })
+                at = behind
+                from = at
+            }
+            '`' => {
+                let open = at
+                while at < end && s[at] == '`' { at += 1 }
+                let close = r.closing_ticks(s, at, at - open)
+                if close == 0 { continue }
+                r.text(from, open)
+                r.pieces.push(Piece { is: .Code, from: at, to: close })
+                at = close + (at - open)
+                from = at
+            }
+            '<' => {
+                let behind = address(s, at, end)
+                let post = if behind == 0 { mail(s, at, end) } else { 0 }
+                if behind + post > 0 {
+                    r.text(from, at)
+                    r.pieces.push(Piece { is: .Plain, from: at + 1, to: behind + post - 1, more: if post > 0 { NAMED + MAIL } else { NAMED } })
+                    at = behind + post
+                    from = at
+                    continue
+                }
+                behind = r.html(s, at)
+                if behind == 0 { at += 1; continue }
+                r.text(from, at)
+                r.pieces.push(Piece { is: .Html, from: at, to: behind })
+                at = behind
+                from = at
+            }
+            '*' | '_' | '~' => {
+                r.text(from, at)
+                at = r.run(s, at)
+                from = at
+            }
+            '!' | '[' => {
+                let image = s[at] == '!'
+                if image && (at + 1 >= end || s[at + 1] != '[') { at += 1; continue }
+                r.text(from, at)
+                from = if image { at + 2 } else { at + 1 }
+                if !r.brackets.is_empty() {
+                    let last = r.brackets.len() - 1
+                    r.brackets[last].holds = true
+                }
+                r.brackets.push(Bracket { piece: r.pieces.len(), image, at: from, delims: r.delims.len(), holds: false })
+                r.pieces.push(Piece { is: .Text, from: at, to: from })
+                at = from
+            }
+            ']' => {
+                let behind = if r.brackets.is_empty() { 0 } else { r.close_bracket(s, from, at, targets) }
+                if behind == 0 { at += 1 } else { at = behind; from = at }
+            }
+            _ => {
+                // `w` or `:` may be part of a plain link, but not inside of a bracket.
+                if !r.brackets.is_empty() { at += 1; continue }
+                let (start, stop) = if s[at] == 'w' { www(s, at) } else { site(s, at) }
+                if stop == 0 || start < from { at += 1; continue }
+                r.text(from, start)
+                r.pieces.push(Piece { is: .Plain, from: start, to: stop, more: if s[at] == 'w' { WEB } else { 0 } })
+                at = stop
+                from = at
+            }
+        }
+    }
+    r.text(from, end)
+    r.emphasis(0)
+    if r.gfm && std.bytes.find_byte(s, 0, end, '@') < end { r.find_mail(s) }
+}
+
+/// Where the same number of backticks stands again, or 0. Once this went to the end of the text for nothing, `ticks`
+/// says for each number where it stands last.
+priv fn Reader.closing_ticks(mut r: Reader, s: [u8], from: u64, n: u64) -> u64 {
+    if r.ticks_done && (n >= r.ticks.len() || r.ticks[n] < from) { return 0 }
+    let i = from
+    loop {
+        i = std.bytes.find_byte(s, i, s.len(), '`')
+        if i >= s.len() { break }
+        let start = i
+        while i < s.len() && s[i] == '`' { i += 1 }
+        if i - start == n { return start }
+        if !r.ticks_done {
+            r.ticks.reserve(i - start + 1)
+            while r.ticks.len() <= i - start { r.ticks.push(0) }
+            r.ticks[i - start] = start
+        }
+    }
+    r.ticks_done = true
+    0
+}
+
+/// A tag, comment or the like, from its `<` on.
+priv fn Reader.html(mut r: Reader, s: [u8], at: u64) -> u64 {
+    let end = s.len()
+    if at + 1 >= end { return 0 }
+    let b = s[at + 1]
+    if b != '!' && b != '?' { return tag(s, at, end) }
+    if has(s, at, end, "<!-->") { return at + 5 }
+    if has(s, at, end, "<!--->") { return at + 6 }
+    let (kind, skip, close): (u64, u64, str) = if has(s, at, end, "<!--") { (0, 4, "-->") } else if b == '?' { (1, 2, "?>") } else if at + 2 < end && is_letter(s[at + 2]) { (2, 2, ">") } else if at + 9 <= end && std.bytes.eq(s[at..at + 9], "<![CDATA[") { (3, 9, "]]>") } else { return 0 }
+    if r.missing[kind] { return 0 }
+    let i = std.bytes.find(s, at + skip, end, close)
+    if i >= end { r.missing[kind] = true; return 0 }
+    i + close.len()
+}
+
+/// Reads a run of `*`, `_` or `~`.
+priv fn Reader.run(mut r: Reader, s: [u8], at: u64) -> u64 {
+    let b = s[at]
+    let i = at
+    while i < s.len() && s[i] == b { i += 1 }
+    // For the other two, GitHub looks past tildes.
+    let k = at
+    let j = i
+    if r.gfm && b != '~' {
+        while k > 0 && s[k - 1] == '~' { k -= 1 }
+        while j < s.len() && s[j] == '~' { j += 1 }
+    }
+    let before = if k == 0 { Beside.Blank } else if s[k - 1] < 128 { beside(s[k - 1].to_u32()) } else {
+        k -= 1
+        while k > 0 && s[k] & 0xc0 == 0x80 { k -= 1 }
+        beside(char_at(s, k).0)
+    }
+    let after = if j >= s.len() { Beside.Blank } else { beside(char_at(s, j).0) }
+    let left = after != .Blank && (after != .Mark || before != .Letter)
+    let right = before != .Blank && (before != .Mark || after != .Letter)
+    let opens = left && (b != '_' || !right || before == .Mark)
+    let closes = right && (b != '_' || !left || after == .Mark)
+    if (opens || closes) && (b != '~' || i - at <= 2) {
+        r.delims.push(Delim { piece: r.pieces.len(), byte: b, opens, closes, size: i - at, left: i - at, shut: 0, before: 0, next: 0 })
+        r.pieces.push(Piece { is: .Run, from: at, to: i, more: r.marks.len() })
+        r.marks.resize_u8(r.marks.len() + (i - at), PLAIN)
+    } else { r.pieces.push(Piece { is: .Text, from: at, to: i }) }
+    i
+}
+
+priv const NO: u64 = std.u64.MAX
+
+/// Pairs the runs from `bottom` on, and forgets them.
+priv fn Reader.emphasis(mut r: Reader, bottom: u64) {
+    let n = r.delims.len()
+    if n > bottom + 1 {
+        for i in bottom..n {
+            r.delims[i].before = if i == bottom { NO } else { i - 1 }
+            r.delims[i].next = if i + 1 == n { NO } else { i + 1 }
+        }
+        // For each kind of closing run, there is nothing to find below this one.
+        let floor: [u64; 18] = [bottom; 18]
+        let c = bottom
+        while c != NO {
+            let d = r.delims[c]
+            if !d.closes { c = d.next; continue }
+            let kind = (if d.byte == '*' { 0u64 } else if d.byte == '_' { 6 } else { 12 }) + (if d.opens { 3 } else { 0 }) + d.size % 3
+            let o = d.before
+            while o != NO && o >= floor[kind] {
+                let e = r.delims[o]
+                if e.opens && e.byte == d.byte && (!(d.opens || e.closes) || d.size % 3 == 0 || (d.size + e.size) % 3 != 0) { break }
+                o = e.before
+            }
+            if o == NO || o < floor[kind] {
+                floor[kind] = c
+                if !d.opens { r.unlink(c) }
+                c = d.next
+                continue
+            }
+            // Those between the two pair with nothing any more.
+            r.delims[o].next = c
+            r.delims[c].before = o
+            if d.byte == '~' {
+                if r.delims[o].size == d.size { r.pair(o, c, d.size, STRUCK) }
+                r.unlink(o)
+                r.unlink(c)
+                c = d.next
+                continue
+            }
+            let use = if d.left >= 2 && r.delims[o].left >= 2 { 2u64 } else { 1 }
+            r.pair(o, c, use, if use == 2 { STRONG } else { EM })
+            if r.delims[o].left == 0 { r.unlink(o) }
+            if r.delims[c].left == 0 { r.unlink(c); c = d.next }
+        }
+    }
+    r.delims.truncate(bottom)
+}
+
+priv fn Reader.unlink(mut r: Reader, i: u64) {
+    let d = r.delims[i]
+    if d.before != NO { r.delims[d.before].next = d.next }
+    if d.next != NO { r.delims[d.next].before = d.before }
+}
+
+/// Uses up `n` bytes of an opening run, from its end, and of a closing one, from its start.
+priv fn Reader.pair(mut r: Reader, o: u64, c: u64, n: u64, mark: u8) {
+    let a = r.delims[o]
+    let b = r.delims[c]
+    let i = r.pieces[a.piece].more + a.shut + a.left - n
+    let j = r.pieces[b.piece].more + b.shut
+    r.marks[i] = mark
+    r.marks[j] = mark + END
+    if n == 2 { r.marks[i + 1] = USED; r.marks[j + 1] = USED }
+    r.delims[o].left -= n
+    r.delims[c].left -= n
+    r.delims[c].shut += n
+}
+
+/// Ends a link or image at the `]` at `at`, and gives the place behind it, or 0.
+priv fn Reader.close_bracket(mut r: Reader, s: [u8], from: u64, at: u64, targets: Targets) -> u64 {
+    let open = r.brackets.pop() ?? Bracket { piece: 0, image: false, at: 0, delims: 0, holds: true }
+    let live = open.image || r.brackets.len() >= r.dead
+    r.dead = std.num.min<u64>(r.dead, r.brackets.len())
+    if !live { return 0 }
+    let link = Link { target: .None }
+    let behind = inline_target(s, at + 1, mut link)
+    if behind == 0 {
+        if targets.is_empty() || r.spent > r.budget { return 0 }
+        behind = at + 1
+        let (name, stop) = (at + 2, if at + 1 < s.len() && s[at + 1] == '[' { label(s, at + 1, s.len()) } else { 0 })
+        r.name.clear()
+        if stop > 0 {
+            behind = stop
+            push_name(mut r.name, s[name..stop - 1])
+        }
+        if r.name.is_empty() {
+            // `[name][]`, or `[name]` alone.
+            if open.holds || label(s, open.at - 1, at + 1) != at + 1 { return 0 }
+            push_name(mut r.name, s[open.at..at])
+        }
+        let .Some(k) = targets.find(r.name) else { return 0 }
+        link.target = .Some(k)
+        r.spent += targets.at(k).link.len() + targets.at(k).title.len()
+    }
+    r.text(from, at)
+    r.pieces[open.piece] = Piece { is: if open.image { .Image } else { .Link }, more: r.links.len() }
+    r.pieces.push(Piece { is: if open.image { .ImageEnd } else { .LinkEnd }, more: r.links.len() })
+    r.links.push(link)
+    r.emphasis(open.delims)
+    if !open.image { r.dead = r.brackets.len() }
+    behind
+}
+
+/// `(link "title")` at `at`. Gives the place behind it, or 0.
+priv fn inline_target(s: [u8], at: u64, mut link: Link) -> u64 {
+    let end = s.len()
+    if at >= end || s[at] != '(' { return 0 }
+    let from = spaces(s, at + 1, end)
+    let .Some(to) = destination(s, from, end) else { return 0 }
+    let i = spaces(s, to, end)
+    if i > to {
+        let behind = title(s, i, end)
+        if behind > 0 {
+            link.title = i + 1
+            link.title_end = behind
+            i = spaces(s, behind, end)
+        }
+    }
+    if i >= end || s[i] != ')' { return 0 }
+    link.from = from
+    link.to = to
+    i + 1
+}

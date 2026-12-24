@@ -1,0 +1,252 @@
+/// `gabmd`: reads Markdown and shows it in a terminal or writes it as HTML.
+///
+/// It follows CommonMark 0.31.2, and with `--gfm` GitHub's additions: tables, task lists, struck text and plain links.
+namespace gabmd
+
+const MORE: str = "In HTML, raw HTML becomes <!-- raw HTML omitted -->, and links to javascript:, vbscript:, file: and data: lose
+their target (images as data: stay), unless --unsafe-html is given. A terminal shows raw HTML as it is written, and
+the target of every link. Bytes that are not UTF-8 become \u{fffd}."
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(help: "Write HTML")
+    html: bool,
+    @cli.Command(help: "Read GitHub's tables, task lists, ~~struck~~ text and plain links too")
+    gfm: bool,
+    @cli.Command(help: "With --html: pass on raw HTML and all links")
+    unsafe_html: bool,
+    @cli.Command(short: "w", value_name: "N", help: "Columns, 20 to 1000. Without it, those of the terminal, or 80")
+    width: Option<u64>,
+    @cli.Command(help: "No colours. The variable NO_COLOR does the same")
+    no_color: bool,
+    @cli.Command(positional: true, help: "A file. Without one, standard input")
+    file: Option<str>,
+}
+
+pub struct Complaint { what: str }
+
+/// How a page is written.
+@derive(Copy)
+pub struct Style { html: bool, gfm: bool, unsafe_html: bool, width: u64, colour: bool }
+
+/// A document that was read: pieces of it, one after the other, and what its definitions say.
+pub struct Document { pages: Vec<Page>, targets: Targets }
+
+/// Whether something in a text must change before it is read, and the text with that done: other line ends, zero bytes,
+/// what is not UTF-8, a byte order mark, or no line end at the end.
+pub fn cleaned(d: [u8]) -> (bool, std.bytes.Bytes) needs { std.tasks.Tasks } {
+    if d.len() == 0 { return (false, std.bytes.Bytes.new()) }
+    let right = std.tasks.par_map_dynamic(lines.pieces(d, lines.share(d.len())), 1) { p =>
+        let part = d[p.0..p.1]
+        std.bytes.find_byte2(part, 0, part.len(), '\r', 0) == part.len() && std.bytes.is_valid_utf8(part)
+    }
+    let marked = std.bytes.starts_with(d, "\u{feff}")
+    let whole = d[d.len() - 1] == '\n'
+    let good = right.all { x => x }
+    if good && !marked && whole { return (false, std.bytes.Bytes.new()) }
+    let text = if good { "" } else { std.text.from_utf8_lossy(d) }
+    let all: [u8] = if good { d } else { text }
+    let out = std.bytes.Bytes.with_capacity(all.len() + 1)
+    let from: u64 = if marked { 3 } else { 0 }
+    while !good && from < all.len() {
+        let i = std.bytes.find_byte2(all, from, all.len(), '\r', 0)
+        out.push_bytes(all[from..i])
+        from = i + 1
+        if i >= all.len() { break }
+        if all[i] == 0 { out.push_str("\u{fffd}") } else if from >= all.len() || all[from] != '\n' { out.push_byte('\n') }
+    }
+    if good { out.push_bytes(all[from..]) }
+    if !out.is_empty() && out.byte(out.len() - 1) != '\n' { out.push_byte('\n') }
+    (true, out)
+}
+
+/// Where a text can be cut: behind a blank line, before something that goes on with no list. Only a block of code or
+/// HTML may still be open there.
+pub fn cuts(d: [u8], count: u64) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let size = d.len() / std.num.max<u64>(count, 1) + 1
+    let i = size
+    while i < d.len() {
+        i = std.bytes.find(d, i, d.len(), "\n\n") + 2
+        if i >= d.len() { break }
+        let b = d[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '-' || b == '+' || b == '*' || is_digit(b) { i -= 1; continue }
+        out.push(i)
+        i += size
+    }
+    out.push(d.len())
+    out
+}
+
+pub fn Document.read(d: [u8], places: Vec<u64>, gfm: bool) -> Document needs { std.tasks.Tasks } {
+    let numbers: Vec<u64> = [i for i in 0..places.len() - 1]
+    let parsers = std.tasks.par_map_dynamic(numbers, 1) { k =>
+        let p = Parser.new(places[k], gfm)
+        p.read(d, places[k + 1])
+        p
+    }
+    // Each part was read as if nothing were open before it. Where that was wrong, the part before it goes on to where
+    // its block ends, and the rest is read again.
+    let k: u64 = 0
+    while k < parsers.len() {
+        let next = k + 1
+        while next < parsers.len() && parsers[k].runs_on() {
+            parsers[k].finish_open(d, places[next + 1])
+            let p = Parser.new(parsers[k].at, gfm)
+            p.read(d, places[next + 1])
+            parsers[next] = p
+            if !parsers[k].runs_on() { break }
+            next += 1
+        }
+        k = next
+    }
+    let pages: Vec<Page> = []
+    let targets: Vec<Target> = []
+    for p in move parsers {
+        p.end(d)
+        targets.append_move(std.mem.replace(mut p.page.targets, []))
+        pages.push(move p.page)
+    }
+    Document { pages, targets: Targets.new(move targets) }
+}
+
+/// Whether the links and titles of definitions, each written wherever its name is used, would come to more than a few
+/// times the document. A small file could fill a disk with them.
+pub fn Document.swells(t: Document, d: [u8], style: Style) -> bool needs { std.tasks.Tasks } {
+    let limit = d.len() * 8 + 1_000_000
+    let longest = t.targets.longest()
+    if longest * std.bytes.count_byte(d, ']') <= limit { return false }
+    let numbers: Vec<u64> = [k for k in 0..t.pages.len()]
+    let each = std.tasks.par_map_dynamic(numbers, 1) { k =>
+        let out = std.bytes.Bytes.new()
+        t.write(d, k, style, limit, mut out)
+    }
+    let spent: u64 = 0
+    for n in each { spent += n }
+    spent > limit
+}
+
+/// Writes one page behind what `out` holds, with about `budget` bytes from definitions. Gives how many there were.
+pub fn Document.write(t: Document, d: [u8], k: u64, style: Style, budget: u64, mut out: std.bytes.Bytes) -> u64 {
+    if !style.html {
+        // The pages before this one, if any, left something to stand apart from.
+        let later = for i in 0..k { if !t.pages[i].nodes.is_empty() { break true } } else { false }
+        let s = Screen.new(style, later)
+        s.flow.out = std.mem.replace(mut out, std.bytes.Bytes.new())
+        s.reader.budget = budget
+        s.page(d, t.pages[k], t.targets)
+        out = std.mem.replace(mut s.flow.out, std.bytes.Bytes.new())
+        return s.reader.spent
+    }
+    let h = Html.new(style)
+    h.out = std.mem.replace(mut out, std.bytes.Bytes.new())
+    h.reader.budget = budget
+    h.page(d, t.pages[k], t.targets)
+    out = std.mem.replace(mut h.out, std.bytes.Bytes.new())
+    h.reader.spent
+}
+
+/// Prints the pages in their order while others are still being made.
+priv fn print_all(t: Document, d: [u8], style: Style) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count = t.pages.len()
+    if count < 2 {
+        let out = std.bytes.Bytes.with_capacity(d.len() + d.len() / 4 + 64)
+        for k in 0..count { let _ = t.write(d, k, style, std.u64.MAX, mut out) }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?
+        return
+    }
+    let done: std.sync.Channel<(u64, std.bytes.Bytes)> = std.sync.Channel.unbounded()
+    // Room for a few pages goes round. A worker takes some before it takes a number, so the next page to print always
+    // has room, and nobody runs far ahead.
+    let room: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.unbounded()
+    let workers = std.num.min<u64>(std.tasks.Tasks.width(), count)
+    for _i in 0..workers * 2 { let _ = room.send(std.bytes.Bytes.new()) }
+    let taken = std.sync.Atomic.new<u64>(0)
+    let ended = std.tasks.run_workers(workers + 1) { w =>
+        if w == 0 {
+            let failed = print_in_order(done, room, count)
+            room.close()
+            failed
+        } else {
+            while (try room.recv()) is .Ok(empty) {
+                let k = taken.fetch_add(1, .Relaxed)
+                if k >= count { break }
+                let out = empty
+                out.clear()
+                let _ = t.write(d, k, style, std.u64.MAX, mut out)
+                let _ = done.send((k, out))
+            }
+            Option<std.sys.IoError>.None
+        }
+    }
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move room)
+    for e in move ended { if e is .Some(x) { fail x } }
+}
+
+/// Prints `count` pages by their numbers, in whatever order they come, and gives their room back.
+priv fn print_in_order(texts: std.sync.Channel<(u64, std.bytes.Bytes)>, room: std.sync.Channel<std.bytes.Bytes>, count: u64) -> Option<std.sys.IoError> needs { std.sys.Stdio } {
+    let waiting: Vec<Option<std.bytes.Bytes>> = [.None for _i in 0..count]
+    let next: u64 = 0
+    let failed: Option<std.sys.IoError> = .None
+    let open = true
+    while next < count {
+        let got: Option<(u64, std.bytes.Bytes)> = try texts.recv()
+        let .Some((k, text)) = got else { break }
+        waiting[k] = .Some(text)
+        while next < count && waiting[next] is .Some(_) {
+            let ready = std.mem.replace(mut waiting[next], .None) ?? std.bytes.Bytes.new()
+            if open {
+                let wrote = try std.sys.Stdio.write_out_or_broken_pipe(ready.view_of())
+                open = wrote is .Ok(true)
+                if wrote is .Err(e) { failed = .Some(e) }
+            }
+            let _ = room.send(ready)
+            next += 1
+        }
+    }
+    failed
+}
+
+priv fn run(args: Args) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Complaint } {
+    if args.unsafe_html && !args.html { fail Complaint { what: "--unsafe-html goes with --html" } }
+    if args.width is .Some(_) && args.html { fail Complaint { what: "HTML has no --width" } }
+    if args.width is .Some(n) && (n < 20 || n > 1000) { fail Complaint { what: "--width is a number from 20 to 1000" } }
+    let map = if args.file is .Some(path) && path != "-" { try { lines.open(path)? } catch { e => fail e.with_path(path) } } else {
+        let all = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut all)? > 0 {}
+        std.ReadMap.from_bytes(move all)
+    }
+    defer lines.close(move map)
+    let (changed, text) = cleaned(map.view_of())
+    let d: [u8] = if changed { text.view_of() } else { map.view_of() }
+    let bare = args.no_color || (std.sys.Env.var("NO_COLOR") ?? "") != ""
+    let style = Style { html: args.html, gfm: args.gfm, unsafe_html: args.unsafe_html, width: args.width ?? columns(), colour: !bare }
+    let all = Document.read(d, cuts(d, lines.share(d.len())), style.gfm)
+    if all.swells(d, style) { fail Complaint { what: "long definitions are used so often that the result would be many times the document" } }
+    print_all(all, d, style)?
+}
+
+/// How wide the terminal is.
+priv fn columns() -> u64 needs { std.os.Libc } {
+    let size: Option<std.sys.Winsize> = try std.os.term_winsize(1)
+    if size is .Some(w) { std.num.max<u64>(w.cols.to_u64(), 20) } else { 80 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("gabmd"), "gabmd 0.1.0"), MORE)
+        let args = cli.Command.decode<Args>(cli.matches(move spec, std.os.args())?, cli.ROOT_CMD)?
+        provide { std.os.Libc, std.tasks.PoolTasks } { run(args)? }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read or write ${path}")
+        Complaint { what } => complain(what)
+        u => cli.report(u),
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gabmd: ${what}")
+    2
+}

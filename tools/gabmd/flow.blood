@@ -1,0 +1,241 @@
+/// Text that flows into lines of some width, with colours and with something in front of every line.
+namespace gabmd
+
+/// How text looks. They can be added up.
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const CROSSED: u8 = 4
+pub const UNDERLINED: u8 = 8
+pub const DIM: u8 = 16
+pub const CODE: u8 = 32
+pub const HEAD: u8 = 64
+
+/// Where a line of the text ends in `out`, and how wide it is.
+@derive(Copy)
+pub struct Ending { to: u64, wide: u64 }
+
+pub struct Flow {
+    out: std.bytes.Bytes
+    /// How wide a line may be, with what stands in front of it.
+    width: u64
+    /// Words that are too long for a line are cut.
+    cuts: bool
+    /// What stands in front of lines, and how wide that is.
+    front: std.bytes.Bytes
+    front_wide: u64
+    /// The same for the next line alone, if `special` says so.
+    first: std.bytes.Bytes
+    first_wide: u64
+    special: bool
+    /// Where lines end, if somebody wants to know.
+    endings: Vec<Ending>
+    listed: bool
+    priv colour: bool
+    /// How far the line at hand is, and how far it may go, both without what stands in front.
+    priv col: u64
+    priv room: u64
+    priv open: bool
+    /// Blanks that come out only if a word follows on the same line.
+    priv gap: u64
+    /// A word that may still go on, and how wide it is.
+    priv word: std.bytes.Bytes
+    priv word_wide: u64
+    /// How text looks now, and at the end of `out`.
+    priv style: u8
+    priv shown: u8
+}
+
+pub fn Flow.new(width: u64, colour: bool) -> Flow {
+    Flow { out: std.bytes.Bytes.new(), width, cuts: false, front: std.bytes.Bytes.new(), front_wide: 0, first: std.bytes.Bytes.new(), first_wide: 0, special: false, endings: [], listed: false, colour, col: 0, room: 0, open: false, gap: 0, word: std.bytes.Bytes.new(), word_wide: 0, style: 0, shown: 0 }
+}
+
+pub fn push_style(mut out: std.bytes.Bytes, style: u8) {
+    out.push_str("\u{1b}[0")
+    if style & BOLD != 0 { out.push_str(";1") }
+    if style & DIM != 0 { out.push_str(";2") }
+    if style & ITALIC != 0 { out.push_str(";3") }
+    if style & UNDERLINED != 0 { out.push_str(";4") }
+    if style & CROSSED != 0 { out.push_str(";9") }
+    if style & CODE != 0 { out.push_str(";36") } else if style & HEAD != 0 { out.push_str(";35") }
+    out.push_byte('m')
+}
+
+/// Changes how the text that follows looks.
+@inline
+pub fn Flow.look(mut f: Flow, style: u8) {
+    if style == f.style || !f.colour { return }
+    f.style = style
+    push_style(mut f.word, style)
+}
+
+/// Starts a line, if none is open.
+pub fn Flow.begin(mut f: Flow) {
+    if f.open { return }
+    f.open = true
+    f.col = 0
+    let wide = if f.special { f.first_wide } else { f.front_wide }
+    if f.special { f.out.push_bytes(f.first) } else { f.out.push_bytes(f.front) }
+    f.special = false
+    f.room = if wide + 10 > f.width { 10 } else { f.width - wide }
+    if f.cuts { f.room = f.width }
+}
+
+/// Ends the line at hand.
+pub fn Flow.finish(mut f: Flow) {
+    if f.shown != 0 { f.out.push_str("\u{1b}[0m") }
+    if f.listed { f.endings.push(Ending { to: f.out.len(), wide: f.col }) }
+    f.out.push_byte('\n')
+    f.open = false
+}
+
+/// Goes on with a new line.
+priv fn Flow.turn(mut f: Flow) {
+    f.finish()
+    f.begin()
+    f.gap = 0
+    if f.shown != 0 { push_style(mut f.out, f.shown) }
+}
+
+/// The word is over.
+@inline
+priv fn Flow.commit(mut f: Flow) {
+    if f.word.is_empty() { return }
+    if f.word_wide > 0 {
+        if f.col > 0 && f.col + f.gap + f.word_wide > f.room { f.turn() }
+        if f.col > 0 {
+            for _i in 0..f.gap { f.out.push_byte(' ') }
+            f.col += f.gap
+        }
+        f.gap = 0
+    }
+    f.out.push_bytes(f.word)
+    f.col += f.word_wide
+    f.word.clear()
+    f.word_wide = 0
+    f.shown = f.style
+}
+
+/// A line end that must be one.
+pub fn Flow.break_line(mut f: Flow) {
+    f.commit()
+    f.turn()
+}
+
+/// Ends the text.
+pub fn Flow.done(mut f: Flow) {
+    f.commit()
+    f.finish()
+    f.gap = 0
+    f.shown = 0
+    f.style = 0
+}
+
+/// How many bytes from `at` on are ASCII that can be printed, or line ends, looking at `most`.
+@inline
+priv fn plain(d: [u8], at: u64, most: u64) -> u64 {
+    let i = at
+    let end = at + most
+    while i + 32 <= end {
+        let v = std.simd.u8x32.load(d, i)
+        let good = ((std.simd.u8x32.wrapping_sub(v, std.simd.u8x32.splat(32)) < std.simd.u8x32.splat(95)) | (v == std.simd.u8x32.splat('\n'))).bitmask()
+        if good != 0xffff_ffff { return i - at + (good ^ 0xffff_ffff).trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < end && ((d[i] >= 32 && d[i] < 127) || d[i] == '\n') { i += 1 }
+    i - at
+}
+
+@inline
+priv fn is_gap(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
+
+/// Adds text. Blanks and line ends are places where a line may turn.
+pub fn Flow.say(mut f: Flow, d: [u8]) {
+    let i: u64 = 0
+    let n = d.len()
+    while i < n {
+        if is_gap(d[i]) {
+            f.commit()
+            f.gap += 1
+            i += 1
+            continue
+        }
+        // Many words at once, where they are plain and one starts here.
+        if f.word.is_empty() && (f.col == 0 || f.gap > 0) {
+            let used = if f.col == 0 { 0 } else { f.col + f.gap }
+            if used < f.room {
+                let most = std.num.min<u64>(f.room - used, n - i)
+                let k = i + plain(d, i, most)
+                let turns = k == i + most && k < n && is_gap(d[k])
+                if !turns { while k > i && !is_gap(d[k - 1]) { k -= 1 } }
+                let next = k
+                while k > i && is_gap(d[k - 1]) { k -= 1 }
+                if k > i {
+                    if f.col > 0 { for _i in 0..f.gap { f.out.push_byte(' ') } }
+                    let start = f.out.len()
+                    f.out.push_bytes(d[i..k])
+                    line_ends_to_blanks(mut f.out, start)
+                    f.col = used + (k - i)
+                    f.gap = next - k
+                    i = next
+                    if i >= n || is_gap(d[i]) { continue }
+                }
+            }
+        }
+        // The rest of one word.
+        while i < n && !is_gap(d[i]) {
+            let b = d[i]
+            if b < 128 {
+                if f.cuts && f.word_wide >= f.room { f.commit() }
+                f.word_wide += 1
+                // What a terminal would obey becomes a picture of itself.
+                if b < 32 || b == 127 { let _ = f.word.push_scalar(if b == 127 { 0x2421 } else { 0x2400 + b.to_u32() }) } else { f.word.push_byte(b) }
+                i += 1
+                continue
+            }
+            let (c, next) = char_at(d, i)
+            let wide = wide_of(c)
+            // Lines may turn before and behind characters that are two columns wide.
+            if wide == 2 || (f.cuts && f.word_wide + wide > f.room) { f.commit() }
+            if c < 160 { f.word.push_str("\u{fffd}") } else { f.word.push_bytes(d[i..next]) }
+            f.word_wide += wide
+            i = next
+            if wide == 2 { f.commit() }
+        }
+    }
+}
+
+/// How many columns a character takes.
+pub fn wide_of(c: u32) -> u64 { if c < 160 { 1 } else { std.text.char_width(std.text.Char.check(c) ?? std.text.Char(32)) } }
+
+/// Writes a line as it is, without turns.
+pub fn Flow.whole(mut f: Flow, d: [u8], indent: u64, style: u8) {
+    f.begin()
+    let to = d.len()
+    while to > 0 && is_gap(d[to - 1]) { to -= 1 }
+    if to > 0 {
+        for _i in 0..indent { f.out.push_byte(' ') }
+        if f.colour && style != 0 { push_style(mut f.out, style) }
+        push_safe(mut f.out, d[0..to])
+        if f.colour && style != 0 { f.out.push_str("\u{1b}[0m") }
+    }
+    f.out.push_byte('\n')
+    f.open = false
+}
+
+/// Text without anything that a terminal would obey.
+priv fn push_safe(mut out: std.bytes.Bytes, d: [u8]) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        i += plain(d, i, d.len() - i)
+        if i >= d.len() { break }
+        let (c, next) = char_at(d, i)
+        if c != 9 && (c < 32 || (c >= 127 && c < 160)) {
+            out.push_bytes(d[from..i])
+            let _ = out.push_scalar(if c < 32 { 0x2400 + c } else if c == 127 { 0x2421 } else { 0xfffd })
+            from = next
+        }
+        i = next
+    }
+    out.push_bytes(d[from..])
+}

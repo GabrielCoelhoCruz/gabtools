@@ -1,0 +1,81 @@
+namespace gabmd
+
+/// The document cut into about `count` parts, as large ones are.
+priv fn shown(text: str, count: u64, style: Style) -> str needs { std.tasks.Tasks } {
+    let (changed, better) = cleaned(text)
+    let d: [u8] = if changed { better.view_of() } else { text }
+    let t = Document.read(d, cuts(d, count), style.gfm)
+    let out = std.bytes.Bytes.new()
+    for k in 0..t.pages.len() { let _ = t.write(d, k, style, std.u64.MAX, mut out) }
+    std.text.from_utf8_lossy(out)
+}
+
+const PAGE: Style = Style { html: true, gfm: true, unsafe_html: false, width: 80, colour: false }
+
+priv fn html(text: str) -> str needs { std.tasks.Tasks } { shown(text, 1, PAGE) }
+
+priv fn screen(text: str, width: u64) -> str needs { std.tasks.Tasks } { shown(text, 1, Style { html: false, width, ..PAGE }) }
+
+test "raw HTML and dangerous links are left out unless asked for" {
+    provide { std.tasks.PoolTasks } {
+        let text = "a <b>c</b> [d](JavaScript:x) ![e](data:image/png;x) <file:///f>\n\n<script>\nx\n</script>\n"
+        assert html(text) == "<p>a <!-- raw HTML omitted -->c<!-- raw HTML omitted --> <a href=\"\">d</a> <img src=\"data:image/png;x\" alt=\"e\" /> <a href=\"\">file:///f</a></p>\n<!-- raw HTML omitted -->\n"
+        assert shown(text, 1, Style { unsafe_html: true, ..PAGE }) == "<p>a <b>c</b> <a href=\"JavaScript:x\">d</a> <img src=\"data:image/png;x\" alt=\"e\" /> <a href=\"file:///f\">file:///f</a></p>\n<script>\nx\n</script>\n"
+    }
+}
+
+test "GitHub's additions are only read when asked for" {
+    provide { std.tasks.PoolTasks } {
+        let text = "|a|\n|-:|\n|~~b~~|\n\n- [x] www.a.com\n"
+        assert html(text) == "<table>\n<thead>\n<tr>\n<th align=\"right\">a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"right\"><del>b</del></td>\n</tr>\n</tbody>\n</table>\n<ul>\n<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> <a href=\"http://www.a.com\">www.a.com</a></li>\n</ul>\n"
+        assert shown(text, 1, Style { gfm: false, ..PAGE }) == "<p>|a|\n|-:|\n|~~b~~|</p>\n<ul>\n<li>[x] www.a.com</li>\n</ul>\n"
+    }
+}
+
+test "wherever a document is cut, the answer is the same" {
+    provide { std.tasks.PoolTasks } {
+        // Code and HTML that go on over blank lines, lists that do, and a definition at the very end.
+        let text = "a [x]\n\n```\nb\n\nc\n\n~~~\n```\n\nd\n\n- e\n\n  f\n\n- g\n\nh\n\n<!--\n\ni\n\n--> j\n\nk\n\n> l\n\nm\n\n    n\n\n    o\n\np\n\n~~~\nq\n\nr\n\n[x]: /y\n"
+        for style in [PAGE, Style { html: false, ..PAGE }] {
+            for tail in ["", "~~~\n\ns [x]\n\n[x]: /z\n"] {
+                let all = "${text}${tail}"
+                let once = shown(all, 1, style)
+                for count in 2u64..60 { assert shown(all, count, style) == once }
+            }
+        }
+    }
+}
+
+test "line ends, zero bytes and marks at the start" {
+    provide { std.tasks.PoolTasks } {
+        assert html("\u{feff}# a\r\nb\rc\0") == "<h1>a</h1>\n<p>b\nc\u{fffd}</p>\n"
+        assert html("") == "" && html("\u{feff}") == "" && html("\n") == ""
+    }
+}
+
+test "lines turn between words, and what stands in front goes on" {
+    provide { std.tasks.PoolTasks } {
+        assert screen("> - one two three four five\n>   1. six\n\n# h *i*\n", 20) == "│ • one two three\n│   four five\n│   1. six\n\n# h i\n"
+        assert screen("[a](b) [c](c) 日本語日本語日本語日本語\n", 20) == "a (b) c 日本語日本語\n日本語日本語\n"
+        assert screen("|a|b|\n|-|-:|\n|one two three four|5|\n", 20) == "a                │ b\n─────────────────┼──\none two three    │ 5\nfour             │\n"
+    }
+}
+
+test "a terminal gets nothing that it would obey" {
+    provide { std.tasks.PoolTasks } {
+        assert screen("a\u{1b}[2Jb &#27;c\n\n    d\u{1b}\u{9b}e\n", 80) == "a\u{241b}[2Jb \u{241b}c\n\n    d\u{241b}\u{fffd}e\n"
+    }
+}
+
+test "a definition that would swell the result is noticed" {
+    provide { std.tasks.PoolTasks } {
+        let long = "x"
+        for _i in 0..12 { long.push(long.clone()) }
+        let text = "[a]: ${long}\n\n"
+        for _i in 0..600 { text.push("[a] ") }
+        text.push("\n")
+        assert Document.read(text, cuts(text, 1), false).swells(text, PAGE)
+        let few = "[a]: ${long}\n\n[a] [a]\n"
+        assert !Document.read(few, cuts(few, 1), false).swells(few, PAGE)
+    }
+}

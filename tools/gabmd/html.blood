@@ -1,0 +1,345 @@
+/// Writes a page as HTML, in the same form as cmark.
+namespace gabmd
+
+pub struct Html {
+    out: std.bytes.Bytes
+    reader: Reader
+    priv unsafe_html: bool
+    /// Whether the open lists have no blank lines, from the outside in.
+    priv tight: Vec<bool>
+    /// What holds a paragraph: true for an item.
+    priv holders: Vec<bool>
+    priv text: std.bytes.Bytes
+    priv scratch: std.bytes.Bytes
+    priv low: [u8; 16]
+    priv high: [u8; 16]
+}
+
+pub fn Html.new(style: Style) -> Html {
+    // `"`, `&`, `<` and `>`.
+    let low: [u8; 16] = [0; 16]
+    let high: [u8; 16] = [0; 16]
+    low[2] = 1
+    low[6] = 1
+    high[2] = 1
+    low[12] = 2
+    low[14] = 2
+    high[3] = 2
+    Html { out: std.bytes.Bytes.new(), reader: Reader.new(style.gfm), unsafe_html: style.unsafe_html, tight: [], holders: [], text: std.bytes.Bytes.new(), scratch: std.bytes.Bytes.new(), low, high }
+}
+
+/// Starts a line, if there isn't a fresh one.
+@inline
+priv fn Html.fresh(mut h: Html) { if h.out.len() > 0 && h.out.byte(h.out.len() - 1) != '\n' { h.out.push_byte('\n') } }
+
+@inline
+priv fn Html.escape(mut h: Html, d: [u8]) { push_escaped(mut h.out, d, h.low, h.high) }
+
+priv fn push_escaped(mut out: std.bytes.Bytes, d: [u8], low: [u8; 16], high: [u8; 16]) {
+    let from: u64 = 0
+    loop {
+        let i = std.bytes.find_stop_nibble(d, from, d.len(), low, high)
+        out.push_bytes(d[from..i])
+        if i >= d.len() { return }
+        out.push_str(match d[i] { '"' => "&quot;", '&' => "&amp;", '<' => "&lt;", _ => "&gt;" })
+        from = i + 1
+    }
+}
+
+/// Writes all of a page behind what `out` holds.
+pub fn Html.page(mut h: Html, d: [u8], page: Page, targets: Targets) {
+    h.tight.clear()
+    h.holders.clear()
+    let i: u64 = 0
+    while i < page.nodes.len() {
+        let n = page.nodes[i]
+        i += 1
+        match n.kind {
+            .Paragraph => {
+                let tight = !h.holders.is_empty() && h.holders[h.holders.len() - 1] && h.tight[h.tight.len() - 1]
+                if !tight { h.fresh(); h.out.push_str("<p>") }
+                h.inside(d, page, n, targets)
+                if !tight { h.out.push_str("</p>\n") }
+            }
+            .Heading => {
+                h.fresh()
+                h.out.push_str("<h")
+                h.out.push_byte('0' + n.mark)
+                h.out.push_byte('>')
+                h.inside(d, page, n, targets)
+                h.out.push_str("</h")
+                h.out.push_byte('0' + n.mark)
+                h.out.push_str(">\n")
+            }
+            .Item => {
+                h.fresh()
+                h.out.push_str(match n.mark { 0 => "<li>", 1 => "<li><input type=\"checkbox\" disabled=\"\" /> ", _ => "<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> " })
+                h.holders.push(true)
+            }
+            .ItemEnd => {
+                h.out.push_str("</li>\n")
+                h.holders.truncate(h.holders.len() - 1)
+            }
+            .List => {
+                h.fresh()
+                h.tight.push(n.tight)
+                if n.mark != '.' && n.mark != ')' { h.out.push_str("<ul>\n") } else if n.more == 1 { h.out.push_str("<ol>\n") } else {
+                    h.out.push_str("<ol start=\"")
+                    h.out.push_u64(n.more)
+                    h.out.push_str("\">\n")
+                }
+            }
+            .ListEnd => {
+                h.tight.truncate(h.tight.len() - 1)
+                h.out.push_str(if n.mark != '.' && n.mark != ')' { "</ul>\n" } else { "</ol>\n" })
+            }
+            .Quote => {
+                h.fresh()
+                h.out.push_str("<blockquote>\n")
+                h.holders.push(false)
+            }
+            .QuoteEnd => {
+                h.fresh()
+                h.out.push_str("</blockquote>\n")
+                h.holders.truncate(h.holders.len() - 1)
+            }
+            .Code => h.code(d, page, n)
+            .Html => {
+                h.fresh()
+                if h.unsafe_html {
+                    if n.split { for s in page.spans[n.from..n.to] { push_span(mut h.out, d, s) } } else { h.out.push_bytes(d[n.from..n.to]) }
+                } else { h.out.push_str(OMITTED) }
+                h.fresh()
+            }
+            .Rule => { h.fresh(); h.out.push_str("<hr />\n") }
+            .Table => i = h.table(d, page, i - 1, targets)
+            .Row | .TableEnd => {}
+        }
+    }
+}
+
+priv const OMITTED: str = "<!-- raw HTML omitted -->"
+
+/// A line with the blanks that belong in front of it.
+pub fn push_span(mut out: std.bytes.Bytes, d: [u8], s: Span) {
+    for _i in 0..s.pad { out.push_byte(' ') }
+    out.push_bytes(d[s.from..s.to])
+}
+
+priv fn Html.code(mut h: Html, d: [u8], page: Page, n: Node) {
+    h.fresh()
+    h.out.push_str("<pre><code")
+    if n.mark != 0 {
+        h.scratch.clear()
+        push_language(mut h.scratch, d, n)
+        if h.scratch.len() > 0 {
+            h.out.push_str(if std.bytes.starts_with(h.scratch, "language-") { " class=\"" } else { " class=\"language-" })
+            push_escaped(mut h.out, h.scratch, h.low, h.high)
+            h.out.push_byte('"')
+        }
+    }
+    h.out.push_byte('>')
+    if n.split { for s in page.spans[n.from..n.to] {
+        for _i in 0..s.pad { h.out.push_byte(' ') }
+        h.escape(d[s.from..s.to])
+    } } else { h.escape(d[n.from..n.to]) }
+    h.out.push_str("</code></pre>\n")
+}
+
+/// The first word behind the fence that opens a block of code.
+pub fn push_language(mut out: std.bytes.Bytes, d: [u8], n: Node) {
+    let end = std.bytes.find_byte(d, n.more, d.len(), '\n')
+    let from = spaces(d, n.more, end)
+    let to = from
+    while to < end && !is_space(d[to]) { to += 1 }
+    push_clean(mut out, d[from..to])
+}
+
+/// Writes a table and gives the place behind it.
+priv fn Html.table(mut h: Html, d: [u8], page: Page, at: u64, targets: Targets) -> u64 {
+    let columns = page.nodes[at].from
+    let sides = page.sides[page.nodes[at].more..page.nodes[at].more + columns]
+    h.fresh()
+    h.out.push_str("<table>\n<thead>\n")
+    let i = at + 1
+    while page.nodes[i].kind == .Row {
+        let n = page.nodes[i]
+        let head = i == at + 1
+        if i == at + 2 { h.out.push_str("<tbody>\n") }
+        h.out.push_str("<tr>\n")
+        let cells = Cells.new(n.from, n.to)
+        for k in 0..columns {
+            h.out.push_str(if head { "<th" } else { "<td" })
+            h.out.push_str(match sides[k] { .None => ">", .Left => " align=\"left\">", .Middle => " align=\"center\">", .Right => " align=\"right\">" })
+            if cells.next(d) { h.cell(d[cells.from..cells.to], targets) }
+            h.out.push_str(if head { "</th>\n" } else { "</td>\n" })
+        }
+        h.out.push_str(if head { "</tr>\n</thead>\n" } else { "</tr>\n" })
+        i += 1
+    }
+    h.out.push_str(if i > at + 2 { "</tbody>\n</table>\n" } else { "</table>\n" })
+    i + 1
+}
+
+/// A bar in a cell has a backslash before it, also in code. It goes before anything else is read.
+pub fn push_cell(mut out: std.bytes.Bytes, d: [u8]) {
+    let from: u64 = 0
+    loop {
+        let i = std.bytes.find(d, from, d.len(), "\\|")
+        out.push_bytes(d[from..i])
+        if i >= d.len() { return }
+        out.push_byte('|')
+        from = i + 2
+    }
+}
+
+priv fn Html.cell(mut h: Html, d: [u8], targets: Targets) {
+    if std.bytes.find(d, 0, d.len(), "\\|") >= d.len() { h.write(d, targets); return }
+    let text = std.bytes.Bytes.new()
+    push_cell(mut text, d)
+    h.write(text, targets)
+}
+
+/// The text of a paragraph or heading.
+priv fn Html.inside(mut h: Html, d: [u8], page: Page, n: Node, targets: Targets) {
+    if !n.split { h.write(d[n.from..trimmed(d, n.from, n.to)], targets); return }
+    let text = std.mem.replace(mut h.text, std.bytes.Bytes.new())
+    text.clear()
+    for s in page.spans[n.from..n.to] { text.push_bytes(d[s.from..s.to]) }
+    h.write(text.view_range(0, trimmed(text, 0, text.len())), targets)
+    h.text = move text
+}
+
+priv fn Html.write(mut h: Html, s: [u8], targets: Targets) {
+    h.reader.read(s, targets)
+    // How deep in images, of which only the text counts.
+    let images: u64 = 0
+    for i in 0..h.reader.pieces.len() {
+        let p = h.reader.pieces[i]
+        match p.is {
+            .Text => if images > 0 {
+                h.scratch.clear()
+                h.scratch.push_bytes(if p.made { h.reader.made.view_range(p.from, p.to) } else { s[p.from..p.to] })
+                line_ends_to_blanks(mut h.scratch, 0)
+                push_escaped(mut h.out, h.scratch, h.low, h.high)
+            } else if p.made { push_escaped(mut h.out, h.reader.made.view_range(p.from, p.to), h.low, h.high) } else { h.escape(s[p.from..p.to]) }
+            .Soft => h.out.push_byte(if images > 0 { ' ' } else { '\n' })
+            .Hard => h.out.push_str(if images > 0 { " " } else { "<br />\n" })
+            .Code => {
+                if images == 0 { h.out.push_str("<code>") }
+                h.scratch.clear()
+                push_code(mut h.scratch, s[p.from..p.to])
+                push_escaped(mut h.out, h.scratch, h.low, h.high)
+                if images == 0 { h.out.push_str("</code>") }
+            }
+            .Html => if images > 0 { h.escape(s[p.from..p.to]) } else if h.unsafe_html { h.out.push_bytes(s[p.from..p.to]) } else { h.out.push_str(OMITTED) }
+            .Run => for k in 0..p.to - p.from {
+                let mark = h.reader.marks[p.more + k]
+                if mark == PLAIN { h.out.push_byte(s[p.from]) } else if images == 0 { h.out.push_str(match mark {
+                    1 => "<em>", 2 => "<strong>", 3 => "<del>", 9 => "</em>", 10 => "</strong>", 11 => "</del>", _ => ""
+                }) }
+            }
+            .Link => if images == 0 {
+                h.out.push_str("<a href=\"")
+                h.link(s, p.more, targets)
+                h.title(s, p.more, targets)
+                h.out.push_str("\">")
+            }
+            .LinkEnd => if images == 0 { h.out.push_str("</a>") }
+            .Image => {
+                if images == 0 {
+                    h.out.push_str("<img src=\"")
+                    h.link(s, p.more, targets)
+                    h.out.push_str("\" alt=\"")
+                }
+                images += 1
+            }
+            .ImageEnd => {
+                images -= 1
+                if images == 0 {
+                    h.title(s, p.more, targets)
+                    h.out.push_str("\" />")
+                }
+            }
+            .Plain => {
+                h.scratch.clear()
+                if p.made { h.scratch.push_bytes(h.reader.made.view_range(p.from, p.to)) } else if p.more & NAMED != 0 { push_resolved(mut h.scratch, s[p.from..p.to], false) } else { h.scratch.push_bytes(s[p.from..p.to]) }
+                if images == 0 {
+                    h.out.push_str("<a href=\"")
+                    h.out.push_str(if p.more & MAIL != 0 { "mailto:" } else if p.more & WEB != 0 { "http://" } else { "" })
+                    if p.more & (MAIL | WEB) != 0 || h.unsafe_html || !is_dangerous(h.scratch) { push_href(mut h.out, h.scratch) }
+                    h.out.push_str("\">")
+                }
+                push_escaped(mut h.out, h.scratch, h.low, h.high)
+                if images == 0 { h.out.push_str("</a>") }
+            }
+        }
+    }
+}
+
+pub fn line_ends_to_blanks(mut out: std.bytes.Bytes, from: u64) {
+    let i = from
+    while i < out.len() {
+        i = std.bytes.find_byte(out, i, out.len(), '\n')
+        if i < out.len() { out.set(i, ' ') }
+    }
+}
+
+/// What is between backticks: line ends are blanks, and one blank goes from each end if both have one.
+pub fn push_code(mut out: std.bytes.Bytes, d: [u8]) {
+    let (from, to): (u64, u64) = (0, d.len())
+    let first = d[0] == ' ' || d[0] == '\n'
+    let last = d[to - 1] == ' ' || d[to - 1] == '\n'
+    if first && last {
+        let ink = for b in d { if b != ' ' && b != '\n' { break true } } else { false }
+        if ink { from = 1; to -= 1 }
+    }
+    let start = out.len()
+    out.push_bytes(d[from..to])
+    line_ends_to_blanks(mut out, start)
+}
+
+priv fn Html.link(mut h: Html, s: [u8], i: u64, targets: Targets) {
+    let l = h.reader.links[i]
+    h.scratch.clear()
+    if l.target is .Some(k) { h.scratch.push_bytes(targets.at(k).link) } else { push_clean(mut h.scratch, bare(s, l.from, l.to)) }
+    if h.unsafe_html || !is_dangerous(h.scratch) { push_href(mut h.out, h.scratch) }
+}
+
+priv fn Html.title(mut h: Html, s: [u8], i: u64, targets: Targets) {
+    let l = h.reader.links[i]
+    h.scratch.clear()
+    if l.target is .Some(k) {
+        if !targets.at(k).titled { return }
+        h.scratch.push_bytes(targets.at(k).title)
+    } else {
+        if l.title_end == 0 { return }
+        push_clean(mut h.scratch, s[l.title..l.title_end - 1])
+    }
+    h.out.push_str("\" title=\"")
+    push_escaped(mut h.out, h.scratch, h.low, h.high)
+}
+
+/// Links that can run something or read files. Images in the link itself are fine.
+pub fn is_dangerous(d: [u8]) -> bool {
+    let n = d.len()
+    if has(d, 0, n, "data:") { return !(has(d, 0, n, "data:image/png") || has(d, 0, n, "data:image/gif") || has(d, 0, n, "data:image/jpeg") || has(d, 0, n, "data:image/webp")) }
+    has(d, 0, n, "javascript:") || has(d, 0, n, "vbscript:") || has(d, 0, n, "file:")
+}
+
+/// A link as an attribute, with what can't stand in one as `%` and a number.
+priv fn push_href(mut out: std.bytes.Bytes, d: [u8]) {
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let b = d[i]
+        if is_letter(b) || (b >= '#' && b <= ';' && b != '&' && b != '\'') || b == '=' || b == '?' || b == '@' || b == '_' || b == '!' || b == '~' { continue }
+        out.push_bytes(d[from..i])
+        from = i + 1
+        if b == '&' { out.push_str("&amp;") } else if b == '\'' { out.push_str("&#x27;") } else {
+            out.push_byte('%')
+            out.push_byte("0123456789ABCDEF".byte((b >> 4).to_u64()))
+            out.push_byte("0123456789ABCDEF".byte((b & 15).to_u64()))
+        }
+    }
+    out.push_bytes(d[from..])
+}
