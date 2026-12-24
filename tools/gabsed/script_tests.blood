@@ -1,0 +1,55 @@
+namespace gabsed
+
+priv fn read(text: str) -> Script fails { Bad } { read_script(text, Settings {})? }
+
+priv fn refused(text: str) -> bool { (try read(text)) is .Err(_) }
+
+/// What a script makes of a text.
+priv fn made(script: str, text: str, quiet: bool) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let s = read_script(script, Settings { quiet, extended: true })?
+    let m = Machine.new(s)
+    m.keep = true
+    m.end = text.len()
+    let _ = m.run(s, text)?
+    std.text.from_utf8_lossy(m.out.view_of())
+}
+
+test "scripts that can't be right are refused" {
+    assert refused("s/a/b")
+    assert refused("s/a/\\1/")
+    assert refused("b nowhere")
+    assert refused("{p")
+    assert refused("p}")
+    assert refused("0,3p")
+    assert refused("k")
+}
+
+test "what isn't supported is refused and not passed over" {
+    assert refused("e")
+    assert refused("s/a/b/e")
+    assert refused("W out")
+    assert refused("s/\\ja/b/")
+}
+
+test "only lines that don't depend on each other are worked on in pieces" {
+    assert read("s/a/b/g; /x/d; 3,7p")?.alone
+    assert read("y/abc/def/")?.alone
+    assert !read("N; s/\\n/ /")?.alone
+    assert !read("/a/,/b/d")?.alone
+    assert !read("x; G")?.alone
+    assert !read("5q")?.alone
+}
+
+test "commands" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        assert made("s/a/b/2", "aaa\n", false)? == "aba\n"
+        assert made("2!d", "a\nb\nc\n", false)? == "b\n"
+        assert made("$!N; P; D", "a\nb\nc\n", false)? == "a\nb\nc\n"
+        assert made("1!G; h; $!d", "a\nb\nc\n", false)? == "c\nb\na\n"
+        assert made("/b/,/c/p", "a\nb\nx\nc\nd\n", true)? == "b\nx\nc\n"
+        assert made("0,/a/s//X/", "a\na\n", false)? == "X\na\n"
+        assert made(":a; s/^(x*)y/\\1x/; ta", "yyy\n", false)? == "xxx\n"
+        assert made("1~2d", "1\n2\n3\n4", false)? == "2\n4"
+        assert made("a\\\nmore", "x", false)? == "x\nmore\n"
+    }
+}

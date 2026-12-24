@@ -1,0 +1,296 @@
+/// `gabsed`: edits text line by line, as `sed` does: the commands of POSIX and most that GNU added.
+///
+/// Where the two differ it does as GNU has it. A script that treats every line by itself runs on all processors.
+namespace gabsed
+
+const HELP: str = """
+Usage: gabsed [OPTION]... SCRIPT [FILE]...
+       gabsed [OPTION]... -e SCRIPT... [-f SCRIPT_FILE]... [FILE]...
+
+Edits lines as sed does. Without a FILE, or for -, it reads standard input.
+
+  -n             print only what the script prints
+  -E, -r         extended regular expressions
+  -e SCRIPT      add a script
+  -f FILE        add the script in FILE
+  -i[SUFFIX]     change the files themselves, and with SUFFIX keep the old ones
+  -s             each file has its own line numbers and its own last line
+  -z             lines end with a zero byte
+  -u             write each line at once
+  -l N           wrap lines of the command l at N columns (default 70)
+
+Commands: s y a i c d D p P n N h H g G x b t T : q Q = l r w F z { } #
+Addresses: 5  $  /x/  \\,x,  /x/I  /x/M  2~3  and ranges 2,5  /x/,/y/  0,/x/  2,+3  2,~4
+Not supported: the commands e R W v and the flag e of s.
+Regular expressions are those of POSIX, with \\+ \\? \\| \\w \\W \\s \\S \\b \\B \\< \\> \\n \\t \\1 and \\U \\L \\u \\l \\E.
+Characters are UTF-8 if LC_ALL, LC_CTYPE or LANG says so, else single bytes.
+"""
+
+struct Call {
+    settings: Settings
+    text: Option<std.bytes.Bytes>
+    files: Vec<str>
+    in_place: bool
+    suffix: str
+}
+
+/// Reads the words of the command line. Anything unknown is refused.
+priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let c = Call { settings: Settings { wide: is_wide() }, text: .None, files: [], in_place: false, suffix: "" }
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain || a == "-" || !a.starts_with("-") {
+            c.files.push(a)
+            continue
+        }
+        if a == "--" {
+            plain = true
+            continue
+        }
+        if a.starts_with("--") {
+            let eq = std.bytes.find_byte(a, 0, a.len(), '=')
+            let name = a[..eq].clone()
+            let value = if eq < a.len() { a[eq + 1..].clone() } else { "" }
+            let given = eq < a.len()
+            if (name == "--expression" || name == "--file" || name == "--line-length") && !given {
+                if i == args.len() { fail wrong("${name} needs a value") }
+                value = args[i].clone()
+                i += 1
+            }
+            match name {
+                "--quiet" | "--silent" => c.settings.quiet = true,
+                "--regexp-extended" => c.settings.extended = true,
+                "--separate" => c.settings.separate = true,
+                "--null-data" => c.settings.zero = true,
+                "--unbuffered" => c.settings.unbuffered = true,
+                "--expression" => c.add(value),
+                "--file" => c.add_file(value)?,
+                "--line-length" => c.settings.width = width(value)?,
+                "--in-place" => {
+                    c.in_place = true
+                    c.suffix = value.clone()
+                }
+                _ => fail wrong("there is no option ${name}"),
+            }
+            continue
+        }
+        let k: u64 = 1
+        while k < a.len() {
+            let f = a.byte(k)
+            k += 1
+            let rest = a[std.num.min<u64>(k, a.len())..].clone()
+            match f {
+                'n' => c.settings.quiet = true,
+                'E' | 'r' => c.settings.extended = true,
+                's' => c.settings.separate = true,
+                'z' => c.settings.zero = true,
+                'u' => c.settings.unbuffered = true,
+                'i' => {
+                    c.in_place = true
+                    c.suffix = rest.clone()
+                    // The sed of macOS wants the suffix by itself: -i ''.
+                    if rest == "" && i < args.len() && args[i] == "" { i += 1 }
+                    k = a.len()
+                }
+                'e' | 'f' | 'l' => {
+                    if rest == "" {
+                        if i == args.len() { fail wrong("-${std.text.from_utf8_lossy([f])} needs a value") }
+                        rest = args[i].clone()
+                        i += 1
+                    }
+                    if f == 'e' { c.add(rest) } else if f == 'f' { c.add_file(rest)? } else { c.settings.width = width(rest)? }
+                    k = a.len()
+                }
+                _ => fail wrong("there is no option -${std.text.from_utf8_lossy([f])}"),
+            }
+        }
+    }
+    if c.text is .None {
+        if c.files.is_empty() { fail wrong("a script is missing. See gabsed --help") }
+        let script = c.files[0].clone()
+        let _ = c.files.remove(0) ?? ""
+        c.add(script)
+    }
+    if c.in_place { c.settings.separate = true }
+    c
+}
+
+priv fn width(text: str) -> u64 fails { Bad } { std.num.parse_u64(text) catch { _ => { fail wrong("-l needs a number") } } }
+
+priv fn Call.add(mut c: Call, script: str) { c.add_bytes(script) }
+
+priv fn Call.add_bytes(mut c: Call, script: [u8]) {
+    let all = std.mem.take(mut c.text) ?? std.bytes.Bytes.new()
+    if all.len() > 0 { all.push_byte('\n') }
+    all.push_bytes(script)
+    c.text = .Some(all)
+}
+
+priv fn Call.add_file(mut c: Call, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    if path == "-" { while std.sys.Stdio.read_in(mut text)? > 0 {} } else { std.sys.Fs.read_into(path, mut text)? }
+    let n = text.len()
+    if n > 0 && text.byte(n - 1) == '\n' { text.truncate(n - 1) }
+    c.add_bytes(text.view_of())
+}
+
+/// Whether the locale's characters are UTF-8.
+pub fn is_wide() -> bool needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if value == "" { continue }
+        let low = std.text.ascii_lower_str(value)
+        return low.contains("utf-8") || low.contains("utf8")
+    }
+    false
+}
+
+/// One file with its own line numbers. What comes out goes to standard output, or into the file.
+priv fn run_file(s: Script, mut m: Machine, path: str, c: Call) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let text = lines.open(path)?
+    defer lines.close(move text)
+    let d = text.view_of()
+    let kept = Kept { on: c.in_place, text: std.bytes.Bytes.new() }
+    if s.alone {
+        m.flush()?
+        let o = Out { open: m.open, closed: m.closed, line: 0 }
+        run_alone(s, d, mut o, mut kept)?
+        m.open = o.open
+        m.closed = o.closed
+    } else {
+        for k in 0..m.spans.len() { m.spans[k] = Span { on: false, until: 0 } }
+        m.keep = c.in_place
+        m.line = 0
+        m.at = 0
+        m.end = d.len()
+        m.name = path.clone()
+        if !m.run_range(s, d)? { let _ = m.run(s, d)? }
+        if c.in_place {
+            m.open = false
+            kept.text = std.mem.take(mut m.out)
+        }
+    }
+    if kept.on { save(path, c.suffix, kept.text.view_of())? }
+}
+
+/// Puts `text` in place of a file in one step and keeps who may read it.
+priv fn save(path: str, suffix: str, text: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let mode = (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode & 511).to_u32()
+    let folder = std.path.parent(path) catch { NotFound { .. } => "." }
+    let name = path[std.num.min<u64>((std.bytes.rfind_byte(path, '/') ?? std.u64.MAX).wrapping_add(1), path.len())..].clone()
+    let (pid, seed) = std.sys.Fs.temp_seed(name)
+    let temp = std.path.join(folder, ".${name}.${pid}.${seed}")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
+    let wrote = try {
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = try std.os.fchmod(fd.borrow().raw_fd(), mode)
+        std.sys.Fs.write_all(fd, text)?
+        if suffix != "" {
+            // A * in the suffix stands for the file's name.
+            let old = if suffix.contains("*") { suffix.replace("*", name) } else { "${name}${suffix}" }
+            std.sys.Fs.rename(path, if old.contains("/") { old } else { std.path.join(folder, old) })?
+        }
+        std.sys.Fs.rename(temp, path)?
+    }
+    if wrote is .Err(e) {
+        let _ = try std.sys.Fs.remove(temp)
+        fail std.sys.IoError { kind: e.kind, path: path.clone() }
+    }
+}
+
+/// Standard input for a script whose lines are independent: as much as there is at a time.
+priv fn run_input(s: Script, mut o: Out) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    let none = Kept { on: false, text: std.bytes.Bytes.new() }
+    let mark = if s.settings.zero { 0u8 } else { '\n' }
+    let more = true
+    while more && !o.closed {
+        text.reserve(1_048_576)
+        let had = text.len()
+        more = std.sys.Stdio.read_in(mut text)? > 0
+        let whole = if !more { text.len() } else if std.bytes.rfind_byte(text.view_range(had, text.len()), mark) is .Some(i) { had + i + 1 } else { 0 }
+        if whole == 0 { continue }
+        run_alone(s, text.view_range(0, whole), mut o, mut none)?
+        text.consume(whole)
+    }
+}
+
+priv fn run_all(c: Call, s: Script) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    // Files that w names are empty from the start, even if nothing gets written.
+    for i in 2..s.files.len() { std.sys.Fs.close(std.sys.Fs.open(s.files[i], .Truncate)?)? }
+    let missing = false
+    let m = Machine.new(s)
+    let one = c.files.len() == 1 && c.files[0] != "-"
+    if c.settings.separate && !c.files.is_empty() || one {
+        for path in c.files {
+            let read = try run_file(s, mut m, path, c)
+            if read is .Err(e) {
+                // A script that fails has said so itself.
+                if e.kind is .Invalid { fail failed(e.path) }
+                std.sys.Stdio.eprintln("gabsed: cannot read or write ${e.path}")
+                missing = true
+            }
+            if m.quit || m.closed { break }
+        }
+    } else if s.alone && !(s.asks_last && c.files.len() > 1) && !(s.asks_last && !one) {
+        let o = Out { open: false, closed: false, line: 0 }
+        let none = Kept { on: false, text: std.bytes.Bytes.new() }
+        if c.files.is_empty() { run_input(s, mut o)? }
+        for path in c.files {
+            if path == "-" {
+                run_input(s, mut o)?
+                continue
+            }
+            let text = lines.open(path) catch { std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("gabsed: cannot read ${path}")
+                missing = true
+                continue
+            } }
+            defer lines.close(move text)
+            run_alone(s, text.view_of(), mut o, mut none)?
+        }
+        return if missing { 2 } else { 0 }
+    } else {
+        m.fed = true
+        m.feed.paths = c.files.clone()
+        m.feed.input = c.files.is_empty()
+        let _ = m.run(s, "")?
+        missing = m.feed.missing
+    }
+    m.keep = false
+    m.flush()?
+    m.flush_files(s)?
+    if m.code != 0 { m.code } else if missing { 2 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        for a in args {
+            if a == "--help" {
+                std.sys.Stdio.write_out(HELP)?
+                return 0
+            }
+            if a == "--version" {
+                std.sys.Stdio.write_out("gabsed 0.1.0\n")?
+                return 0
+            }
+        }
+        let c = read_call(args)?
+        let script = std.mem.take(mut c.text) ?? std.bytes.Bytes.new()
+        let s = read_script(script.view_of(), c.settings)?
+        provide { std.os.Libc, std.tasks.PoolTasks } { run_all(c, s)? }
+    } catch {
+        Bad { why } => {
+            std.sys.Stdio.eprintln("gabsed: ${why}")
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(if kind is .Invalid { "gabsed: ${path}" } else { "gabsed: cannot read or write ${path}" })
+            4
+        }
+    }
+}

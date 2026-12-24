@@ -1,0 +1,209 @@
+/// The record that is worked on, and its fields.
+namespace gabawk
+
+/// Where a field's text is.
+@derive(Copy, Eq)
+enum Place {
+    /// In the record as it was read.
+    Record,
+    /// In `extra`, because it was assigned: text, input from elsewhere, a number that is also in `numbers`, or a
+    /// variable without a value.
+    Text,
+    Input,
+    Number,
+    Unset,
+}
+
+@derive(Copy)
+struct Part { from: u64, to: u64, place: Place }
+
+/// A record. As long as it is as it was read, it lies in the file's text at `from..to`. Its fields are found when they
+/// are asked for.
+struct Record {
+    own: std.bytes.Bytes
+    owned: bool
+    from: u64
+    to: u64
+    parts: Vec<Part>
+    /// The fields are found.
+    done: bool
+    extra: std.bytes.Bytes
+    numbers: Vec<f64>
+    /// The fields as one text again, after one of them changed.
+    joined: std.bytes.Bytes
+    is_joined: bool
+    /// A field changed, and `joined` doesn't know it yet.
+    stale: bool
+}
+
+fn Record.new() -> Record { Record { own: std.bytes.Bytes.new(), owned: true, from: 0, to: 0, parts: [], done: true, extra: std.bytes.Bytes.new(), numbers: [], joined: std.bytes.Bytes.new(), is_joined: false, stale: false } }
+
+/// Forgets all that belongs to the record before.
+@inline
+fn Record.reset(mut r: Record) {
+    r.parts.clear()
+    r.done = false
+    r.is_joined = false
+    r.stale = false
+    if r.extra.len() > 0 { r.extra.clear() }
+}
+
+@inline
+fn Record.whole(r: Record, d: [u8]) -> [u8] from { r, d } { if r.is_joined { r.joined.view_of() } else if r.owned { r.own.view_of() } else { d[r.from..r.to] } }
+
+/// Field `n`, counted from 1. Beyond the last one it is empty.
+@inline
+fn Record.field(r: Record, d: [u8], n: u64) -> [u8] from { r, d } {
+    if n > r.parts.len() { return "" }
+    let p = r.parts[n - 1]
+    if !(p.place is .Record) { r.extra.view_range(p.from, p.to) } else if r.owned { r.own.view_range(p.from, p.to) } else { d[p.from..p.to] }
+}
+
+/// How fields are told apart.
+enum Split { Blank, Byte { b: u8 }, Each, Pattern { re: gabsed.Regex } }
+
+fn split_by(d: [u8], wide: bool) -> Split fails { Stop } {
+    if std.bytes.eq(d, " ") { return .Blank }
+    if d.is_empty() { return .Each }
+    if d.len() == 1 { return .Byte { b: d[0] } }
+    .Pattern { re: pattern(d, wide)? }
+}
+
+/// Finds up to `most` fields in `d[from..to]`. With `paragraph` a line end separates too, except where
+/// the separator is a pattern: no awk does that, whatever POSIX says.
+fn split_text(d: [u8], from: u64, to: u64, how: Split, paragraph: bool, most: u64, mut work: gabsed.Work, mut out: Vec<Part>) {
+    if from >= to { return }
+    match how {
+        .Blank => split_blank(d, from, to, most, mut out),
+        .Byte { b } => split_byte(d, from, to, b, paragraph, most, mut out),
+        .Each => for i in from..to { out.push(Part { from: i, to: i + 1, place: .Record }) }
+        .Pattern { re } => split_pattern(d[from..to], from, re, most, mut work, mut out),
+    }
+}
+
+/// Finds the parts of `t` between the places where a pattern matches. `base` is where `t` starts.
+fn split_pattern(t: [u8], base: u64, re: gabsed.Regex, most: u64, mut work: gabsed.Work, mut out: Vec<Part>) {
+    if t.is_empty() { return }
+    let start: u64 = 0
+    let at: u64 = 0
+    while at <= t.len() && out.len() < most {
+        work.ready = false
+        let .Some(hit) = re.find(t, at, mut work) else { break }
+        if hit.hi == hit.lo {
+            // Nothing can't separate.
+            at = hit.hi + 1
+            continue
+        }
+        out.push(Part { from: base + start, to: base + hit.lo, place: .Record })
+        start = hit.hi
+        at = hit.hi
+    }
+    out.push(Part { from: base + start, to: base + t.len(), place: .Record })
+}
+
+/// Fields with blanks around them, 32 bytes at a time.
+@overflow(wrap)
+priv fn split_blank(d: [u8], from: u64, to: u64, most: u64, mut out: Vec<Part>) {
+    let at = from
+    let start = NONE
+    while at + 32 <= d.len() && at < to {
+        let v = std.simd.u8x32.load(d, at)
+        let blank = (v == std.simd.u8x32.splat(' ')).bitmask() | (v == std.simd.u8x32.splat('\t')).bitmask() | (v == std.simd.u8x32.splat('\n')).bitmask()
+        if to - at < 32 { blank |= std.u32.MAX << (to - at).to_u32() }
+        // A bit is set where a field starts or ends.
+        let edges = blank ^ (blank << 1 | (if start == NONE { 1 } else { 0 }))
+        while edges != 0 {
+            let k = at + edges.trailing_zeros().to_u64()
+            edges &= edges - 1
+            if start == NONE { start = k } else {
+                out.push(Part { from: start, to: k, place: .Record })
+                start = NONE
+                if out.len() >= most { return }
+            }
+        }
+        at += 32
+    }
+    while at < to {
+        let blank = d[at] == ' ' || d[at] == '\t' || d[at] == '\n'
+        if start == NONE { if !blank { start = at } } else if blank {
+            out.push(Part { from: start, to: at, place: .Record })
+            start = NONE
+            if out.len() >= most { return }
+        }
+        at += 1
+    }
+    if start != NONE { out.push(Part { from: start, to, place: .Record }) }
+}
+
+@overflow(wrap)
+priv fn split_byte(d: [u8], from: u64, to: u64, b: u8, lines: bool, most: u64, mut out: Vec<Part>) {
+    let other = if lines { '\n' } else { b }
+    let at = from
+    let start = from
+    while at + 32 <= d.len() && at < to {
+        let v = std.simd.u8x32.load(d, at)
+        let marks = (v == std.simd.u8x32.splat(b)).bitmask()
+        if lines { marks |= (v == std.simd.u8x32.splat('\n')).bitmask() }
+        if to - at < 32 { marks &= ~(std.u32.MAX << (to - at).to_u32()) }
+        while marks != 0 {
+            let k = at + marks.trailing_zeros().to_u64()
+            marks &= marks - 1
+            out.push(Part { from: start, to: k, place: .Record })
+            start = k + 1
+            if out.len() >= most { return }
+        }
+        at += 32
+    }
+    while at < to {
+        if d[at] == b || d[at] == other {
+            out.push(Part { from: start, to: at, place: .Record })
+            start = at + 1
+            if out.len() >= most { return }
+        }
+        at += 1
+    }
+    out.push(Part { from: start, to, place: .Record })
+}
+
+/// What ends a record.
+enum Ending { Byte { b: u8 }, Paragraph, Pattern { re: gabsed.Regex } }
+
+fn ending_by(d: [u8], wide: bool) -> Ending fails { Stop } {
+    if d.is_empty() { return .Paragraph }
+    if d.len() == 1 { return .Byte { b: d[0] } }
+    .Pattern { re: pattern(d, wide)? }
+}
+
+/// The record that starts at `at`: where its text starts and ends, and where the next one starts. Nothing if there is
+/// none, or if it could go on: unless the text is `whole`, more of it may come.
+@inline
+fn next_record(d: [u8], at: u64, how: Ending, whole: bool, mut work: gabsed.Work) -> Option<(u64, u64, u64)> {
+    match how {
+        .Byte { b } => {
+            if at >= d.len() { return .None }
+            let end = std.bytes.find_byte(d, at, d.len(), b)
+            if end < d.len() { return .Some((at, end, end + 1)) }
+            if whole { .Some((at, end, end)) } else { .None }
+        }
+        .Paragraph => {
+            let from = at
+            while from < d.len() && d[from] == '\n' { from += 1 }
+            if from == d.len() { return .None }
+            let end = std.bytes.find(d, from, d.len(), "\n\n")
+            if end == d.len() {
+                if !whole { return .None }
+                return .Some((from, if d[end - 1] == '\n' { end - 1 } else { end }, end))
+            }
+            let next = end
+            while next < d.len() && d[next] == '\n' { next += 1 }
+            .Some((from, end, next))
+        }
+        .Pattern { re } => {
+            if at >= d.len() { return .None }
+            work.ready = false
+            let hit = re.find(d[at..], 0, mut work)
+            if hit is .Some(h) { if h.hi > h.lo && (whole || at + h.hi < d.len()) { return .Some((at, at + h.lo, at + h.hi)) } }
+            if whole { .Some((at, d.len(), d.len())) } else { .None }
+        }
+    }
+}

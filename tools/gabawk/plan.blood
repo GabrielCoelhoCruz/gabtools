@@ -1,0 +1,613 @@
+/// Finds out whether pieces of the input can be worked on side by side, and does so.
+///
+/// That is so if no record depends on the ones before it, apart from sums and counts. A variable may be set and read as
+/// long as each record sets it before reading it.
+namespace gabawk
+
+struct Plan {
+    /// Pieces can be worked on side by side.
+    apart: bool
+    /// Names that only sum up.
+    sums: Vec<bool>
+    /// The number of the record matters.
+    counts: bool
+    /// The input is read bit by bit, because the program itself calls for the next record.
+    fed: bool
+    /// The program changes what ends a record.
+    ends: bool
+    /// Finds the lines that some rule wants. No other line does anything.
+    trigger: Option<regex.Matcher>
+    trigger_re: u32
+}
+
+/// What is known of each name while the rules are gone through.
+struct Study {
+    ok: bool
+    counts: bool
+    sums: Vec<bool>
+    read: Vec<bool>
+    /// Read before the record has set it.
+    open: Vec<bool>
+    written: Vec<bool>
+    /// Elements are asked for, which makes them.
+    asked: Vec<bool>
+    calls: bool
+    /// How many nodes lie inside each other here, and the most there were.
+    depth: u64
+    deepest: u64
+}
+
+/// How much of the stack a call of each function may take. Measured: up to 1.2 KB for each node around the next call
+/// on Linux, and up to 0.8 KB on a Mac.
+fn weights(p: Program) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for f in p.functions {
+        let none = Vec.filled<bool>(p.names.len(), false)
+        let s = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false, depth: 0, deepest: 0 }
+        s.act(p, f.body, mut none)
+        all.push((s.deepest + 1) * (if std.os.linux() { 1200 } else { 800 }))
+    }
+    all
+}
+
+fn make_plan(p: Program) -> Plan {
+    let none = Vec.filled<bool>(p.names.len(), false)
+    let s = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false, depth: 0, deepest: 0 }
+    let fed = false
+    let ends = false
+    for e in p.exprs {
+        if e is .Read { from: .Main, .. } { fed = true }
+        if e is .Assign { to, .. } { if p.exprs[to.to_u64()] is .Var { name: RS } { ends = true } }
+    }
+    for r in p.rules {
+        let set = none.clone()
+        if r.to != NOTHING { s.ok = false }
+        s.expr(p, r.from, mut set)
+        if r.body != NOTHING { s.act(p, r.body, mut set) }
+    }
+    if s.calls { for f in p.functions {
+        let set = none.clone()
+        s.act(p, f.body, mut set)
+    } }
+    // What END and the functions it calls look at.
+    let last = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false, depth: 0, deepest: 0 }
+    for b in p.end {
+        let set = none.clone()
+        last.act(p, b, mut set)
+    }
+    if last.calls { for f in p.functions {
+        let set = none.clone()
+        last.act(p, f.body, mut set)
+    } }
+    for i in 0..p.names.len() {
+        if s.sums[i] && (s.read[i] || s.written[i]) { s.ok = false }
+        if s.written[i] && (s.open[i] || last.read[i] || last.sums[i]) { s.ok = false }
+        if s.asked[i] && p.arrays[i] && last.read[i] { s.ok = false }
+    }
+    let plan = Plan { apart: s.ok && !fed && !ends && !p.rules.is_empty(), sums: s.sums, counts: s.counts, fed, ends, trigger: .None, trigger_re: NOTHING }
+    if !fed && !ends { plan.find_trigger(p) }
+    plan
+}
+
+/// If every rule starts by looking for a pattern in the whole record, one search finds all lines that matter.
+priv fn Plan.find_trigger(mut plan: Plan, p: Program) {
+    let text = ""
+    let first = NOTHING
+    let count: u64 = 0
+    for r in p.rules {
+        if r.from == NOTHING || r.to != NOTHING { return }
+        let .Some(re) = p.leading(r.from) else { return }
+        let .Some(lined) = p.regexes[re.to_u64()].lined else { return }
+        if p.regexes[re.to_u64()].empty { return }
+        if count > 0 { text.push("|") }
+        text.push("(?:${lined})")
+        count += 1
+        first = re
+    }
+    if count == 0 { return }
+    plan.trigger = (try regex.Matcher.compile(text, regex.CompileOptions { unicode: p.wide, budget: .Runtime, longest: true })).ok()
+    if count == 1 { plan.trigger_re = first }
+}
+
+/// The pattern that has to match the record for a node to be true.
+priv fn Program.leading(p: Program, e: u32) -> Option<u32> {
+    match p.exprs[e.to_u64()] {
+        .Pattern { re } => .Some(re),
+        .Matches { e, re, not } => if !not && p.exprs[e.to_u64()] is .Field { n: 0 } { .Some(re) } else { .None }
+        .And { a, .. } => p.leading(a),
+        .Group { e } => p.leading(e),
+        _ => .None,
+    }
+}
+
+priv fn Study.see(mut s: Study, name: u32, set: Vec<bool>) {
+    if name & OWN != 0 { return }
+    if name == NR || name == FNR { s.counts = true }
+    if name >= NR && name <= NF { return }
+    s.read[name.to_u64()] = true
+    if !set[name.to_u64()] { s.open[name.to_u64()] = true }
+}
+
+priv fn Study.write(mut s: Study, p: Program, to: u32, mut set: Vec<bool>) {
+    match p.exprs[to.to_u64()] {
+        .Var { name } => {
+            if name & OWN != 0 || name == NF { return }
+            // Awk's own variables change how everything after them is read or written.
+            if name < NF && name != RSTART && name != RLENGTH { s.ok = false }
+            s.written[name.to_u64()] = true
+            set[name.to_u64()] = true
+        }
+        .Element { array, .. } => {
+            if array & OWN != 0 { return }
+            // One element says nothing about the others.
+            s.written[array.to_u64()] = true
+            if !set[array.to_u64()] { s.open[array.to_u64()] = true }
+        }
+        _ => {}
+    }
+}
+
+/// The parts of a place that are read to find it: a subscript or the number of a field.
+priv fn Study.find(mut s: Study, p: Program, to: u32, mut set: Vec<bool>) {
+    match p.exprs[to.to_u64()] {
+        .Element { key, .. } => s.expr(p, key, mut set),
+        .FieldOf { e } => s.expr(p, e, mut set),
+        _ => {}
+    }
+}
+
+priv fn Study.list(mut s: Study, p: Program, from: u32, count: u32, mut set: Vec<bool>) { for k in 0..count { s.expr(p, p.lists[(from + k).to_u64()], mut set) } }
+
+priv fn Study.expr(mut s: Study, p: Program, e: u32, mut set: Vec<bool>) {
+    if e == NOTHING { return }
+    s.depth += 1
+    s.deepest = std.num.max<u64>(s.deepest, s.depth)
+    s.look(p, e, mut set)
+    s.depth -= 1
+}
+
+priv fn Study.look(mut s: Study, p: Program, e: u32, mut set: Vec<bool>) {
+    match p.exprs[e.to_u64()] {
+        .Var { name } => s.see(name, set),
+        .FieldOf { e } | .Not { e } | .Minus { e } | .Plus { e } | .Group { e } | .Matches { e, .. } => s.expr(p, e, mut set),
+        .Element { array, key } => {
+            s.expr(p, key, mut set)
+            s.see(array, set)
+            if array & OWN == 0 { s.asked[array.to_u64()] = true }
+        }
+        .In { array, key } => {
+            s.expr(p, key, mut set)
+            s.see(array, set)
+        }
+        .Assign { to, e } => {
+            s.expr(p, e, mut set)
+            s.find(p, to, mut set)
+            s.write(p, to, mut set)
+        }
+        .Update { to, e, .. } => {
+            s.expr(p, e, mut set)
+            s.expr(p, to, mut set)
+            s.write(p, to, mut set)
+        }
+        .Step { to, .. } => {
+            s.expr(p, to, mut set)
+            s.write(p, to, mut set)
+        }
+        .And { a, b } | .Or { a, b } => {
+            s.expr(p, a, mut set)
+            // The right side may not be looked at.
+            let maybe = set.clone()
+            s.expr(p, b, mut maybe)
+        }
+        .Math { a, b, .. } | .Compare { a, b, .. } | .Join { a, b } => {
+            s.expr(p, a, mut set)
+            s.expr(p, b, mut set)
+        }
+        .MatchesText { e, pattern, .. } => {
+            s.expr(p, e, mut set)
+            s.expr(p, pattern, mut set)
+        }
+        .Choice { cond, a, b } => {
+            s.expr(p, cond, mut set)
+            let one = set.clone()
+            s.expr(p, a, mut one)
+            let other = set.clone()
+            s.expr(p, b, mut other)
+        }
+        .Keys { from, count } | .Sprintf { from, count, .. } => s.list(p, from, count, mut set),
+        .Call { from, count, .. } => {
+            s.calls = true
+            for k in 0..count {
+                let arg = p.lists[(from + k).to_u64()]
+                // The function may change an array it is given.
+                if p.exprs[arg.to_u64()] is .Var { name } { if name & OWN == 0 && p.arrays[name.to_u64()] { s.ok = false } }
+                s.expr(p, arg, mut set)
+            }
+        }
+        .Known { which, from, count } => match which {
+            .System | .Close | .Flush | .Rand | .Srand => s.ok = false,
+            .Split => {
+                s.expr(p, p.lists[from.to_u64()], mut set)
+                if count == 3 { s.expr(p, p.lists[(from + 2).to_u64()], mut set) }
+                if p.exprs[p.lists[(from + 1).to_u64()].to_u64()] is .Var { name } { if name & OWN == 0 {
+                    s.written[name.to_u64()] = true
+                    set[name.to_u64()] = true
+                } }
+            }
+            .Sub | .Gsub => {
+                s.list(p, from, count, mut set)
+                if count == 3 { s.write(p, p.lists[(from + 2).to_u64()], mut set) }
+            }
+            .Match => {
+                s.list(p, from, count, mut set)
+                for name in [RSTART, RLENGTH] {
+                    s.written[name.to_u64()] = true
+                    set[name.to_u64()] = true
+                }
+            }
+            _ => s.list(p, from, count, mut set),
+        },
+        .Read { .. } => s.ok = false,
+        _ => {}
+    }
+}
+
+/// Whether a statement only adds to a variable or an element that the record hasn't set. Then it is a sum.
+priv fn Study.adds(mut s: Study, p: Program, e: u32, mut set: Vec<bool>) -> bool {
+    let (to, more) = match p.exprs[e.to_u64()] {
+        .Step { to, .. } => (to, NOTHING),
+        .Update { op, to, e } => if op is .Add || op is .Sub { (to, e) } else { return false }
+        _ => return false,
+    }
+    let name = match p.exprs[to.to_u64()] {
+        .Var { name } => name,
+        .Element { array, .. } => array,
+        _ => return false,
+    }
+    if name & OWN != 0 || name <= NF || set[name.to_u64()] { return false }
+    s.expr(p, more, mut set)
+    s.find(p, to, mut set)
+    s.sums[name.to_u64()] = true
+    true
+}
+
+priv fn Study.act(mut s: Study, p: Program, d: u32, mut set: Vec<bool>) {
+    if d == NOTHING { return }
+    s.depth += 1
+    s.deepest = std.num.max<u64>(s.deepest, s.depth)
+    s.go(p, d, mut set)
+    s.depth -= 1
+}
+
+priv fn Study.go(mut s: Study, p: Program, d: u32, mut set: Vec<bool>) {
+    match p.dos[d.to_u64()] {
+        .Expr { e } => if !s.adds(p, e, mut set) { s.expr(p, e, mut set) }
+        .Print { from, count, to, .. } | .Printf { from, count, to, .. } => {
+            if !(to is .Out) { s.ok = false }
+            s.list(p, from, count, mut set)
+        }
+        .If { cond, yes, no } => {
+            s.expr(p, cond, mut set)
+            let one = set.clone()
+            s.act(p, yes, mut one)
+            let other = set.clone()
+            s.act(p, no, mut other)
+            for i in 0..set.len() { set[i] = one[i] && other[i] }
+        }
+        .While { cond, body } => {
+            s.expr(p, cond, mut set)
+            let maybe = set.clone()
+            s.act(p, body, mut maybe)
+        }
+        .DoWhile { body, cond } => {
+            // A break may leave early, so nothing that is set in there counts.
+            let maybe = set.clone()
+            s.act(p, body, mut maybe)
+            s.expr(p, cond, mut maybe)
+        }
+        .For { first, cond, step, body } => {
+            s.act(p, first, mut set)
+            s.expr(p, cond, mut set)
+            let maybe = set.clone()
+            s.act(p, body, mut maybe)
+            let after = set.clone()
+            s.act(p, step, mut after)
+        }
+        .ForIn { name, array, body } => {
+            s.see(array, set)
+            let maybe = set.clone()
+            if name & OWN == 0 {
+                if name <= NF { s.ok = false }
+                s.written[name.to_u64()] = true
+                maybe[name.to_u64()] = true
+            }
+            s.act(p, body, mut maybe)
+        }
+        .Block { of } => for x in of { s.act(p, x, mut set) }
+        .Exit { .. } | .NextFile => s.ok = false,
+        .Return { e } => s.expr(p, e, mut set),
+        .Delete { array, key } => {
+            s.expr(p, key, mut set)
+            if array & OWN == 0 {
+                s.written[array.to_u64()] = true
+                if !set[array.to_u64()] { s.open[array.to_u64()] = true }
+            }
+        }
+        .Clear { array } => if array & OWN == 0 {
+            s.written[array.to_u64()] = true
+            set[array.to_u64()] = true
+        }
+        _ => {}
+    }
+}
+
+// Running.
+
+/// Runs the rules on one record. A function may have left it by way of a failure.
+@inline
+fn Machine.turn(mut m: Machine, p: Program, d: [u8]) -> Flow needs { World } fails { Stop } {
+    let flow = m.rules(p, d) catch { Stop { why } => if why == LEAVE { Flow.Exit } else if why == SKIP || why == SKIP_FILE {
+        // The functions that were left don't come back.
+        m.used = 0
+        m.base = 0
+        m.top = 0
+        if why == SKIP { Flow.Next } else { Flow.NextFile }
+    } else { fail Stop { why } } }
+    if m.work.lost { fail stop("a pattern has too many ways to match") }
+    flow
+}
+
+/// Makes `d[from..to]` the record.
+@inline
+priv fn Machine.take(mut m: Machine, from: u64, to: u64) {
+    m.rec.reset()
+    m.rec.owned = false
+    m.rec.from = from
+    m.rec.to = to
+}
+
+/// Runs the rules on the lines of `d[from..to]`.
+fn Machine.run_lines(mut m: Machine, p: Program, plan: Plan, d: [u8], from: u64, to: u64) -> Flow needs { World } fails { Stop } {
+    let at = from
+    if plan.trigger is .Some(trigger) {
+        let whole = d[..to]
+        let turns: u64 = 0
+        let skipped: u64 = 0
+        while at < to {
+            let hit = trigger.find_bytes_at_scratch(whole, at, mut m.work.scratch)
+            let lo = if hit is .Some(h) { h.lo } else { to }
+            let start = if lo >= to { to } else if std.bytes.rfind_byte(d[at..lo], '\n') is .Some(i) { at + i + 1 } else { at }
+            if start > at {
+                skipped += 1
+                if plan.counts || !m.keep {
+                    let n = (std.bytes.count_byte(d[at..start], '\n') + (if start == to && d[to - 1] != '\n' { 1 } else { 0 })).to_f64()
+                    m.nr += n
+                    m.fnr += n
+                }
+                at = start
+            }
+            if at >= to {
+                // END still finds the last line as the record.
+                if skipped > 0 && !m.keep && start > from {
+                    let end = if d[to - 1] == '\n' { to - 1 } else { to }
+                    m.take(if std.bytes.rfind_byte(d[..end], '\n') is .Some(i) { i + 1 } else { 0 }, end)
+                }
+                break
+            }
+            // Where nearly every line matters, looking for them first is a waste.
+            turns += 1
+            if turns == 100 && skipped < 25 && plan.trigger_re == NOTHING { break }
+            let end = std.bytes.find_byte(d, lo, to, '\n')
+            m.nr += 1.0
+            m.fnr += 1.0
+            m.take(at, end)
+            m.sure = plan.trigger_re
+            let flow = m.turn(p, d)?
+            if flow is .Exit || flow is .NextFile { return flow }
+            if m.out.len() >= FULL && !m.keep { m.flush()? }
+            at = end + 1
+        }
+        m.sure = NOTHING
+    }
+    let c = lines.Cursor.new(at, std.num.max<u64>(at, to))
+    while c.at < to {
+        let start = c.at
+        let end = c.line_end(d)
+        m.nr += 1.0
+        m.fnr += 1.0
+        m.take(start, end)
+        let flow = m.turn(p, d)?
+        if flow is .Exit || flow is .NextFile { return flow }
+        if m.out.len() >= FULL && !m.keep { m.flush()? }
+    }
+    .On
+}
+
+/// Runs the rules on the records of a file's text, whatever ends them.
+fn Machine.run_text(mut m: Machine, p: Program, plan: Plan, d: [u8]) -> Flow needs { World, std.tasks.Tasks } fails { Stop } {
+    if !plan.ends { if m.ending is .Byte { b: '\n' } {
+        let last = if d.is_empty() { 0 } else if std.bytes.rfind_byte(d[..d.len() - 1], '\n') is .Some(i) { i + 1 } else { 0 }
+        // The last line is left for this machine, so that END finds everything as it should be.
+        if plan.apart && last >= lines.LARGE {
+            m.run_apart(p, plan, d, last)?
+            return m.run_lines(p, plan, d, last, d.len())?
+        }
+        return m.run_lines(p, plan, d, 0, d.len())?
+    } }
+    let at: u64 = 0
+    while next_record(d, at, m.ending, true, mut m.work) is .Some((from, to, next)) {
+        m.nr += 1.0
+        m.fnr += 1.0
+        m.take(from, to)
+        at = next
+        let flow = m.turn(p, d)?
+        if flow is .Exit || flow is .NextFile { return flow }
+        if m.out.len() >= FULL { m.flush()? }
+    }
+    .On
+}
+
+/// What came of a piece: its output, and what it added to the sums.
+struct Made { k: u64, text: std.bytes.Bytes, vars: Vec<Value>, arrays: Vec<Array>, added: Vec<Added>, whole: bool, weight: f64, log: bool, failed: Option<Stop> }
+
+/// Works on `d[..to]` in pieces, on all processors, and puts together what comes of them in order.
+priv fn Machine.run_apart(mut m: Machine, p: Program, plan: Plan, d: [u8], to: u64) needs { World, std.tasks.Tasks } fails { Stop } {
+    let pieces = lines.pieces(d[..to], lines.share(to))
+    let before: Vec<f64> = Vec.filled<f64>(pieces.len(), 0.0)
+    let counts = if plan.counts || !p.end.is_empty() { std.tasks.par_map_dynamic(pieces, 1) { x => std.bytes.count_byte(d[x.0..x.1], '\n') } } else { Vec.filled<u64>(pieces.len(), 0) }
+    let lines_before = 0.0
+    for i in 0..pieces.len() {
+        before[i] = lines_before
+        lines_before += counts[i].to_f64()
+    }
+    // Sums of whole numbers come out alike in any order. Others have to be added one by one as they stood.
+    let whole = true
+    let weight = 0.0
+    for i in 0..p.names.len() { if plan.sums[i] {
+        let x = m.vars[i].number()
+        weight += x.abs()
+        whole = whole && x == x.trunc()
+        for k in 0..m.arrays[i].entries.len() {
+            let y = m.arrays[i].number(k)
+            weight += y.abs()
+            whole = whole && y == y.trunc()
+        }
+    } }
+    if whole && weight == 0.0 && plan.sums.contains(true) {
+        // The first lines mostly show what kind of numbers there are, so that no piece has to be done twice.
+        let t = Machine.from(m.start(p, plan.sums), p)
+        let end = std.bytes.find_byte(d, std.num.min<u64>(16_384, to), to, '\n')
+        let some = work_on(p, plan, d, (0, std.num.min<u64>(end + 1, to)), 0, m.nr, m.fnr, mut t)
+        t.close()
+        whole = some.whole
+    }
+    let log = std.sync.Atomic.new<bool>(!whole)
+    let stop = std.sync.Atomic.new<bool>(false)
+    let taken = std.sync.Atomic.new<u64>(0)
+    let done: std.sync.Channel<Made> = std.sync.Channel.unbounded()
+    let ended: Option<Stop> = scope {
+        let base = m.start(p, plan.sums)
+        let workers = fork { work_all(p, plan, d, pieces, before, base, done, taken, stop, log) }
+        let waiting: Vec<Option<Made>> = []
+        for _x in pieces { waiting.push(.None) }
+        let next: u64 = 0
+        let failed: Option<Stop> = .None
+        while next < pieces.len() {
+            let got = try done.recv()
+            let .Ok(made) = got else { break }
+            let k = made.k
+            waiting[k] = .Some(made)
+            while next < pieces.len() && waiting[next] is .Some(_) {
+                let ready = std.mem.take(mut waiting[next])
+                if ready is .Some(x) { if failed is .None {
+                    let sum = weight + x.weight
+                    let again = !x.log && x.failed is .None && (!whole || !x.whole || !(sum < 9_007_199_254_740_992.0))
+                    if again {
+                        whole = false
+                        log.store(true, .Relaxed)
+                        let t = Machine.from(base, p)
+                        t.log = true
+                        let y = work_on(p, plan, d, pieces[next], next, base.nr + before[next], base.fnr + before[next], mut t)
+                        t.close()
+                        if (try m.put_together(plan, y)) is .Err(e) { failed = .Some(e) }
+                    } else {
+                        weight = sum
+                        if x.log { whole = false }
+                        if (try m.put_together(plan, x)) is .Err(e) { failed = .Some(e) }
+                    }
+                    if failed is .Some(_) { stop.store(true, .Relaxed) }
+                } }
+                next += 1
+            }
+        }
+        std.tasks.Task.join_ok(move workers)
+        failed
+    }
+    std.sync.Channel.release(move done)
+    if ended is .Some(e) { fail Stop { why: e.why.clone() } }
+    m.nr += lines_before
+    m.fnr += lines_before
+}
+
+priv fn work_all(p: Program, plan: Plan, d: [u8], pieces: Vec<(u64, u64)>, before: Vec<f64>, base: Start, done: std.sync.Channel<Made>, taken: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, log: std.sync.Atomic<bool>) needs { World, std.tasks.Tasks } {
+    let _ = std.tasks.run_workers(std.tasks.Tasks.width()) { _w =>
+        let m = Machine.from(base, p)
+        loop {
+            let k = taken.fetch_add(1, .Relaxed)
+            if k >= pieces.len() || stop.load(.Relaxed) { break }
+            m.log = log.load(.Relaxed)
+            let _ = done.send(work_on(p, plan, d, pieces[k], k, base.nr + before[k], base.fnr + before[k], mut m))
+        }
+        m.close()
+    }
+    // Whoever waits for pieces that nobody took has to hear of it.
+    if stop.load(.Relaxed) { std.sync.Channel.close(done) }
+}
+
+priv fn work_on(p: Program, plan: Plan, d: [u8], piece: (u64, u64), k: u64, nr: f64, fnr: f64, mut m: Machine) -> Made needs { World } {
+    m.nr = nr
+    m.fnr = fnr
+    m.whole = true
+    m.weight = 0.0
+    m.out = std.bytes.Bytes.with_capacity(4096)
+    let failed: Option<Stop> = .None
+    if (try m.run_lines(p, plan, d, piece.0, piece.1)) is .Err(e) { failed = .Some(Stop { why: e.why.clone() }) }
+    let vars: Vec<Value> = []
+    let arrays: Vec<Array> = []
+    for i in 0..p.names.len() { if plan.sums[i] {
+        vars.push(std.mem.replace(mut m.vars[i], Value.new()))
+        arrays.push(std.mem.replace(mut m.arrays[i], Array.new()))
+    } }
+    Made { k, text: std.mem.take(mut m.out), vars, arrays, added: std.mem.take(mut m.added), whole: m.whole, weight: m.weight, log: m.log, failed }
+}
+
+/// Writes the output of a piece and adds its sums to the ones so far.
+priv fn Machine.put_together(mut m: Machine, plan: Plan, made: Made) needs { std.sys.Stdio } fails { Stop } {
+    if made.text.len() > 0 {
+        if m.out.len() + made.text.len() < FULL { m.out.push_bytes(made.text.view_of()) } else {
+            m.flush()?
+            let open = std.sys.Stdio.write_out_or_broken_pipe(made.text.view_of()) catch { std.sys.IoError { .. } => { fail failed("cannot write", "standard output") } }
+            if !open {
+                m.closed = true
+                fail stop(LEAVE)
+            }
+        }
+    }
+    if made.failed is .Some(e) { fail Stop { why: e.why.clone() } }
+    let names: Vec<u64> = []
+    for i in 0..plan.sums.len() { if plan.sums[i] { names.push(i) } }
+    // Where each element of a piece is here.
+    let places: Vec<Vec<u32>> = []
+    for n in 0..names.len() {
+        let to: Vec<u32> = []
+        let a = names[n]
+        for k in 0..made.arrays[n].entries.len() {
+            let at = m.arrays[a].ensure(made.arrays[n].key(k), made.arrays[n].entries[k].hash)
+            to.push(at.to_u32())
+            if !made.log {
+                let x = m.arrays[a].number(at) + made.arrays[n].entries[k].num
+                m.arrays[a].set_number(at, x)
+            }
+        }
+        places.push(to)
+        if !made.log && made.vars[n].kind is .Number {
+            let x = m.vars[a].number() + made.vars[n].num
+            m.vars[a].set_number(x)
+        }
+    }
+    if !made.log { return }
+    let which: Vec<u32> = Vec.filled<u32>(plan.sums.len(), 0)
+    for n in 0..names.len() { which[names[n]] = n.to_u32() }
+    for one in made.added {
+        let a = one.name.to_u64()
+        let n = which[a].to_u64()
+        if made.arrays[n].entries.is_empty() {
+            let x = m.vars[a].number() + one.x
+            m.vars[a].set_number(x)
+        } else {
+            let at = places[n][one.element.to_u64()].to_u64()
+            let x = m.arrays[a].number(at) + one.x
+            m.arrays[a].set_number(at, x)
+        }
+    }
+}

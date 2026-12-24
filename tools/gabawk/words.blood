@@ -1,0 +1,202 @@
+/// Cuts the text of a program into words.
+namespace gabawk
+
+/// Why a program is refused, or stopped.
+pub struct Stop { why: str }
+
+fn stop(why: str) -> Stop { Stop { why: why.clone() } }
+
+@derive(Copy, Eq)
+enum Sort {
+    Number,
+    Text,
+    Pattern,
+    Name,
+    /// A name right before a `(`.
+    Called,
+    /// A function that awk brings along.
+    Known,
+    Keyword,
+    Sign,
+    Line,
+    End,
+}
+
+/// One word. `text` is the name, the sign or what a string means.
+struct Word { sort: Sort, text: str, bytes: Vec<u8>, number: f64, line: u64 }
+
+const KEYWORDS: [str; 20] = ["BEGIN", "END", "function", "func", "if", "else", "while", "for", "do", "break", "continue", "next", "nextfile", "exit", "return", "delete", "in", "getline", "print", "printf"]
+const KNOWN: [str; 22] = ["length", "substr", "index", "split", "sub", "gsub", "match", "sprintf", "sin", "cos", "atan2", "exp", "log", "sqrt", "int", "rand", "srand", "tolower", "toupper", "system", "close", "fflush"]
+/// What only gawk has. A call of these is refused by name.
+const FOREIGN: [str; 24] = ["gensub", "strftime", "systime", "mktime", "asort", "asorti", "and", "or", "xor", "lshift", "rshift", "compl", "strtonum", "patsplit", "typeof", "isarray", "BEGINFILE", "ENDFILE", "switch", "case", "default", "bindtextdomain", "dcgettext", "dcngettext"]
+const SIGNS: [str; 42] = ["**=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "**", "==", "<=", ">=", "!=", "!~", ">>", "|&", "{", "}", "(", ")", "[", "]", ";", ",", "+", "-", "*", "/", "%", "^", "!", ">", "<", "|", "?", ":", "~", "$$", "="]
+
+priv fn is_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+fn cut(d: [u8]) -> Vec<Word> fails { Stop } {
+    let out: Vec<Word> = []
+    let at: u64 = 0
+    let line: u64 = 1
+    while at < d.len() {
+        let c = d[at]
+        let from = at
+        let sort: Sort = .Sign
+        let text = ""
+        let bytes: Vec<u8> = []
+        let number: f64 = 0.0
+        if c == ' ' || c == '\t' || c == '\r' {
+            at += 1
+            continue
+        }
+        if c == '\\' && at + 1 < d.len() && (d[at + 1] == '\n' || d[at + 1] == '\r') {
+            at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+            line += 1
+            continue
+        }
+        if c == '#' {
+            at = std.bytes.find_byte(d, at, d.len(), '\n')
+            continue
+        }
+        // Behind a value, a / divides. Elsewhere it starts a pattern.
+        let divides = if out.is_empty() { false } else {
+            let last = out[out.len() - 1]
+            match last.sort {
+                .Number | .Text | .Name | .Known => true,
+                .Sign => last.text == ")" || last.text == "]" || last.text == "$$" || last.text == "++" || last.text == "--",
+                _ => false,
+            }
+        }
+        if c == '\n' {
+            sort = .Line
+            at += 1
+        } else if (c >= '0' && c <= '9') || (c == '.' && at + 1 < d.len() && d[at + 1] >= '0' && d[at + 1] <= '9') {
+            sort = .Number
+            let (x, next) = number_at(d, at)
+            number = x
+            at = next
+            if at < d.len() && is_name(d[at]) && d[from] == '0' && at == from + 1 && std.text.ascii_lower(d[at]) == 'x' { fail stop("line ${line}: numbers like 0x1f aren't supported") }
+        } else if std.text.is_ascii_alpha(c) || c == '_' {
+            while at < d.len() && is_name(d[at]) { at += 1 }
+            text = std.text.from_utf8_lossy(d[from..at])
+            let next = at < d.len() && d[at] == '('
+            sort = .Name
+            for k in KEYWORDS { if k == text { sort = .Keyword } }
+            for k in KNOWN { if k == text { sort = .Known } }
+            if sort is .Name && next { sort = .Called }
+            if sort is .Called { for k in FOREIGN { if k == text { fail stop("line ${line}: the function ${text} isn't supported") } } }
+            if text == "BEGINFILE" || text == "ENDFILE" || text == "switch" { fail stop("line ${line}: ${text} isn't supported") }
+        } else if c == '"' {
+            sort = .Text
+            at = string(d, at + 1, line, mut bytes)?
+        } else if c == '/' && !divides {
+            sort = .Pattern
+            at += 1
+            let inside = false
+            loop {
+                if at >= d.len() || d[at] == '\n' { fail stop("line ${line}: a pattern isn't closed") }
+                if d[at] == '\\' && at + 1 < d.len() {
+                    if d[at + 1] == '/' { bytes.push('/') } else {
+                        bytes.push('\\')
+                        bytes.push(d[at + 1])
+                    }
+                    at += 2
+                    continue
+                }
+                if d[at] == '/' && !inside { break }
+                // A / inside [] needs no \\, if the bracket is closed at all.
+                if d[at] == '[' && !inside {
+                    let end = at + 1
+                    if end < d.len() && d[end] == '^' { end += 1 }
+                    end = std.bytes.find_byte2(d, std.num.min<u64>(end + 1, d.len()), d.len(), ']', '\n')
+                    inside = end < d.len() && d[end] == ']'
+                    bytes.push('[')
+                    at += 1
+                    if at < d.len() && d[at] == '^' {
+                        bytes.push('^')
+                        at += 1
+                    }
+                    if inside && at < d.len() && d[at] == ']' {
+                        bytes.push(']')
+                        at += 1
+                    }
+                    continue
+                }
+                if d[at] == '[' && at + 1 < d.len() && d[at + 1] == ':' {
+                    let end = std.bytes.find(d, at, d.len(), ":]")
+                    if end < d.len() {
+                        for b in d[at..end + 2] { bytes.push(b) }
+                        at = end + 2
+                        continue
+                    }
+                }
+                if d[at] == ']' { inside = false }
+                bytes.push(d[at])
+                at += 1
+            }
+            at += 1
+        } else {
+            for s in SIGNS { if text == "" && std.bytes.starts_with(d[at..], s) { text = s.clone() } }
+            if text == "" || text == "|&" { fail stop("line ${line}: ${std.text.from_utf8_lossy([c])} isn't understood") }
+            at += text.len()
+            if text == "**" { text = "^" }
+            if text == "**=" { text = "^=" }
+        }
+        out.push(Word { sort, text, bytes, number, line })
+        if c == '\n' { line += 1 }
+    }
+    out.push(Word { sort: .End, text: "", bytes: [], number: 0.0, line })
+    out
+}
+
+/// What a string means, up to its closing quote.
+priv fn string(d: [u8], from: u64, line: u64, mut out: Vec<u8>) -> u64 fails { Stop } {
+    let at = from
+    loop {
+        if at >= d.len() || d[at] == '\n' { fail stop("line ${line}: a string isn't closed") }
+        if d[at] == '"' { return at + 1 }
+        if d[at] == '\\' && at + 1 < d.len() {
+            if d[at + 1] == '\n' {
+                at += 2
+                continue
+            }
+            at = escape(d, at + 1, mut out)
+            continue
+        }
+        out.push(d[at])
+        at += 1
+    }
+}
+
+/// What follows a `\` in a string or in a value from the command line. Gives where it ends.
+fn escape(d: [u8], at: u64, mut out: Vec<u8>) -> u64 {
+    let e = d[at]
+    let known: u8 = match e {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        'f' => 12,
+        'v' => 11,
+        'a' => 7,
+        'b' => 8,
+        '"' => '"',
+        '/' => '/',
+        '\\' => '\\',
+        _ => 0,
+    }
+    if known != 0 {
+        out.push(known)
+        return at + 1
+    }
+    if e >= '0' && e <= '7' {
+        let n: u32 = 0
+        let k = at
+        while k < d.len() && k < at + 3 && d[k] >= '0' && d[k] <= '7' {
+            n = n * 8 + (d[k] - '0').to_u32()
+            k += 1
+        }
+        out.push((n & 255).to_u8())
+        return k
+    }
+    out.push(e)
+    at + 1
+}

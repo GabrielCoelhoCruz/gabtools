@@ -1,0 +1,219 @@
+/// `gabawk`: works on text by fields and patterns, as `awk` does: the language of POSIX.
+///
+/// A program whose records don't depend on each other, apart from sums and counts, runs on all processors.
+namespace gabawk
+
+const HELP: str = """
+Usage: gabawk [-F SEPARATOR] [-v NAME=VALUE]... PROGRAM [FILE | NAME=VALUE]...
+       gabawk [-F SEPARATOR] [-v NAME=VALUE]... -f FILE... [FILE | NAME=VALUE]...
+
+Runs a program in the language awk. Without a FILE, or for -, it reads standard input.
+
+  -F SEPARATOR   what separates fields: one character or a regular expression
+  -v NAME=VALUE  sets a variable before the program starts
+  -f FILE        reads the program from FILE
+
+The language is that of POSIX, with ** for ^, nextfile, delete of a whole array, length of an array and fflush.
+Functions that only gawk has, as gensub and strftime, are refused.
+length, substr, index and widths count bytes. In regular expressions, tolower and toupper characters are UTF-8 if
+LC_ALL, LC_CTYPE or LANG says so. Those also know \\w \\W \\s \\S \\y \\B \\< and \\>.
+"""
+
+struct Call { text: Option<std.bytes.Bytes>, separator: Option<str>, values: Vec<str>, words: Vec<str> }
+
+priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let c = Call { text: .None, separator: .None, values: [], words: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" {
+            i += 1
+            break
+        }
+        if a == "-" || !a.starts_with("-") { break }
+        i += 1
+        let f = a.byte(1)
+        if f != 'F' && f != 'v' && f != 'f' { fail stop("there is no option ${a}. See gabawk --help") }
+        let value = a[2..].clone()
+        if value == "" {
+            if i == args.len() { fail stop("${a} needs a value") }
+            value = args[i].clone()
+            i += 1
+        }
+        if f == 'F' { c.separator = .Some(value) } else if f == 'v' { c.values.push(value) } else { c.add_file(value)? }
+    }
+    if c.text is .None {
+        if i == args.len() { fail stop("a program is missing. See gabawk --help") }
+        c.text = .Some(bytes(args[i]))
+        i += 1
+    }
+    while i < args.len() {
+        c.words.push(args[i].clone())
+        i += 1
+    }
+    c
+}
+
+priv fn Call.add_file(mut c: Call, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let all = std.mem.take(mut c.text) ?? std.bytes.Bytes.new()
+    if all.len() > 0 { all.push_byte('\n') }
+    try { if path == "-" { while std.sys.Stdio.read_in(mut all)? > 0 {} } else { std.sys.Fs.read_into(path, mut all)? } } catch { std.sys.IoError { .. } => { fail failed("cannot read", path) } }
+    c.text = .Some(all)
+}
+
+priv fn Machine.put(mut m: Machine, array: u32, key: [u8], value: [u8]) {
+    let a = array.to_u64()
+    let k = m.arrays[a].ensure(key, hash_of(key))
+    m.arrays[a].set_text(k, value, .Input)
+}
+
+/// Goes through all files.
+priv fn Machine.run_files(mut m: Machine, p: Program, plan: Plan) -> Flow needs { World, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    if plan.fed { return m.run_fed(p)? }
+    loop {
+        let next = m.next_file(p, "")?
+        let .Some(name) = next else { return .On }
+        m.fnr = 0.0
+        let path = std.bytes.to_str(name.view_of()) catch { std.Malformed { .. } => { fail failed("cannot read", name.view_of()) } }
+        if path == "-" || path == "/dev/stdin" {
+            m.input = .Some(Reader.new("-", .Input))
+            // The files behind it are still to come.
+            let flow = m.run_reader(p)?
+            if flow is .Exit { return flow }
+            continue
+        }
+        let text = lines.open(path) catch { std.sys.IoError { .. } => { fail failed("cannot read", path) } }
+        defer lines.close(move text)
+        let flow = m.run_text(p, plan, text.view_of())?
+        // The record may be asked for again when the file's text is gone.
+        if !m.rec.owned { m.keep_record(text.view_of()) }
+        if flow is .Exit { return flow }
+    }
+}
+
+/// Copies the record out of the file's text.
+priv fn Machine.keep_record(mut m: Machine, d: [u8]) {
+    let from = m.rec.from
+    let t = bytes(d[from..m.rec.to])
+    m.rec.own = move t
+    m.rec.owned = true
+    for i in 0..m.rec.parts.len() { if m.rec.parts[i].place is .Record && !m.rec.is_joined || m.rec.parts[i].place is .Record && m.rec.parts[i].from >= from {
+        m.rec.parts[i].from -= from
+        m.rec.parts[i].to -= from
+    } }
+}
+
+/// Runs the rules on what one reader gives, as it comes.
+priv fn Machine.run_reader(mut m: Machine, p: Program) -> Flow needs { World } fails { Stop } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let taken = std.mem.take(mut m.input)
+        match move taken {
+            .None => return .On,
+            .Some(x) => {
+                let r = move x
+                if r.at == r.text.len() { m.flush()? }
+                if !r.next(m.ending, mut m.work, mut got, mut m.children)? { return .On }
+                m.input = .Some(move r)
+            }
+        }
+        let flow = m.run_one(p, mut got)?
+        if flow is .Exit { return flow }
+        if flow is .NextFile {
+            m.input = .None
+            return .On
+        }
+    }
+}
+
+/// Runs the rules on records that the program itself may also ask for.
+priv fn Machine.run_fed(mut m: Machine, p: Program) -> Flow needs { World } fails { Stop } {
+    let got = std.bytes.Bytes.new()
+    while m.next_input(p, "", mut got)? {
+        let flow = m.run_one(p, mut got)?
+        if flow is .Exit { return flow }
+        if flow is .NextFile { m.input = .None }
+    }
+    .On
+}
+
+priv fn Machine.run_one(mut m: Machine, p: Program, mut got: std.bytes.Bytes) -> Flow needs { World } fails { Stop } {
+    m.nr += 1.0
+    m.fnr += 1.0
+    m.rec.reset()
+    m.rec.owned = true
+    std.mem.swap(mut m.rec.own, mut got)
+    let flow = m.turn(p, "")?
+    if m.out.len() >= FULL { m.flush()? }
+    flow
+}
+
+/// BEGIN, the input and END.
+priv fn Machine.run(mut m: Machine, p: Program, c: Call) needs { World, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    if c.separator is .Some(text) {
+        let value: Vec<u8> = []
+        let at: u64 = 0
+        while at < text.len() {
+            if text.byte(at) == '\\' && at + 1 < text.len() {
+                let e = text.byte(at + 1)
+                // In a regular expression `\.` has to stay as it is.
+                if !std.text.is_ascii_alnum(e) && e != '\\' && e != '"' && e != '/' { value.push('\\') }
+                at = escape(text, at + 1, mut value)
+            } else {
+                value.push(text.byte(at))
+                at += 1
+            }
+        }
+        // -Ft has always meant a tab.
+        if text == "t" { value = ['\t'] }
+        m.vars[FS.to_u64()].set_text(value, .Text)
+        m.changed(p, FS)?
+    }
+    for v in c.values { if !m.assign_word(p, "", v)? { fail stop("-v wants NAME=VALUE and not ${v}") } }
+    let plan = make_plan(p)
+    let left = false
+    for b in p.begin { if !left { left = m.block(p, b)? } }
+    if !left && !(p.rules.is_empty() && p.end.is_empty()) { left = m.run_files(p, plan)? is .Exit }
+    if m.closed { return }
+    for b in p.end { if m.block(p, b)? { return } }
+}
+
+/// Runs a block of BEGIN or END. Says whether the program is over.
+priv fn Machine.block(mut m: Machine, p: Program, b: u32) -> bool needs { World } fails { Stop } {
+    let flow = m.act(p, "", b) catch { Stop { why } => if why == LEAVE { Flow.Exit } else { fail Stop { why } } }
+    flow is .Exit
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    try {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "--help" || args[0] == "--version" || args[0] == "-version") {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(if args[0] == "--help" { HELP } else { "gabawk 0.1.0\n" }) catch { std.sys.IoError { .. } => false }
+            return 0
+        }
+        let c = read_call(args)?
+        let text = std.mem.take(mut c.text) ?? std.bytes.Bytes.new()
+        let p = parse(text.view_of(), gabsed.is_wide())?
+        let m = Machine.new(p, (std.sys.Clock.wall().ns / 1_000_000_000).to_f64())
+        for e in std.sys.Env.vars_bytes() { m.put(ENVIRON, e.key.view_of(), e.value.view_of()) }
+        m.put(ARGV, "0", "gabawk")
+        for i in 0..c.words.len() { m.put(ARGV, "${i + 1}", c.words[i]) }
+        m.vars[ARGC.to_u64()].set_number((c.words.len() + 1).to_f64())
+        let ran = provide { std.os.Libc, std.tasks.PoolTasks } {
+            // Linux gives this thread more when it is asked. That is only for functions that call themselves very often.
+            if p.weights.len() > 0 { m.room = std.num.max<u64>(std.os.raise_stack_limit(1 << 30), ROOM + 700_000) - 700_000 }
+            try m.run(p, c)
+        }
+        let done = try m.finish()
+        let code = m.code
+        m.close()
+        if ran is .Err(e) { if e.why != LEAVE { fail Stop { why: e.why.clone() } } }
+        if done is .Err(e) { if e.why != LEAVE { fail Stop { why: e.why.clone() } } }
+        code
+    } catch {
+        Stop { why } => {
+            std.sys.Stdio.eprintln("gabawk: ${why}")
+            2
+        }
+    }
+}

@@ -1,0 +1,290 @@
+/// Values, and arrays that find them by their keys.
+namespace gabawk
+
+@derive(Copy, Eq)
+enum Kind {
+    /// Nothing was assigned yet: "" and 0 at once.
+    Unset,
+    Number,
+    Text,
+    /// Text from the input, which counts as a number if it looks like one.
+    Input,
+    /// An element that was deleted.
+    Gone,
+}
+
+struct Value { kind: Kind, num: f64, text: std.bytes.Bytes }
+
+fn Value.new() -> Value { Value { kind: .Unset, num: 0.0, text: std.bytes.Bytes.new() } }
+
+fn Value.twin(v: Value) -> Value {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(v.text.view_of())
+    Value { kind: v.kind, num: v.num, text }
+}
+
+fn Value.set(mut v: Value, other: Value) {
+    v.kind = other.kind
+    v.num = other.num
+    v.text.clear()
+    v.text.push_bytes(other.text.view_of())
+}
+
+fn Value.set_number(mut v: Value, x: f64) {
+    v.kind = .Number
+    v.num = x
+}
+
+fn Value.set_text(mut v: Value, d: [u8], kind: Kind) {
+    v.kind = kind
+    v.text.clear()
+    v.text.push_bytes(d)
+}
+
+@inline
+fn Value.number(v: Value) -> f64 {
+    match v.kind {
+        .Number => v.num,
+        .Text | .Input => number_of(v.text.view_of()),
+        _ => 0.0,
+    }
+}
+
+@derive(Copy)
+struct Entry { hash: u64, from: u64, len: u32, kind: Kind, num: f64 }
+
+/// An array. Its elements stay in the order they came in. `slots` is a power of two long and at most half full: it holds
+/// places in `entries`, plus one.
+struct Array {
+    slots: Vec<u32>
+    entries: Vec<Entry>
+    keys: std.bytes.Bytes
+    /// The texts of the elements, up to the last one that has any.
+    texts: Vec<std.bytes.Bytes>
+    live: u64
+    /// How many places the awk of macOS would have by now, and at which elements it got more.
+    /// Its order for `in` follows from that.
+    places: u64
+    grown: Vec<u32>
+    /// How many elements were taken out.
+    removed: u64
+    /// The element that `for in` is at. It is most likely the next one asked for. Beyond the last one if there is none.
+    hint: u64
+}
+
+fn Array.new() -> Array { Array { slots: [], entries: [], keys: std.bytes.Bytes.new(), texts: [], live: 0, places: 50, grown: [], removed: 0, hint: std.u64.MAX } }
+
+fn Array.clear(mut a: Array) {
+    if a.slots.len() > 1024 { a.slots = [] } else { for i in 0..a.slots.len() { a.slots[i] = 0 } }
+    a.entries.clear()
+    a.keys.clear()
+    a.texts.clear()
+    a.removed += a.live
+    a.live = 0
+    a.places = 50
+    a.grown.clear()
+}
+
+fn Array.twin(a: Array) -> Array {
+    let keys = std.bytes.Bytes.new()
+    keys.push_bytes(a.keys.view_of())
+    let texts: Vec<std.bytes.Bytes> = []
+    for t in a.texts {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(t.view_of())
+        texts.push(move b)
+    }
+    Array { slots: a.slots.clone(), entries: a.entries.clone(), keys, texts, live: a.live, places: a.places, grown: a.grown.clone(), removed: 0, hint: std.u64.MAX }
+}
+
+@inline
+@overflow(wrap)
+fn hash_of(d: [u8]) -> u64 {
+    let h: u64 = d.len() * 0x9e37_79b9_7f4a_7c15
+    let at: u64 = 0
+    while at < d.len() {
+        h = (h ^ lines.eight(d, at, d.len())) * 0xff51_afd7_ed55_8ccd
+        h = h ^ (h >> 32)
+        at += 8
+    }
+    // A short key sits in the high bits, which a multiplication never brings down.
+    h = (h ^ (h >> 29)) * 0xc4ce_b9fe_1a85_ec53
+    h ^ (h >> 32)
+}
+
+@inline
+priv fn Array.is_at(a: Array, k: u64, key: [u8], hash: u64) -> bool {
+    let e = a.entries[k]
+    e.hash == hash && !(e.kind is .Gone) && e.len.to_u64() == key.len() && std.bytes.eq(a.keys.view_range(e.from, e.from + e.len.to_u64()), key)
+}
+
+/// Where the element with this key is.
+@inline
+fn Array.find(a: Array, key: [u8], hash: u64) -> Option<u64> {
+    if a.slots.is_empty() { return .None }
+    if a.hint < a.entries.len() { if a.is_at(a.hint, key, hash) { return .Some(a.hint) } }
+    let mask = a.slots.len() - 1
+    let at = hash & mask
+    loop {
+        let place = a.slots[at].to_u64()
+        if place == 0 { return .None }
+        if a.is_at(place - 1, key, hash) { return .Some(place - 1) }
+        at = (at + 1) & mask
+    }
+}
+
+/// Where the element with this key is. If there is none, there is one afterwards.
+@inline
+fn Array.ensure(mut a: Array, key: [u8], hash: u64) -> u64 {
+    if a.find(key, hash) is .Some(k) { return k }
+    a.append(key, hash)
+}
+
+priv fn Array.append(mut a: Array, key: [u8], hash: u64) -> u64 {
+    if (a.entries.len() + 1) * 2 > a.slots.len() { a.widen() }
+    a.live += 1
+    if a.live > 2 * a.places {
+        a.places *= 4
+        a.grown.push(a.entries.len().to_u32())
+    }
+    a.entries.push(Entry { hash, from: a.keys.len(), len: key.len().to_u32(), kind: .Unset, num: 0.0 })
+    a.keys.push_bytes(key)
+    let mask = a.slots.len() - 1
+    let at = hash & mask
+    while a.slots[at] != 0 { at = (at + 1) & mask }
+    a.slots[at] = a.entries.len().to_u32()
+    a.entries.len() - 1
+}
+
+/// Makes room, and drops what was deleted if that is a good part.
+@inline(never)
+@overflow(wrap)
+priv fn Array.widen(mut a: Array) {
+    if a.live * 2 < a.entries.len() { a.pack() }
+    let wide = std.num.max<u64>(a.slots.len(), 16)
+    while (a.entries.len() + 1) * 4 > wide { wide *= 2 }
+    a.slots = Vec.filled<u32>(wide, 0)
+    for i in 0..a.entries.len() {
+        let at = a.entries[i].hash & (wide - 1)
+        while a.slots[at] != 0 { at = (at + 1) & (wide - 1) }
+        a.slots[at] = (i + 1).to_u32()
+    }
+}
+
+priv fn Array.pack(mut a: Array) {
+    let entries: Vec<Entry> = []
+    let keys = std.bytes.Bytes.new()
+    let texts: Vec<std.bytes.Bytes> = []
+    let grown: Vec<u32> = []
+    let g: u64 = 0
+    for i in 0..a.entries.len() {
+        while g < a.grown.len() && a.grown[g].to_u64() == i {
+            grown.push(entries.len().to_u32())
+            g += 1
+        }
+        let e = a.entries[i]
+        if e.kind is .Gone { continue }
+        let from = keys.len()
+        keys.push_bytes(a.keys.view_range(e.from, e.from + e.len.to_u64()))
+        entries.push(Entry { from, ..e })
+        if i < a.texts.len() { texts.push(std.mem.take(mut a.texts[i])) }
+    }
+    while g < a.grown.len() {
+        grown.push(entries.len().to_u32())
+        g += 1
+    }
+    a.entries = entries
+    a.keys = keys
+    a.texts = texts
+    a.grown = grown
+}
+
+fn Array.remove(mut a: Array, key: [u8], hash: u64) {
+    let .Some(k) = a.find(key, hash) else { return }
+    a.entries[k].kind = .Gone
+    a.removed += 1
+    a.live -= 1
+    if k < a.texts.len() { a.texts[k].clear() }
+}
+
+@inline
+fn Array.key(a: Array, k: u64) -> [u8] from { a } {
+    let e = a.entries[k]
+    a.keys.view_range(e.from, e.from + e.len.to_u64())
+}
+
+/// The text of an element. Only one that is text has any.
+@inline
+fn Array.text(a: Array, k: u64) -> [u8] from { a } { if k < a.texts.len() { a.texts[k].view_of() } else { "" } }
+
+@inline
+fn Array.number(a: Array, k: u64) -> f64 {
+    let e = a.entries[k]
+    match e.kind {
+        .Number => e.num,
+        .Text | .Input => number_of(a.text(k)),
+        _ => 0.0,
+    }
+}
+
+@inline
+fn Array.set_number(mut a: Array, k: u64, x: f64) {
+    a.entries[k].kind = .Number
+    a.entries[k].num = x
+}
+
+fn Array.set_text(mut a: Array, k: u64, d: [u8], kind: Kind) {
+    while a.texts.len() <= k { a.texts.push(std.bytes.Bytes.new()) }
+    a.texts[k].clear()
+    a.texts[k].push_bytes(d)
+    a.entries[k].kind = kind
+}
+
+/// The elements in the order the awk of macOS goes through them, so that a program prints the same.
+///
+/// That one keeps a chain of elements for each of its places. A new one comes first in its chain, and when there are
+/// more places each chain is turned around.
+@overflow(wrap)
+fn Array.order(a: Array) -> Vec<u32> {
+    let front: Vec<u32> = []
+    let back: Vec<u32> = []
+    let turned = false
+    let g: u64 = 0
+    for i in 0..a.entries.len() {
+        while g < a.grown.len() && a.grown[g].to_u64() == i {
+            turned = !turned
+            g += 1
+        }
+        if a.entries[i].kind is .Gone { continue }
+        if turned { back.push(i.to_u32()) } else { front.push(i.to_u32()) }
+    }
+    while g < a.grown.len() {
+        turned = !turned
+        g += 1
+    }
+    let all: Vec<u32> = []
+    if turned {
+        for i in 0..back.len() { all.push(back[back.len() - 1 - i]) }
+        all.append_copy(front)
+    } else {
+        for i in 0..front.len() { all.push(front[front.len() - 1 - i]) }
+        all.append_copy(back)
+    }
+    let places: Vec<u32> = []
+    let starts: Vec<u32> = Vec.filled<u32>(a.places + 1, 0)
+    for i in all {
+        let h: u32 = 0
+        for b in a.key(i.to_u64()) { h = h * 31 + (if b < 128 { b.to_u32() } else { b.to_u32() | 0xffff_ff00 }) }
+        let place = h.to_u64() % a.places
+        places.push(place.to_u32())
+        starts[place + 1] += 1
+    }
+    for i in 0..a.places { starts[i + 1] += starts[i] }
+    let out: Vec<u32> = Vec.filled<u32>(all.len(), 0)
+    for i in 0..all.len() {
+        let p = places[i].to_u64()
+        out[starts[p].to_u64()] = all[i]
+        starts[p] += 1
+    }
+    out
+}

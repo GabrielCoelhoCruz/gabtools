@@ -1,0 +1,1181 @@
+/// Turns the words of a program into a compact tree. Names become numbers here, and each node knows what it gives.
+namespace gabawk
+
+/// Variables that mean something to awk. Those of the program come after them.
+const FS: u32 = 0
+const OFS: u32 = 1
+const ORS: u32 = 2
+const RS: u32 = 3
+const SUBSEP: u32 = 4
+const CONVFMT: u32 = 5
+const OFMT: u32 = 6
+const RSTART: u32 = 7
+const RLENGTH: u32 = 8
+const FILENAME: u32 = 9
+const ENVIRON: u32 = 10
+const ARGC: u32 = 11
+const ARGV: u32 = 12
+const NR: u32 = 13
+const FNR: u32 = 14
+const NF: u32 = 15
+const NAMES: [str; 16] = ["FS", "OFS", "ORS", "RS", "SUBSEP", "CONVFMT", "OFMT", "RSTART", "RLENGTH", "FILENAME", "ENVIRON", "ARGC", "ARGV", "NR", "FNR", "NF"]
+
+/// Set in the number of a name that is a function's own.
+const OWN: u32 = 0x8000_0000
+
+/// No node, where one may be missing.
+const NOTHING: u32 = std.u32.MAX
+
+@derive(Copy, Eq)
+enum Op { Add, Sub, Mul, Div, Mod, Pow }
+
+@derive(Copy, Eq)
+enum Test { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual }
+
+@derive(Copy, Eq)
+enum Known { Length, Substr, Index, Split, Sub, Gsub, Match, Sprintf, Sin, Cos, Atan2, Exp, Log, Sqrt, Int, Rand, Srand, Lower, Upper, System, Close, Flush }
+
+@derive(Copy)
+enum Expr {
+    Number { x: f64 },
+    Text { at: u32 },
+    /// A pattern by itself: whether it matches the record.
+    Pattern { re: u32 },
+    /// A variable. Before all names are known it may turn out to be an array.
+    Var { name: u32 },
+    Field { n: u32 },
+    FieldOf { e: u32 },
+    Element { array: u32, key: u32 },
+    In { array: u32, key: u32 },
+    Assign { to: u32, e: u32 },
+    Update { op: Op, to: u32, e: u32 },
+    /// `++` and `--`.
+    Step { to: u32, by: f64, after: bool },
+    And { a: u32, b: u32 },
+    Or { a: u32, b: u32 },
+    Not { e: u32 },
+    Minus { e: u32 },
+    Plus { e: u32 },
+    Math { op: Op, a: u32, b: u32 },
+    Compare { cond: Test, a: u32, b: u32 },
+    /// `~` with a pattern that is known, and with one that is worked out.
+    Matches { e: u32, re: u32, not: bool },
+    MatchesText { e: u32, pattern: u32, not: bool },
+    Choice { cond: u32, a: u32, b: u32 },
+    Join { a: u32, b: u32 },
+    /// Several subscripts as one key.
+    Keys { from: u32, count: u32 },
+    Group { e: u32 },
+    Call { f: u32, from: u32, count: u32 },
+    Known { which: Known, from: u32, count: u32 },
+    /// `sprintf`, with the number of its format if that is constant.
+    Sprintf { shape: u32, from: u32, count: u32 },
+    /// `getline`: from where, and into what if not the record.
+    Read { from: Source, name: u32, into: u32 },
+}
+
+@derive(Copy, Eq)
+enum Source { Main, File, Command }
+
+/// What a node gives. `Any` is only known when it runs.
+@derive(Copy, Eq)
+enum Gives { Number, Text, Any }
+
+@derive(Copy, Eq)
+enum Target { Out, File, Append, Command }
+
+enum Do {
+    Expr { e: u32 },
+    /// `calm` if nothing in the arguments can print by itself.
+    Print { from: u32, count: u32, to: Target, name: u32, calm: bool },
+    Printf { shape: u32, from: u32, count: u32, to: Target, name: u32, calm: bool },
+    If { cond: u32, yes: u32, no: u32 },
+    While { cond: u32, body: u32 },
+    DoWhile { body: u32, cond: u32 },
+    For { first: u32, cond: u32, step: u32, body: u32 },
+    ForIn { name: u32, array: u32, body: u32 },
+    Block { of: Vec<u32> },
+    Next,
+    NextFile,
+    Exit { e: u32 },
+    Return { e: u32 },
+    Break,
+    Continue,
+    Delete { array: u32, key: u32 },
+    Clear { array: u32 },
+}
+
+/// A pattern and what to do. A range has its own switch.
+@derive(Copy)
+struct Rule { from: u32, to: u32, range: u32, body: u32 }
+
+struct Function { name: str, params: Vec<str>, arrays: Vec<bool>, scalars: Vec<bool>, body: u32 }
+
+pub struct Program {
+    exprs: Vec<Expr>
+    gives: Vec<Gives>
+    dos: Vec<Do>
+    /// Arguments, one list behind the other.
+    lists: Vec<u32>
+    texts: Vec<std.bytes.Bytes>
+    /// What each constant text is as a number.
+    values: Vec<f64>
+    regexes: Vec<gabsed.Regex>
+    shapes: Vec<Shape>
+    names: Vec<str>
+    arrays: Vec<bool>
+    functions: Vec<Function>
+    weights: Vec<u64>
+    begin: Vec<u32>
+    end: Vec<u32>
+    rules: Vec<Rule>
+    ranges: u64
+    wide: bool
+}
+
+struct Parser {
+    words: Vec<Word>
+    at: u64
+    p: Program
+    scalars: Vec<bool>
+    /// The function that is being read.
+    inside: Option<u64>
+    /// Inside `print` a `>` is for the output.
+    printing: bool
+    /// Inside the head of `for (`, `in` belongs to the loop.
+    loops: u64
+}
+
+priv fn Parser.word(s: Parser) -> view Word { s.words[s.at] }
+
+priv fn Parser.is(s: Parser, sign: str) -> bool { s.words[s.at].sort is .Sign && s.words[s.at].text == sign }
+
+priv fn Parser.is_key(s: Parser, key: str) -> bool { s.words[s.at].sort is .Keyword && s.words[s.at].text == key }
+
+priv fn Parser.take(mut s: Parser, sign: str) -> bool {
+    if s.is(sign) {
+        s.at += 1
+        return true
+    }
+    false
+}
+
+priv fn Parser.wrong(s: Parser) -> Stop {
+    let w = s.words[s.at]
+    let what: str = match w.sort {
+        .End => "the end of the program",
+        .Line => "the end of the line",
+        .Number => "a number",
+        .Text => "a string",
+        .Pattern => "a pattern",
+        _ => w.text.clone(),
+    }
+    Stop { why: "line ${w.line}: ${what} doesn't belong here" }
+}
+
+priv fn Parser.want(mut s: Parser, sign: str) fails { Stop } { if !s.take(sign) { fail s.wrong() } }
+
+priv fn Parser.lines(mut s: Parser) { while s.words[s.at].sort is .Line { s.at += 1 } }
+
+priv fn Parser.ends(mut s: Parser) { while s.words[s.at].sort is .Line || s.is(";") { s.at += 1 } }
+
+priv fn Parser.add(mut s: Parser, e: Expr, gives: Gives) -> u32 {
+    s.p.exprs.push(e)
+    s.p.gives.push(gives)
+    (s.p.exprs.len() - 1).to_u32()
+}
+
+priv fn Parser.gives(s: Parser, e: u32) -> Gives { s.p.gives[e.to_u64()] }
+
+priv fn Parser.act(mut s: Parser, move d: Do) -> u32 {
+    s.p.dos.push(move d)
+    (s.p.dos.len() - 1).to_u32()
+}
+
+priv fn Parser.text(mut s: Parser, d: [u8]) -> u32 {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(d)
+    s.p.texts.push(move b)
+    s.p.values.push(number_of(d))
+    s.add(.Text { at: (s.p.texts.len() - 1).to_u32() }, .Text)
+}
+
+priv fn Parser.regex(mut s: Parser, d: [u8]) -> u32 fails { Stop } {
+    s.p.regexes.push(pattern(d, s.p.wide)?)
+    (s.p.regexes.len() - 1).to_u32()
+}
+
+fn pattern(d: [u8], wide: bool) -> gabsed.Regex fails { Stop } {
+    gabsed.compile(d, .Awk, gabsed.Options { wide }) catch { gabsed.Bad { why } => { fail Stop { why: "the pattern /${std.text.from_utf8_lossy(d)}/ is refused: ${why}" } } }
+}
+
+/// The number of a name. A function's own names hide the others.
+priv fn Parser.name(mut s: Parser, name: str) -> u32 fails { Stop } {
+    if s.inside is .Some(f) {
+        let own = s.p.functions[f].params
+        for i in 0..own.len() { if own[i] == name { return OWN | i.to_u32() } }
+    }
+    for i in 0..s.p.names.len() { if s.p.names[i] == name { return i.to_u32() } }
+    for f in s.p.functions { if f.name == name { fail Stop { why: "line ${s.words[s.at].line}: ${name} is a function and can't be a variable" } } }
+    s.p.names.push(name.clone())
+    s.p.arrays.push(false)
+    s.scalars.push(false)
+    (s.p.names.len() - 1).to_u32()
+}
+
+/// Notes that a name is used as an array, or as a plain variable. It can't be both.
+priv fn Parser.mark(mut s: Parser, name: u32, array: bool) fails { Stop } {
+    let clash = false
+    let shown = ""
+    if name & OWN != 0 {
+        let i = (name & ~OWN).to_u64()
+        let f = s.inside ?? 0
+        if array { s.p.functions[f].arrays[i] = true } else { s.p.functions[f].scalars[i] = true }
+        clash = s.p.functions[f].arrays[i] && s.p.functions[f].scalars[i]
+        shown = s.p.functions[f].params[i].clone()
+    } else {
+        let i = name.to_u64()
+        if array { s.p.arrays[i] = true } else { s.scalars[i] = true }
+        clash = s.p.arrays[i] && s.scalars[i]
+        shown = s.p.names[i].clone()
+    }
+    if clash { fail Stop { why: "line ${s.words[s.at].line}: ${shown} is used as an array and as a plain variable" } }
+}
+
+fn parse(text: [u8], wide: bool) -> Program fails { Stop } {
+    let words = cut(text)?
+    let p = Program { exprs: [], gives: [], dos: [], lists: [], texts: [], values: [], regexes: [], shapes: [], names: [], arrays: [], functions: [], weights: [], begin: [], end: [], rules: [], ranges: 0, wide }
+    let s = Parser { words, at: 0, p, scalars: [], inside: .None, printing: false, loops: 0 }
+    for i in 0..NAMES.len() {
+        let array = i == ENVIRON.to_u64() || i == ARGV.to_u64()
+        s.p.names.push(NAMES[i].clone())
+        s.p.arrays.push(array)
+        s.scalars.push(!array)
+    }
+    s.functions()?
+    s.ends()
+    while !(s.words[s.at].sort is .End) {
+        s.item()?
+        s.ends()
+    }
+    s.settle()?
+    s.p.weights = weights(s.p)
+    move s.p
+}
+
+/// Finds all functions and their parameters first, because one may be called before it is defined.
+priv fn Parser.functions(mut s: Parser) fails { Stop } {
+    let i: u64 = 0
+    while i + 2 < s.words.len() {
+        if !(s.words[i].sort is .Keyword && (s.words[i].text == "function" || s.words[i].text == "func")) {
+            i += 1
+            continue
+        }
+        let f = Function { name: s.words[i + 1].text.clone(), params: [], arrays: [], scalars: [], body: 0 }
+        s.at = i + 1
+        if !(s.words[i + 1].sort is .Called || s.words[i + 1].sort is .Name) { fail s.wrong() }
+        for other in s.p.functions { if other.name == f.name { fail Stop { why: "line ${s.words[i].line}: the function ${f.name} is there twice" } } }
+        s.at = i + 2
+        s.want("(")?
+        while !s.is(")") {
+            s.lines()
+            if !(s.word().sort is .Name) { fail s.wrong() }
+            f.params.push(s.words[s.at].text.clone())
+            f.arrays.push(false)
+            f.scalars.push(false)
+            s.at += 1
+            s.lines()
+            if !s.is(")") { s.want(",")? }
+            s.lines()
+        }
+        i = s.at
+        s.p.functions.push(move f)
+    }
+    s.at = 0
+}
+
+priv fn Parser.item(mut s: Parser) fails { Stop } {
+    if s.is_key("function") || s.is_key("func") {
+        let name = s.words[s.at + 1].text.clone()
+        while !s.is(")") { s.at += 1 }
+        s.at += 1
+        s.lines()
+        let k: u64 = 0
+        while s.p.functions[k].name != name { k += 1 }
+        s.inside = .Some(k)
+        let body = s.block()?
+        s.p.functions[k].body = body
+        s.inside = .None
+        return
+    }
+    if s.is_key("BEGIN") || s.is_key("END") {
+        let begin = s.is_key("BEGIN")
+        s.at += 1
+        s.lines()
+        let body = s.block()?
+        if begin { s.p.begin.push(body) } else { s.p.end.push(body) }
+        return
+    }
+    let rule = Rule { from: NOTHING, to: NOTHING, range: 0, body: NOTHING }
+    if !s.is("{") {
+        rule.from = s.expr()?
+        if s.take(",") {
+            s.lines()
+            rule.to = s.expr()?
+            rule.range = s.p.ranges.to_u32()
+            s.p.ranges += 1
+        }
+    }
+    if s.is("{") { rule.body = s.block()? } else if !(s.word().sort is .Line || s.word().sort is .End || s.is(";")) { fail s.wrong() }
+    s.p.rules.push(rule)
+}
+
+priv fn Parser.block(mut s: Parser) -> u32 fails { Stop } {
+    s.want("{")?
+    let of: Vec<u32> = []
+    s.ends()
+    while !s.take("}") {
+        of.push(s.statement()?)
+        s.ends()
+    }
+    s.act(.Block { of })
+}
+
+/// The end of a simple statement.
+priv fn Parser.finish(mut s: Parser) fails { Stop } {
+    if s.is("}") || s.word().sort is .End { return }
+    if s.word().sort is .Line || s.is(";") {
+        s.at += 1
+        return
+    }
+    fail s.wrong()
+}
+
+/// The statement that `if`, `while` and their like go with. It may be just a `;`.
+priv fn Parser.body(mut s: Parser) -> u32 fails { Stop } {
+    s.lines()
+    if s.take(";") { return s.act(.Block { of: [] }) }
+    s.statement()?
+}
+
+priv fn Parser.statement(mut s: Parser) -> u32 fails { Stop } {
+    if s.is("{") { return s.block()? }
+    if s.word().sort is .Keyword {
+        let key = s.word().text.clone()
+        s.at += 1
+        match key {
+            "if" => {
+                s.want("(")?
+                let cond = s.expr()?
+                s.want(")")?
+                let yes = s.body()?
+                let back = s.at
+                s.ends()
+                if s.is_key("else") {
+                    s.at += 1
+                    let no = s.body()?
+                    return s.act(.If { cond, yes, no })
+                }
+                s.at = back
+                return s.act(.If { cond, yes, no: NOTHING })
+            }
+            "while" => {
+                s.want("(")?
+                let cond = s.expr()?
+                s.want(")")?
+                let body = s.body()?
+                return s.act(.While { cond, body })
+            }
+            "do" => {
+                let body = s.body()?
+                s.ends()
+                if !s.is_key("while") { fail s.wrong() }
+                s.at += 1
+                s.want("(")?
+                let cond = s.expr()?
+                s.want(")")?
+                s.finish()?
+                return s.act(.DoWhile { body, cond })
+            }
+            "for" => return s.loop_over()?,
+            "break" | "continue" | "next" | "nextfile" => {
+                if (key == "next" || key == "nextfile") && s.p.begin.len() + s.p.end.len() > 0 && s.in_begin() { fail Stop { why: "line ${s.word().line}: ${key} can't be used in BEGIN or END" } }
+                s.finish()?
+                return s.act(match key {
+                    "break" => .Break,
+                    "continue" => .Continue,
+                    "next" => .Next,
+                    _ => .NextFile,
+                })
+            }
+            "exit" | "return" => {
+                if key == "return" && s.inside is .None { fail Stop { why: "line ${s.word().line}: return is only for functions" } }
+                let e = if s.word().sort is .Line || s.word().sort is .End || s.is(";") || s.is("}") { NOTHING } else { s.expr()? }
+                s.finish()?
+                return s.act(if key == "exit" { .Exit { e } } else { .Return { e } })
+            }
+            "delete" => {
+                if !(s.word().sort is .Name) { fail s.wrong() }
+                let text = s.word().text.clone()
+                let array = s.name(text)?
+                s.mark(array, true)?
+                s.at += 1
+                if s.take("[") {
+                    let key = s.keys("]")?
+                    s.finish()?
+                    return s.act(.Delete { array, key })
+                }
+                s.finish()?
+                return s.act(.Clear { array })
+            }
+            "print" | "printf" => {
+                let d = s.output(key == "printf")?
+                s.finish()?
+                return d
+            }
+            "getline" => s.at -= 1,
+            _ => {
+                s.at -= 1
+                fail s.wrong()
+            }
+        }
+    }
+    let e = s.expr()?
+    s.finish()?
+    s.act(.Expr { e })
+}
+
+/// Whether the block that is being read belongs to BEGIN or END. That is so if no rule or function was started.
+priv fn Parser.in_begin(s: Parser) -> bool {
+    if s.inside is .Some(_) { return false }
+    let depth: u64 = 0
+    let k = s.at
+    while k > 0 {
+        k -= 1
+        if s.words[k].sort is .Sign {
+            if s.words[k].text == "}" { depth += 1 } else if s.words[k].text == "{" {
+                if depth == 0 { if k > 0 && s.words[k - 1].sort is .Keyword { if s.words[k - 1].text == "BEGIN" || s.words[k - 1].text == "END" { return true } } } else { depth -= 1 }
+            }
+        }
+    }
+    false
+}
+
+priv fn Parser.loop_over(mut s: Parser) -> u32 fails { Stop } {
+    s.want("(")?
+    if s.word().sort is .Name && s.words[s.at + 1].sort is .Keyword && s.words[s.at + 1].text == "in" && s.words[s.at + 2].sort is .Name && s.words[s.at + 3].sort is .Sign && s.words[s.at + 3].text == ")" {
+        let (one, all) = (s.words[s.at].text.clone(), s.words[s.at + 2].text.clone())
+        let name = s.name(one)?
+        s.mark(name, false)?
+        let array = s.name(all)?
+        s.mark(array, true)?
+        s.at += 4
+        let body = s.body()?
+        return s.act(.ForIn { name, array, body })
+    }
+    let first = if s.is(";") { NOTHING } else {
+        let e = s.expr()?
+        s.act(.Expr { e })
+    }
+    s.want(";")?
+    s.lines()
+    let cond = if s.is(";") { NOTHING } else { s.expr()? }
+    s.want(";")?
+    s.lines()
+    let step = if s.is(")") { NOTHING } else {
+        let e = s.expr()?
+        s.act(.Expr { e })
+    }
+    s.want(")")?
+    let body = s.body()?
+    s.act(.For { first, cond, step, body })
+}
+
+/// Expressions up to a closing sign, as one list.
+priv fn Parser.list(mut s: Parser, close: str) -> (u32, u32) fails { Stop } {
+    let all: Vec<u32> = []
+    s.lines()
+    while !s.take(close) {
+        all.push(s.expr()?)
+        s.lines()
+        if s.take(",") { s.lines() } else if !s.is(close) { fail s.wrong() }
+    }
+    s.keep(all)
+}
+
+priv fn Parser.keep(mut s: Parser, all: Vec<u32>) -> (u32, u32) {
+    let from = s.p.lists.len().to_u32()
+    s.p.lists.append_copy(all)
+    (from, all.len().to_u32())
+}
+
+/// The subscripts of an array.
+priv fn Parser.keys(mut s: Parser, close: str) -> u32 fails { Stop } {
+    let was = s.printing
+    s.printing = false
+    let (from, count) = s.list(close)?
+    s.printing = was
+    if count == 0 {
+        s.at -= 1
+        fail s.wrong()
+    }
+    if count == 1 { s.p.lists[from.to_u64()] } else { s.add(.Keys { from, count }, .Text) }
+}
+
+priv fn Parser.output(mut s: Parser, shaped: bool) -> u32 fails { Stop } {
+    let from: u32 = 0
+    let count: u32 = 0
+    let line = s.word().line
+    // Parentheses around all of the arguments are not part of them.
+    let wrapped = false
+    if s.is("(") {
+        let depth: u64 = 0
+        let k = s.at
+        loop {
+            if s.words[k].sort is .End { break }
+            if s.words[k].sort is .Sign {
+                if s.words[k].text == "(" { depth += 1 }
+                if s.words[k].text == ")" {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+            }
+            k += 1
+        }
+        if k + 1 < s.words.len() {
+            let w = s.words[k + 1]
+            wrapped = w.sort is .Line || w.sort is .End || (w.sort is .Sign && (w.text == ";" || w.text == "}" || w.text == ">" || w.text == ">>" || w.text == "|"))
+        }
+    }
+    if wrapped {
+        s.at += 1
+        let (a, b) = s.list(")")?
+        from = a
+        count = b
+    } else {
+        s.printing = true
+        let all: Vec<u32> = []
+        while !(s.word().sort is .Line || s.word().sort is .End || s.is(";") || s.is("}") || s.is(">") || s.is(">>") || s.is("|")) {
+            all.push(s.expr()?)
+            if !s.take(",") { break }
+            s.lines()
+        }
+        s.printing = false
+        let (a, b) = s.keep(all)
+        from = a
+        count = b
+    }
+    let to: Target = if s.take(">") { .File } else if s.take(">>") { .Append } else if s.take("|") { .Command } else { .Out }
+    let name = if to is .Out { NOTHING } else {
+        s.printing = true
+        let e = s.join()?
+        s.printing = false
+        e
+    }
+    let all: Vec<u32> = []
+    s.p.visit_list(from, count, mut all)
+    let calm = to is .Out
+    for e in all {
+        match s.p.exprs[e.to_u64()] {
+            .Call { .. } | .Read { .. } | .Known { which: .System, .. } | .Known { which: .Close, .. } | .Known { which: .Flush, .. } => calm = false,
+            _ => {}
+        }
+    }
+    if !shaped { return s.act(.Print { from, count, to, name, calm }) }
+    if count == 0 { fail Stop { why: "line ${line}: printf needs a format" } }
+    let first = s.p.lists[from.to_u64()]
+    let shape = s.shape(first, count - 1)?
+    s.act(.Printf { shape, from, count, to, name, calm })
+}
+
+/// Takes a constant format apart and counts its arguments. Any other is looked at when it is used.
+priv fn Parser.shape(mut s: Parser, e: u32, given: u32) -> u32 fails { Stop } {
+    let .Text { at } = s.p.exprs[e.to_u64()] else { return NOTHING }
+    let x = shape_of(s.p.texts[at.to_u64()].view_of()) catch { Stop { why } => { fail Stop { why: "line ${s.word().line}: ${why}" } } }
+    if x.needs > given.to_u64() { fail Stop { why: "line ${s.word().line}: a format wants ${x.needs} arguments and gets ${given}" } }
+    s.p.shapes.push(move x)
+    (s.p.shapes.len() - 1).to_u32()
+}
+
+priv fn Parser.is_place(s: Parser, e: u32) -> bool {
+    match s.p.exprs[e.to_u64()] {
+        .Var { .. } | .Field { .. } | .FieldOf { .. } | .Element { .. } => true,
+        _ => false,
+    }
+}
+
+/// Checks that something can be assigned to.
+priv fn Parser.place(mut s: Parser, e: u32) fails { Stop } {
+    if !s.is_place(e) { fail s.wrong() }
+    if s.p.exprs[e.to_u64()] is .Var { name } { s.mark(name, false)? }
+}
+
+fn Parser.expr(mut s: Parser) -> u32 fails { Stop } {
+    let left = s.choice()?
+    let w = s.words[s.at]
+    if !(w.sort is .Sign) || !w.text.ends_with("=") || w.text == "==" || w.text == "<=" || w.text == ">=" || w.text == "!=" { return left }
+    let sign = w.text.byte(0)
+    // `a && b = 1` assigns to b: what stands right before the = is the place.
+    if !s.is_place(left) { return s.assign_inside(left)? }
+    s.place(left)?
+    s.at += 1
+    s.lines()
+    let e = s.expr()?
+    s.assigned(sign, left, e)
+}
+
+priv fn Parser.assigned(mut s: Parser, sign: u8, to: u32, e: u32) -> u32 {
+    if sign == '=' {
+        let gives = s.gives(e)
+        return s.add(.Assign { to, e }, gives)
+    }
+    let op: Op = match sign {
+        '+' => .Add,
+        '-' => .Sub,
+        '*' => .Mul,
+        '/' => .Div,
+        '%' => .Mod,
+        _ => .Pow,
+    }
+    s.add(.Update { op, to, e }, .Number)
+}
+
+/// `1 && x = 2`, `!x = y`, `a ~ b = c`: the assignment binds to the last operand.
+priv fn Parser.assign_inside(mut s: Parser, left: u32) -> u32 fails { Stop } {
+    let k = left.to_u64()
+    let last = match s.p.exprs[k] {
+        .And { b, .. } | .Or { b, .. } | .Compare { b, .. } => b,
+        .Not { e } | .Minus { e } => e,
+        .Choice { b, .. } => b,
+        _ => fail s.wrong(),
+    }
+    if !s.is_place(last) {
+        let e = s.assign_inside(last)?
+        s.replace_last(k, e)
+        return left
+    }
+    s.place(last)?
+    let sign = s.words[s.at].text.byte(0)
+    s.at += 1
+    s.lines()
+    let e = s.expr()?
+    let done = s.assigned(sign, last, e)
+    s.replace_last(k, done)
+    left
+}
+
+priv fn Parser.replace_last(mut s: Parser, k: u64, e: u32) {
+    s.p.exprs[k] = match s.p.exprs[k] {
+        .And { a, .. } => .And { a, b: e },
+        .Or { a, .. } => .Or { a, b: e },
+        .Compare { cond, a, .. } => .Compare { cond, a, b: e },
+        .Not { .. } => .Not { e },
+        .Minus { .. } => .Minus { e },
+        .Choice { cond, a, .. } => .Choice { cond, a, b: e },
+        other => other,
+    }
+}
+
+priv fn Parser.choice(mut s: Parser) -> u32 fails { Stop } {
+    let cond = s.or()?
+    if !s.take("?") { return cond }
+    s.lines()
+    let a = s.expr()?
+    s.lines()
+    s.want(":")?
+    s.lines()
+    let b = s.expr()?
+    let gives: Gives = if s.gives(a) == s.gives(b) { s.gives(a) } else { .Any }
+    s.add(.Choice { cond, a, b }, gives)
+}
+
+priv fn Parser.or(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.and()?
+    while s.take("||") {
+        s.lines()
+        let b = s.and()?
+        a = s.add(.Or { a, b }, .Number)
+    }
+    a
+}
+
+priv fn Parser.and(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.member()?
+    while s.take("&&") {
+        s.lines()
+        let b = s.member()?
+        a = s.add(.And { a, b }, .Number)
+    }
+    a
+}
+
+priv fn Parser.member(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.matching()?
+    while s.is_key("in") {
+        s.at += 1
+        a = s.in_array(a)?
+    }
+    a
+}
+
+priv fn Parser.in_array(mut s: Parser, key: u32) -> u32 fails { Stop } {
+    if !(s.word().sort is .Name) { fail s.wrong() }
+    let text = s.word().text.clone()
+    let array = s.name(text)?
+    s.mark(array, true)?
+    s.at += 1
+    s.add(.In { array, key }, .Number)
+}
+
+priv fn Parser.matching(mut s: Parser) -> u32 fails { Stop } {
+    let e = s.comparison()?
+    while s.is("~") || s.is("!~") {
+        let not = s.is("!~")
+        s.at += 1
+        e = s.match_with(e, not)?
+    }
+    e
+}
+
+/// The right side of a `~`.
+priv fn Parser.match_with(mut s: Parser, e: u32, not: bool) -> u32 fails { Stop } {
+    let right = s.comparison()?
+    if s.known_pattern(right)? is .Some(re) { return s.add(.Matches { e, re, not }, .Number) }
+    s.add(.MatchesText { e, pattern: right, not }, .Number)
+}
+
+/// The pattern that a node spells out: `/x/` or `"x"`.
+priv fn Parser.known_pattern(mut s: Parser, e: u32) -> Option<u32> fails { Stop } {
+    match s.p.exprs[e.to_u64()] {
+        .Pattern { re } => .Some(re),
+        .Text { at } => {
+            let text = s.p.texts[at.to_u64()].clone()
+            .Some(s.regex(text.view_of())?)
+        }
+        .Group { e } => s.known_pattern(e)?,
+        _ => .None,
+    }
+}
+
+priv fn Parser.comparison(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.piped()?
+    let cond: Test = if s.is("<") { .Less } else if s.is("<=") { .LessEqual } else if s.is("==") { .Equal } else if s.is("!=") { .NotEqual } else if s.is(">") && !s.printing { .Greater } else if s.is(">=") { .GreaterEqual } else { return a }
+    s.at += 1
+    let b = s.piped()?
+    s.add(.Compare { cond, a, b }, .Number)
+}
+
+/// Text that goes into `| getline`.
+priv fn Parser.piped(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.join()?
+    while s.is("|") && s.words[s.at + 1].sort is .Keyword && s.words[s.at + 1].text == "getline" {
+        s.at += 2
+        let into = s.read_into()?
+        a = s.add(.Read { from: .Command, name: a, into }, .Number)
+    }
+    a
+}
+
+/// The place that `getline` fills, if one is named.
+priv fn Parser.read_into(mut s: Parser) -> u32 fails { Stop } {
+    if !(s.word().sort is .Name || s.is("$$")) { return NOTHING }
+    let e = s.primary()?
+    s.place(e)?
+    e
+}
+
+/// Whether a word can start one more operand to be joined.
+priv fn Parser.starts(s: Parser) -> bool {
+    let w = s.words[s.at]
+    match w.sort {
+        .Number | .Text | .Pattern | .Name | .Called | .Known => true,
+        .Sign => w.text == "$$" || w.text == "!" || w.text == "(" || w.text == "-" || w.text == "+" || w.text == "++" || w.text == "--",
+        _ => false,
+    }
+}
+
+priv fn Parser.join(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.sum()?
+    while s.starts() {
+        let b = s.sum()?
+        a = s.add(.Join { a, b }, .Text)
+    }
+    a
+}
+
+priv fn Parser.sum(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.product()?
+    loop {
+        let op: Op = if s.is("+") { .Add } else if s.is("-") { .Sub } else { return a }
+        s.at += 1
+        let b = s.product()?
+        a = s.add(.Math { op, a, b }, .Number)
+    }
+}
+
+priv fn Parser.product(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.unary()?
+    loop {
+        let op: Op = if s.is("*") { .Mul } else if s.is("/") { .Div } else if s.is("%") { .Mod } else { return a }
+        s.at += 1
+        let b = s.unary()?
+        a = s.add(.Math { op, a, b }, .Number)
+    }
+}
+
+priv fn Parser.unary(mut s: Parser) -> u32 fails { Stop } {
+    if s.take("!") {
+        let e = s.unary()?
+        return s.add(.Not { e }, .Number)
+    }
+    if s.take("-") {
+        let e = s.unary()?
+        if s.p.exprs[e.to_u64()] is .Number { x } { return s.add(.Number { x: -x }, .Number) }
+        return s.add(.Minus { e }, .Number)
+    }
+    if s.take("+") {
+        let e = s.unary()?
+        return s.add(.Plus { e }, .Number)
+    }
+    s.power()?
+}
+
+priv fn Parser.power(mut s: Parser) -> u32 fails { Stop } {
+    let a = s.primary()?
+    if !s.take("^") { return a }
+    // Right to left, and a sign may stand in front: 2^-1.
+    let b = if s.is("-") || s.is("+") || s.is("!") { s.unary()? } else { s.power()? }
+    s.add(.Math { op: .Pow, a, b }, .Number)
+}
+
+/// An operand with `++` and `--` around it.
+priv fn Parser.primary(mut s: Parser) -> u32 fails { Stop } {
+    if s.is("++") || s.is("--") {
+        let by = if s.is("++") { 1.0 } else { -1.0 }
+        s.at += 1
+        let to = s.operand()?
+        s.place(to)?
+        return s.add(.Step { to, by, after: false }, .Number)
+    }
+    let e = s.operand()?
+    if (s.is("++") || s.is("--")) && s.is_place(e) {
+        let by = if s.is("++") { 1.0 } else { -1.0 }
+        s.place(e)?
+        s.at += 1
+        return s.add(.Step { to: e, by, after: true }, .Number)
+    }
+    e
+}
+
+priv fn Parser.operand(mut s: Parser) -> u32 fails { Stop } {
+    let sort = s.word().sort
+    let text = s.word().text.clone()
+    match sort {
+        .Number => {
+            let x = s.word().number
+            s.at += 1
+            return s.add(.Number { x }, .Number)
+        }
+        .Text => {
+            let d = s.word().bytes.clone()
+            s.at += 1
+            return s.text(d)
+        }
+        .Pattern => {
+            let d = s.word().bytes.clone()
+            let re = s.regex(d)?
+            s.at += 1
+            return s.add(.Pattern { re }, .Number)
+        }
+        .Name => {
+            let name = s.name(text)?
+            s.at += 1
+            if s.is("[") {
+                s.mark(name, true)?
+                s.at += 1
+                let key = s.keys("]")?
+                return s.add(.Element { array: name, key }, .Any)
+            }
+            return s.add(.Var { name }, .Any)
+        }
+        .Called => return s.call(text)?,
+        .Known => return s.known(text)?,
+        .Keyword => if text == "getline" {
+            s.at += 1
+            let into = s.read_into()?
+            if s.take("<") {
+                let name = s.primary()?
+                return s.add(.Read { from: .File, name, into }, .Number)
+            }
+            return s.add(.Read { from: .Main, name: NOTHING, into }, .Number)
+        }
+        .Sign => {
+            if s.take("$$") {
+                let e = if s.is("++") || s.is("--") { s.primary()? } else if s.is("-") || s.is("+") || s.is("!") { s.unary()? } else { s.operand()? }
+                if s.p.exprs[e.to_u64()] is .Number { x } {
+                    if x < 0.0 { fail Stop { why: "line ${s.word().line}: there is no field ${x.to_i64()}" } }
+                    if x < 1_000_000.0 { return s.add(.Field { n: x.to_u32() }, .Any) }
+                }
+                return s.add(.FieldOf { e }, .Any)
+            }
+            if s.take("(") {
+                let was = s.printing
+                s.printing = false
+                let e = s.expr()?
+                if s.is(",") {
+                    // (a, b) in array
+                    let all: Vec<u32> = [e]
+                    while s.take(",") {
+                        s.lines()
+                        all.push(s.expr()?)
+                    }
+                    s.want(")")?
+                    s.printing = was
+                    if !s.is_key("in") { fail s.wrong() }
+                    let (from, count) = s.keep(all)
+                    return s.add(.Keys { from, count }, .Text)
+                }
+                s.want(")")?
+                s.printing = was
+                let gives = s.gives(e)
+                return s.add(.Group { e }, gives)
+            }
+        }
+        _ => {}
+    }
+    fail s.wrong()
+}
+
+priv fn Parser.call(mut s: Parser, name: str) -> u32 fails { Stop } {
+    let f = NOTHING
+    for i in 0..s.p.functions.len() { if s.p.functions[i].name == name { f = i.to_u32() } }
+    if f == NOTHING { fail Stop { why: "line ${s.word().line}: there is no function ${name}" } }
+    s.at += 2
+    let was = s.printing
+    s.printing = false
+    let (from, count) = s.list(")")?
+    s.printing = was
+    if count.to_u64() > s.p.functions[f.to_u64()].params.len() { fail Stop { why: "line ${s.word().line}: ${name} takes ${s.p.functions[f.to_u64()].params.len()} arguments and gets ${count}" } }
+    s.add(.Call { f, from, count }, .Any)
+}
+
+priv fn Parser.known(mut s: Parser, name: str) -> u32 fails { Stop } {
+    let line = s.word().line
+    s.at += 1
+    let from: u32 = 0
+    let count: u32 = 0
+    if s.is("(") {
+        s.at += 1
+        let was = s.printing
+        s.printing = false
+        let (a, b) = s.list(")")?
+        s.printing = was
+        from = a
+        count = b
+    } else if name != "length" { fail s.wrong() }
+    let (which, least, most, gives): (Known, u32, u32, Gives) = match name {
+        "length" => (.Length, 0, 1, .Number),
+        "substr" => (.Substr, 2, 3, .Text),
+        "index" => (.Index, 2, 2, .Number),
+        "split" => (.Split, 2, 3, .Number),
+        "sub" => (.Sub, 2, 3, .Number),
+        "gsub" => (.Gsub, 2, 3, .Number),
+        "match" => (.Match, 2, 2, .Number),
+        "sprintf" => (.Sprintf, 1, 1_000_000, .Text),
+        "sin" => (.Sin, 1, 1, .Number),
+        "cos" => (.Cos, 1, 1, .Number),
+        "atan2" => (.Atan2, 2, 2, .Number),
+        "exp" => (.Exp, 1, 1, .Number),
+        "log" => (.Log, 1, 1, .Number),
+        "sqrt" => (.Sqrt, 1, 1, .Number),
+        "int" => (.Int, 1, 1, .Number),
+        "rand" => (.Rand, 0, 0, .Number),
+        "srand" => (.Srand, 0, 1, .Number),
+        "tolower" => (.Lower, 1, 1, .Text),
+        "toupper" => (.Upper, 1, 1, .Text),
+        "system" => (.System, 1, 1, .Number),
+        "close" => (.Close, 1, 1, .Number),
+        _ => (.Flush, 0, 1, .Number),
+    }
+    if count < least || count > most { fail Stop { why: "line ${line}: ${name} can't take ${count} arguments" } }
+    // A pattern is kept as it is, and a text that serves as one becomes one.
+    let slot: Option<u32> = match which {
+        .Sub | .Gsub => .Some(0u32),
+        .Match => .Some(1u32),
+        .Split => if count == 3 { .Some(2u32) } else { .None },
+        _ => .None,
+    }
+    if slot is .Some(k) {
+        let e = s.p.lists[(from + k).to_u64()]
+        let split = which is .Split && !(s.p.exprs[e.to_u64()] is .Pattern { .. })
+        if !split { if s.known_pattern(e)? is .Some(re) {
+            let node = s.add(.Pattern { re }, .Number)
+            s.p.lists[(from + k).to_u64()] = node
+        } }
+    }
+    if which is .Split {
+        let .Var { name } = s.p.exprs[s.p.lists[(from + 1).to_u64()].to_u64()] else { fail Stop { why: "line ${line}: split needs an array" } }
+        s.mark(name, true)?
+    }
+    if (which is .Sub || which is .Gsub) && count == 3 {
+        let e = s.p.lists[(from + 2).to_u64()]
+        if s.p.exprs[e.to_u64()] is .Var { name } { s.mark(name, false)? }
+    }
+    if which is .Sprintf {
+        let shape = s.shape(s.p.lists[from.to_u64()], count - 1)?
+        return s.add(.Sprintf { shape, from, count }, .Text)
+    }
+    s.add(.Known { which, from, count }, gives)
+}
+
+/// Finds out which names passed to functions are arrays, until nothing changes.
+priv fn Parser.settle(mut s: Parser) fails { Stop } {
+    let more = true
+    while more {
+        more = false
+        for owner in 0..s.p.functions.len() + 1 {
+            // Calls in the rules belong to no function.
+            let calls = s.calls_in(owner)
+            for (f, k, name) in calls {
+                let array = s.p.functions[f].arrays[k]
+                if name & OWN != 0 {
+                    let i = (name & ~OWN).to_u64()
+                    if array && !s.p.functions[owner].arrays[i] {
+                        s.p.functions[owner].arrays[i] = true
+                        more = true
+                    }
+                    if !array && s.p.functions[owner].arrays[i] {
+                        s.p.functions[f].arrays[k] = true
+                        more = true
+                    }
+                } else {
+                    let i = name.to_u64()
+                    if array && !s.p.arrays[i] {
+                        s.p.arrays[i] = true
+                        more = true
+                    }
+                    if !array && s.p.arrays[i] {
+                        s.p.functions[f].arrays[k] = true
+                        more = true
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..s.p.names.len() { if s.p.arrays[i] && s.scalars[i] { fail Stop { why: "${s.p.names[i]} is used as an array and as a plain variable" } } }
+    for f in s.p.functions { for i in 0..f.params.len() { if f.arrays[i] && f.scalars[i] { fail Stop { why: "in ${f.name}, ${f.params[i]} is used as an array and as a plain variable" } } } }
+    for owner in 0..s.p.functions.len() + 1 { s.p.check_uses(owner)? }
+}
+
+/// Every call within a function, or within the rules for the number behind the last one: whom it calls, and which plain
+/// names it passes in which place.
+priv fn Parser.calls_in(s: Parser, owner: u64) -> Vec<(u64, u64, u32)> {
+    let out: Vec<(u64, u64, u32)> = []
+    for e in s.p.exprs_of(owner) {
+        let .Call { f, from, count } = s.p.exprs[e.to_u64()] else { continue }
+        for k in 0..count { if s.p.exprs[s.p.lists[(from + k).to_u64()].to_u64()] is .Var { name } { out.push((f.to_u64(), k.to_u64(), name)) } }
+    }
+    out
+}
+
+/// All expressions within a function, or within the rules for the number behind the last one.
+fn Program.exprs_of(p: Program, owner: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if owner < p.functions.len() { p.visit_do(p.functions[owner].body, mut out) } else {
+        for b in p.begin { p.visit_do(b, mut out) }
+        for b in p.end { p.visit_do(b, mut out) }
+        for r in p.rules {
+            p.visit(r.from, mut out)
+            p.visit(r.to, mut out)
+            p.visit_do(r.body, mut out)
+        }
+    }
+    out
+}
+
+fn Program.visit_do(p: Program, d: u32, mut out: Vec<u32>) {
+    if d == NOTHING { return }
+    match p.dos[d.to_u64()] {
+        .Expr { e } | .Exit { e } | .Return { e } => p.visit(e, mut out),
+        .Print { from, count, name, .. } | .Printf { from, count, name, .. } => {
+            p.visit_list(from, count, mut out)
+            p.visit(name, mut out)
+        }
+        .If { cond, yes, no } => {
+            p.visit(cond, mut out)
+            p.visit_do(yes, mut out)
+            p.visit_do(no, mut out)
+        }
+        .While { cond, body } | .DoWhile { body, cond } => {
+            p.visit(cond, mut out)
+            p.visit_do(body, mut out)
+        }
+        .For { first, cond, step, body } => {
+            p.visit_do(first, mut out)
+            p.visit(cond, mut out)
+            p.visit_do(step, mut out)
+            p.visit_do(body, mut out)
+        }
+        .ForIn { body, .. } => p.visit_do(body, mut out),
+        .Block { of } => for x in of { p.visit_do(x, mut out) }
+        .Delete { key, .. } => p.visit(key, mut out),
+        _ => {}
+    }
+}
+
+priv fn Program.visit_list(p: Program, from: u32, count: u32, mut out: Vec<u32>) { for k in 0..count { p.visit(p.lists[(from + k).to_u64()], mut out) } }
+
+/// A node and all below it.
+fn Program.visit(p: Program, e: u32, mut out: Vec<u32>) {
+    if e == NOTHING { return }
+    out.push(e)
+    match p.exprs[e.to_u64()] {
+        .FieldOf { e } | .Not { e } | .Minus { e } | .Plus { e } | .Group { e } | .Matches { e, .. } => p.visit(e, mut out),
+        .Element { key, .. } | .In { key, .. } => p.visit(key, mut out),
+        .Assign { to, e } | .Update { to, e, .. } => {
+            p.visit(e, mut out)
+            p.visit(to, mut out)
+        }
+        .Step { to, .. } => p.visit(to, mut out),
+        .And { a, b } | .Or { a, b } | .Math { a, b, .. } | .Compare { a, b, .. } | .Join { a, b } => {
+            p.visit(a, mut out)
+            p.visit(b, mut out)
+        }
+        .MatchesText { e, pattern, .. } => {
+            p.visit(e, mut out)
+            p.visit(pattern, mut out)
+        }
+        .Choice { cond, a, b } => {
+            p.visit(cond, mut out)
+            p.visit(a, mut out)
+            p.visit(b, mut out)
+        }
+        .Keys { from, count } | .Call { from, count, .. } | .Known { from, count, .. } | .Sprintf { from, count, .. } => p.visit_list(from, count, mut out),
+        .Read { name, into, .. } => {
+            p.visit(name, mut out)
+            p.visit(into, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Refuses an array where a value is wanted.
+priv fn Program.check_uses(p: Program, owner: u64) fails { Stop } {
+    let fine: Vec<bool> = Vec.filled<bool>(p.exprs.len(), false)
+    let all = p.exprs_of(owner)
+    for e in all {
+        match p.exprs[e.to_u64()] {
+            .Call { from, count, .. } => for k in 0..count { fine[p.lists[(from + k).to_u64()].to_u64()] = true }
+            .Known { which, from, count } => {
+                if which is .Split { fine[p.lists[(from + 1).to_u64()].to_u64()] = true }
+                if which is .Length && count == 1 { fine[p.lists[from.to_u64()].to_u64()] = true }
+            }
+            _ => {}
+        }
+    }
+    for e in all { if !fine[e.to_u64()] { if p.exprs[e.to_u64()] is .Var { name } { if p.is_array(owner, name) { fail Stop { why: "the array ${p.shown(owner, name)} is used as a plain variable" } } } } }
+}
+
+fn Program.is_array(p: Program, owner: u64, name: u32) -> bool { if name & OWN != 0 { p.functions[owner].arrays[(name & ~OWN).to_u64()] } else { p.arrays[name.to_u64()] } }
+
+priv fn Program.shown(p: Program, owner: u64, name: u32) -> str { if name & OWN != 0 { p.functions[owner].params[(name & ~OWN).to_u64()].clone() } else { p.names[name.to_u64()].clone() } }

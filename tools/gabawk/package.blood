@@ -1,0 +1,11 @@
+Package {
+    name: "gabawk"
+    version: "0.1.0"
+    entry: "gabawk.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "lines", caps: [.Fs] }
+        Dep { name: "gabsed", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "gabsed"
+    version: "0.1.0"
+    entry: "gabsed.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "lines", caps: [.Fs] }
+    ]
+}

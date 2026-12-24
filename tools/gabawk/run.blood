@@ -1,0 +1,1810 @@
+/// Runs a program. Every node of the tree is asked for what is wanted of it: a number, a text or a yes or no. Text goes
+/// straight to where it is needed, so most of it is never stored in between.
+namespace gabawk
+
+/// What a statement leads to.
+@derive(Copy, Eq)
+enum Flow { On, Break, Continue, Next, NextFile, Exit, Return }
+
+/// A number that was added to a variable or an element, for whoever puts the pieces together.
+@derive(Copy)
+struct Added { name: u32, element: u32, x: f64 }
+
+struct Machine {
+    /// The variables of the program by number, and its arrays. Arrays of functions come behind them.
+    vars: Vec<Value>
+    arrays: Vec<Array>
+    free_arrays: Vec<u32>
+    /// The variables of the functions that are running. An array is kept as its number.
+    stack: Vec<Value>
+    base: u64
+    top: u64
+    /// How much of the stack the functions that run may take, and how much there is.
+    used: u64
+    room: u64
+    result: Value
+    rec: Record
+    split: Split
+    ending: Ending
+    paragraph: bool
+    /// How many fields are ever asked for.
+    most: u64
+    nr: f64
+    fnr: f64
+    out: std.bytes.Bytes
+    keep: bool
+    closed: bool
+    ofs: std.bytes.Bytes
+    ors: std.bytes.Bytes
+    subsep: std.bytes.Bytes
+    convfmt: Shape
+    ofmt: Shape
+    /// The format that was worked out last.
+    shape: Shape
+    work: gabsed.Work
+    /// Patterns that were worked out.
+    seen: Vec<(std.bytes.Bytes, gabsed.Regex)>
+    /// Buffers and values to use again.
+    spare: Vec<std.bytes.Bytes>
+    values: Vec<Value>
+    readers: Vec<Reader>
+    sinks: Vec<Sink>
+    children: Children
+    /// The main input, if it is read bit by bit.
+    input: Option<Reader>
+    next_arg: u64
+    opened: bool
+    inside: Vec<bool>
+    code: u8
+    /// A pattern that is known to match the record.
+    sure: u32
+    random: Vec<u32>
+    random_at: u64
+    seed: f64
+    now: f64
+    /// While a piece of the input is worked on by itself: which variables are sums. Then whether these are still whole
+    /// numbers and how large they can be, and with `log` each number that was added.
+    sums: Vec<bool>
+    whole: bool
+    weight: f64
+    log: bool
+    added: Vec<Added>
+}
+
+fn Machine.new(p: Program, now: f64) -> Machine {
+    let vars: Vec<Value> = []
+    let arrays: Vec<Array> = []
+    for _n in p.names {
+        vars.push(Value.new())
+        arrays.push(Array.new())
+    }
+    let six = Shape { bits: [.Spec { spec: Spec { kind: 'g', precision: 6 } }], needs: 1, simple: true, text: std.bytes.of_str("%.6g") }
+    let m = Machine {
+        vars, arrays, free_arrays: [], stack: [], base: 0, top: 0, used: 0, room: ROOM, result: Value.new(), rec: Record.new(), split: .Blank, ending: .Byte { b: '\n' }, paragraph: false,
+        most: p.most_fields(), nr: 0.0, fnr: 0.0, out: std.bytes.Bytes.new(), keep: false, closed: false, ofs: bytes(" "), ors: bytes("\n"), subsep: bytes("\x1c"),
+        convfmt: six.twin(), ofmt: six.twin(), shape: move six, work: gabsed.Work.new(), seen: [], spare: [], values: [], readers: [], sinks: [], children: Children.new(), input: .None, next_arg: 1, opened: false,
+        inside: Vec.filled<bool>(p.ranges, false), code: 0, sure: NOTHING, random: [], random_at: 0, seed: 1.0, now, sums: [], whole: true, weight: 0.0, log: false, added: [],
+    }
+    for (name, text) in [(FS, " "), (OFS, " "), (ORS, "\n"), (RS, "\n"), (SUBSEP, "\x1c"), (CONVFMT, "%.6g"), (OFMT, "%.6g")] { m.vars[name.to_u64()].set_text(text, .Text) }
+    m.vars[RSTART.to_u64()].set_number(0.0)
+    m.vars[RLENGTH.to_u64()].set_number(-1.0)
+    m
+}
+
+/// The stack of a thread is 8 MB. Some of it is for what a function calls last.
+const ROOM: u64 = 7_600_000
+
+/// What a machine for a piece of the input starts with.
+struct Start { vars: Vec<Value>, arrays: Vec<Array>, sums: Vec<bool>, nr: f64, fnr: f64, now: f64 }
+
+/// The variables as they are now. Sums start at 0.
+fn Machine.start(m: Machine, p: Program, sums: Vec<bool>) -> Start {
+    let s = Start { vars: [], arrays: [], sums: sums.clone(), nr: m.nr, fnr: m.fnr, now: m.now }
+    for i in 0..p.names.len() {
+        s.vars.push(if sums[i] { Value.new() } else { m.vars[i].twin() })
+        s.arrays.push(if sums[i] { Array.new() } else { m.arrays[i].twin() })
+    }
+    s
+}
+
+fn Machine.from(s: Start, p: Program) -> Machine {
+    let m = Machine.new(p, s.now)
+    for i in 0..p.names.len() {
+        m.vars[i] = s.vars[i].twin()
+        m.arrays[i] = s.arrays[i].twin()
+    }
+    for name in [FS, OFS, ORS, RS, SUBSEP, CONVFMT, OFMT] { let _ = try m.changed(p, name) }
+    m.sums = s.sums.clone()
+    m.keep = true
+    m
+}
+
+fn Machine.close(move m: Machine) needs { World } {
+    let Machine { children, .. } = move m
+    children.close()
+}
+
+fn bytes(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(d)
+    b
+}
+
+priv fn Shape.twin(s: Shape) -> Shape {
+    let bits: Vec<Bit> = []
+    for b in s.bits {
+        match b {
+            .Text { text } => bits.push(.Text { text: bytes(text.view_of()) }),
+            .Spec { spec } => bits.push(.Spec { spec }),
+        }
+    }
+    Shape { bits, needs: s.needs, simple: s.simple, text: s.text.clone() }
+}
+
+/// The highest field that is named, or `NONE` if all may be needed.
+priv fn Program.most_fields(p: Program) -> u64 {
+    let most: u64 = 1
+    for e in p.exprs {
+        match e {
+            .Field { n } => most = std.num.max<u64>(most, n.to_u64()),
+            .FieldOf { .. } => return NONE,
+            .Var { name } => if name == NF { return NONE }
+            .Assign { to, .. } | .Update { to, .. } | .Step { to, .. } => if p.exprs[to.to_u64()] is .Field { n } { if n > 0 { return NONE } }
+            .Read { into, .. } => if into != NOTHING { if p.exprs[into.to_u64()] is .Field { .. } { return NONE } }
+            .Known { which, from, count } => if (which is .Sub || which is .Gsub) && count == 3 { if p.exprs[p.lists[(from + 2).to_u64()].to_u64()] is .Field { n } { if n > 0 { return NONE } } }
+            _ => {}
+        }
+    }
+    most
+}
+
+@inline
+fn Machine.borrow(mut m: Machine) -> std.bytes.Bytes {
+    let n = m.spare.len()
+    if n == 0 { return std.bytes.Bytes.new() }
+    let b = std.mem.take(mut m.spare[n - 1])
+    m.spare.truncate(n - 1)
+    b.clear()
+    b
+}
+
+@inline
+fn Machine.give_back(mut m: Machine, move b: std.bytes.Bytes) { m.spare.push(move b) }
+
+priv fn Machine.borrow_value(mut m: Machine) -> Value {
+    let v = m.values.pop() ?? Value.new()
+    v.kind = .Unset
+    v.text.clear()
+    v
+}
+
+// The record.
+
+/// Makes sure that the fields are found.
+@inline
+fn Machine.need(mut m: Machine, d: [u8]) { if !m.rec.done { m.find_fields(d) } }
+
+priv fn Machine.find_fields(mut m: Machine, d: [u8]) {
+    m.rec.done = true
+    let parts = std.mem.take(mut m.rec.parts)
+    if m.rec.is_joined { split_text(m.rec.joined.view_of(), 0, m.rec.joined.len(), m.split, m.paragraph, m.most, mut m.work, mut parts) } else if m.rec.owned { split_text(m.rec.own.view_of(), 0, m.rec.own.len(), m.split, m.paragraph, m.most, mut m.work, mut parts) } else { split_text(d, m.rec.from, m.rec.to, m.split, m.paragraph, m.most, mut m.work, mut parts) }
+    m.rec.parts = parts
+}
+
+/// Makes sure that the record knows of changed fields.
+@inline
+fn Machine.join(mut m: Machine, d: [u8]) { if m.rec.stale { m.join_fields(d) } }
+
+priv fn Machine.join_fields(mut m: Machine, d: [u8]) {
+    let t = std.mem.take(mut m.rec.joined)
+    t.clear()
+    for n in 1..m.rec.parts.len() + 1 {
+        if n > 1 { t.push_bytes(m.ofs.view_of()) }
+        t.push_bytes(m.rec.field(d, n))
+    }
+    m.rec.joined = t
+    m.rec.is_joined = true
+    m.rec.stale = false
+}
+
+/// Makes a text the record.
+fn Machine.set_record(mut m: Machine, move text: std.bytes.Bytes) {
+    m.rec.reset()
+    let old = std.mem.replace(mut m.rec.own, move text)
+    m.rec.owned = true
+    m.give_back(move old)
+}
+
+priv fn Machine.set_field(mut m: Machine, d: [u8], n: u64, v: Value) fails { Stop } {
+    if n == 0 {
+        let t = m.borrow()
+        push_value(mut t, v, m.convfmt)
+        m.set_record(move t)
+        return
+    }
+    m.widen_record(d, n)?
+    let from = m.rec.extra.len()
+    push_value(mut m.rec.extra, v, m.convfmt)
+    let place: Place = match v.kind {
+        .Number => .Number,
+        .Input => .Input,
+        .Text => .Text,
+        _ => .Unset,
+    }
+    m.rec.parts[n - 1] = Part { from, to: m.rec.extra.len(), place }
+    if place is .Number {
+        while m.rec.numbers.len() < n { m.rec.numbers.push(0.0) }
+        m.rec.numbers[n - 1] = v.num
+    }
+    m.rec.stale = true
+}
+
+/// Adds empty fields until there are `n`.
+priv fn Machine.widen_record(mut m: Machine, d: [u8], n: u64) fails { Stop } {
+    m.need(d)
+    if n > 50_000_000 { fail stop("there can't be a field ${n}") }
+    // Fields found in a joined record lie in that text, which is about to be made anew.
+    if m.rec.is_joined && !m.rec.stale { m.settle_joined(d) }
+    while m.rec.parts.len() < n { m.rec.parts.push(Part { from: 0, to: 0, place: .Text }) }
+}
+
+/// After a change the fields' texts are still where they were. Only `joined` is a text of its own.
+priv fn Machine.settle_joined(mut m: Machine, _d: [u8]) { m.rec.is_joined = false }
+
+priv fn Machine.set_count(mut m: Machine, d: [u8], x: f64) fails { Stop } {
+    if x < 0.0 { fail stop("NF can't be negative") }
+    let n = x.to_u64()
+    m.widen_record(d, n)?
+    m.rec.parts.truncate(n)
+    m.rec.stale = true
+}
+
+fn push_value(mut out: std.bytes.Bytes, v: Value, how: Shape) {
+    match v.kind {
+        .Number => push_number(mut out, v.num, how),
+        .Text | .Input => out.push_bytes(v.text.view_of()),
+        _ => {}
+    }
+}
+
+// Variables.
+
+/// Where a variable of a function is on the stack.
+@inline
+priv fn Machine.own(m: Machine, name: u32) -> u64 { m.base + (name & ~OWN).to_u64() }
+
+/// The array that a name stands for.
+@inline
+priv fn Machine.array(m: Machine, name: u32) -> u64 { if name & OWN == 0 { name.to_u64() } else { m.stack[m.own(name)].num.to_u64() } }
+
+priv fn Machine.var_number(mut m: Machine, d: [u8], name: u32) -> f64 {
+    if name & OWN != 0 { return m.stack[m.own(name)].number() }
+    if name >= NR && name <= NF {
+        if name == NR { return m.nr }
+        if name == FNR { return m.fnr }
+        m.need(d)
+        return m.rec.parts.len().to_f64()
+    }
+    m.vars[name.to_u64()].number()
+}
+
+/// Does what follows from a new value of one of awk's own variables.
+fn Machine.changed(mut m: Machine, p: Program, name: u32) fails { Stop } {
+    let t = m.borrow()
+    push_value(mut t, m.vars[name.to_u64()], m.convfmt)
+    match name {
+        0 => m.split = split_by(t.view_of(), p.wide)?,
+        1 => m.ofs = bytes(t.view_of()),
+        2 => m.ors = bytes(t.view_of()),
+        3 => {
+            m.ending = ending_by(t.view_of(), p.wide)?
+            m.paragraph = m.ending is .Paragraph
+        }
+        4 => m.subsep = bytes(t.view_of()),
+        5 => m.convfmt = one_number(t.view_of())?,
+        6 => m.ofmt = one_number(t.view_of())?,
+        _ => {}
+    }
+    m.give_back(move t)
+}
+
+priv fn one_number(d: [u8]) -> Shape fails { Stop } {
+    let s = shape_of(d)?
+    if s.needs != 1 { fail stop("CONVFMT and OFMT take a format for one number") }
+    s
+}
+
+/// Assigns to whatever a node names.
+fn Machine.store(mut m: Machine, p: Program, d: [u8], to: u32, v: Value) needs { World } fails { Stop } {
+    match p.exprs[to.to_u64()] {
+        .Var { name } => {
+            if name & OWN != 0 {
+                let k = m.own(name)
+                m.stack[k].set(v)
+                return
+            }
+            if name > ARGV {
+                if name == NF { return m.set_count(d, v.number())? }
+                if name == NR || name == FNR {
+                    if name == NR { m.nr = v.number() } else { m.fnr = v.number() }
+                    return
+                }
+                m.vars[name.to_u64()].set(v)
+                return
+            }
+            // The record at hand is still split the old way.
+            if name == FS || name == RS { m.need(d) }
+            if name == OFS { m.join(d) }
+            m.vars[name.to_u64()].set(v)
+            m.changed(p, name)?
+        }
+        .Field { n } => m.set_field(d, n.to_u64(), v)?,
+        .FieldOf { e } => {
+            let n = m.field_number(p, d, e)?
+            m.set_field(d, n, v)?
+        }
+        .Element { array, key } => {
+            let a = m.array(array)
+            let k = m.element(p, d, array, key)?
+            if v.kind is .Number { m.arrays[a].set_number(k, v.num) } else { m.arrays[a].set_text(k, v.text.view_of(), v.kind) }
+        }
+        _ => {}
+    }
+}
+
+priv fn Machine.field_number(mut m: Machine, p: Program, d: [u8], e: u32) -> u64 needs { World } fails { Stop } {
+    let x = m.number(p, d, e)?
+    if x.is_nan() || x < 0.0 { fail stop("there is no field ${x.to_i64()}") }
+    x.to_u64()
+}
+
+/// The place of an element, which is made if it isn't there.
+@inline
+priv fn Machine.element(mut m: Machine, p: Program, d: [u8], array: u32, key: u32) -> u64 needs { World } fails { Stop } {
+    if p.exprs[key.to_u64()] is .Field { n } { if n > 0 {
+        m.need(d)
+        let a = m.array(array)
+        let t = m.rec.field(d, n.to_u64())
+        return m.arrays[a].ensure(t, hash_of(t))
+    } }
+    if p.gives[key.to_u64()] is .Number || m.at_hand(p, key) is .Some(_) {
+        let x = m.quick(p, d, key)?
+        if x >= 0.0 && x < 4_000_000_000.0 && x == x.trunc() {
+            // A whole number as a key is written down right here.
+            let digits = [0u8; 16]
+            let from: u64 = 16
+            let n = x.to_u64()
+            loop {
+                from -= 1
+                digits[from] = '0' + (n % 10).to_u8()
+                n /= 10
+                if n == 0 { break }
+            }
+            let a = m.array(array)
+            return m.arrays[a].ensure(digits[from..16], hash_of(digits[from..16]))
+        }
+        let t = m.borrow()
+        push_number(mut t, x, m.convfmt)
+        let a = m.array(array)
+        let k = m.arrays[a].ensure(t.view_of(), hash_of(t.view_of()))
+        m.give_back(move t)
+        return k
+    }
+    let t = m.borrow()
+    m.text(p, d, key, mut t)?
+    let a = m.array(array)
+    let k = m.arrays[a].ensure(t.view_of(), hash_of(t.view_of()))
+    m.give_back(move t)
+    k
+}
+
+priv fn Machine.has(mut m: Machine, p: Program, d: [u8], array: u32, key: u32) -> bool needs { World } fails { Stop } {
+    let t = m.borrow()
+    m.text(p, d, key, mut t)?
+    let a = m.array(array)
+    let yes = m.arrays[a].find(t.view_of(), hash_of(t.view_of())) is .Some(_)
+    m.give_back(move t)
+    yes
+}
+
+// Expressions.
+
+/// The value of a constant or of a variable that is a number now. That is what most sums are made of.
+@inline(always)
+priv fn Machine.at_hand(m: Machine, p: Program, e: u32) -> Option<f64> {
+    match p.exprs[e.to_u64()] {
+        .Number { x } => .Some(x),
+        .Var { name } => {
+            if name & OWN != 0 {
+                let k = m.own(name)
+                return if m.stack[k].kind is .Number { .Some(m.stack[k].num) } else { .None }
+            }
+            if name > NF && m.vars[name.to_u64()].kind is .Number { .Some(m.vars[name.to_u64()].num) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// `number`, without a call where none is needed.
+@inline(always)
+priv fn Machine.quick(mut m: Machine, p: Program, d: [u8], e: u32) -> f64 needs { World } fails { Stop } {
+    if m.at_hand(p, e) is .Some(x) { x } else { m.number(p, d, e)? }
+}
+
+/// A node as a number.
+fn Machine.number(mut m: Machine, p: Program, d: [u8], e: u32) -> f64 needs { World } fails { Stop } {
+    match p.exprs[e.to_u64()] {
+        .Number { x } => x,
+        .Text { at } => p.values[at.to_u64()],
+        .Var { name } => m.var_number(d, name),
+        .Field { n } => {
+            if n == 0 {
+                m.join(d)
+                return number_of(m.rec.whole(d))
+            }
+            m.need(d)
+            m.field_as_number(d, n.to_u64())
+        }
+        .FieldOf { e } => {
+            let n = m.field_number(p, d, e)?
+            if n == 0 {
+                m.join(d)
+                return number_of(m.rec.whole(d))
+            }
+            m.need(d)
+            m.field_as_number(d, n)
+        }
+        .Element { array, key } => {
+            let k = m.element(p, d, array, key)?
+            m.arrays[m.array(array)].number(k)
+        }
+        .Math { op, a, b } => {
+            let x = m.quick(p, d, a)?
+            let y = m.quick(p, d, b)?
+            math(op, x, y)?
+        }
+        .Minus { e } => -m.number(p, d, e)?,
+        .Plus { e } | .Group { e } => m.number(p, d, e)?,
+        .Assign { to, e } => {
+            if p.gives[e.to_u64()] is .Number {
+                let x = m.number(p, d, e)?
+                m.store_number(p, d, to, x)?
+                return x
+            }
+            let v = m.borrow_value()
+            m.value(p, d, e, mut v)?
+            m.store(p, d, to, v)?
+            let x = v.number()
+            m.values.push(move v)
+            x
+        }
+        .Update { op, to, e } => m.update(p, d, op, to, e)?,
+        .Step { to, by, after } => m.step(p, d, to, by, after)?,
+        .Choice { cond, a, b } => if m.truth(p, d, cond)? { m.number(p, d, a)? } else { m.number(p, d, b)? }
+        .Known { which, from, count } => m.known_number(p, d, which, from, count)?,
+        .Read { from, name, into } => m.read(p, d, from, name, into)?,
+        .Call { .. } => {
+            m.call(p, d, e)?
+            m.result.number()
+        }
+        .Join { .. } | .Keys { .. } | .Sprintf { .. } => {
+            let t = m.borrow()
+            m.text(p, d, e, mut t)?
+            let x = number_of(t.view_of())
+            m.give_back(move t)
+            x
+        }
+        _ => if m.truth(p, d, e)? { 1.0 } else { 0.0 }
+    }
+}
+
+@inline
+priv fn Machine.field_as_number(m: Machine, d: [u8], n: u64) -> f64 {
+    if n <= m.rec.parts.len() { if m.rec.parts[n - 1].place is .Number { return m.rec.numbers[n - 1] } }
+    number_of(m.rec.field(d, n))
+}
+
+@inline
+priv fn math(op: Op, x: f64, y: f64) -> f64 fails { Stop } {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => {
+            if y == 0.0 { fail stop("division by zero") }
+            x / y
+        }
+        .Mod => {
+            if y == 0.0 { fail stop("division by zero in %") }
+            rest_of(x, y)
+        }
+        .Pow => power(x, y),
+    }
+}
+
+/// `x % y` as `fmod` has it, which is exact.
+priv fn rest_of(x: f64, y: f64) -> f64 {
+    let (a, b) = (x.abs(), y.abs())
+    if !x.is_finite() || y.is_nan() { return std.f64.NAN }
+    if a < b { return x }
+    let r = if a < 9_007_199_254_740_992.0 && a == a.trunc() && b == b.trunc() { (a.to_u64() % b.to_u64()).to_f64() } else {
+        let left = a
+        while left >= b {
+            let step = b
+            while step * 2.0 <= left { step *= 2.0 }
+            left -= step
+        }
+        left
+    }
+    if x < 0.0 { -r } else { r }
+}
+
+priv fn power(x: f64, y: f64) -> f64 {
+    if y == y.trunc() && y >= 0.0 && y <= 1024.0 {
+        let n = y.to_u64()
+        let r = 1.0
+        let base = x
+        while n > 0 {
+            if n & 1 == 1 { r *= base }
+            base *= base
+            n >>= 1
+        }
+        return r
+    }
+    std.f64.pow(x, y)
+}
+
+priv fn Machine.store_number(mut m: Machine, p: Program, d: [u8], to: u32, x: f64) needs { World } fails { Stop } {
+    match p.exprs[to.to_u64()] {
+        .Var { name } => {
+            if name & OWN != 0 {
+                let k = m.own(name)
+                m.stack[k].set_number(x)
+                return
+            }
+            if name > NF {
+                m.vars[name.to_u64()].set_number(x)
+                return
+            }
+        }
+        .Element { array, key } => {
+            let k = m.element(p, d, array, key)?
+            let a = m.array(array)
+            m.arrays[a].set_number(k, x)
+            return
+        }
+        _ => {}
+    }
+    let v = m.borrow_value()
+    v.set_number(x)
+    m.store(p, d, to, v)?
+    m.values.push(move v)
+}
+
+@inline
+priv fn Machine.is_sum(m: Machine, name: u32) -> bool { name.to_u64() < m.sums.len() && m.sums[name.to_u64()] }
+
+/// Notes a number that is added while the input is worked on in pieces.
+@inline
+priv fn Machine.note(mut m: Machine, name: u32, element: u64, x: f64) {
+    if m.log { m.added.push(Added { name, element: element.to_u32(), x }) } else {
+        m.weight += x.abs()
+        if x != x.trunc() || !(m.weight < 9_007_199_254_740_992.0) { m.whole = false }
+    }
+}
+
+priv fn Machine.update(mut m: Machine, p: Program, d: [u8], op: Op, to: u32, e: u32) -> f64 needs { World } fails { Stop } {
+    let y = m.quick(p, d, e)?
+    match p.exprs[to.to_u64()] {
+        .Var { name } => {
+            if name > NF && name & OWN == 0 { if m.vars[name.to_u64()].kind is .Number {
+                let x = math(op, m.vars[name.to_u64()].num, y)?
+                if m.is_sum(name) { m.note(name, 0, if op is .Sub { -y } else { y }) }
+                m.vars[name.to_u64()].num = x
+                return x
+            } }
+            let x = math(op, m.var_number(d, name), y)?
+            if m.is_sum(name) { m.note(name, 0, if op is .Sub { -y } else { y }) }
+            m.store_number(p, d, to, x)?
+            x
+        }
+        .Element { array, key } => {
+            let k = m.element(p, d, array, key)?
+            let a = m.array(array)
+            let x = math(op, m.arrays[a].number(k), y)?
+            if m.is_sum(array) { m.note(array, k, if op is .Sub { -y } else { y }) }
+            m.arrays[a].set_number(k, x)
+            x
+        }
+        .FieldOf { e: which } => {
+            let n = m.field_number(p, d, which)?
+            m.change_field(d, n, op, y, false)?
+        }
+        .Field { n } => m.change_field(d, n.to_u64(), op, y, false)?,
+        _ => 0.0,
+    }
+}
+
+/// Changes a field by `op`. Gives what it is then, or with `after` what it was.
+priv fn Machine.change_field(mut m: Machine, d: [u8], n: u64, op: Op, y: f64, after: bool) -> f64 fails { Stop } {
+    let old: f64 = 0.0
+    if n == 0 {
+        m.join(d)
+        old = number_of(m.rec.whole(d))
+    } else {
+        m.need(d)
+        old = m.field_as_number(d, n)
+    }
+    let x = math(op, old, y)?
+    let v = m.borrow_value()
+    v.set_number(x)
+    m.set_field(d, n, v)?
+    m.values.push(move v)
+    if after { old } else { x }
+}
+
+priv fn Machine.step(mut m: Machine, p: Program, d: [u8], to: u32, by: f64, after: bool) -> f64 needs { World } fails { Stop } {
+    match p.exprs[to.to_u64()] {
+        .Var { name } => {
+            if name > NF && name & OWN == 0 { if m.vars[name.to_u64()].kind is .Number {
+                let old = m.vars[name.to_u64()].num
+                if m.is_sum(name) { m.note(name, 0, by) }
+                m.vars[name.to_u64()].num = old + by
+                return if after { old } else { old + by }
+            } }
+            let old = m.var_number(d, name)
+            if m.is_sum(name) { m.note(name, 0, by) }
+            m.store_number(p, d, to, old + by)?
+            if after { old } else { old + by }
+        }
+        .Element { array, key } => {
+            let k = m.element(p, d, array, key)?
+            let a = m.array(array)
+            let old = m.arrays[a].number(k)
+            if m.is_sum(array) { m.note(array, k, by) }
+            m.arrays[a].set_number(k, old + by)
+            if after { old } else { old + by }
+        }
+        .FieldOf { e } => {
+            let n = m.field_number(p, d, e)?
+            m.change_field(d, n, .Add, by, after)?
+        }
+        .Field { n } => m.change_field(d, n.to_u64(), .Add, by, after)?,
+        _ => 0.0,
+    }
+}
+
+/// Whether a node is true: a number that isn't 0, or a text that isn't empty.
+fn Machine.truth(mut m: Machine, p: Program, d: [u8], e: u32) -> bool needs { World } fails { Stop } {
+    match p.exprs[e.to_u64()] {
+        .Pattern { re } => {
+            if re == m.sure { return true }
+            m.join(d)
+            m.work.ready = false
+            p.regexes[re.to_u64()].find(m.rec.whole(d), 0, mut m.work) is .Some(_)
+        }
+        .Matches { e, re, not } => m.matches(p, d, e, p.regexes[re.to_u64()])? != not,
+        .MatchesText { e, pattern, not } => {
+            let t = m.borrow()
+            m.text(p, d, e, mut t)?
+            let k = m.worked_out(p, d, pattern)?
+            m.work.ready = false
+            let yes = m.seen[k].1.find(t.view_of(), 0, mut m.work) is .Some(_)
+            m.give_back(move t)
+            yes != not
+        }
+        .Compare { cond, a, b } => m.compare(p, d, cond, a, b)?,
+        .And { a, b } => m.truth(p, d, a)? && m.truth(p, d, b)?,
+        .Or { a, b } => m.truth(p, d, a)? || m.truth(p, d, b)?,
+        .Not { e } => !m.truth(p, d, e)?,
+        .Group { e } => m.truth(p, d, e)?,
+        .In { array, key } => m.has(p, d, array, key)?,
+        .Text { at } => p.texts[at.to_u64()].len() > 0,
+        _ => {
+            if p.gives[e.to_u64()] is .Number { return m.number(p, d, e)? != 0.0 }
+            let v = m.borrow_value()
+            m.value(p, d, e, mut v)?
+            let yes = match v.kind {
+                .Number => v.num != 0.0,
+                .Text => v.text.len() > 0,
+                .Input => if whole_number(v.text.view_of()) is .Some(x) { x != 0.0 } else { v.text.len() > 0 }
+                _ => false,
+            }
+            m.values.push(move v)
+            yes
+        }
+    }
+}
+
+/// Whether a node's text matches.
+@inline
+priv fn Machine.matches(mut m: Machine, p: Program, d: [u8], e: u32, re: gabsed.Regex) -> bool needs { World } fails { Stop } {
+    m.work.ready = false
+    if p.exprs[e.to_u64()] is .Field { n } {
+        if n == 0 {
+            m.join(d)
+            return re.find(m.rec.whole(d), 0, mut m.work) is .Some(_)
+        }
+        m.need(d)
+        return re.find(m.rec.field(d, n.to_u64()), 0, mut m.work) is .Some(_)
+    }
+    let t = m.borrow()
+    m.text(p, d, e, mut t)?
+    let yes = re.find(t.view_of(), 0, mut m.work) is .Some(_)
+    m.give_back(move t)
+    yes
+}
+
+/// The place in `seen` of a pattern that is worked out from text.
+priv fn Machine.worked_out(mut m: Machine, p: Program, d: [u8], e: u32) -> u64 needs { World } fails { Stop } {
+    let t = m.borrow()
+    m.text(p, d, e, mut t)?
+    let k = m.pattern_of(t.view_of(), p.wide)?
+    m.give_back(move t)
+    k
+}
+
+@cold
+priv fn Machine.pattern_of(mut m: Machine, t: [u8], wide: bool) -> u64 fails { Stop } {
+    for i in 0..m.seen.len() { if std.bytes.eq(m.seen[i].0.view_of(), t) { return i } }
+    if m.seen.len() > 60 { m.seen.clear() }
+    m.seen.push((bytes(t), pattern(t, wide)?))
+    m.seen.len() - 1
+}
+
+@inline
+priv fn holds(cond: Test, x: f64, y: f64) -> bool {
+    match cond {
+        .Less => x < y,
+        .LessEqual => x <= y,
+        .Equal => x == y,
+        .NotEqual => x != y,
+        .Greater => x > y,
+        .GreaterEqual => x >= y,
+    }
+}
+
+priv fn holds_text(cond: Test, a: [u8], b: [u8]) -> bool {
+    if cond is .Equal { return std.bytes.eq(a, b) }
+    if cond is .NotEqual { return !std.bytes.eq(a, b) }
+    let k = std.bytes.cmp(a, b)
+    match cond {
+        .Less => k is .Less,
+        .LessEqual => !(k is .Greater),
+        .Greater => k is .Greater,
+        _ => !(k is .Less),
+    }
+}
+
+priv fn Machine.compare(mut m: Machine, p: Program, d: [u8], cond: Test, a: u32, b: u32) -> bool needs { World } fails { Stop } {
+    let (left, right) = (p.gives[a.to_u64()], p.gives[b.to_u64()])
+    if left is .Number && right is .Number {
+        let x = m.quick(p, d, a)?
+        let y = m.quick(p, d, b)?
+        return holds(cond, x, y)
+    }
+    if m.at_hand(p, a) is .Some(x) { if m.at_hand(p, b) is .Some(y) { return holds(cond, x, y) } }
+    // A field beside a constant is looked at where it lies.
+    if p.exprs[a.to_u64()] is .Field { n } { if n > 0 {
+        if p.exprs[b.to_u64()] is .Text { at } {
+            m.need(d)
+            return holds_text(cond, m.rec.field(d, n.to_u64()), p.texts[at.to_u64()].view_of())
+        }
+        if right is .Number {
+            m.need(d)
+            if n.to_u64() <= m.rec.parts.len() { if m.rec.parts[n.to_u64() - 1].place is .Record {
+                if whole_number(m.rec.field(d, n.to_u64())) is .Some(x) {
+                    let y = m.number(p, d, b)?
+                    return holds(cond, x, y)
+                }
+            } }
+        }
+    } }
+    let v = m.borrow_value()
+    m.value(p, d, a, mut v)?
+    let w = m.borrow_value()
+    m.value(p, d, b, mut w)?
+    let (x, y) = (as_number(v), as_number(w))
+    let yes = false
+    if x is .Some(i) && y is .Some(j) { yes = holds(cond, i, j) } else {
+        let s = m.borrow()
+        let t = m.borrow()
+        push_value(mut s, v, m.convfmt)
+        push_value(mut t, w, m.convfmt)
+        yes = holds_text(cond, s.view_of(), t.view_of())
+        m.give_back(move s)
+        m.give_back(move t)
+    }
+    m.values.push(move v)
+    m.values.push(move w)
+    yes
+}
+
+/// A value as a number, if it may be compared as one.
+priv fn as_number(v: Value) -> Option<f64> {
+    match v.kind {
+        .Number => .Some(v.num),
+        .Unset => .Some(0.0),
+        .Input => whole_number(v.text.view_of()),
+        _ => .None,
+    }
+}
+
+/// A node as a value that remembers whether it is a number or a text.
+fn Machine.value(mut m: Machine, p: Program, d: [u8], e: u32, mut v: Value) needs { World } fails { Stop } {
+    match p.exprs[e.to_u64()] {
+        .Var { name } => {
+            if name & OWN != 0 { v.set(m.stack[m.own(name)]) } else if name >= NR && name <= NF { v.set_number(m.var_number(d, name)) } else { v.set(m.vars[name.to_u64()]) }
+        }
+        .Field { n } => m.field_value(d, n.to_u64(), mut v),
+        .FieldOf { e } => {
+            let n = m.field_number(p, d, e)?
+            m.field_value(d, n, mut v)
+        }
+        .Element { array, key } => {
+            let k = m.element(p, d, array, key)?
+            let a = m.array(array)
+            let kind = m.arrays[a].entries[k].kind
+            if kind is .Number { v.set_number(m.arrays[a].entries[k].num) } else { v.set_text(m.arrays[a].text(k), kind) }
+        }
+        .Group { e } => m.value(p, d, e, mut v)?,
+        .Choice { cond, a, b } => if m.truth(p, d, cond)? { m.value(p, d, a, mut v)? } else { m.value(p, d, b, mut v)? }
+        .Assign { to, e } => {
+            m.value(p, d, e, mut v)?
+            m.store(p, d, to, v)?
+        }
+        .Call { .. } => {
+            m.call(p, d, e)?
+            v.set(m.result)
+        }
+        _ => {
+            if p.gives[e.to_u64()] is .Number {
+                v.set_number(m.number(p, d, e)?)
+                return
+            }
+            // Elsewhere the text may be asked for before the value's own is free.
+            let t = m.borrow()
+            m.text(p, d, e, mut t)?
+            v.kind = .Text
+            std.mem.swap(mut v.text, mut t)
+            m.give_back(move t)
+        }
+    }
+}
+
+priv fn Machine.field_value(mut m: Machine, d: [u8], n: u64, mut v: Value) {
+    if n == 0 {
+        m.join(d)
+        v.set_text(m.rec.whole(d), .Input)
+        return
+    }
+    m.need(d)
+    if n > m.rec.parts.len() {
+        // Every awk compares a field that isn't there as an empty text, not as a zero.
+        v.kind = .Input
+        v.text.clear()
+        return
+    }
+    match m.rec.parts[n - 1].place {
+        .Record | .Input => v.set_text(m.rec.field(d, n), .Input),
+        .Unset => v.set_text("", .Unset),
+        .Text => v.set_text(m.rec.field(d, n), .Text),
+        .Number => v.set_number(m.rec.numbers[n - 1]),
+    }
+}
+
+/// Adds a node's text to `out`.
+fn Machine.text(mut m: Machine, p: Program, d: [u8], e: u32, mut out: std.bytes.Bytes) needs { World } fails { Stop } {
+    match p.exprs[e.to_u64()] {
+        .Text { at } => out.push_bytes(p.texts[at.to_u64()].view_of()),
+        .Field { n } => {
+            if n == 0 {
+                m.join(d)
+                out.push_bytes(m.rec.whole(d))
+                return
+            }
+            m.need(d)
+            out.push_bytes(m.rec.field(d, n.to_u64()))
+        }
+        .FieldOf { e } => {
+            let n = m.field_number(p, d, e)?
+            if n == 0 {
+                m.join(d)
+                out.push_bytes(m.rec.whole(d))
+                return
+            }
+            m.need(d)
+            out.push_bytes(m.rec.field(d, n))
+        }
+        .Var { name } => {
+            if name & OWN != 0 { push_value(mut out, m.stack[m.own(name)], m.convfmt) } else if name >= NR && name <= NF { push_number(mut out, m.var_number(d, name), m.convfmt) } else { push_value(mut out, m.vars[name.to_u64()], m.convfmt) }
+        }
+        .Element { array, key } => {
+            let k = m.element(p, d, array, key)?
+            let a = m.array(array)
+            if m.arrays[a].entries[k].kind is .Number { push_number(mut out, m.arrays[a].entries[k].num, m.convfmt) } else { out.push_bytes(m.arrays[a].text(k)) }
+        }
+        .Join { a, b } => {
+            m.text(p, d, a, mut out)?
+            m.text(p, d, b, mut out)?
+        }
+        .Group { e } => m.text(p, d, e, mut out)?,
+        .Choice { cond, a, b } => if m.truth(p, d, cond)? { m.text(p, d, a, mut out)? } else { m.text(p, d, b, mut out)? }
+        .Keys { from, count } => for k in 0..count {
+            if k > 0 { out.push_bytes(m.subsep.view_of()) }
+            m.text(p, d, p.lists[(from + k).to_u64()], mut out)?
+        }
+        .Sprintf { shape, from, count } => m.format(p, d, shape, from, count, mut out)?,
+        .Known { which, from, count } => {
+            if p.gives[e.to_u64()] is .Number { push_number(mut out, m.known_number(p, d, which, from, count)?, m.convfmt) } else { m.known_text(p, d, which, from, count, mut out)? }
+        }
+        .Call { .. } => {
+            m.call(p, d, e)?
+            push_value(mut out, m.result, m.convfmt)
+        }
+        .Assign { .. } => {
+            let v = m.borrow_value()
+            m.value(p, d, e, mut v)?
+            push_value(mut out, v, m.convfmt)
+            m.values.push(move v)
+        }
+        _ => push_number(mut out, m.number(p, d, e)?, m.convfmt),
+    }
+}
+
+/// Adds what `print` writes for a node. A number goes by `OFMT`.
+priv fn Machine.shown(mut m: Machine, p: Program, d: [u8], e: u32, mut out: std.bytes.Bytes) needs { World } fails { Stop } {
+    if p.gives[e.to_u64()] is .Number {
+        push_number(mut out, m.number(p, d, e)?, m.ofmt)
+        return
+    }
+    if p.gives[e.to_u64()] is .Text || p.exprs[e.to_u64()] is .Field { .. } || m.ofmt.simple && m.convfmt.simple { return m.text(p, d, e, mut out)? }
+    let v = m.borrow_value()
+    m.value(p, d, e, mut v)?
+    push_value(mut out, v, m.ofmt)
+    m.values.push(move v)
+}
+
+// Functions.
+
+priv fn Machine.call(mut m: Machine, p: Program, d: [u8], e: u32) needs { World } fails { Stop } {
+    let .Call { f, from, count } = p.exprs[e.to_u64()] else { return }
+    let it = p.functions[f.to_u64()]
+    if m.used > m.room { fail stop("the function ${it.name} calls itself too often") }
+    let start = m.top
+    let made: Vec<u64> = []
+    for k in 0..it.params.len() {
+        let v = m.borrow_value()
+        if k < count.to_u64() {
+            let arg = p.lists[from.to_u64() + k]
+            if it.arrays[k] {
+                if p.exprs[arg.to_u64()] is .Var { name } { v.set_number(m.array(name).to_f64()) } else { fail stop("${it.name} needs an array for ${it.params[k]}") }
+            } else if p.exprs[arg.to_u64()] is .Var { name } && p.is_array_somewhere(name) {} else { m.value(p, d, arg, mut v)? }
+        } else if it.arrays[k] {
+            let a = m.free_arrays.pop() ?? NOTHING
+            if a == NOTHING {
+                m.arrays.push(Array.new())
+                a = (m.arrays.len() - 1).to_u32()
+            }
+            v.set_number(a.to_f64())
+            made.push(a.to_u64())
+        }
+        if m.top == m.stack.len() { m.stack.push(move v) } else {
+            let old = std.mem.replace(mut m.stack[m.top], move v)
+            m.values.push(move old)
+        }
+        m.top += 1
+    }
+    let base = m.base
+    m.base = start
+    m.used += p.weights[f.to_u64()]
+    m.result.kind = .Unset
+    m.result.text.clear()
+    let flow = m.act(p, d, it.body)?
+    m.used -= p.weights[f.to_u64()]
+    m.base = base
+    m.top = start
+    for a in made {
+        m.arrays[a].clear()
+        m.free_arrays.push(a.to_u32())
+    }
+    if !(flow is .Return) {
+        m.result.kind = .Unset
+        m.result.text.clear()
+    }
+    // Leaving the program or the record from inside a function ends everything around it as well.
+    if flow is .Exit || flow is .Next || flow is .NextFile { fail Stop { why: if flow is .Exit { LEAVE } else if flow is .Next { SKIP } else { SKIP_FILE } } }
+}
+
+/// Not errors, but ways out of a function through all that waits for its result.
+const LEAVE: str = "\x01exit"
+const SKIP: str = "\x01next"
+const SKIP_FILE: str = "\x01nextfile"
+
+/// Whether a plain name is an array. Passed to a function that never uses it, it is no value.
+priv fn Program.is_array_somewhere(p: Program, name: u32) -> bool { name & OWN == 0 && p.arrays[name.to_u64()] }
+
+priv fn Machine.known_number(mut m: Machine, p: Program, d: [u8], which: Known, from: u32, count: u32) -> f64 needs { World } fails { Stop } {
+    let first = if count > 0 { p.lists[from.to_u64()] } else { NOTHING }
+    match which {
+        .Length => {
+            if count == 0 {
+                m.join(d)
+                return m.rec.whole(d).len().to_f64()
+            }
+            match p.exprs[first.to_u64()] {
+                .Var { name } => if name & OWN != 0 { if m.is_own_array(p, name, first) { return m.arrays[m.array(name)].live.to_f64() } } else if p.arrays[name.to_u64()] { return m.arrays[name.to_u64()].live.to_f64() }
+                .Field { n } => {
+                    m.join(d)
+                    if n > 0 { m.need(d) }
+                    return (if n == 0 { m.rec.whole(d).len() } else { m.rec.field(d, n.to_u64()).len() }).to_f64()
+                }
+                _ => {}
+            }
+            let t = m.borrow()
+            m.text(p, d, first, mut t)?
+            let n = t.len()
+            m.give_back(move t)
+            n.to_f64()
+        }
+        .Index => {
+            let t = m.borrow()
+            m.text(p, d, first, mut t)?
+            let s = m.borrow()
+            m.text(p, d, p.lists[(from + 1).to_u64()], mut s)?
+            let at = if s.is_empty() { 0 } else { std.bytes.find(t.view_of(), 0, t.len(), s.view_of()) }
+            let x = if at < t.len() { (at + 1).to_f64() } else { 0.0 }
+            m.give_back(move t)
+            m.give_back(move s)
+            x
+        }
+        .Split => m.split_into(p, d, from, count)?,
+        .Sub | .Gsub => m.substitute(p, d, from, count, which is .Gsub)?,
+        .Match => {
+            let t = m.borrow()
+            m.text(p, d, first, mut t)?
+            let hit = m.find(p, d, p.lists[(from + 1).to_u64()], t.view_of(), 0)?
+            m.give_back(move t)
+            let (at, len): (f64, f64) = if hit is .Some(h) { ((h.lo + 1).to_f64(), (h.hi - h.lo).to_f64()) } else { (0.0, -1.0) }
+            m.vars[RSTART.to_u64()].set_number(at)
+            m.vars[RLENGTH.to_u64()].set_number(len)
+            at
+        }
+        .Sin => std.f64.sin(m.number(p, d, first)?),
+        .Cos => std.f64.cos(m.number(p, d, first)?),
+        .Atan2 => {
+            let y = m.number(p, d, first)?
+            std.f64.atan2(y, m.number(p, d, p.lists[(from + 1).to_u64()])?)
+        }
+        .Exp => std.f64.exp(m.number(p, d, first)?),
+        .Log => std.f64.ln(m.number(p, d, first)?),
+        .Sqrt => std.f64.sqrt(m.number(p, d, first)?),
+        .Int => m.number(p, d, first)?.trunc(),
+        .Rand => {
+            if m.random.is_empty() { m.start_random(m.seed) }
+            m.next_random().to_f64() / 2_147_483_648.0
+        }
+        .Srand => {
+            let old = m.seed
+            m.seed = if count == 0 { m.now } else { m.number(p, d, first)? }
+            m.start_random(m.seed)
+            old
+        }
+        .System => {
+            let t = m.borrow()
+            m.text(p, d, first, mut t)?
+            m.flush_all()?
+            let x = run_command(t.view_of())
+            m.give_back(move t)
+            x
+        }
+        .Close => {
+            let t = m.borrow()
+            m.text(p, d, first, mut t)?
+            let x = m.close_named(t.view_of())?
+            m.give_back(move t)
+            x
+        }
+        .Flush => {
+            m.flush_all()?
+            0.0
+        }
+        _ => {
+            let t = m.borrow()
+            m.known_text(p, d, which, from, count, mut t)?
+            let x = number_of(t.view_of())
+            m.give_back(move t)
+            x
+        }
+    }
+}
+
+/// Whether a function's own name is an array where `e` uses it.
+priv fn Machine.is_own_array(_m: Machine, p: Program, name: u32, e: u32) -> bool {
+    for f in 0..p.functions.len() { if (name & ~OWN).to_u64() < p.functions[f].arrays.len() && p.functions[f].arrays[(name & ~OWN).to_u64()] { for x in p.exprs_of(f) { if x == e { return true } } } }
+    false
+}
+
+/// The generator that `rand` has everywhere: each number is the sum of the ones 3 and 31 before it.
+@overflow(wrap)
+priv fn Machine.start_random(mut m: Machine, seed: f64) {
+    let s = if seed.is_finite() { (seed.trunc().abs() % 4_294_967_296.0).to_u64().to_u32() } else { 1u32 }
+    if s == 0 { s = 1 }
+    m.random.clear()
+    m.random.push(s)
+    let word: i64 = if s > 0x7fff_ffff { s.to_i64() - 4_294_967_296 } else { s.to_i64() }
+    for _i in 1..31 {
+        word = 16_807 * word % 2_147_483_647
+        if word < 0 { word += 2_147_483_647 }
+        m.random.push(word.to_u32())
+    }
+    for i in 31..34u64 { m.random.push(m.random[i - 31]) }
+    m.random_at = 34
+    for _i in 34..344 { let _ = m.next_random() }
+}
+
+@overflow(wrap)
+priv fn Machine.next_random(mut m: Machine) -> u32 {
+    let i = m.random_at
+    let x = m.random[(i - 31) % 34] + m.random[(i - 3) % 34]
+    m.random[i % 34] = x
+    m.random_at = i + 1
+    x >> 1
+}
+
+priv fn Machine.known_text(mut m: Machine, p: Program, d: [u8], which: Known, from: u32, count: u32, mut out: std.bytes.Bytes) needs { World } fails { Stop } {
+    let t = m.borrow()
+    m.text(p, d, p.lists[from.to_u64()], mut t)?
+    match which {
+        .Substr => {
+            let start = m.number(p, d, p.lists[(from + 1).to_u64()])?.round_ties_even()
+            let end = if count == 3 { start + m.number(p, d, p.lists[(from + 2).to_u64()])?.round_ties_even() } else { std.f64.INFINITY }
+            let a = if start > 1.0 { start - 1.0 } else { 0.0 }
+            let b = if end - 1.0 < t.len().to_f64() { end - 1.0 } else { t.len().to_f64() }
+            if a < b { out.push_bytes(t.view_range(a.to_u64(), b.to_u64())) }
+        }
+        _ => change_case(t.view_of(), which is .Upper, p.wide, mut out),
+    }
+    m.give_back(move t)
+}
+
+priv fn change_case(t: [u8], upper: bool, wide: bool, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < t.len() {
+        let b = t[at]
+        if b >= 128 && wide { if (try std.bytes.decode_utf8_at(t, at)) is .Ok(got) {
+            let _ = out.push_scalar(if upper { std.text.upper_char(got.c) } else { std.text.lower_char(got.c) })
+            at += got.len
+            continue
+        } }
+        out.push_byte(if upper { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) })
+        at += 1
+    }
+}
+
+/// Finds the pattern that a node stands for in `t`, which belongs to nobody else.
+priv fn Machine.find(mut m: Machine, p: Program, d: [u8], e: u32, t: [u8], at: u64) -> Option<regex.Span> needs { World } fails { Stop } {
+    m.work.ready = false
+    if p.exprs[e.to_u64()] is .Pattern { re } { return p.regexes[re.to_u64()].find(t, at, mut m.work) }
+    let k = m.worked_out(p, d, e)?
+    m.seen[k].1.find(t, at, mut m.work)
+}
+
+/// `sub` and `gsub`.
+priv fn Machine.substitute(mut m: Machine, p: Program, d: [u8], from: u32, count: u32, all: bool) -> f64 needs { World } fails { Stop } {
+    let list = from.to_u64()
+    let to = if count == 3 { p.lists[list + 2] } else { NOTHING }
+    let t = m.borrow()
+    if to == NOTHING {
+        m.join(d)
+        t.push_bytes(m.rec.whole(d))
+    } else { m.text(p, d, to, mut t)? }
+    let with = m.borrow()
+    m.text(p, d, p.lists[list + 1], mut with)?
+    let known: Option<u64> = if p.exprs[p.lists[list].to_u64()] is .Pattern { re } { .Some(re.to_u64()) } else { .None }
+    let k = if known is .None { m.worked_out(p, d, p.lists[list])? } else { 0 }
+    let out = m.borrow()
+    let done: u64 = 0
+    let copied: u64 = 0
+    let at: u64 = 0
+    let before = NONE
+    let plain = std.bytes.find_byte2(with.view_of(), 0, with.len(), '&', '\\') == with.len()
+    while at <= t.len() {
+        m.work.ready = false
+        let hit = if known is .Some(re) { p.regexes[re].find(t.view_of(), at, mut m.work) } else { m.seen[k].1.find(t.view_of(), at, mut m.work) }
+        let .Some(h) = hit else { break }
+        if !(h.lo == h.hi && h.lo == before) {
+            done += 1
+            out.push_bytes(t.view_range(copied, h.lo))
+            if plain { out.push_bytes(with.view_of()) } else { put(with.view_of(), t.view_range(h.lo, h.hi), mut out) }
+            copied = h.hi
+            if !all { break }
+        }
+        before = h.hi
+        at = h.hi
+        if h.lo == h.hi {
+            at += 1
+            if p.wide { while at < t.len() && t.byte(at) & 0xc0 == 0x80 { at += 1 } }
+        }
+    }
+    m.give_back(move with)
+    if done > 0 {
+        out.push_bytes(t.view_range(copied, t.len()))
+        if to == NOTHING {
+            m.set_record(move out)
+            m.give_back(move t)
+            return done.to_f64()
+        }
+        let v = m.borrow_value()
+        v.kind = .Text
+        std.mem.swap(mut v.text, mut out)
+        m.store(p, d, to, v)?
+        m.values.push(move v)
+    }
+    m.give_back(move out)
+    m.give_back(move t)
+    done.to_f64()
+}
+
+/// The new text for one match: `&` is what matched and `\&` a plain one.
+priv fn put(with: [u8], hit: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < with.len() {
+        let c = with[i]
+        if c == '&' { out.push_bytes(hit) } else if c == '\\' && i + 1 < with.len() && with[i + 1] == '&' {
+            out.push_byte('&')
+            i += 1
+        } else if c == '\\' && i + 2 < with.len() && with[i + 1] == '\\' && with[i + 2] == '&' {
+            out.push_byte('\\')
+            i += 1
+        } else if c == '\\' && i + 3 < with.len() && with[i + 1] == '\\' && with[i + 2] == '\\' && with[i + 3] == '&' {
+            out.push_str("\\&")
+            i += 3
+        } else { out.push_byte(c) }
+        i += 1
+    }
+}
+
+priv fn Machine.split_into(mut m: Machine, p: Program, d: [u8], from: u32, count: u32) -> f64 needs { World } fails { Stop } {
+    let list = from.to_u64()
+    let t = m.borrow()
+    m.text(p, d, p.lists[list], mut t)?
+    let s = m.borrow()
+    let re = NOTHING
+    if count == 3 {
+        let e = p.lists[list + 2]
+        if p.exprs[e.to_u64()] is .Pattern { re: x } { re = x } else { m.text(p, d, e, mut s)? }
+    }
+    let .Var { name } = p.exprs[p.lists[list + 1].to_u64()] else { return 0.0 }
+    let n = m.fill_array(p, m.array(name), t.view_of(), if count == 3 { .Some(s.view_of()) } else { .None }, re)?
+    m.give_back(move s)
+    m.give_back(move t)
+    n
+}
+
+/// Puts the parts of a text into an array. They are split by a pattern of the program, by `by`, or as fields are.
+@cold
+priv fn Machine.fill_array(mut m: Machine, p: Program, a: u64, t: [u8], by: Option<[u8]>, re: u32) -> f64 fails { Stop } {
+    let parts: Vec<Part> = []
+    if re != NOTHING { split_pattern(t, 0, p.regexes[re.to_u64()], NONE, mut m.work, mut parts) } else if by is .Some(s) {
+        if s.len() < 2 { split_text(t, 0, t.len(), split_by(s, p.wide)?, false, NONE, mut m.work, mut parts) } else {
+            let k = m.pattern_of(s, p.wide)?
+            split_pattern(t, 0, m.seen[k].1, NONE, mut m.work, mut parts)
+        }
+    } else { split_text(t, 0, t.len(), m.split, false, NONE, mut m.work, mut parts) }
+    m.arrays[a].clear()
+    let key = m.borrow()
+    for i in 0..parts.len() {
+        key.clear()
+        key.push_u64(i + 1)
+        let k = m.arrays[a].ensure(key.view_of(), hash_of(key.view_of()))
+        m.arrays[a].set_text(k, t[parts[i].from..parts[i].to], .Input)
+    }
+    m.give_back(move key)
+    parts.len().to_f64()
+}
+
+/// `printf` and `sprintf`. The first argument is the format.
+priv fn Machine.format(mut m: Machine, p: Program, d: [u8], shape: u32, from: u32, count: u32, mut out: std.bytes.Bytes) needs { World } fails { Stop } {
+    if shape != NOTHING { return m.fill(p, d, p.shapes[shape.to_u64()], from + 1, mut out)? }
+    let t = m.borrow()
+    m.text(p, d, p.lists[from.to_u64()], mut t)?
+    if !std.bytes.eq(t.view_of(), m.shape.text) { m.shape = shape_of(t.view_of())? }
+    m.give_back(move t)
+    if m.shape.needs > count.to_u64() - 1 { fail stop("a format wants ${m.shape.needs} arguments and gets ${count - 1}") }
+    let s = std.mem.replace(mut m.shape, Shape { bits: [], needs: 0, simple: false, text: [] })
+    let done = try m.fill(p, d, s, from + 1, mut out)
+    m.shape = s
+    done?
+}
+
+priv fn Machine.fill(mut m: Machine, p: Program, d: [u8], s: Shape, from: u32, mut out: std.bytes.Bytes) needs { World } fails { Stop } {
+    let k = from.to_u64()
+    for b in s.bits {
+        match b {
+            .Text { text } => out.push_bytes(text.view_of()),
+            .Spec { spec } => {
+                let x = spec
+                if x.star_width {
+                    let w = m.number(p, d, p.lists[k])?
+                    k += 1
+                    if w < 0.0 { x.left = true }
+                    x.width = std.num.min<u64>(w.abs().to_u64(), 100_000_000)
+                }
+                if x.star_precision {
+                    let w = m.number(p, d, p.lists[k])?
+                    k += 1
+                    x.precision = if w < 0.0 { NONE } else { std.num.min<u64>(w.to_u64(), 100_000_000) }
+                }
+                let e = p.lists[k]
+                k += 1
+                if x.kind == 's' {
+                    if x.width == 0 && x.precision == NONE {
+                        m.text(p, d, e, mut out)?
+                        continue
+                    }
+                    let t = m.borrow()
+                    m.text(p, d, e, mut t)?
+                    let n = std.num.min<u64>(t.len(), x.precision)
+                    padded(mut out, t.view_range(0, n), x)
+                    m.give_back(move t)
+                } else if x.kind == 'c' {
+                    let v = m.borrow_value()
+                    m.value(p, d, e, mut v)?
+                    let number: Option<f64> = if v.kind is .Number { .Some(v.num) } else if v.kind is .Input { whole_number(v.text.view_of()) } else { .None }
+                    if number is .Some(n) { padded(mut out, [(n.trunc().to_i64() & 255).to_u8()], x) } else { padded(mut out, v.text.view_range(0, std.num.min<u64>(v.text.len(), 1)), x) }
+                    m.values.push(move v)
+                } else { push_spec(mut out, m.number(p, d, e)?, x) }
+            }
+        }
+    }
+}
+
+priv fn padded(mut out: std.bytes.Bytes, t: [u8], x: Spec) {
+    let room = if x.width > t.len() { x.width - t.len() } else { 0 }
+    if !x.left { pad(mut out, ' ', room) }
+    out.push_bytes(t)
+    if x.left { pad(mut out, ' ', room) }
+}
+
+// Input and output.
+
+fn Machine.flush(mut m: Machine) needs { std.sys.Stdio } fails { Stop } {
+    if m.keep || m.out.is_empty() { return }
+    if !m.closed { m.closed = !(std.sys.Stdio.write_out_or_broken_pipe(m.out.view_of()) catch { std.sys.IoError { .. } => { fail failed("cannot write", "standard output") } }) }
+    m.out.clear()
+    // Nobody reads any more.
+    if m.closed { fail stop(LEAVE) }
+}
+
+fn Machine.flush_all(mut m: Machine) needs { World } fails { Stop } {
+    m.flush()?
+    for i in 0..m.sinks.len() { m.sinks[i].flush(mut m.children)? }
+}
+
+/// Writes text to where a statement sends it.
+priv fn Machine.send(mut m: Machine, p: Program, d: [u8], to: Target, name: u32, text: std.bytes.Bytes) needs { World } fails { Stop } {
+    let t = m.borrow()
+    m.text(p, d, name, mut t)?
+    if t.is_empty() { fail stop("the name of a file or command is empty") }
+    if !(to is .Command) && (std.bytes.eq(t.view_of(), "/dev/stdout") || std.bytes.eq(t.view_of(), "-")) {
+        m.give_back(move t)
+        m.out.push_bytes(text.view_of())
+        return
+    }
+    let k = m.sinks.len()
+    for i in 0..m.sinks.len() { if (m.sinks[i].to is .Command) == (to is .Command) && std.bytes.eq(m.sinks[i].name.view_of(), t.view_of()) { k = i } }
+    if k == m.sinks.len() {
+        // What a command writes comes behind what was written so far.
+        if to is .Command { m.flush_all()? }
+        m.sinks.push(open_sink(t.view_of(), to, mut m.children)?)
+    }
+    let errors = std.bytes.eq(t.view_of(), "/dev/stderr")
+    m.give_back(move t)
+    m.sinks[k].text.push_bytes(text.view_of())
+    if errors || m.sinks[k].text.len() >= FULL {
+        if errors { m.flush()? }
+        m.sinks[k].flush(mut m.children)?
+    }
+}
+
+/// `close`: what the command ended with, 0 for a file, or -1 if there is nothing open by that name.
+priv fn Machine.close_named(mut m: Machine, name: [u8]) -> f64 needs { World } fails { Stop } {
+    let x: f64 = -1.0
+    let i: u64 = 0
+    while i < m.sinks.len() {
+        if !std.bytes.eq(m.sinks[i].name.view_of(), name) {
+            i += 1
+            continue
+        }
+        m.flush()?
+        m.sinks[i].flush(mut m.children)?
+        let at = m.sinks[i].child
+        x = 0.0
+        if at != NONE {
+            x = m.children.close_out(at)
+            for k in 0..m.sinks.len() { if m.sinks[k].child != NONE && m.sinks[k].child > at { m.sinks[k].child -= 1 } }
+        }
+        let _ = m.sinks.remove(i) ?? { return x }
+    }
+    i = 0
+    while i < m.readers.len() {
+        if !std.bytes.eq(m.readers[i].name.view_of(), name) {
+            i += 1
+            continue
+        }
+        let at = m.readers[i].child
+        x = 0.0
+        if at != NONE {
+            x = m.children.close_in(at)
+            for k in 0..m.readers.len() { if m.readers[k].child != NONE && m.readers[k].child > at { m.readers[k].child -= 1 } }
+            if m.input is .Some(r) { if r.child != NONE && r.child > at { m.input_child_moved() } }
+        }
+        let _ = m.readers.remove(i) ?? { return x }
+    }
+    x
+}
+
+priv fn Machine.input_child_moved(mut m: Machine) {
+    let r = std.mem.take(mut m.input)
+    match move r {
+        .Some(x) => {
+            let y = move x
+            y.child -= 1
+            m.input = .Some(move y)
+        }
+        .None => {}
+    }
+}
+
+/// Ends all that the program wrote to and waits for its commands.
+fn Machine.finish(mut m: Machine) needs { World } fails { Stop } {
+    let flushed = try m.flush_all()
+    while m.sinks.len() > 0 {
+        let name = bytes(m.sinks[m.sinks.len() - 1].name.view_of())
+        let _ = m.close_named(name.view_of())?
+    }
+    flushed?
+}
+
+/// `getline`: 1 if there was a record, 0 at the end and -1 if it can't be read.
+priv fn Machine.read(mut m: Machine, p: Program, d: [u8], from: Source, name: u32, into: u32) -> f64 needs { World } fails { Stop } {
+    let got = m.borrow()
+    if from is .Main {
+        if !m.next_input(p, d, mut got)? {
+            m.give_back(move got)
+            return 0.0
+        }
+        m.nr += 1.0
+        m.fnr += 1.0
+    } else {
+        let t = m.borrow()
+        m.text(p, d, name, mut t)?
+        let command = from is .Command
+        let k = m.readers.len()
+        for i in 0..m.readers.len() { if m.readers[i].is_command == command && std.bytes.eq(m.readers[i].name.view_of(), t.view_of()) { k = i } }
+        if k == m.readers.len() {
+            m.flush_all()?
+            let r = if command { open_command(t.view_of(), mut m.children) } else { open_file(t.view_of(), mut m.children) }
+            match move r {
+                .Some(x) => m.readers.push(move x),
+                .None => {
+                    m.give_back(move t)
+                    m.give_back(move got)
+                    return -1.0
+                }
+            }
+        }
+        m.give_back(move t)
+        if !m.readers[k].next(m.ending, mut m.work, mut got, mut m.children)? {
+            m.give_back(move got)
+            return 0.0
+        }
+        if command { m.nr += 1.0 }
+    }
+    if into == NOTHING {
+        m.set_record(move got)
+        return 1.0
+    }
+    let v = m.borrow_value()
+    v.kind = .Input
+    std.mem.swap(mut v.text, mut got)
+    m.give_back(move got)
+    m.store(p, d, into, v)?
+    m.values.push(move v)
+    1.0
+}
+
+/// The next record of the main input where that is read bit by bit, over all files.
+fn Machine.next_input(mut m: Machine, p: Program, d: [u8], mut out: std.bytes.Bytes) -> bool needs { World } fails { Stop } {
+    loop {
+        if m.input is .None {
+            match m.next_file(p, d)? {
+                .None => return false,
+                .Some(name) => {
+                    let r = open_file(name.view_of(), mut m.children)
+                    match move r {
+                        .None => fail failed("cannot read", name.view_of()),
+                        .Some(x) => m.input = .Some(move x),
+                    }
+                    m.fnr = 0.0
+                }
+            }
+        }
+        let r = std.mem.take(mut m.input)
+        match move r {
+            .None => {}
+            .Some(x) => {
+                let y = move x
+                if y.at == y.text.len() && y.from is .Input { m.flush()? }
+                let got = y.next(m.ending, mut m.work, mut out, mut m.children)?
+                if got {
+                    m.input = .Some(move y)
+                    return true
+                }
+            }
+        }
+    }
+}
+
+/// The next file among the arguments. Assignments on the way there are done. Without any file it is standard input, once.
+fn Machine.next_file(mut m: Machine, p: Program, d: [u8]) -> Option<std.bytes.Bytes> fails { Stop } {
+    loop {
+        if m.next_arg.to_f64() >= m.vars[ARGC.to_u64()].number() {
+            if m.opened { return .None }
+            m.opened = true
+            return .Some(bytes("-"))
+        }
+        let key = bytes("")
+        key.push_u64(m.next_arg)
+        m.next_arg += 1
+        let .Some(k) = m.arrays[ARGV.to_u64()].find(key.view_of(), hash_of(key.view_of())) else { continue }
+        let arg = bytes(m.arrays[ARGV.to_u64()].text(k))
+        if arg.is_empty() { continue }
+        if m.assign_word(p, d, arg.view_of())? { continue }
+        m.opened = true
+        m.vars[FILENAME.to_u64()].set_text(arg.view_of(), .Text)
+        return .Some(move arg)
+    }
+}
+
+/// `name=value` from the command line. Says whether it was one.
+fn Machine.assign_word(mut m: Machine, p: Program, d: [u8], word: [u8]) -> bool fails { Stop } {
+    let eq = std.bytes.find_byte(word, 0, word.len(), '=')
+    if eq == 0 || eq == word.len() || (word[0] >= '0' && word[0] <= '9') { return false }
+    for b in word[..eq] { if !(std.text.is_ascii_alnum(b) || b == '_') { return false } }
+    let value: Vec<u8> = []
+    let at = eq + 1
+    while at < word.len() {
+        if word[at] == '\\' && at + 1 < word.len() { at = escape(word, at + 1, mut value) } else {
+            value.push(word[at])
+            at += 1
+        }
+    }
+    // A name the program doesn't have changes nothing.
+    for i in 0..p.names.len() { if std.bytes.eq(p.names[i], word[..eq]) {
+        if p.arrays[i] { fail stop("${p.names[i]} is an array and can't be set from the command line") }
+        let name = i.to_u32()
+        if name == NR || name == FNR {
+            if name == NR { m.nr = number_of(value) } else { m.fnr = number_of(value) }
+        } else if name == NF { m.set_count(d, number_of(value))? } else {
+            if name == FS || name == RS { m.need(d) }
+            m.vars[i].set_text(value, .Input)
+            if name < NR { m.changed(p, name)? }
+        }
+    } }
+    true
+}
+
+// Statements.
+
+fn Machine.act(mut m: Machine, p: Program, d: [u8], s: u32) -> Flow needs { World } fails { Stop } {
+    match p.dos[s.to_u64()] {
+        .Expr { e } => {
+            m.run_only(p, d, e)?
+            .On
+        }
+        .Print { from, count, to, name, calm } => {
+            let out = if calm { std.mem.take(mut m.out) } else { m.borrow() }
+            if count == 0 {
+                m.join(d)
+                out.push_bytes(m.rec.whole(d))
+            }
+            for k in 0..count {
+                if k > 0 { out.push_bytes(m.ofs.view_of()) }
+                m.shown(p, d, p.lists[(from + k).to_u64()], mut out)?
+            }
+            out.push_bytes(m.ors.view_of())
+            m.written(p, d, to, name, calm, move out)?
+            .On
+        }
+        .Printf { shape, from, count, to, name, calm } => {
+            let out = if calm { std.mem.take(mut m.out) } else { m.borrow() }
+            m.format(p, d, shape, from, count, mut out)?
+            m.written(p, d, to, name, calm, move out)?
+            .On
+        }
+        .If { cond, yes, no } => if m.truth(p, d, cond)? { m.act(p, d, yes)? } else if no != NOTHING { m.act(p, d, no)? } else { .On }
+        .Block { of } => {
+            for x in of {
+                let flow = m.act(p, d, x)?
+                if !(flow is .On) { return flow }
+            }
+            .On
+        }
+        .While { cond, body } => {
+            while m.truth(p, d, cond)? {
+                let flow = m.act(p, d, body)?
+                if flow is .Break { break }
+                if !(flow is .On || flow is .Continue) { return flow }
+            }
+            .On
+        }
+        .DoWhile { body, cond } => {
+            loop {
+                let flow = m.act(p, d, body)?
+                if flow is .Break { break }
+                if !(flow is .On || flow is .Continue) { return flow }
+                if !m.truth(p, d, cond)? { break }
+            }
+            .On
+        }
+        .For { first, cond, step, body } => {
+            if first != NOTHING { let _ = m.act(p, d, first)? }
+            while cond == NOTHING || m.truth(p, d, cond)? {
+                let flow = m.act(p, d, body)?
+                if flow is .Break { break }
+                if !(flow is .On || flow is .Continue) { return flow }
+                if step != NOTHING { let _ = m.act(p, d, step)? }
+            }
+            .On
+        }
+        .ForIn { name, array, body } => m.for_in(p, d, name, array, body)?,
+        .Next => .Next,
+        .NextFile => .NextFile,
+        .Exit { e } => {
+            if e != NOTHING { m.code = (m.number(p, d, e)?.to_i64() & 255).to_u8() }
+            .Exit
+        }
+        .Return { e } => {
+            let v = m.borrow_value()
+            if e != NOTHING { m.value(p, d, e, mut v)? }
+            let old = std.mem.replace(mut m.result, move v)
+            m.values.push(move old)
+            .Return
+        }
+        .Break => .Break,
+        .Continue => .Continue,
+        .Delete { array, key } => {
+            let t = m.borrow()
+            m.text(p, d, key, mut t)?
+            let a = m.array(array)
+            m.arrays[a].remove(t.view_of(), hash_of(t.view_of()))
+            m.give_back(move t)
+            .On
+        }
+        .Clear { array } => {
+            let a = m.array(array)
+            m.arrays[a].clear()
+            .On
+        }
+    }
+}
+
+/// Sends off what a `print` has made.
+@inline
+priv fn Machine.written(mut m: Machine, p: Program, d: [u8], to: Target, name: u32, calm: bool, move out: std.bytes.Bytes) needs { World } fails { Stop } {
+    if calm { m.out = move out } else {
+        if to is .Out { m.out.push_bytes(out.view_of()) } else { m.send(p, d, to, name, out)? }
+        m.give_back(move out)
+    }
+    if m.out.len() >= FULL && !m.keep { m.flush()? }
+}
+
+/// An expression whose value nobody wants.
+priv fn Machine.run_only(mut m: Machine, p: Program, d: [u8], e: u32) needs { World } fails { Stop } {
+    match p.exprs[e.to_u64()] {
+        .Assign { to, e: from } => {
+            if p.gives[from.to_u64()] is .Number {
+                let x = m.quick(p, d, from)?
+                m.store_number(p, d, to, x)?
+                return
+            }
+            // x = x "more" only adds to what is there.
+            if p.exprs[to.to_u64()] is .Var { name } { if p.exprs[from.to_u64()] is .Join { .. } { if m.grow(p, d, name, from)? { return } } }
+            let v = m.borrow_value()
+            m.value(p, d, from, mut v)?
+            m.store(p, d, to, v)?
+            m.values.push(move v)
+        }
+        .Call { .. } => m.call(p, d, e)?,
+        .Update { op, to, e: by } => { let _ = m.update(p, d, op, to, by)? }
+        .Step { to, by, after } => { let _ = m.step(p, d, to, by, after)? }
+        _ => if p.gives[e.to_u64()] is .Text {
+            let t = m.borrow()
+            m.text(p, d, e, mut t)?
+            m.give_back(move t)
+        } else { let _ = m.number(p, d, e)? }
+    }
+}
+
+/// `x = x a b`: adds the texts of `a` and `b` to `x`. Says whether the assignment was of that kind.
+priv fn Machine.grow(mut m: Machine, p: Program, d: [u8], name: u32, from: u32) -> bool needs { World } fails { Stop } {
+    if name & OWN != 0 || name <= NF { return false }
+    let most_left = from
+    let rest: Vec<u32> = []
+    while p.exprs[most_left.to_u64()] is .Join { a, b } {
+        rest.push(b)
+        most_left = a
+    }
+    let .Var { name: other } = p.exprs[most_left.to_u64()] else { return false }
+    if other != name { return false }
+    if !(m.vars[name.to_u64()].kind is .Text) { return false }
+    let t = m.borrow()
+    for i in 0..rest.len() { m.text(p, d, rest[rest.len() - 1 - i], mut t)? }
+    m.vars[name.to_u64()].text.push_bytes(t.view_of())
+    m.give_back(move t)
+    true
+}
+
+priv fn Machine.for_in(mut m: Machine, p: Program, d: [u8], name: u32, array: u32, body: u32) -> Flow needs { World } fails { Stop } {
+    let a = m.array(array)
+    if name & OWN == 0 && name <= NF { fail stop("${p.names[name.to_u64()]} can't go over an array") }
+    // The keys are fixed before the first round. What is deleted meanwhile is left out.
+    let keys = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    let order = m.arrays[a].order()
+    for k in order {
+        keys.push_bytes(m.arrays[a].key(k.to_u64()))
+        ends.push(keys.len())
+    }
+    let from: u64 = 0
+    let removed = m.arrays[a].removed
+    let done = Flow.On
+    for i in 0..ends.len() {
+        let key = keys.view_range(from, ends[i])
+        from = ends[i]
+        if m.arrays[a].removed == removed { m.arrays[a].hint = order[i].to_u64() } else {
+            m.arrays[a].hint = NONE
+            if m.arrays[a].find(key, hash_of(key)) is .None { continue }
+        }
+        if name & OWN != 0 {
+            let at = m.own(name)
+            m.stack[at].set_text(key, .Input)
+        } else { m.vars[name.to_u64()].set_text(key, .Input) }
+        let flow = m.act(p, d, body)?
+        if flow is .Break { break }
+        if !(flow is .On || flow is .Continue) {
+            done = flow
+            break
+        }
+    }
+    m.arrays[a].hint = NONE
+    done
+}
+
+/// Runs all rules on the record at hand.
+fn Machine.rules(mut m: Machine, p: Program, d: [u8]) -> Flow needs { World } fails { Stop } {
+    for r in p.rules {
+        if r.to != NOTHING {
+            let k = r.range.to_u64()
+            if !m.inside[k] {
+                if !m.truth(p, d, r.from)? { continue }
+                m.inside[k] = true
+            }
+            if m.truth(p, d, r.to)? { m.inside[k] = false }
+        } else if r.from != NOTHING { if !m.truth(p, d, r.from)? { continue } }
+        if r.body == NOTHING {
+            m.join(d)
+            // The line end lies right behind the record.
+            if !m.rec.owned && !m.rec.is_joined && m.rec.to < d.len() && m.ors.len() == 1 && d[m.rec.to] == m.ors.byte(0) { m.out.push_bytes(d[m.rec.from..m.rec.to + 1]) } else {
+                m.out.push_bytes(m.rec.whole(d))
+                m.out.push_bytes(m.ors.view_of())
+            }
+            continue
+        }
+        let flow = m.act(p, d, r.body)?
+        if !(flow is .On) { return flow }
+    }
+    .On
+}
