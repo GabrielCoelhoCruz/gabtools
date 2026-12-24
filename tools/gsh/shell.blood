@@ -57,13 +57,10 @@ pub struct Var {
     function: u64
     n: i64
     text: str
-    /// Sorted by `at`.
-    items: Vec<Cell>
+    items: List
     /// One table or none.
     table: Vec<Map<str, str>>
 }
-
-pub struct Cell { at: i64, text: str }
 
 /// One element: of a list or of a table.
 pub enum Spot { At { n: i64 }, Key { text: str } }
@@ -161,7 +158,7 @@ const REPLY: u64 = 8
 const REMATCH: u64 = 9
 const FIRST: [str; 10] = ["IFS", "OPTIND", "HOME", "PWD", "OLDPWD", "PATH", "OPTARG", "OPTERR", "REPLY", "BASH_REMATCH"]
 
-priv fn new_var() -> Var { Var { kind: .Unset, exported: false, fixed: false, level: 0, function: 0, n: 0, text: "", items: [], table: [] } }
+priv fn new_var() -> Var { Var { kind: .Unset, exported: false, fixed: false, level: 0, function: 0, n: 0, text: "", items: new_list(), table: [] } }
 
 /// Every name has a variable, used or not.
 @inline
@@ -366,21 +363,6 @@ priv fn add_text(mut sh: Shell, slot: u64, more: str, fds: Fds) needs { World } 
     if slot <= OPTIND || sh.vars[slot].exported { changed(mut sh, slot) }
 }
 
-/// Where an element is or would be in a sorted list.
-priv fn place_in(items: Vec<Cell>, n: i64) -> u64 {
-    let i = n.to_u64()
-    // Most lists have no gaps.
-    if n >= 0 && i < items.len() && items[i].at == n { return i }
-    if items.is_empty() || items[items.len() - 1].at < n { return items.len() }
-    let low: u64 = 0
-    let high = items.len()
-    while low < high {
-        let mid = (low + high) / 2
-        if items[mid].at < n { low = mid + 1 } else { high = mid }
-    }
-    low
-}
-
 /// Which element a `[ ]` means.
 priv fn spot_of(mut sh: Shell, code: Code, slot: u64, sub: Subscript, fds: Fds) -> Spot needs { World } fails { Stop } {
     if sh.vars[slot].kind == .Table { return .Key { text: expand_one(mut sh, code, sub.key, fds)? } }
@@ -389,8 +371,7 @@ priv fn spot_of(mut sh: Shell, code: Code, slot: u64, sub: Subscript, fds: Fds) 
     }
     let n = work_out(mut sh, code, sub.sum[0], fds)?
     if n < 0 {
-        let items: view Vec<Cell> = sh.vars[slot].items
-        n += if items.is_empty() { 0 } else { items[items.len() - 1].at + 1 }
+        n += end_of(sh.vars[slot].items)
         if n < 0 { wrong(mut sh, fds, "${name_of(sh, slot)} has no such element")? }
     }
     .At { n }
@@ -401,8 +382,7 @@ priv fn read_spot(sh: Shell, slot: u64, spot: Spot) -> Option<str> {
         .Key { text } => if sh.vars[slot].table.is_empty() { .None } else { sh.vars[slot].table[0].get_cloned_str(text) }
         .At { n } => {
             if sh.vars[slot].kind != .List { return if n == 0 { read_slot(sh, slot) } else { .None } }
-            let i = place_in(sh.vars[slot].items, n)
-            if i < sh.vars[slot].items.len() && sh.vars[slot].items[i].at == n { .Some(sh.vars[slot].items[i].text.clone()) } else { .None }
+            if find_in(sh.vars[slot].items, n) is .Some(i) { .Some(sh.vars[slot].items.cells[i].text.clone()) } else { .None }
         }
     }
 }
@@ -412,8 +392,7 @@ priv fn make_list(mut sh: Shell, slot: u64) {
     if sh.vars[slot].kind == .List { return }
     let first = read_slot(sh, slot)
     sh.vars[slot].kind = .List
-    sh.vars[slot].items = []
-    if first is .Some(x) { sh.vars[slot].items.push(Cell { at: 0, text: x }) }
+    sh.vars[slot].items = if first is .Some(x) { list_of([x]) } else { new_list() }
 }
 
 priv fn put_spot(mut sh: Shell, slot: u64, spot: Spot, move text: str, add: bool, fds: Fds) needs { World } fails { Stop } {
@@ -425,10 +404,9 @@ priv fn put_spot(mut sh: Shell, slot: u64, spot: Spot, move text: str, add: bool
         }
         .At { n } => {
             make_list(mut sh, slot)
-            let i = place_in(sh.vars[slot].items, n)
-            if i < sh.vars[slot].items.len() && sh.vars[slot].items[i].at == n {
-                if add { sh.vars[slot].items[i].text.push(text) } else { sh.vars[slot].items[i].text = text }
-            } else if i == sh.vars[slot].items.len() { sh.vars[slot].items.push(Cell { at: n, text }) } else { let _ = try sh.vars[slot].items.insert(i, Cell { at: n, text }) }
+            if find_in(sh.vars[slot].items, n) is .Some(i) {
+                if add { sh.vars[slot].items.cells[i].text.push(text) } else { sh.vars[slot].items.cells[i].text = text }
+            } else { add_to(mut sh.vars[slot].items, n, text) }
         }
     }
 }
@@ -469,7 +447,7 @@ priv fn hash_of(d: [u8]) -> u64 {
 priv fn elements(sh: Shell, slot: u64, keys: bool) -> Vec<str> {
     let out: Vec<str> = []
     match sh.vars[slot].kind {
-        .List => for c in sh.vars[slot].items { out.push(if keys { "${c.at}" } else { c.text.clone() }) }
+        .List => for c in sh.vars[slot].items.cells { if c.at >= 0 { out.push(if keys { "${c.at}" } else { c.text.clone() }) } }
         .Table => for k in table_keys(sh.vars[slot].table[0]) { out.push(if keys { k.clone() } else { sh.vars[slot].table[0].get_cloned_str(k) ?? "" }) }
         .Unset => ()
         _ => out.push(if keys { "0" } else { read_slot(sh, slot) ?? "" })
@@ -480,9 +458,7 @@ priv fn elements(sh: Shell, slot: u64, keys: bool) -> Vec<str> {
 /// Gives a variable a whole new list.
 priv fn put_list(mut sh: Shell, slot: u64, move texts: Vec<str>, fds: Fds) needs { World } fails { Stop } {
     open_var(mut sh, slot, fds)?
-    let items: Vec<Cell> = Vec.with_capacity(texts.len())
-    for t in texts { items.push(Cell { at: items.len().to_i64(), text: t.clone() }) }
-    sh.vars[slot].items = items
+    sh.vars[slot].items = list_of(move texts)
     sh.vars[slot].kind = .List
 }
 

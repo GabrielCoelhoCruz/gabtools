@@ -324,10 +324,7 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
             open_var(mut sh, slot, fds)?
             match spot {
                 .Key { text } => if sh.vars[slot].table.len() > 0 { let _ = sh.vars[slot].table[0].shift_remove(text) }
-                .At { n } => {
-                    let i = place_in(sh.vars[slot].items, n)
-                    if i < sh.vars[slot].items.len() && sh.vars[slot].items[i].at == n { let _ = try sh.vars[slot].items.remove(i) }
-                }
+                .At { n } => take_from(mut sh.vars[slot].items, n)
             }
             continue
         }

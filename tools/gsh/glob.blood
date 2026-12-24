@@ -129,7 +129,8 @@ pub fn expand_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
                 if e.name.starts_with(".") && !piece.starts_with(".") { continue }
                 if !matches(piece, e.name) { continue }
                 let path = "${base}${e.name}"
-                if last { next.push(path) } else if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) && s.kind is .Dir { next.push("${path}/") }
+                // The folder says what most of its entries are, but not where a link leads.
+                if last { next.push(path) } else if e.kind is .Dir { next.push("${path}/") } else if !(e.kind is .File) && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) && s.kind is .Dir { next.push("${path}/") }
             }
         }
         found = move next

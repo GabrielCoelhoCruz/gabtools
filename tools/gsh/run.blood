@@ -354,6 +354,14 @@ priv fn side_text(sh: Shell, s: Side) -> Option<str> {
     }
 }
 
+/// Whether a value is the variable itself with only texts and variables behind it.
+priv fn grows(parts: Vec<Part>, to: u64) -> bool {
+    let .Var { slot, .. } = parts[0] else { return false }
+    if slot != to { return false }
+    for i in 1..parts.len() { if !(parts[i] is .Text { .. } || parts[i] is .Var { .. }) { return false } }
+    true
+}
+
 /// What a set stands for. A list goes to a variable at once, so it has its own way.
 priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World } fails { Stop } {
     if set.value is .Number { n, .. } && set.sub.is_empty() { return put_number(mut sh, set.slot, n, fds)? }
@@ -361,6 +369,20 @@ priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World 
         if word is .Parts { parts } && parts.len() == 1 && parts[0] is .Math { sum, .. } {
             let n = work_out(mut sh, code, sum, fds)?
             return put_number(mut sh, set.slot, n, fds)?
+        }
+        // In s="$s..." the text grows where it is. What is added is read first, for it may have $s in it as well.
+        if word is .Parts { parts } && sh.vars[set.slot].kind == .Text && grows(parts, set.slot) {
+            let more = ""
+            for i in 1..parts.len() { match parts[i] {
+                .Text { text, .. } => more.push(text)
+                .Var { slot, .. } => {
+                    let text = read_slot(sh, slot)
+                    if text is .None && sh.strict { unset_name(mut sh, fds, slot)? }
+                    if text is .Some(t) { more.push(t) }
+                }
+                _ => ()
+            } }
+            return add_text(mut sh, set.slot, more, fds)?
         }
         let text = expand_one(mut sh, code, word, fds)?
         return put_text(mut sh, set.slot, text, fds)?
@@ -394,10 +416,10 @@ priv fn assign_list(mut sh: Shell, code: Code, slot: u64, add: bool, items: Vec<
     }
     open_var(mut sh, slot, fds)?
     if table { if !add { sh.vars[slot].table = [Map.new()] } } else {
-        if add { make_list(mut sh, slot) } else { sh.vars[slot].items = [] }
+        if add { make_list(mut sh, slot) } else { sh.vars[slot].items = new_list() }
         sh.vars[slot].kind = .List
     }
-    let next: i64 = if table || sh.vars[slot].items.is_empty() { 0 } else { sh.vars[slot].items[sh.vars[slot].items.len() - 1].at + 1 }
+    let next: i64 = if table { 0 } else { end_of(sh.vars[slot].items) }
     for (spot, text) in ready {
         if spot is .Some(at) {
             put_spot(mut sh, slot, at, text.clone(), false, fds)?

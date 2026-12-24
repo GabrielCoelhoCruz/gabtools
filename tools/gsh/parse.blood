@@ -839,16 +839,22 @@ priv fn take_letter(mut p: Parser, mut text: str) {
 @inline
 priv fn push_piece(p: Parser, from: u64, to: u64, mut text: str) { if text == "" { text = piece(p, from, to) } else { text.push(piece(p, from, to)) } }
 
+/// Whether a name may be one of `NEVER` and `FROM_BASH`.
+@inline
+priv fn in_capitals(name: str) -> bool { name.byte(0) < 'a' }
+
 /// Notes that the script sets a name, and gives its number.
 priv fn give(mut p: Parser, name: str) -> u64 {
-    if known(FROM_BASH, name) { p.given.push(name.clone()) }
+    if in_capitals(name) && known(FROM_BASH, name) { p.given.push(name.clone()) }
     slot_of(mut p.names, name)
 }
 
 /// The number of a name that is read.
 priv fn ask(mut p: Parser, name: str) -> u64 fails { Syntax } {
-    if known(NEVER, name) { fail Syntax { line: p.line, why: "$$${name} isn't supported" } }
-    if known(FROM_BASH, name) { p.asked.push((name.clone(), p.line)) }
+    if in_capitals(name) {
+        if known(NEVER, name) { fail Syntax { line: p.line, why: "$$${name} isn't supported" } }
+        if known(FROM_BASH, name) { p.asked.push((name.clone(), p.line)) }
+    }
     slot_of(mut p.names, name)
 }
 
@@ -1005,7 +1011,8 @@ priv fn skim(mut p: Parser) -> bool {
         if c == '#' || is_in(ENDS, c) { return false }
         if named {
             i = skim_word(mut p, i)
-            if i == 0 { return false }
+            // In `10> f` the number belongs to the sign.
+            if i == 0 || (i < p.end && (p.src[i] == '<' || p.src[i] == '>') && is_digit(p.src[i - 1])) { return false }
             continue
         }
         let end = i
@@ -1297,6 +1304,29 @@ priv fn read_word(mut p: Parser, stops: str) -> Word fails { Syntax } {
             p.at = end
             let text = piece(p, from, end)
             return .Text { quoted: p.literal, plain: p.literal || !has_pattern(text), text }
+        }
+        // Next are $name, "$name" and "text".
+        let quoted = peek(p, 0) == '"'
+        let from = if quoted { p.at + 1 } else { p.at }
+        if from + 1 < p.end && p.src[from] == '$' && is_name(p.src[from + 1], true) {
+            let to = from + 2
+            while to < p.end && is_name(p.src[to], false) { to += 1 }
+            let after = if quoted { to + 1 } else { to }
+            if (!quoted || (to < p.end && p.src[to] == '"')) && (after == p.end || ends_word(p.src[after])) {
+                let name = piece(p, from + 1, to)
+                if name != "LINENO" {
+                    p.at = after
+                    return .Var { slot: ask(mut p, name)?, quoted: quoted || p.literal }
+                }
+            }
+        } else if quoted {
+            let to = from
+            while to < p.end && !is_in(QUOTED, p.src[to]) { to += 1 }
+            if to < p.end && p.src[to] == '"' && (to + 1 == p.end || ends_word(p.src[to + 1])) {
+                p.line += std.bytes.count_byte(p.src.view_range(from, to), '\n')
+                p.at = to + 1
+                return .Text { text: piece(p, from, to), quoted: true, plain: true }
+            }
         }
     }
     let parts: Vec<Part> = []

@@ -385,11 +385,11 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
     // $@ counts from $0, and a list by its numbers and not by how many there are.
     let first: i64 = 0
     let args = of is .Args { .. }
-    let sparse = of is .Every { slot, .. } && sh.vars[slot].kind == .List
+    let places: Vec<i64> = []
     let total = list.len().to_i64()
-    if of is .Every { slot, .. } && sparse {
-        let items: view Vec<Cell> = sh.vars[slot].items
-        if items.len() > 0 { total = items[items.len() - 1].at + 1 }
+    if of is .Every { slot, .. } && sh.vars[slot].kind == .List {
+        for c in sh.vars[slot].items.cells { if c.at >= 0 { places.push(c.at) } }
+        total = end_of(sh.vars[slot].items)
     }
     if args {
         total += 1
@@ -405,7 +405,7 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
         return ()
     }
     for i in 0..list.len() {
-        let at = if of is .Every { slot, .. } && sparse { sh.vars[slot].items[i].at } else { i.to_i64() + first }
+        let at = if i < places.len() { places[i] } else { i.to_i64() + first }
         if at >= from && left > 0 {
             out.push(list[i].clone())
             left -= 1
