@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Scripts in `gsh` beside bash: output, status and files have to be equal, or gsh has to refuse before it runs anything."""
-import os, subprocess, sys, tempfile, shutil
+import os, random, re, subprocess, sys, tempfile, shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 GSH = str(Path(__file__).resolve().parent.parent/'bin/gsh'); BASH = shutil.which('bash')
@@ -331,6 +331,43 @@ x=~; [ "$x" = "$HOME" ] && echo home; P=~/a:~/b; [ "$P" = "$HOME/a:$HOME/b" ] &&
 a=1 b=2 c=$((a+1)); echo $a $b $c; a=5 b=$a; echo $b; a=1; a=2 echo $a; x= y=3; echo "[$x]$y"; f() { echo $#; }; f "" '' $nope "$nope"; x=(1 2); f "${x[@]}" "${x[*]}"; if false; then :; elif true; then echo elif; else echo no; fi
 
 x='a\*b'; echo "$x" $x; echo "\a" '\a' \a; echo "a'b" 'a"b' "a\"b" a\'b; echo "$(echo "a\"b")" "${x:-"q}"}"; echo a"$(echo ")")"b $(echo '(' ) $((1+(2))); echo "tail\\"; echo '#no' a#b; echo \# "#"; # end'''
+MORE += r'''
+
+s=; for i in 1 2 3; do s="${s}ab"; s=$s-$i; s="$s$s"; done; echo $s; s="$s "x'y'; echo "$s"; n=5; n="${n}1"; echo $((n+1)) $n; (s="$s in"; echo "$s"); echo "$s"; f() { local s=$s; s="$s f"; echo "$s"; }; f; echo "$s"; x=$(s="$s sub"; echo "$s"); echo "$x|$s"
+
+a=(x y); a="$a z"; echo "${a[@]}"; export E=1; E="${E}2"; sh -c 'echo $E'; IFS="$IFS:"; v=a:b; echo $v; unset IFS; u="$u$u"; echo "[$u]"; s=a; s="$s$(echo $s; s=q)"; echo $s; s="$s$((t=3))$t"; echo $s; s="$s${nope:=z}$nope"; echo $s; s=b; s="$s$(exit 3)"; echo $? $s
+
+set -u; s="$s x"; echo no
+
+readonly s=1; s="${s}2"; echo no
+
+seq 9 | { read a; cat | head -3; echo $a; }; seq 9 | { read a; read b; (read c; echo $c); read d; echo $a $b $d; cat; }; seq 9 | { read a; x=$(cat); echo "$a|" $x; }; seq 9 | { read a; exec cat; }; seq 9 | (read a; read b; sed 1d); seq 5 | { "$SELF" -c 'read x; read y; echo $x$y'; cat; }
+
+(echo a; sleep 0.2; echo b; sleep 0.2; printf c) | { while read x; do echo "<$x>"; done; echo "[$x]"; }; (echo one; sleep 0.3; echo two) | { read x; echo $x; cat; }; printf 'a\0b\nc\\\nd\n' | { read x; echo $x; read y; echo $y; read z; echo $?; }; seq 4 | while read x; do seq 3 | { read y; echo $x$y; cat >/dev/null; }; done
+
+seq 30000 | { n=0; while read x; do n=$((n+1)); if [ $n = 20000 ]; then break; fi; done; echo $n $x; head -c 12; echo; read y; echo ${#y}; }; seq 30000 | { while read x && [ $x -lt 12345 ]; do :; done; cat | wc -l | tr -d ' '; }; x=$(seq 20000); echo ${x} | { read a b; echo $a ${#b}; }; echo "$x" | { read a; read b < /dev/null; read c; echo "$a [$b] $c"; }
+
+seq 6 | { read a; { read b; echo $b; } < /etc/hosts >/dev/null; read c; echo $a $c; f() { read z; echo "f$z"; }; f; f; for i in 1; do read q; echo $q; done; }; seq 3 | { read a; echo x | { read b; echo $b; }; read c; echo $a $c; }; seq 3 | { read a; true & wait; read b; echo $a $b; }; seq 5 | { read a; cat & wait; read b; echo $b; }
+
+i=0; true $((i+=1)) & wait $!; echo $? $i; true $((i++)) & wait; echo $i; nosuch 2>/dev/null & wait $!; echo $?; ./nofile 2>/dev/null & wait $!; echo $?; sh -c 'exit 7' & sh -c 'exit 8' & wait $!; echo $?; A=5 sh -c 'echo $A' & wait; echo "[$A]"; echo z | { cat & wait; echo k; cat; }; sh -c 'kill -INT $$; echo alive' & wait $!; echo $?; sleep 3 & kill $!; wait $! 2>/dev/null; echo $?
+
+x=$(sh -c 'sleep 0.1; echo late' & echo first); echo "$x"; f() { sh -c "echo $1" & wait; }; f q; for i in 1 2 3 4; do /usr/bin/true & done; wait; echo $?; sh -c 'cat; echo $?' & wait; (sh -c 'exit 4' & wait $!; echo $?); trap 'echo bye' EXIT; sh -c 'echo child' & wait
+
+for i in 1 2 3 4 5 6; do for r in 'a+' '^b' 'c$' '(x)(y)?' '[0-9]+'; do [[ aab$i-xc =~ $r ]] && echo "$i $r ${#BASH_REMATCH[@]} ${BASH_REMATCH[0]}"; done; done; for i in {1..40}; do [[ k$i =~ ^k$i$ ]] || echo bad; done; [[ k1 =~ ^k(1)$ ]] && echo ${BASH_REMATCH[1]}; ([[ ab =~ b ]] && echo $BASH_REMATCH); echo $BASH_REMATCH
+
+p='a*'; for x in abc xbc 'a*' ''; do [[ $x == $p ]] && echo "1 $x"; [[ $x == "$p" ]] && echo "2 $x"; [[ $x != a* ]] && echo "3 $x"; [[ $x == a* && $x != *c ]] && echo "4 $x"; [[ $x = ${p}c ]] && echo "5 $x"; [[ "$x" == [ax]?[!d] ]] && echo "6 $x"; [[ $x == *$p* ]] && echo "7 $x"; done; for i in 1 10 5; do [[ i -gt 4 ]] && echo big$i; [[ $i -lt 7 ]] && echo less$i; [[ $i < 5 ]] && echo before$i; done
+
+a[5]=f; a[2]=c; a[9]=j; a[3]=d; echo ${!a[@]} ${#a[@]} "${a[@]}" "${a[0]-none}" "${a[4]-none}"; unset 'a[9]'; a+=(g); echo ${!a[@]}; unset 'a[3]' 'a[2]'; echo ${!a[@]} "${a[@]:5:1}" "${a[@]:0:2}" "${a[@]: -1}"; for ((i=100; i>0; i-=7)); do a[i]=$i; done; echo ${!a[@]} ${#a[@]}; echo ${a[@]:20:3}; b=("${a[@]}"); echo ${!b[@]}; a[100000]=far; a[50]=mid; a[7]=q; echo ${!a[@]} ${#a[@]}; unset 'a[100000]'; a+=(end); echo ${!a[@]}; a[2]+=z; a[3]+=y; echo ${a[2]} ${a[3]}; (a[1]=sub; echo ${!a[@]}); echo ${!a[@]}
+
+for ((i=2; i<=200; i++)); do if [[ -z ${s[i]} ]]; then echo -n "$i "; for ((j=i*i; j<=200; j+=i)); do s[j]=1; done; fi; done; echo ${#s[@]}; a=(1 2 3); unset 'a[2]'; a+=(4); echo ${!a[@]} ${a[@]}; unset 'a[0]'; echo $a "${a[@]/#/p}" ${#a[@]}; a=(); echo ${#a[@]}; a[3]=x; unset 'a[3]'; echo ${#a[@]}; a+=(k); echo ${!a[@]}
+
+outer() { inner() { echo "inner $1"; }; cat <<E
+here $1 $(inner sub)
+E
+inner $1; outer() { echo "new outer $1"; }; echo still; }; outer 1; outer 2; inner 3; f() { f() { echo second; }; echo first; }; f; f; g() { [ $1 = 0 ] && return; echo $1; g $(($1-1)); }; g 3; (g() { echo changed; }; g); g 1; c='g'; $c 2; unset -f g; g 2>/dev/null; echo $?
+
+x="a b"; y=c; echo pre$x"$x"$y 'q'"$x"'q' $y$y ${y}d "$y"'$y' $x$y; z=~/$y; echo ${z##*/}; e=; echo a$e b "$e" $e c; w='*'; echo "$w" x"$w"; : $x word 'a b'; if :; then :; fi; done=1; echo $done; echo if then fi do done { } [[ ]]; thenx=2 finish=3; echo $thenx $finish; echo done; 'if' 2>/dev/null; echo $?
+'''
 # The same for bash 5 only: what 3.2 doesn't have, and scripts in which it has a bug.
 FIVE = r'''
 cat <<< "a  b $x"; x='c   d'; cat <<< $x; cat <<<'$x'; read a b <<< "1 2 3"; echo "$a|$b"; tr a b <<< a$(echo a); wc -c <<< '' | tr -d ' '
@@ -415,22 +452,46 @@ def split(block):
         cur += l+'\n'
         if subprocess.run([BASH, '-n', '-c', cur], capture_output=True).returncode == 0 and not l.endswith('\\'): out.append(cur); cur = ''
     assert not cur, cur; return out
+def large(n, end):
+    """A script of many functions, longer than what the shell keeps as a tree, with calls in the middle and at the end."""
+    one = lambda i: (f'# {i}\nf{i}() {{\n  local a=$1 b="${{2:-none $i}}"\n  if [ "$a" = x ]; then\n    echo "f{i} $a $b $LINENO"\n    for k in 1 2; do case $k$a in 1*) h{i} "$k" ;; *) echo ${{a}}$((k*{i})) ;; esac; done\n'
+                     f'  elif [[ $a == y* ]]; then f{(i*7+1)%n} x <<< "$b"; fi\n  cat <<E\nhere {i} $a\nE\n  h{i}() {{ echo "h{i} $1 $LINENO"; }}\n}}\n')
+    return 'touch ran; h=0\n'+''.join(one(i)+(f'f{i//2} x {i}\n' if i % 97 == 3 else '') for i in range(n))+end
+LARGE = [large(700, 'f7 x; f8 y; f8 y; g=f600; $g x; f699 yy; (f5 x; f5() { echo five; }; f5); f5 x; echo $h\nf9() { echo nine; }; f9 | cat; x=$(f10 x); echo "$x"; f11 x & wait; trap "f12 x" EXIT\n')]
+LARGE_REFUSED = [large(700, 'last() {\n  echo $((1+))\n}\n'), large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { eval x; }\n')]
+def fuzz(r):
+    """A script of random steps with lists, texts, patterns and pipes, in the places where the shell takes shortcuts."""
+    v = lambda: r.choice('stu'); n = lambda: r.randrange(-3, 40) if r.random() < .9 else r.randrange(3000)
+    t = lambda: r.choice(['a', 'b c', '*', 'x-1', '[z]', '7', '007', 'é', "q'", '\\', 'ab ab', ':'])
+    q = lambda: "'"+t().replace("'", "'\\''")+"'"
+    pat = lambda: ''.join(r.choice(['*', '?', 'a', 'b', '[a-c]', '[!7]', '"*"', '$t', '"$s"', '7', '\\*']) for _ in range(r.randrange(1, 4)))
+    rex = lambda: r.choice(['a+', '(a|b)c?', '^[0-9]+$', '[[:space:]]', '(.)(.)$', '^(ab ?)+$', '7$', '"$t"', '-'])
+    show = 'echo "${!l[@]}|${#l[@]}|${l[@]}|$s|$t|$u|$?"'
+    steps = [lambda: f'l[{abs(n())}]={q()}', lambda: f"unset 'l[{abs(n())}]'", lambda: f'l+=({q()} {q()})', lambda: f'l[{abs(n())}]+={q()}', lambda: f'echo "${{l[@]:{n()}:{r.randrange(5)}}}"', lambda: 'l=("${l[@]}")',
+             lambda: (lambda x: f'{x}="${x}"{q()}')(v()), lambda: (lambda x: f'{x}=${x}${v()}${{{v()}}}')(v()), lambda: f'{v()}={q()}', lambda: (lambda x: f'{x}="${{{x}}}$(echo "${v()}")"')(v()), lambda: f'{v()}=$(({r.randrange(99)}+1))',
+             lambda: f'[[ ${v()} == {pat()} ]]; echo $?', lambda: f'[[ "${v()}" != {pat()} ]]; echo $?', lambda: f'[[ ${v()} =~ {rex()} ]]; echo $? "${{BASH_REMATCH[@]}}"', lambda: f'case ${v()} in {pat()}|{pat()}) echo hit;; {pat()}) echo hat;; esac',
+             lambda: f'seq {r.randrange(1, 30)} | {{ '+'; '.join(r.choice(['read a', 'read a b', 'echo "$a"', 'cat | head -n 2', '(read a; echo $a)', 'x=$(head -c 3); echo "$x"', 'while read a; do [ "$a" = 9 ] && break; done']) for _ in range(4))+'; }',
+             lambda: f'( {v()}="${v()}"{q()}; l[{abs(n())}]=sub; {show} )', lambda: f'g() {{ local {v()}={q()}; {v()}="${v()}"{q()}; {show}; }}; g']
+    # A cut list such as ${l[@]:-1:2} means something else, and head may take more of a pipe than it shows.
+    return 'cd /; s=a; t="b c"; u=; l=(p q r)\n'+'\n'.join(re.sub(r'\{l\[@\]:-', '{l[@]: -', r.choice(steps)()) for _ in range(14))+'\n'+show+'\n'
 def go(shell, script, home):
     d = tempfile.mkdtemp(dir=home); cwd = os.path.join(d, 'w'); os.mkdir(cwd)
-    p = subprocess.run([shell, '-c', script], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+    f = Path(d, 'script'); f.write_text(script); start = ['-c', script] if len(script) < 100_000 else [str(f)]
+    p = subprocess.run([shell, *start], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30, env={**os.environ, 'SELF': shell})
     files = {str(f.relative_to(cwd)): f.read_bytes() if f.is_file() else None for f in sorted(Path(cwd).rglob('*'))}
     return p.returncode, p.stdout.replace(cwd.encode(), b'CWD'), files, p.stderr
 home = os.path.realpath(tempfile.mkdtemp())
 if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'
 version = subprocess.run([BASH, '--version'], capture_output=True, text=True).stdout.split('\n')[0]; five = 'version 3' not in version
 paragraphs = lambda block: [p.replace('\n~~\n', '\n\n')+'\n' for p in block.strip('\n').split('\n\n')]
-jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE) if five else [])
+seed = int(sys.argv[1]) if len(sys.argv) > 1 else random.randrange(10**6); r = random.Random(seed); print('seed', seed)
+jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+LARGE+[fuzz(r) for _ in range(400)] if five else [])
 def one(s): return s, go(BASH, s, home), go(GSH, s, home)
-with ThreadPoolExecutor(6) as ex: res = list(ex.map(one, jobs)); ref = list(ex.map(lambda s: (s, go(GSH, s, home)), [l for l in REFUSE.split('\n') if l]))
+with ThreadPoolExecutor(6) as ex: res = list(ex.map(one, jobs)); ref = list(ex.map(lambda s: (s, go(GSH, s, home)), [l for l in REFUSE.split('\n') if l]+LARGE_REFUSED))
 strip = lambda f: {k: (v if v is None or b'No such' not in v and b'no such' not in v else b'?') for k, v in f.items()}
 bad = [(s, a, b) for s, a, b in res if a[0:2] != b[0:2] or strip(a[2]) != strip(b[2])]
 ran = [(s, x) for s, x in ref if x[0] != 2 or 'ran' in x[2]]
 print(version); print(f'{len(res)} scripts, {len(bad)} different; {len(ref)} refused, {len(ran)} not as they should')
-for s, a, b in bad: print('---', s.strip(), '\n bash', a[:2], '\n gsh ', b[:2], b[3][:200], '' if strip(a[2]) == strip(b[2]) else (a[2], b[2]))
-for s, x in ran: print('--- not refused:', s, x)
+for s, a, b in bad: print('---', s.strip()[-1500:], '\n bash', a[:2], '\n gsh ', b[:2], b[3][:200], '' if strip(a[2]) == strip(b[2]) else (a[2], b[2]))
+for s, x in ran: print('--- not refused:', s[-300:], x)
 sys.exit(bool(bad or ran))
