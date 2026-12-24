@@ -2,15 +2,15 @@
 
 <!-- bench/chart.py writes this file. -->
 
-24 December 2026, a Linux server with 12 cores, everything built with Blood 0.0.20. Wall time in ms, the median of 9 rounds in which the programs took turns. Every answer was compared.
+24 December 2026, an Intel i5-13600K with 8 processors given to Linux (WSL 2), everything built with Blood 0.0.20, gabtools by `linux.sh`. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with two limits: of the folder searches only that each found something, and git summary, folder sizes and lines of code not at all, because each tool writes them in its own form.
 
 - **Blood repo**: the tools in [Blood's own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.
 - **Maria**: [Maria's tools](https://github.com/maria-rcks).
-- **Usual**: ripgrep, fd, jq, mawk, git and GNU's tools.
+- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips and GNU's tools.
 
 The last column compares with the fastest of the others. Within 3 in 100 counts as level.
 
-**Fastest in 9 of 29 jobs, level in 1, behind in 19.**
+**Fastest in 28 of 42 jobs, level in 8, behind in 6.**
 
 Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.
 
@@ -20,64 +20,78 @@ To repeat it: `bench/three.py --json FILE`, then `bench/chart.py FILE`.
 
 | Job | gabtools | Usual | Blood repo | Maria | Against the best other |
 |---|--:|--:|--:|--:|---|
-| Search a 45 MB file, `look` | 8.9 | 22.2 | 20.7 | 12.7 | 1.42x faster than Maria |
-| Search a folder, many hits, `look` | 43.6 | 42.1 | 43.1 | 212.7 | 1.04x slower than ripgrep |
-| Search a folder, few hits, `look` | 40.6 | 37.4 | 34.2 | 206.5 | 1.19x slower than Blood repo |
-| Search a folder, pattern, `look` | 39.9 | 35.2 | 33.2 | 191.1 | 1.20x slower than Blood repo |
-| Find by name, `files` | 17.5 | 18.3 | 9.8 | 12.7 | 1.79x slower than Blood repo |
+| Search a 45 MB file, `look` | 1.7 | 6.3 | 7.6 | 3.6 | 2.09x faster than Maria |
+| Search a folder, many hits, `look` | 10.5 | 13.0 | 10.5 | 11.7 | level with Blood repo |
+| Search a folder, few hits, `look` | 10.3 | 13.3 | 10.1 | 11.3 | level with Blood repo |
+| Search a folder, pattern, `look` | 10.8 | 13.4 | 10.4 | 11.5 | 1.04x slower than Blood repo |
+| Find by name, `files` | 2.2 | 5.6 | 1.8 | 2.4 | 1.19x slower than Blood repo |
 
 ## Tools
 
 | Job | gabtools | Usual | Blood repo | Maria | Against the best other |
 |---|--:|--:|--:|--:|---|
-| Count equal lines, 300 kinds, `tally` | 12.6 | 231.8 | 98.2 | 127.5 | 7.78x faster than Blood repo |
-| Count equal lines, all differ, `tally` | 209.3 | 749.8 | 909.6 | 399.0 | 1.91x faster than Maria |
-| Diff, 200,000 lines, `dif` | 15.1 | 111.4 | 13.9 | 33.9 | 1.09x slower than Blood repo |
-| Sort words, `core` | 85.1 | 328.8 | 55.7 | 205.0 | 1.53x slower than Blood repo |
-| Sort a log, `core` | 108.8 | 316.7 | 91.0 | 256.0 | 1.20x slower than Blood repo |
-| Count words, `core` | 11.5 | 62.8 | 9.8 | 11.9 | 1.17x slower than Blood repo |
-| Count lines, `core` | 7.5 | 10.1 | 8.0 | 9.1 | 1.07x faster than Blood repo |
-| uniq -c, `core` | 38.6 | 126.8 | - | 75.6 | 1.96x faster than Maria |
-| Cut a field, `core` | 31.2 | 97.6 | - | 45.1 | 1.45x faster than Maria |
-| cat, `core` | 72.9 | 69.2 | - | 61.4 | 1.19x slower than Maria |
-| Last 1,000 lines, `core` | 1.1 | 1.1 | - | 0.6 | 1.90x slower than Maria |
-| First 10 lines, `core` | 1.0 | 1.1 | - | 0.6 | 1.87x slower than Maria |
-| sha256, `core` | 37.2 | 38.4 | 32.9 | 34.2 | 1.13x slower than Blood repo |
-| Git summary, `gitlook` | 21.9 | 26.9 | - | 30.0 | 1.23x faster than git |
-| Folder sizes, `weigh` | 41.9 | 113.6 | 30.1 | - | 1.39x slower than Blood repo |
+| Replace a word, `gabsed` | 11.6 | 71.4 | 14.3 | - | 1.24x faster than Blood repo |
+| Replace with a pattern, `gabsed` | 17.4 | 437.0 | 54.4 | - | 3.13x faster than Blood repo |
+| awk: a field where another fits, `gabawk` | 6.9 | 57.0 | 35.2 | - | 5.07x faster than Blood repo |
+| awk: count by a field, `gabawk` | 12.5 | 74.9 | 65.6 | - | 5.27x faster than Blood repo |
+| Count equal lines, 300 kinds, `tally` | 5.1 | 88.2 | 40.9 | 63.2 | 8.01x faster than Blood repo |
+| Count equal lines, all differ, `tally` | 54.7 | 303.6 | 247.2 | 126.4 | 2.31x faster than Maria |
+| Diff, 200,000 lines, `dif` | 3.1 | 25.7 | 3.5 | 9.1 | 1.10x faster than Blood repo |
+| Sort words, `core` | 15.4 | 92.7 | 16.9 | 58.7 | 1.10x faster than Blood repo |
+| Sort a log, `core` | 22.9 | 86.0 | 25.9 | 78.0 | 1.13x faster than Blood repo |
+| Count words, `core` | 2.5 | 24.7 | 2.8 | 3.0 | 1.10x faster than Blood repo |
+| Count lines, `core` | 2.1 | 2.7 | 2.5 | 2.2 | level with Maria |
+| uniq -c, `core` | 9.6 | 52.1 | - | 21.8 | 2.26x faster than Maria |
+| Cut a field, `core` | 8.5 | 36.0 | - | 11.5 | 1.36x faster than Maria |
+| cat, `core` | 8.0 | 8.0 | - | 7.9 | level with Maria |
+| Last 1,000 lines, `core` | 0.3 | 0.3 | - | 0.3 | level with Maria |
+| First 10 lines, `core` | 0.2 | 0.3 | - | 0.1 | 1.13x slower than Maria |
+| sha256, `core` | 13.7 | 16.4 | 14.0 | 15.3 | level with Blood repo |
+| Git summary, `gitlook` | 4.3 | 5.8 | - | 6.3 | 1.34x faster than git |
+| Folder sizes, `weigh` | 2.4 | 20.6 | 2.6 | - | 1.07x faster than Blood repo |
+| Lines of code by language, `loc` | 17.9 | - | 12.9 | - | 1.38x slower than Blood repo |
+| Fuzzy filter, 1,000,000 lines, `pick` | 12.4 | 95.5 | 10.4 | - | 1.19x slower than Blood repo |
 
 ## JSON
 
 | Job | gabtools | Usual | Blood repo | Maria | Against the best other |
 |---|--:|--:|--:|--:|---|
-| Shape of 200,000 records, `jslook` | 242.2 | 15,867.0 | 2,471.9 | - | 10.21x faster than Blood repo |
+| One field of each record, `gabjq` | 7.9 | 210.4 | 16.5 | - | 2.09x faster than Blood repo |
+| Records where it holds, `gabjq` | 17.3 | 323.7 | 126.4 | - | 7.32x faster than Blood repo |
+| Shape of 200,000 records, `jslook` | 84.3 | 7,326.5 | 937.3 | - | 11.12x faster than Blood repo |
+| CSV: two columns, `gabcsv` | 11.7 | 40.2 | 18.9 | - | 1.62x faster than Blood repo |
+| CSV: rows where it holds, `gabcsv` | 13.0 | 147.2 | 25.9 | - | 2.00x faster than Blood repo |
+
+## Zlib
+
+| Job | gabtools | Usual | Blood repo | Maria | Against the best other |
+|---|--:|--:|--:|--:|---|
+| Pack a 36 MB log, `shrink` | 33.3 | 68.4 | - | - | 2.06x faster than pigz |
+| Unpack it, `shrink` | 15.9 | 57.2 | - | - | 3.60x faster than pigz |
 
 ## Floats
 
 | Job | gabtools | Usual | Blood repo | Maria | Against the best other |
 |---|--:|--:|--:|--:|---|
-| Statistics of a column, `nums` | 66.4 | 409.8 | 359.9 | - | 5.42x faster than Blood repo |
-| Sort by number, `core` | 93.3 | 415.1 | 56.4 | 254.6 | 1.65x slower than Blood repo |
+| Statistics of a column, `nums` | 21.2 | 191.9 | 144.1 | - | 6.81x faster than Blood repo |
+| Sort by number, `core` | 19.4 | 115.0 | 19.0 | 72.1 | level with Blood repo |
+
+## Images
+
+| Job | gabtools | Usual | Blood repo | Maria | Against the best other |
+|---|--:|--:|--:|--:|---|
+| 4000x3000 PNG to a small JPEG, `img` | 84.1 | 179.9 | - | - | 2.14x faster than vips |
 
 ## Shell
 
 | Job | gabtools | bash | dash | Maria | Against the best other |
 |---|--:|--:|--:|--:|---|
-| Start, `gsh` | 1.6 | 2.8 | 1.9 | 1.3 | 1.27x slower than Maria |
-| Count to 300,000, `gsh` | 118.4 | 1,254.9 | 401.6 | 84.9 | 1.39x slower than Maria |
-| Read 20,000 lines, `gsh` | 20.6 | 152.3 | 168.0 | 11.4 | 1.81x slower than Maria |
-| Start 300 programs, `gsh` | 308.9 | 384.6 | 297.5 | 300.9 | 1.04x slower than dash |
-| 300 pipes, `gsh` | 336.9 | 536.9 | 469.1 | 332.4 | level with Maria |
-| 3,000 $(echo), `gsh` | 5.4 | 2,289.4 | 1,222.8 | 3.6 | 1.47x slower than Maria |
-
-## Zlib and images
-
-Rough: 23 December 2026 on an Apple M5 Pro that was very busy (load 45 to 100). Not in the count above.
-
-| Job | gabtools | Usual |
-|---|--:|--:|
-| Pack a 20 MB log | 1,815 | 7,092 (gzip) |
-| 4000x3000 PNG to a small JPEG | 1,624 | 1,981 (sips) |
+| Start, `gsh` | 0.2 | 1.1 | 0.3 | 0.8 | 1.79x faster than dash |
+| Count to 300,000, `gsh` | 7.3 | 431.5 | 171.6 | 57.8 | 7.96x faster than Maria |
+| Read 20,000 lines, `gsh` | 2.5 | 40.0 | 28.8 | 7.8 | 3.11x faster than Maria |
+| Start 300 programs, `gsh` | 53.1 | 73.1 | 53.2 | 52.3 | level with Maria |
+| 300 pipes, `gsh` | 60.6 | 119.2 | 96.8 | 58.5 | 1.03x slower than Maria |
+| 3,000 $(echo), `gsh` | 1.1 | 506.6 | 294.6 | 2.3 | 2.06x faster than Maria |
 
 ## Size
 
@@ -85,12 +99,14 @@ The program file on an Apple M5 Pro, only the part for its processor. Shared lib
 
 | Tool | Size | Beside | Its size |
 |---|--:|---|--:|
-| `look` | 1.6 MB | `rg` | 6.6 MB |
-| `files` | 1.0 MB | `fd` | 3.0 MB |
-| `jslook` | 598 KB | `jq` | 734 KB |
-| `gsh` | 401 KB | `bash` | 668 KB |
-| `nums` | 815 KB | `awk` | 154 KB |
+| `look` | 1.7 MB | `rg` | 6.6 MB |
+| `files` | 1.1 MB | `fd` | 3.0 MB |
+| `gsh` | 683 KB | `bash` | 668 KB |
 | `dif` | 731 KB | `diff` | 122 KB |
-| `weigh` | 848 KB | `du` | 70 KB |
-| `shrink` | 797 KB | `gzip` | 89 KB |
+| `weigh` | 1.0 MB | `du` | 70 KB |
+| `shrink` | 980 KB | `gzip` | 89 KB |
 | `fetch` | 1.8 MB | `curl` | 273 KB |
+| `gabjq` | 2.0 MB | `jq` | 734 KB |
+| `gabsed` | 1.3 MB | `sed` | 88 KB |
+| `gabawk` | 1.6 MB | `awk` | 154 KB |
+| `pick` | 831 KB | `fzf` | 5.5 MB |

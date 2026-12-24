@@ -1,28 +1,18 @@
 {
  "look": {
-  "mine": 1641985,
+  "mine": 1658625,
   "usual": 6589088,
   "name": "rg"
  },
  "files": {
-  "mine": 1013730,
+  "mine": 1113074,
   "usual": 3020288,
   "name": "fd"
  },
- "jslook": {
-  "mine": 598291,
-  "usual": 734352,
-  "name": "jq"
- },
  "gsh": {
-  "mine": 401200,
+  "mine": 683136,
   "usual": 667584,
   "name": "bash"
- },
- "nums": {
-  "mine": 814785,
-  "usual": 154112,
-  "name": "awk"
  },
  "dif": {
   "mine": 730512,
@@ -30,12 +20,12 @@
   "name": "diff"
  },
  "weigh": {
-  "mine": 848034,
+  "mine": 1046882,
   "usual": 69968,
   "name": "du"
  },
  "shrink": {
-  "mine": 797251,
+  "mine": 980435,
   "usual": 89376,
   "name": "gzip"
  },
@@ -43,5 +33,25 @@
   "mine": 1758290,
   "usual": 272624,
   "name": "curl"
+ },
+ "gabjq": {
+  "mine": 1989266,
+  "usual": 734352,
+  "name": "jq"
+ },
+ "gabsed": {
+  "mine": 1261683,
+  "usual": 88032,
+  "name": "sed"
+ },
+ "gabawk": {
+  "mine": 1560835,
+  "usual": 154112,
+  "name": "awk"
+ },
+ "pick": {
+  "mine": 831313,
+  "usual": 5462370,
+  "name": "fzf"
  }
 }
