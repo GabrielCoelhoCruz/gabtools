@@ -1,0 +1,110 @@
+/// `md5`, `sha1`, `sha384`, `sha512` and `b3`.
+namespace core
+
+@derive(Copy, Eq)
+pub enum Sum { Md5, Sha1, Sha384, Sha512, Blake3 }
+
+/// How much of a file one worker takes at a time for BLAKE3: a power of two of its 1024-byte leaves.
+const LEAVES: u64 = 256
+const TILE: u64 = LEAVES * std.hash.BLAKE3_CHUNK_LEN
+
+/// BLAKE3 is a tree, so workers do its branches side by side. The last piece finishes the hash and stays out of them.
+pub fn blake3(d: [u8]) -> [u8; 32] needs { std.tasks.Tasks } {
+    if d.len() < lines.LARGE * 2 { return std.hash.blake3(d) }
+    let tiles = (d.len() - 1) / TILE
+    let starts: Vec<u64> = [i for i in 0..tiles]
+    let branches = std.tasks.par_map_dynamic(starts, 4) { i => std.hash.blake3_subtree_cv(d[i * TILE..(i + 1) * TILE], i * LEAVES) }
+    let h = std.hash.Blake3.new()
+    for b in branches { h.push_subtree_cv(b, 8) }
+    h.update(d[tiles * TILE..d.len()])
+    h.finish()
+}
+
+pub fn sum_of(d: [u8], kind: Sum) -> str needs { std.tasks.Tasks } {
+    match kind {
+        .Md5 => std.enc.hex_str(std.crypto.md5(d))
+        .Sha1 => {
+            let h = std.crypto.Sha1.new()
+            h.update(d)
+            std.enc.hex_str(h.finish())
+        }
+        .Sha384 => {
+            let h = std.crypto.Sha384.new()
+            h.update(d)
+            std.enc.hex_str(h.finish())
+        }
+        .Sha512 => {
+            let h = std.crypto.Sha512.new()
+            h.update(d)
+            std.enc.hex_str(h.finish())
+        }
+        .Blake3 => std.enc.hex_str(blake3(d))
+    }
+}
+
+/// The whole of a file: mapped if it is large, so nothing is copied.
+fn contents(name: [u8]) -> std.ReadMap needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let fd = open_in(name)?
+    defer close(fd)
+    let about = look_fd(fd)
+    if about.kind == .Folder { fail std.os.Errno { code: std.os.EISDIR } }
+    if about.kind == .File && about.size >= lines.LARGE && fd != 0 {
+        let file = std.os.from_raw(fd)
+        defer { let _ = std.os.into_raw(move file) }
+        return std.os.mmap_ro_fd(file.borrow(), about.size)?
+    }
+    let text = std.bytes.Bytes.with_capacity(if about.kind == .File { about.size + 1 } else { BLOCK })
+    while take(fd, mut text, std.num.max<u64>(BLOCK, text.len()))? > 0 {}
+    std.ReadMap.from_bytes(move text)
+}
+
+/// Lines as `shasum` and `b3sum` print them.
+fn sums(mut c: Call, kind: Sum, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let g = given(words, "", "", [])?
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    for name in g.rest {
+        try {
+            let d = contents(name.view_of())?
+            defer lines.close(move d)
+            c.out.push_str(sum_of(d.view_of(), kind))
+            c.out.push_str("  ")
+            c.out.push_bytes(name.view_of())
+            c.out.push_byte('\n')
+        } catch { std.os.Errno { code } => complain(mut c, name.view_of(), reason(code)) }
+    }
+}
+
+/// `md5` has its own way to print: `MD5 (file) = ...`, `-r` the other way round, `-q` only the sum.
+fn md5(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let g = given(words, "qr", "s", [])?
+    let bare = has(g, 'q')
+    let turned = has(g, 'r')
+    if value(g, 's') is .Some(text) {
+        if g.rest.len() > 0 { fail Refused { why: "-s takes a text and no files" } }
+        put_sum(mut c, sum_of(text.view_of(), .Md5), text, true, false)
+        return
+    }
+    let input = g.rest.is_empty()
+    if input { g.rest.push(own("-")) }
+    for name in g.rest {
+        try {
+            let d = contents(name.view_of())?
+            defer lines.close(move d)
+            put_sum(mut c, sum_of(d.view_of(), .Md5), name, bare || input, turned)
+        } catch { std.os.Errno { code } => complain(mut c, name.view_of(), reason(code)) }
+    }
+}
+
+priv fn put_sum(mut c: Call, sum: str, name: std.bytes.Bytes, bare: bool, turned: bool) {
+    if !bare && !turned {
+        c.out.push_str("MD5 (")
+        c.out.push_bytes(name.view_of())
+        c.out.push_str(") = ")
+    }
+    c.out.push_str(sum)
+    if !bare && turned {
+        c.out.push_byte(' ')
+        c.out.push_bytes(name.view_of())
+    }
+    c.out.push_byte('\n')
+}

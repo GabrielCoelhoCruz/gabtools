@@ -2,6 +2,6 @@ Package {
     name: "core"
     version: "0.1.0"
     entry: "core.main"
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi { symbols: ["clock_gettime", "close", "copy_file_range", "execvp", "faccessat", "fchmod", "fchmodat", "fchown", "fcopyfile", "fstat", "fstatat", "getentropy", "isatty", "kill", "linkat", "localtime_r", "lseek", "memmove", "mkdirat", "mktime", "nanosleep", "getpid", "getpriority", "setpriority", "openat", "posix_spawnattr_init", "posix_spawnattr_setflags", "posix_spawnattr_setsigdefault", "posix_spawnattr_setsigmask", "posix_spawnp", "read", "readlinkat", "realpath", "renameat", "setenv", "setitimer", "setpgid", "signal", "sigprocmask", "sigwait", "strftime", "strlen", "strptime", "symlinkat", "umask", "unlinkat", "unsetenv", "utimensat", "waitpid", "write", "core_on_child"] }
     deps: [Dep { name: "lines", caps: [.Fs] }]
 }
