@@ -1,0 +1,32 @@
+namespace tally
+
+priv fn tallied(text: str, top: u64) -> str {
+    let counts: Map<Vec<u8>, u64> = Map.new()
+    count_lines(mut counts, text)
+    render(counts, top).to_str() ?? "not text"
+}
+
+test "the most frequent line comes first" {
+    assert tallied("b\na\nb\nc\na\nb\n", 0) == "   3 b\n   2 a\n   1 c\n"
+}
+
+test "equal counts are in reverse byte order" {
+    assert tallied("a\nB\nab\n", 0) == "   1 ab\n   1 a\n   1 B\n"
+}
+
+test "a last line without a line end counts" {
+    assert tallied("x\nx", 0) == "   2 x\n"
+}
+
+test "empty lines count and empty input prints nothing" {
+    assert tallied("\n\n", 0) == "   2 \n"
+    assert tallied("", 0) == ""
+}
+
+test "top cuts the list" {
+    assert tallied("b\na\nb\n", 1) == "   2 b\n"
+}
+
+test "lines alike in their first eight bytes are still in order" {
+    assert tallied("abcdefgh1\nabcdefgh\nabcdefgh2\n", 0) == "   1 abcdefgh2\n   1 abcdefgh1\n   1 abcdefgh\n"
+}

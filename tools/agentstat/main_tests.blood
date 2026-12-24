@@ -5,9 +5,10 @@ const FAILED: str = r#"{"type":"user","message":{"content":[{"type":"tool_result
 const SKILL: str = r#"{"type":"assistant","timestamp":"2026-12-23T10:00:00Z","cwd":"/q","message":{"content":[{"type":"tool_use","id":"b","name":"Skill","input":{"skill":"blood"}}]}}"#
 
 priv fn read(lines: Vec<str>) -> Report {
-    let r = Report.new()
-    count_text(mut r, std.bytes.of_str(std.text.join(lines, "\n")))
-    r
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/t.jsonl", std.text.join(lines, "\n")) ?? ()
+        count_files(["/t.jsonl"])
+    }
 }
 
 priv fn count_of(table: Map<str, Count>, name: str) -> (u64, u64) {
@@ -39,12 +40,13 @@ test "broken lines are reported and do not stop the count" {
 }
 
 test "folders are searched for jsonl files only" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/t/sub")?
         std.sys.write_text("/t/sub/a.jsonl", CALL)?
         std.sys.write_text("/t/notes.txt", SKILL)?
-        let r = Report.new()
-        count_path(mut r, "/t")?
+        let files: Vec<str> = []
+        list_files(mut files, "/t")?
+        let r = count_files(files)
         assert r.files == 1
         assert count_of(r.tools, "Bash") == (1, 0)
         assert count_of(r.tools, "Skill") == (0, 0)
@@ -63,4 +65,27 @@ test "a failed skill call counts as a skill error" {
     let failed = FAILED.replace("\"a\"", "\"b\"")
     let r = read([SKILL, failed])
     assert count_of(r.skills, "blood") == (1, 1)
+}
+
+test "a call copied into a second file counts once, and its failure there still counts" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("/a.jsonl", CALL)?
+        std.sys.write_text("/b.jsonl", "${CALL}\n${FAILED}\n")?
+        assert count_of(count_files(["/a.jsonl", "/b.jsonl"]).tools, "Bash") == (1, 1)
+    }
+}
+
+test "a line longer than one piece is read whole" {
+    let long = CALL.replace("\"hi\"", "\"${"x".repeat(3_000_000)}\"")
+    let r = read([CALL.replace("\"a\"", "\"c\""), long, SKILL])
+    assert r.bad_lines == 0
+    assert count_of(r.tools, "Bash") == (2, 0)
+    assert count_of(r.skills, "blood") == (1, 0)
+}
+
+test "a file that is gone is named" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r = count_files(["/gone.jsonl"])
+        assert r.unreadable.len() == 1 && r.unreadable[0] == "/gone.jsonl"
+    }
 }

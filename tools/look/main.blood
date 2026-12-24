@@ -1,0 +1,230 @@
+/// `look`: finds text in a folder, or prints line ranges of files, and never floods its reader.
+///
+/// `look PATTERN [PATH]...` prints a few matching lines of each file and says how many there are in all.
+/// `look FILE:10-40 FILE:7` prints those lines.
+namespace look
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "F", help: "The pattern is plain text")
+    fixed: bool,
+    @cli.Command(short: "i", help: "Ignore case")
+    ignore_case: bool,
+    @cli.Command(short: "a", help: "Also search hidden and git-ignored files")
+    all: bool,
+    @cli.Command(short: "m", help: "Lines shown per file", default: "5")
+    per_file: u64,
+    @cli.Command(short: "n", help: "Lines shown in all", default: "60")
+    lines: u64,
+    @cli.Command(short: "w", help: "Bytes shown of a long line", default: "300")
+    width: u64,
+    @cli.Command(positional: true, help: "PATTERN [PATH]..., or FILE:FROM-TO...")
+    words: Vec<str>,
+}
+
+pub struct Hit {
+    line: u64
+    text: str
+}
+
+pub struct Found {
+    path: str
+    total: u64
+    hits: Vec<Hit>
+    unreadable: bool
+}
+
+/// Lines `from` to `to` of a file, counted from 1.
+pub struct Range {
+    path: str
+    from: u64
+    to: u64
+}
+
+/// `FILE:10-40` or `FILE:10`.
+pub fn parse_range(word: str) -> Option<Range> {
+    let d: [u8] = word
+    let .Some(colon) = std.bytes.rfind_byte(d, ':') else { return .None }
+    let dash = std.bytes.find_byte(d, colon, d.len(), '-')
+    let from = std.num.parse_u64(word[colon + 1..dash]) ?? 0
+    let to = if dash < d.len() { std.num.parse_u64(word[dash + 1..d.len()]) ?? 0 } else { from }
+    if colon == 0 || from == 0 || to < from { return .None }
+    .Some(Range { path: word[0..colon].clone(), from, to })
+}
+
+/// The pattern as the regex engine wants it: `^` and `$` stand for the ends of a line.
+pub fn regex_text(pattern: str, fixed: bool, ignore_case: bool) -> str {
+    let out = if ignore_case { "(?mi)" } else { "(?m)" }
+    if !fixed {
+        out.push("(?:${pattern})")
+        return out
+    }
+    for c in pattern.chars() {
+        let special = c < 128 && "\\.+*?()|[]{}^$#&-~/".contains(std.text.from_utf8_lossy([c.to_u8()]))
+        if special { out.push("\\") }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+/// At most `width` bytes of a line, around byte `at`, with what is missing marked.
+pub fn cut(line: [u8], at: u64, width: u64) -> str {
+    if width == 0 || line.len() <= width { return std.text.from_utf8_lossy(line) }
+    let from = if at < width / 2 { 0 } else { std.num.min(at - width / 2, line.len() - width) }
+    let before = if from > 0 { "..." } else { "" }
+    let after = if from + width < line.len() { "..." } else { "" }
+    "${before}${std.text.from_utf8_lossy(line[from..from + width])}${after} [${line.len()} bytes]"
+}
+
+/// The lines of `text` that match: how many, and the first `keep` of them.
+pub fn search(text: [u8], m: regex.Matcher, keep: u64, width: u64) -> (u64, Vec<Hit>) {
+    let hits: Vec<Hit> = []
+    let total: u64 = 0
+    let at: u64 = 0
+    let line: u64 = 1
+    let counted: u64 = 0
+    while at < text.len() {
+        let .Some(span) = regex.find_bytes(m, text[at..]) else { break }
+        let lo = at + span.lo
+        if lo >= text.len() { break }
+        let start = if std.bytes.rfind_byte(text[at..lo], '\n') is .Some(i) { at + i + 1 } else { at }
+        let end = std.bytes.find_byte(text, lo, text.len(), '\n')
+        // A match may run over a line's end. Then the line has to match by itself.
+        let own: Option<u64> = if at + span.hi <= end { .Some(lo - start) } else if regex.find_bytes(m, text[start..end]) is .Some(s) { .Some(s.lo) } else { .None }
+        if own is .Some(place) {
+            total += 1
+            if hits.len() < keep {
+                line += std.bytes.count_byte(text[counted..start], '\n')
+                counted = start
+                hits.push(Hit { line, text: cut(text[start..end], place, width) })
+            }
+        }
+        at = end + 1
+    }
+    (total, move hits)
+}
+
+/// A zero byte near the start marks a file that isn't text.
+priv fn is_binary(text: [u8]) -> bool {
+    let near = std.num.min<u64>(text.len(), 8_192)
+    std.bytes.find_byte(text, 0, near, 0) < near
+}
+
+pub fn search_file(path: str, m: regex.Matcher, keep: u64, width: u64) -> Found needs { std.sys.Fs } {
+    let text = std.bytes.Bytes.new()
+    let read = try { std.sys.Fs.read_into(path, mut text)?; true } catch { std.sys.IoError { .. } => false }
+    if !read || is_binary(text.view_of()) { return Found { path: path.clone(), total: 0, hits: [], unreadable: !read } }
+    let (total, hits) = search(text.view_of(), m, keep, width)
+    Found { path: path.clone(), total, hits, unreadable: false }
+}
+
+pub fn list_files(roots: Vec<str>, all: bool) -> Vec<str> needs { std.sys.Fs } {
+    let opts = walk.Options.new(roots)
+    opts.hidden = all
+    opts.no_ignore = all
+    let w = walk.Walk.new(opts)
+    let files: Vec<str> = []
+    while w.next() is .Some(e) {
+        if !(e.kind is .File) { continue }
+        files.push(if e.path.starts_with("./") { e.path[2..e.path.len()].clone() } else { e.path.clone() })
+    }
+    files
+}
+
+/// The files with matches, and one line that says what is missing.
+pub fn render(found: Vec<Found>, lines: u64) -> str {
+    let out = ""
+    let shown: u64 = 0
+    let total: u64 = 0
+    let files: u64 = 0
+    let unread: u64 = 0
+    let left: Vec<str> = []
+    for f in found {
+        if f.unreadable { unread += 1 }
+        if f.total == 0 { continue }
+        files += 1
+        total += f.total
+        if shown >= lines {
+            left.push("${f.path} ${f.total}")
+            continue
+        }
+        out.push("${f.path}\n")
+        let here: u64 = 0
+        for h in f.hits {
+            if shown >= lines { break }
+            out.push("  ${h.line}: ${h.text}\n")
+            here += 1
+            shown += 1
+        }
+        if here < f.total { out.push("  (${f.total - here} more)\n") }
+    }
+    out.push("${total} matching lines in ${files} files")
+    if shown < total { out.push(", ${shown} shown") }
+    if unread > 0 { out.push(", ${unread} files unreadable") }
+    out.push("\n")
+    if left.len() > 0 {
+        let named = std.num.min<u64>(left.len(), 10)
+        out.push("not shown: ${std.text.join(left[..named].to_vec(), ", ")}")
+        if named < left.len() { out.push(" and ${left.len() - named} more files") }
+        out.push("\n")
+    }
+    out
+}
+
+/// The lines of a range, numbered. Past the end of the file there are none.
+pub fn render_range(text: [u8], r: Range, width: u64) -> str {
+    let out = "${r.path}\n"
+    let at: u64 = 0
+    let line: u64 = 1
+    while at < text.len() && line <= r.to {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        if line >= r.from { out.push("  ${line}: ${cut(text[at..end], 0, width)}\n") }
+        at = end + 1
+        line += 1
+    }
+    if line <= r.from { out.push("  (the file has ${line - 1} lines)\n") }
+    out
+}
+
+priv fn print_ranges(ranges: Vec<Range>, width: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for r in ranges {
+        let text = std.sys.Fs.read(r.path)?
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(render_range(text, r, width))?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("look", "look 0.1.0", std.os.args())?
+        if args.words.is_empty() {
+            std.sys.Stdio.eprintln("look: name a pattern, or FILE:FROM-TO. See look --help")
+            return 2
+        }
+        let ranges: Vec<Range> = []
+        for w in args.words { if parse_range(w) is .Some(r) { if std.sys.Fs.exists(r.path)? { ranges.push(r) } } }
+        if ranges.len() == args.words.len() {
+            print_ranges(ranges, args.width)?
+            return 0
+        }
+        let roots = args.words[1..].to_vec()
+        for p in roots { let _ = std.sys.Fs.stat(p)? }
+        if roots.is_empty() { roots.push(".") }
+        let m = regex.Matcher.compile(regex_text(args.words[0], args.fixed, args.ignore_case), regex.CompileOptions { budget: .Runtime })?
+        let files = list_files(roots, args.all)
+        let found = provide { std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(files, 8) { path => search_file(path, m, args.per_file, args.width) }
+        }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(render(found, args.lines))?
+        if (found.any { f => f.total > 0 }) { 0 } else { 1 }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("look: cannot read ${path}")
+            2
+        }
+        regex.Refused { why, .. } => {
+            std.sys.Stdio.eprintln("look: bad pattern: ${why}. Use -F for plain text")
+            2
+        }
+        u => cli.report(u),
+    }
+}

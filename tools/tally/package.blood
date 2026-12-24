@@ -1,0 +1,5 @@
+Package {
+    name: "tally"
+    version: "0.1.0"
+    entry: "tally.main"
+}

@@ -1,0 +1,96 @@
+/// `tally`: counts equal lines, most frequent first. It prints what
+/// `LC_ALL=C sort | uniq -c | LC_ALL=C sort -rn` prints, without sorting the input.
+namespace tally
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "n", help: "Print only the first N lines (0 = all)", default: "0")
+    top: u64,
+    @cli.Command(positional: true, help: "Files to read (default: standard input)")
+    paths: Vec<str>,
+}
+
+/// Adds every line of `text`. A last line without a line end counts too.
+pub fn count_lines(mut counts: Map<Vec<u8>, u64>, text: [u8]) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        if counts.index_of_slice_opt(line) is .Some(i) {
+            counts.with_value_mut(i) { mut n => n += 1 }
+        } else {
+            counts.insert(line.to_vec(), 1)
+        }
+        at = end + 1
+    }
+}
+
+/// A line's place in the ranking. `head` is its first eight bytes, which settle most comparisons.
+@derive(Copy)
+struct Rank {
+    count: u64
+    head: u64
+    at: u64
+}
+
+/// The first eight bytes as a number that orders as they do. A shorter line is filled up with zeros.
+priv fn head_of(line: [u8]) -> u64 {
+    let head: u64 = 0
+    for i in 0..8 { head = (head << 8) | (if i < line.len() { line[i].to_u64() } else { 0 }) }
+    head
+}
+
+/// Where the lines are in `counts`, the most frequent first. Equal counts go by their bytes, the highest first,
+/// as `sort -r` does.
+pub fn ranked(counts: Map<Vec<u8>, u64>) -> Vec<Rank> {
+    let lines = counts.keys_view()
+    let numbers = counts.values_view()
+    let ranks = Vec.with_capacity<Rank>(lines.len())
+    for i in 0..lines.len() { ranks.push(Rank { count: numbers[i], head: head_of(lines[i]), at: i }) }
+    ranks.sort_by { a, b =>
+        if a.count != b.count { b.count.cmp(a.count) } else if a.head != b.head { b.head.cmp(a.head) } else { std.bytes.cmp(lines[b.at], lines[a.at]) }
+    }
+    ranks
+}
+
+/// `uniq -c` on macOS pads a count to four columns.
+pub fn render(counts: Map<Vec<u8>, u64>, top: u64) -> std.bytes.Bytes {
+    let rows = ranked(counts)
+    let lines = counts.keys_view()
+    let out = std.bytes.Bytes.new()
+    let shown = if top == 0 { rows.len() } else { std.num.min(top, rows.len()) }
+    for i in 0..shown {
+        for _i in std.text.decimal_len(rows[i].count)..4 { out.push_byte(' ') }
+        out.push_u64(rows[i].count)
+        out.push_byte(' ')
+        out.push_bytes(lines[rows[i].at])
+        out.push_byte('\n')
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("tally", "tally 0.1.0", std.os.args())?
+        let counts: Map<Vec<u8>, u64> = Map.new()
+        let text = std.bytes.Bytes.new()
+        if args.paths.is_empty() {
+            while std.sys.Stdio.read_in(mut text)? > 0 {}
+        } else {
+            for p in args.paths {
+                std.sys.Fs.read_into(p, mut text)?
+                // The next file starts a new line, whatever this one ends with.
+                if text.len() > 0 && text.view_of()[text.len() - 1] != '\n' { text.push_byte('\n') }
+            }
+        }
+        count_lines(mut counts, text.view_of())
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(render(counts, args.top).view_of())?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("tally: cannot read or write ${path}")
+            1
+        }
+        u => cli.report(u),
+    }
+}

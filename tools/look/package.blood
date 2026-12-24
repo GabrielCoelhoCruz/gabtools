@@ -1,0 +1,9 @@
+Package {
+    name: "look"
+    version: "0.1.0"
+    entry: "look.main"
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "walk", source: .Blood, caps: [.Fs, .Env], allow_ffi: true }
+    ]
+}
