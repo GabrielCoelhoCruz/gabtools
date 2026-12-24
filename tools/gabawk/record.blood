@@ -6,9 +6,12 @@ namespace gabawk
 enum Place {
     /// In the record as it was read.
     Record,
-    /// In `extra`, because it was assigned: text, or a number that is also in `numbers`.
+    /// In `extra`, because it was assigned: text, input from elsewhere, a number that is also in `numbers`, or a
+    /// variable without a value.
     Text,
+    Input,
     Number,
+    Unset,
 }
 
 @derive(Copy)
@@ -74,25 +77,28 @@ fn split_text(d: [u8], from: u64, to: u64, how: Split, paragraph: bool, most: u6
         .Blank => split_blank(d, from, to, most, mut out),
         .Byte { b } => split_byte(d, from, to, b, paragraph, most, mut out),
         .Each => for i in from..to { out.push(Part { from: i, to: i + 1, place: .Record }) }
-        .Pattern { re } => {
-            let t = d[from..to]
-            let start: u64 = 0
-            let at: u64 = 0
-            while at <= t.len() && out.len() < most {
-                work.ready = false
-                let .Some(hit) = re.find(t, at, mut work) else { break }
-                if hit.hi == hit.lo {
-                    // Nothing can't separate.
-                    at = hit.hi + 1
-                    continue
-                }
-                out.push(Part { from: from + start, to: from + hit.lo, place: .Record })
-                start = hit.hi
-                at = hit.hi
-            }
-            out.push(Part { from: from + start, to, place: .Record })
-        }
+        .Pattern { re } => split_pattern(d[from..to], from, re, most, mut work, mut out),
     }
+}
+
+/// Finds the parts of `t` between the places where a pattern matches. `base` is where `t` starts.
+fn split_pattern(t: [u8], base: u64, re: gabsed.Regex, most: u64, mut work: gabsed.Work, mut out: Vec<Part>) {
+    if t.is_empty() { return }
+    let start: u64 = 0
+    let at: u64 = 0
+    while at <= t.len() && out.len() < most {
+        work.ready = false
+        let .Some(hit) = re.find(t, at, mut work) else { break }
+        if hit.hi == hit.lo {
+            // Nothing can't separate.
+            at = hit.hi + 1
+            continue
+        }
+        out.push(Part { from: base + start, to: base + hit.lo, place: .Record })
+        start = hit.hi
+        at = hit.hi
+    }
+    out.push(Part { from: base + start, to: base + t.len(), place: .Record })
 }
 
 /// Fields with blanks around them, 32 bytes at a time.

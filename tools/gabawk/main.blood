@@ -199,7 +199,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         m.put(ARGV, "0", "gabawk")
         for i in 0..c.words.len() { m.put(ARGV, "${i + 1}", c.words[i]) }
         m.vars[ARGC.to_u64()].set_number((c.words.len() + 1).to_f64())
-        let ran = provide { std.os.Libc, std.tasks.PoolTasks } { try m.run(p, c) }
+        let ran = provide { std.os.Libc, std.tasks.PoolTasks } {
+            // Linux gives this thread more when it is asked. That is only for functions that call themselves very often.
+            if p.weights.len() > 0 { m.room = std.num.max<u64>(std.os.raise_stack_limit(1 << 30), ROOM + 700_000) - 700_000 }
+            try m.run(p, c)
+        }
         let done = try m.finish()
         let code = m.code
         m.close()

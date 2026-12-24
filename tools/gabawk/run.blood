@@ -19,7 +19,9 @@ struct Machine {
     stack: Vec<Value>
     base: u64
     top: u64
-    depth: u64
+    /// How much of the stack the functions that run may take, and how much there is.
+    used: u64
+    room: u64
     result: Value
     rec: Record
     split: Split
@@ -78,7 +80,7 @@ fn Machine.new(p: Program, now: f64) -> Machine {
     }
     let six = Shape { bits: [.Spec { spec: Spec { kind: 'g', precision: 6 } }], needs: 1, simple: true, text: std.bytes.of_str("%.6g") }
     let m = Machine {
-        vars, arrays, free_arrays: [], stack: [], base: 0, top: 0, depth: 0, result: Value.new(), rec: Record.new(), split: .Blank, ending: .Byte { b: '\n' }, paragraph: false,
+        vars, arrays, free_arrays: [], stack: [], base: 0, top: 0, used: 0, room: ROOM, result: Value.new(), rec: Record.new(), split: .Blank, ending: .Byte { b: '\n' }, paragraph: false,
         most: p.most_fields(), nr: 0.0, fnr: 0.0, out: std.bytes.Bytes.new(), keep: false, closed: false, ofs: bytes(" "), ors: bytes("\n"), subsep: bytes("\x1c"),
         convfmt: six.twin(), ofmt: six.twin(), shape: move six, work: gabsed.Work.new(), seen: [], spare: [], values: [], readers: [], sinks: [], children: Children.new(), input: .None, next_arg: 1, opened: false,
         inside: Vec.filled<bool>(p.ranges, false), code: 0, sure: NOTHING, random: [], random_at: 0, seed: 1.0, now, sums: [], whole: true, weight: 0.0, log: false, added: [],
@@ -88,6 +90,9 @@ fn Machine.new(p: Program, now: f64) -> Machine {
     m.vars[RLENGTH.to_u64()].set_number(-1.0)
     m
 }
+
+/// The stack of a thread is 8 MB. Some of it is for what a function calls last.
+const ROOM: u64 = 7_600_000
 
 /// What a machine for a piece of the input starts with.
 struct Start { vars: Vec<Value>, arrays: Vec<Array>, sums: Vec<bool>, nr: f64, fnr: f64, now: f64 }
@@ -220,7 +225,12 @@ priv fn Machine.set_field(mut m: Machine, d: [u8], n: u64, v: Value) fails { Sto
     m.widen_record(d, n)?
     let from = m.rec.extra.len()
     push_value(mut m.rec.extra, v, m.convfmt)
-    let place: Place = if v.kind is .Number { .Number } else { .Text }
+    let place: Place = match v.kind {
+        .Number => .Number,
+        .Input => .Input,
+        .Text => .Text,
+        _ => .Unset,
+    }
     m.rec.parts[n - 1] = Part { from, to: m.rec.extra.len(), place }
     if place is .Number {
         while m.rec.numbers.len() < n { m.rec.numbers.push(0.0) }
@@ -672,13 +682,16 @@ priv fn Machine.matches(mut m: Machine, p: Program, d: [u8], e: u32, re: gabsed.
 priv fn Machine.worked_out(mut m: Machine, p: Program, d: [u8], e: u32) -> u64 needs { World } fails { Stop } {
     let t = m.borrow()
     m.text(p, d, e, mut t)?
-    for i in 0..m.seen.len() { if std.bytes.eq(m.seen[i].0.view_of(), t.view_of()) {
-        m.give_back(move t)
-        return i
-    } }
+    let k = m.pattern_of(t.view_of(), p.wide)?
+    m.give_back(move t)
+    k
+}
+
+@cold
+priv fn Machine.pattern_of(mut m: Machine, t: [u8], wide: bool) -> u64 fails { Stop } {
+    for i in 0..m.seen.len() { if std.bytes.eq(m.seen[i].0.view_of(), t) { return i } }
     if m.seen.len() > 60 { m.seen.clear() }
-    let re = pattern(t.view_of(), p.wide)?
-    m.seen.push((move t, move re))
+    m.seen.push((bytes(t), pattern(t, wide)?))
     m.seen.len() - 1
 }
 
@@ -815,7 +828,8 @@ priv fn Machine.field_value(mut m: Machine, d: [u8], n: u64, mut v: Value) {
         return
     }
     match m.rec.parts[n - 1].place {
-        .Record => v.set_text(m.rec.field(d, n), .Input),
+        .Record | .Input => v.set_text(m.rec.field(d, n), .Input),
+        .Unset => v.set_text("", .Unset),
         .Text => v.set_text(m.rec.field(d, n), .Text),
         .Number => v.set_number(m.rec.numbers[n - 1]),
     }
@@ -898,7 +912,7 @@ priv fn Machine.shown(mut m: Machine, p: Program, d: [u8], e: u32, mut out: std.
 priv fn Machine.call(mut m: Machine, p: Program, d: [u8], e: u32) needs { World } fails { Stop } {
     let .Call { f, from, count } = p.exprs[e.to_u64()] else { return }
     let it = p.functions[f.to_u64()]
-    if m.depth > 3_000 { fail stop("the function ${it.name} calls itself too often") }
+    if m.used > m.room { fail stop("the function ${it.name} calls itself too often") }
     let start = m.top
     let made: Vec<u64> = []
     for k in 0..it.params.len() {
@@ -925,11 +939,11 @@ priv fn Machine.call(mut m: Machine, p: Program, d: [u8], e: u32) needs { World 
     }
     let base = m.base
     m.base = start
-    m.depth += 1
+    m.used += p.weights[f.to_u64()]
     m.result.kind = .Unset
     m.result.text.clear()
     let flow = m.act(p, d, it.body)?
-    m.depth -= 1
+    m.used -= p.weights[f.to_u64()]
     m.base = base
     m.top = start
     for a in made {
@@ -1197,58 +1211,38 @@ priv fn Machine.split_into(mut m: Machine, p: Program, d: [u8], from: u32, count
     let list = from.to_u64()
     let t = m.borrow()
     m.text(p, d, p.lists[list], mut t)?
-    let parts: Vec<Part> = []
+    let s = m.borrow()
+    let re = NOTHING
     if count == 3 {
         let e = p.lists[list + 2]
-        if p.exprs[e.to_u64()] is .Pattern { re } {
-            // The pattern is lent out by the program, so the matching is done here.
-            let start: u64 = 0
-            let at: u64 = 0
-            while at <= t.len() && t.len() > 0 {
-                m.work.ready = false
-                let .Some(h) = p.regexes[re.to_u64()].find(t.view_of(), at, mut m.work) else { break }
-                if h.hi == h.lo {
-                    at = h.hi + 1
-                    continue
-                }
-                parts.push(Part { from: start, to: h.lo, place: .Record })
-                start = h.hi
-                at = h.hi
-            }
-            if t.len() > 0 { parts.push(Part { from: start, to: t.len(), place: .Record }) }
-        } else {
-            let s = m.borrow()
-            m.text(p, d, e, mut s)?
-            if s.len() < 2 {
-                let how = split_by(s.view_of(), p.wide)?
-                split_text(t.view_of(), 0, t.len(), how, false, NONE, mut m.work, mut parts)
-            } else {
-                let k = m.worked_out(p, d, e)?
-                let start: u64 = 0
-                while t.len() > 0 {
-                    m.work.ready = false
-                    let .Some(h) = m.seen[k].1.find(t.view_of(), start, mut m.work) else { break }
-                    if h.hi == h.lo { break }
-                    parts.push(Part { from: start, to: h.lo, place: .Record })
-                    start = h.hi
-                }
-                if t.len() > 0 { parts.push(Part { from: start, to: t.len(), place: .Record }) }
-            }
-            m.give_back(move s)
-        }
-    } else { split_text(t.view_of(), 0, t.len(), m.split, false, NONE, mut m.work, mut parts) }
+        if p.exprs[e.to_u64()] is .Pattern { re: x } { re = x } else { m.text(p, d, e, mut s)? }
+    }
     let .Var { name } = p.exprs[p.lists[list + 1].to_u64()] else { return 0.0 }
-    let a = m.array(name)
+    let n = m.fill_array(p, m.array(name), t.view_of(), if count == 3 { .Some(s.view_of()) } else { .None }, re)?
+    m.give_back(move s)
+    m.give_back(move t)
+    n
+}
+
+/// Puts the parts of a text into an array. They are split by a pattern of the program, by `by`, or as fields are.
+@cold
+priv fn Machine.fill_array(mut m: Machine, p: Program, a: u64, t: [u8], by: Option<[u8]>, re: u32) -> f64 fails { Stop } {
+    let parts: Vec<Part> = []
+    if re != NOTHING { split_pattern(t, 0, p.regexes[re.to_u64()], NONE, mut m.work, mut parts) } else if by is .Some(s) {
+        if s.len() < 2 { split_text(t, 0, t.len(), split_by(s, p.wide)?, false, NONE, mut m.work, mut parts) } else {
+            let k = m.pattern_of(s, p.wide)?
+            split_pattern(t, 0, m.seen[k].1, NONE, mut m.work, mut parts)
+        }
+    } else { split_text(t, 0, t.len(), m.split, false, NONE, mut m.work, mut parts) }
     m.arrays[a].clear()
     let key = m.borrow()
     for i in 0..parts.len() {
         key.clear()
         key.push_u64(i + 1)
         let k = m.arrays[a].ensure(key.view_of(), hash_of(key.view_of()))
-        m.arrays[a].set_text(k, t.view_range(parts[i].from, parts[i].to), .Input)
+        m.arrays[a].set_text(k, t[parts[i].from..parts[i].to], .Input)
     }
     m.give_back(move key)
-    m.give_back(move t)
     parts.len().to_f64()
 }
 

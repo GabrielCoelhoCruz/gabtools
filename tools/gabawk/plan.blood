@@ -32,11 +32,27 @@ struct Study {
     /// Elements are asked for, which makes them.
     asked: Vec<bool>
     calls: bool
+    /// How many nodes lie inside each other here, and the most there were.
+    depth: u64
+    deepest: u64
+}
+
+/// How much of the stack a call of each function may take. Measured: up to 1.2 KB for each node
+/// around the next call.
+fn weights(p: Program) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for f in p.functions {
+        let none = Vec.filled<bool>(p.names.len(), false)
+        let s = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false, depth: 0, deepest: 0 }
+        s.act(p, f.body, mut none)
+        all.push((s.deepest + 1) * 1200)
+    }
+    all
 }
 
 fn make_plan(p: Program) -> Plan {
     let none = Vec.filled<bool>(p.names.len(), false)
-    let s = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false }
+    let s = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false, depth: 0, deepest: 0 }
     let fed = false
     let ends = false
     for e in p.exprs {
@@ -54,7 +70,7 @@ fn make_plan(p: Program) -> Plan {
         s.act(p, f.body, mut set)
     } }
     // What END and the functions it calls look at.
-    let last = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false }
+    let last = Study { ok: true, counts: false, sums: none.clone(), read: none.clone(), open: none.clone(), written: none.clone(), asked: none.clone(), calls: false, depth: 0, deepest: 0 }
     for b in p.end {
         let set = none.clone()
         last.act(p, b, mut set)
@@ -144,6 +160,13 @@ priv fn Study.list(mut s: Study, p: Program, from: u32, count: u32, mut set: Vec
 
 priv fn Study.expr(mut s: Study, p: Program, e: u32, mut set: Vec<bool>) {
     if e == NOTHING { return }
+    s.depth += 1
+    s.deepest = std.num.max<u64>(s.deepest, s.depth)
+    s.look(p, e, mut set)
+    s.depth -= 1
+}
+
+priv fn Study.look(mut s: Study, p: Program, e: u32, mut set: Vec<bool>) {
     match p.exprs[e.to_u64()] {
         .Var { name } => s.see(name, set),
         .FieldOf { e } | .Not { e } | .Minus { e } | .Plus { e } | .Group { e } | .Matches { e, .. } => s.expr(p, e, mut set),
@@ -250,6 +273,13 @@ priv fn Study.adds(mut s: Study, p: Program, e: u32, mut set: Vec<bool>) -> bool
 
 priv fn Study.act(mut s: Study, p: Program, d: u32, mut set: Vec<bool>) {
     if d == NOTHING { return }
+    s.depth += 1
+    s.deepest = std.num.max<u64>(s.deepest, s.depth)
+    s.go(p, d, mut set)
+    s.depth -= 1
+}
+
+priv fn Study.go(mut s: Study, p: Program, d: u32, mut set: Vec<bool>) {
     match p.dos[d.to_u64()] {
         .Expr { e } => if !s.adds(p, e, mut set) { s.expr(p, e, mut set) }
         .Print { from, count, to, .. } | .Printf { from, count, to, .. } => {
@@ -316,7 +346,13 @@ priv fn Study.act(mut s: Study, p: Program, d: u32, mut set: Vec<bool>) {
 /// Runs the rules on one record. A function may have left it by way of a failure.
 @inline
 fn Machine.turn(mut m: Machine, p: Program, d: [u8]) -> Flow needs { World } fails { Stop } {
-    let flow = m.rules(p, d) catch { Stop { why } => if why == LEAVE { Flow.Exit } else if why == SKIP { Flow.Next } else if why == SKIP_FILE { Flow.NextFile } else { fail Stop { why } } }
+    let flow = m.rules(p, d) catch { Stop { why } => if why == LEAVE { Flow.Exit } else if why == SKIP || why == SKIP_FILE {
+        // The functions that were left don't come back.
+        m.used = 0
+        m.base = 0
+        m.top = 0
+        if why == SKIP { Flow.Next } else { Flow.NextFile }
+    } else { fail Stop { why } } }
     if m.work.lost { fail stop("a pattern has too many ways to match") }
     flow
 }

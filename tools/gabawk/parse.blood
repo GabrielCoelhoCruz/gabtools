@@ -125,6 +125,7 @@ pub struct Program {
     names: Vec<str>
     arrays: Vec<bool>
     functions: Vec<Function>
+    weights: Vec<u64>
     begin: Vec<u32>
     end: Vec<u32>
     rules: Vec<Rule>
@@ -243,7 +244,7 @@ priv fn Parser.mark(mut s: Parser, name: u32, array: bool) fails { Stop } {
 
 fn parse(text: [u8], wide: bool) -> Program fails { Stop } {
     let words = cut(text)?
-    let p = Program { exprs: [], gives: [], dos: [], lists: [], texts: [], values: [], regexes: [], shapes: [], names: [], arrays: [], functions: [], begin: [], end: [], rules: [], ranges: 0, wide }
+    let p = Program { exprs: [], gives: [], dos: [], lists: [], texts: [], values: [], regexes: [], shapes: [], names: [], arrays: [], functions: [], weights: [], begin: [], end: [], rules: [], ranges: 0, wide }
     let s = Parser { words, at: 0, p, scalars: [], inside: .None, printing: false, loops: 0 }
     for i in 0..NAMES.len() {
         let array = i == ENVIRON.to_u64() || i == ARGV.to_u64()
@@ -258,6 +259,7 @@ fn parse(text: [u8], wide: bool) -> Program fails { Stop } {
         s.ends()
     }
     s.settle()?
+    s.p.weights = weights(s.p)
     move s.p
 }
 

@@ -6,7 +6,7 @@
 `for (k in a)` goes in no fixed order. gabawk has the order of the awk of macOS, so there it is compared as it is, and
 with gawk and mawk as sorted lines. What the three do differently from each other is left out where they differ:
 substr from below 1, numbers like 0x1f, nan and inf as text, %c above 127 or of nothing, NR after `command | getline`,
-the sign of -0, a zero byte from %c, NF in END after a changed $0, line ends that macOS takes for commas in split,
+the sign of -0, NF in END after a changed $0, line ends that macOS takes for separators in split, whole numbers above 1e30,
 whether a child's output comes before or after what print wrote, -Ft, and index of nothing. gawk counts letters where
 the others count bytes, and mawk has no large É, so they get plain letters. gawk's sub sets its field even when nothing
 matched. mawk goes on after 1/0 and has no ** or paragraphs with a set FS.
@@ -49,7 +49,7 @@ def string(d=0):
     if k == 7: return f'substr({string(d+1)}, {pick("1", "2", "3")}{pick("", ", 2", ", 4", ", NF")})'
     if k == 8: return f'{pick("toupper", "tolower")}({string(d+1)})'
     if k == 9: return f'sprintf("{pick("%d", "%5d", "%-6d|", "%05d", "%+d")}", {num(d+1)})'
-    if k == 10: return f'sprintf("{pick("%s", "%8s", "%-8s|", "%.2s", "%c" if KIND == "macOS" else "%s")}", {pick("$1", "s", string(d+1)) if KIND != "x" else "s"})'
+    if k == 10: return f'sprintf("{pick("%s", "%8s", "%-8s|", "%.2s", "%s")}", {pick("$1", "s", string(d+1)) if KIND != "x" else "s"})'
     if k == 11: return f'sprintf("{pick("%.2f", "%g", "%e", "%8.3f", "%.0f", "%G")}", {num(d+1)})'
     return f'({cond(d+1)} ? {string(d+1)} : {string(d+1)})'
 def cond(d=0):
@@ -95,7 +95,8 @@ def random_case(i):
         else: rules.append(p + ' { ' + '; '.join(statement() for _ in range(pick(1, 1, 2, 3))) + ' }')
     if sums or r.random() < .5: rules.append(pick('END { print NR, n, m, s }', 'END { for (k in c) print k, c[k] }', 'END { print $0; print NF }' if KIND != 'macOS' else 'END { print }', 'END { for (k in c) n += c[k]; print n; print length(c) }') if not sums else 'END { for (k in c) print k, c[k]; print n, m, NR, $0 }')
     program = '\n'.join(rules)
-    if KIND == 'macOS' and 'RS =' in program: program = program.replace('p, ",")', 'p)')
+    if KIND == 'gawk' and 'RS = ""' in program: program = program.replace('/[a-c]/)', '",")')
+    if KIND == 'macOS' and 'RS =' in program: program = program.replace('p, ",")', 'p, /,/)').replace('p)', 'p, /[,:]/)')
     if 'f($1' in program: program += '\nfunction f(a, b,  l) { l = a b; if (b > 0) return f(l, b - 1); return l }'
     data = [r.choice(BIG)] if big else [text() for _ in range(pick(1, 1, 1, 2))]
     args = pick([], [], [], ['-F,'], ['-F:'], ['-v', 'n=3'], ['-v', 's=a\\tb'], ['-F[,=]'], ['-F\t'])
@@ -108,7 +109,7 @@ FIXED = [([*a[:-1], a[-1]] if isinstance(a, list) else [a], [DATA], False) for a
     'BEGIN{a["x"];if("x" in a)print "in";delete a["x"];if(!("x" in a))print "out"}', 'BEGIN{a[1,2]=3;for(k in a){split(k,p,SUBSEP);print p[1],p[2]};if((1,2) in a)print "y"}', 'BEGIN{"echo hi"|getline x;print x;close("echo hi")}', 'BEGIN{while(("echo a;echo b"|getline l)>0)print "l",l}', 'BEGIN{print "b\\na"|"sort";close("sort");print "done"}', '{print|"sort"}END{print "end"}', 'BEGIN{r=system("exit 3");print r}', 'BEGIN{print "x">"/dev/stderr";print "y"}', 'BEGIN{exit 3}END{print "e"}', '{exit}END{print NR,$0}', 'NR==1{next}{print}', '{nextfile}END{print NR}',
     'BEGIN{printf "%5d|%-5d|%05d|%+d|%x|%X|%o|%c|%c|%e|%G|%i\\n",42,42,42,42,255,255,8,65,"hello",12345.678,0.00001,3.9}', 'BEGIN{printf "%5s|%-5s|%.2s|%*d|%-*d|%.*f\\n","ab","ab","abcdef",5,42,5,42,2,3.14159}', 'BEGIN{printf "%#o %#x % d %5.3d\\n",8,255,5,7}', 'BEGIN{CONVFMT="%.2g";a=3.14159;b=a "";print b;OFMT="%.3f";print a,17,1e3}', 'BEGIN{OFS="-";$0="a b c";$1=$1;print;NF=2;print;$5="e";print}', 'BEGIN{$3="x";print;print NF}', 'BEGIN { if (!x) print "unset"; if (x == 0) print "zero"; if (x == "") print "empty" }',
     '{ if ($3 == 4.5) print "num"; if ($3 < "5") print "str", $3 }', '$2 == "30"', '$2 == 30.0', '$3 < 5', 'BEGIN{print length()}{print length, length($1)}', 'BEGIN{RS="";FS="\\n"}{print NR": "$1"|"$2"|"NF}', 'BEGIN{RS="o"}{print NR": "$0}', 'BEGIN{RS="[0-9]+"}{print NR": "$0}', 'BEGIN{FS=""}{print $2,NF}', 'BEGIN{printf "a" "b" "\\n"; print("x")("y")}', 'BEGIN{print "a" > "/dev/stdout"; print "b"}', 'BEGIN{print -1 " " 2; print 1 " " (-1); print 2 - 1}', 'BEGIN{i=5;print i++ + ++i,i--,--i;print i^2;i^=2;i%=7;print i}', 'BEGIN{print (1,2) in a, 1 in a}', 'BEGIN { print length("héllo"), toupper("abc") }' if KIND != 'gawk' else '1',
-    'BEGIN{for(;;){if(++n>3)break};print n;do n--;while(n>0);print n}', 'BEGIN { print substr("hello", 2, 100000) ; print 1==1 ? "t" : "f" }' if KIND == 'x' else '1', '{ print > "/dev/null" }', 'BEGIN { print sqrt(16), int(-3.7), exp(0), log(1), sin(0), cos(0), atan2(0, -1), exp(1), log(10) }', 'BEGIN{srand(5);srand(7);print srand(9)}' if KIND != 'mawk' else '1', '# comment\n{ print $1 # more\n}\n\nEND { print "x" }', '{\n  if ($2 > 28)\n    print "old"\n  else\n    print "young"\n}', '{ if (NR==1) print "a"; else print "b" }', 'BEGIN { a = "x"; b = a++ ; print a, b }', 'BEGIN { print 1,\n 2; x = 1 &&\n 0; print x }', '$1 ~ "^a"', 'BEGIN { r = "^b"; if ("bob" ~ r) print "ok" }', 'BEGIN { print "a\\tb\\\\c\\"d\\/e\\101" }', '{ sub(/$/, "!"); print; sub(/^/, ">"); print }', '{ gsub(/[a-z]+/, "<&>"); print; print $1 }', 'BEGIN { getline; print "first", $1; getline x; print x, NR } { print NR, $1 }', '{ while ((getline line) > 0) n++; print n }', 'BEGIN { while ("echo a b c" | getline) print $2 }',
+    'BEGIN{for(;;){if(++n>3)break};print n;do n--;while(n>0);print n}', 'BEGIN { print substr("hello", 2, 100000) ; print 1==1 ? "t" : "f" }' if KIND == 'x' else '1', '{ print > "/dev/null" }', 'BEGIN { print sqrt(16), int(-3.7), exp(0), log(1), sin(0), cos(0), atan2(0, -1), exp(1), log(10) }', 'BEGIN{srand(5);srand(7);print srand(9)}' if KIND != 'mawk' else '1', '# comment\n{ print $1 # more\n}\n\nEND { print "x" }', '{\n  if ($2 > 28)\n    print "old"\n  else\n    print "young"\n}', '{ if (NR==1) print "a"; else print "b" }', 'BEGIN { a = "x"; b = a++ ; print a, b }', 'BEGIN { print 1,\n 2; x = 1 &&\n 0; print x }', '$1 ~ "^a"', 'BEGIN { r = "^b"; if ("bob" ~ r) print "ok" }', 'BEGIN { print "a\\tb\\\\c\\"d\\/e\\101" }', '{ sub(/$/, "!"); print; sub(/^/, ">"); print }', '{ gsub(/[a-z]+/, "<&>"); print; print $1 }', '{ $1 = 0.0; y = $2; $3 = y; $5 = x; print ($3 == "30.0"), !$1, ($5 == 0), !$3; $2 = "0"; print !$2 }', 'BEGIN { printf "%.30g %.25e %.0f %.0e %.1e %g\n", 0.1, 1/3, 2^80, 8.5, 1.25, 11327.25 }', 'BEGIN { printf "%.2s|%c|%c\n", "abc", "xyz", 65.7 }', 'BEGIN { getline; print "first", $1; getline x; print x, NR } { print NR, $1 }', '{ while ((getline line) > 0) n++; print n }', 'BEGIN { while ("echo a b c" | getline) print $2 }',
     'BEGIN{print 1/0}', 'BEGIN{print 1%0}', '{print $(-1)}', 'BEGIN{printf "%d %d\\n", 1}', 'BEGIN{print substr("a"}', 'BEGIN{x[1]=1; x=2}', 'BEGIN{f(1)}', '{print', 'BEGIN{print "abc}', 'BEGIN{if}', '/(/', 'BEGIN{getline x < "/nonexistent/f"; print (getline x < "/nonexistent/f")}', 'BEGIN{print > "/nonexistent/f"}', 'BEGIN{return 1}', 'function f(a){a=1}BEGIN{f[1]=2}')]
 FIXED += [(a, [DATA, 'x y\nz\n'], False) for a in (['{print (FILENAME != ""), FNR, NR}'], ['FNR==NR{a[$1];next}{print ($1 in a)}'], ['END{print NR, FNR, $0}'], ['{nextfile}END{print NR}'], ['FNR==1{print "new"}'])]
 FIXED += [(['-F' + f, '{print $1; print $2; print NF}'], ['a:b|c t.d  e,f\n:x\n::\n\n|\n'], False) for f in (':', '|', 't', '.', ' ', ',', '[:|]', '\\|', '::', '\\t')] + [(['-v', 'x=a\\nb', 'BEGIN{print x}'], [''], False), (['BEGIN{print ARGC, ARGV[1]}', 'q=1'], [], True), (['{print q}'], ['a\n'], False)]
@@ -123,15 +124,17 @@ def call(tool, i):
     try: p = subprocess.run([tool, *a, *names], input=data[0].encode() if piped and data else b'', capture_output=True, env=ENV, cwd=T, timeout=20)
     except subprocess.TimeoutExpired: return b'timeout', 0, b''
     out = p.stdout
-    if KIND == 'macOS': out = re.sub(rb'-(0(\.0+)?(e\+00)?)(?![\d.])', rb'\1', out.replace(b'\0', b''))
-    elif ' in c)' in a[-1]: out = b'\n'.join(sorted(out.split(b'\n')))
+    if KIND == 'macOS': out = re.sub(rb' *-?\b(0(\.0+)?(e\+00)?)(?![\d.])', rb'\1', out)
+    if KIND == 'gawk': out = re.sub(rb'-?\d{31,}', lambda x: b'%.30g' % int(x[0]), out).replace(b'+inf', b'inf')
+    if KIND != 'macOS' and ' in c)' in a[-1]: out = b'\n'.join(sorted(out.split(b'\n')))
     return out, p.returncode if p.returncode in (0, 3, 4) else 1, p.stderr
 def ask(tool):
     with ThreadPoolExecutor(6) as ex: return list(ex.map(lambda i: call(tool, i), range(len(CASES))))
 usual = ask(AWK); mine = ask(TOOL)
 # The awk of macOS stops at a character that it cut in two itself, with a message about towc or an illegal byte.
+# mawk has room for no more than 8192 bytes in sprintf.
 # When a program stops with an error, how much it had printed by then is nobody's promise.
-bad = [i for i in range(len(CASES)) if usual[i][0] != b'timeout' and not any(x in usual[i][2] for x in (b'towc', b'illegal byte')) and mine[i][:2] != usual[i][:2] and not (mine[i][1] == usual[i][1] == 1)]
+bad = [i for i in range(len(CASES)) if usual[i][0] != b'timeout' and not any(x in usual[i][2] for x in (b'towc', b'illegal byte', b'limit exceeded', b'out of memory')) and mine[i][:2] != usual[i][:2] and not (mine[i][1] == usual[i][1] == 1)]
 print(f'{len(CASES)} calls ({sum(len(c[1]) > 0 and len(c[1][0]) > 262_144 for c in CASES)} on large input), {sum(u[0] == b"timeout" for u in usual)} without an end, {len(bad)} different, reference {KIND} awk')
 for i in bad[:int(os.environ.get('SHOW', 8))]:
     a, b = mine[i][0], usual[i][0]; k = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b))); k = max(0, k-60)
