@@ -167,7 +167,7 @@ priv fn run_file(s: Script, mut m: Machine, path: str, c: Call) needs { std.sys.
         m.at = 0
         m.end = d.len()
         m.name = path.clone()
-        let _ = m.run(s, d)?
+        if !m.run_range(s, d)? { let _ = m.run(s, d)? }
         if c.in_place {
             m.open = false
             kept.text = std.mem.take(mut m.out)

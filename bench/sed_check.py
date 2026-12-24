@@ -54,7 +54,8 @@ def command(ere, depth=0):
     a = ''
     if r.random() < .5:
         a = address(ere)
-        if r.random() < .3: a += ',' + address(ere)
+        # The sed of macOS misses a range by line numbers if its first line never gets there.
+        if r.random() < .3 and (GNU or not a[0].isdigit()): a += ',' + address(ere)
         if r.random() < .15: a += '!'
     k = r.randrange(22); one = a if GNU or ',' not in a else '2'  # macOS gives some commands just one address
     if k < 9:
@@ -77,8 +78,10 @@ def command(ere, depth=0):
 def random_case(i):
     ere = r.random() < .4; quiet = r.random() < .25
     big = i % 12 == 0; state['empty'] = False
-    script = '\n'.join(command(ere) for _ in range(1 if big and r.random() < .6 else pick(1, 1, 2, 3)))
-    if quiet: script += '\n' + pick('p', '/a/p', '$p', '2,4p')
+    while True:
+        script = '\n'.join(command(ere) for _ in range(1 if big and r.random() < .6 else pick(1, 1, 2, 3)))
+        if not ('D' in script and re.search('[HGx]', script)): break  # together they can double the text with every line
+    if quiet: script += '\n' + pick('p', '/a/p', '$p', '2,4p' if GNU else '/b/,4p')
     data = [r.choice(BIG)] if big else [text() for _ in range(pick(1, 1, 1, 2))]
     if GNU and state['empty']: data = [HARD.sub('n', d) for d in data]  # GNU finds empty matches inside a character of several bytes
     return [*(['-n'] if quiet else []), *(['-E'] if ere else []), script], data, r.random() < .3 and len(data) == 1
@@ -112,7 +115,7 @@ def short(o): return o if len(o) < 2000 else b'#' + hashlib.sha256(o).hexdigest(
 if mode == '--record':
     Path(file).write_text(json.dumps([[base64.b64encode(short(o)).decode(), c] for o, c, _ in ask(SED)])); sys.exit(0)
 usual = [(base64.b64decode(o), c, b'') for o, c in json.loads(Path(file).read_text())] if mode else [(short(o), c, e) for o, c, e in ask(SED)]
-mine = ask(TOOL); bad = [i for i in range(len(CASES)) if (short(mine[i][0]), mine[i][1]) != usual[i][:2]]
-print(f'{len(CASES)} calls ({sum(len(c[1][0]) > 262_144 for c in CASES)} on large input), {len(bad)} different, reference {"GNU" if GNU else "macOS"} sed')
+mine = ask(TOOL); bad = [i for i in range(len(CASES)) if usual[i][0] != b'timeout' and (short(mine[i][0]), mine[i][1]) != usual[i][:2]]
+print(f'{len(CASES)} calls ({sum(len(c[1][0]) > 262_144 for c in CASES)} on large input), {sum(u[0] == b"timeout" for u in usual)} without an end, {len(bad)} different, reference {"GNU" if GNU else "macOS"} sed')
 for i in bad[:int(os.environ.get('SHOW', 8))]: print(CASES[i][0], [d[:120] for d in CASES[i][1]], '\n  gabsed', mine[i][0][:200], mine[i][1:], '\n  usual ', usual[i][0][:200], usual[i][1:])
 sys.exit(bool(bad))

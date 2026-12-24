@@ -23,12 +23,15 @@ enum Then {
 /// The line that is worked on lies in the file's text at `from..to` until something changes it. Then it is in `own`.
 struct Machine {
     own: std.bytes.Bytes
+    /// How much of `own`'s start is gone, so that `D` needn't move the rest.
+    cut: u64
     owned: bool
     from: u64
     to: u64
     /// Whether the line had a line end. Only the very last one may lack it.
     ended: bool
     hold: std.bytes.Bytes
+    hold_cut: u64
     /// Whether the line that is held had a line end. It goes with the text.
     hold_ended: bool
     spare: std.bytes.Bytes
@@ -77,7 +80,7 @@ fn Machine.new(s: Script) -> Machine {
     let waiting: Vec<std.bytes.Bytes> = []
     for _f in s.files { waiting.push(std.bytes.Bytes.new()) }
     Machine {
-        own: std.bytes.Bytes.new(), owned: false, from: 0, to: 0, ended: true, hold: std.bytes.Bytes.new(), hold_ended: true, spare: std.bytes.Bytes.new(), line: 0,
+        own: std.bytes.Bytes.new(), cut: 0, owned: false, from: 0, to: 0, ended: true, hold: std.bytes.Bytes.new(), hold_cut: 0, hold_ended: true, spare: std.bytes.Bytes.new(), line: 0,
         out: std.bytes.Bytes.new(), open: false, keep: false, queue: [], spans, replaced: false, used: LAST_USED, work: Work.new(), at: 0, end: 0,
         fed: false, feed: Feed { paths: [], next: 0, text: std.bytes.Bytes.new(), at: 0, input: false, lacking: NONE, missing: false }, waiting, known: false, code: 0, quit: false, name: "-", closed: false,
     }
@@ -115,7 +118,7 @@ priv fn Machine.next(mut m: Machine, s: Script, d: [u8], add: bool) -> bool need
     m.line += 1
     m.ended = stop < m.end
     if add {
-        m.own_line(d)
+        m.extend(d)
         m.own.push_byte(line_end(s))
         m.own.push_bytes(d[m.at..stop])
     } else {
@@ -127,10 +130,26 @@ priv fn Machine.next(mut m: Machine, s: Script, d: [u8], add: bool) -> bool need
     true
 }
 
+priv fn Machine.clear_own(mut m: Machine) {
+    m.own.clear()
+    m.cut = 0
+}
+
+priv fn Machine.close_cut(mut m: Machine) {
+    if m.cut > 0 { m.own.consume(m.cut) }
+    m.cut = 0
+}
+
+/// Makes `own` ready for one more line behind what it has.
+priv fn Machine.extend(mut m: Machine, d: [u8]) { if !m.owned || m.cut > m.own.len() / 2 { m.own_line(d) } }
+
 /// Moves the line into `own`, where it can be changed.
 priv fn Machine.own_line(mut m: Machine, d: [u8]) {
-    if m.owned { return }
-    m.own.clear()
+    if m.owned {
+        m.close_cut()
+        return
+    }
+    m.clear_own()
     m.own.push_bytes(d[m.from..m.to])
     m.owned = true
 }
@@ -154,7 +173,10 @@ priv fn Machine.next_fed(mut m: Machine, s: Script, add: bool) -> bool needs { s
 }
 
 priv fn Machine.take_fed(mut m: Machine, stop: u64, ended: bool, add: bool, mark: u8) {
-    if add { m.own.push_byte(mark) } else { m.own.clear() }
+    if add {
+        m.extend("")
+        m.own.push_byte(mark)
+    } else { m.clear_own() }
     m.own.push_bytes(m.feed.text.view_range(m.feed.at, stop))
     m.feed.at = std.num.min<u64>(stop + 1, m.feed.text.len())
     m.owned = true
@@ -219,7 +241,7 @@ priv fn Machine.is_last(mut m: Machine, s: Script, d: [u8]) -> bool needs { std.
 
 /// The line at hand.
 @inline
-priv fn Machine.text(m: Machine, d: [u8]) -> [u8] from { m, d } { if m.owned { m.own.view_of() } else { d[m.from..m.to] } }
+priv fn Machine.text(m: Machine, d: [u8]) -> [u8] from { m, d } { if m.owned { m.own.view_range(m.cut, m.own.len()) } else { d[m.from..m.to] } }
 
 /// Writes a line end that is still missing.
 @inline
@@ -234,7 +256,7 @@ priv fn Machine.close_line(mut m: Machine, mark: u8) {
 @inline
 priv fn Machine.print(mut m: Machine, d: [u8], mark: u8) {
     m.close_line(mark)
-    if m.owned { m.out.push_bytes(m.own.view_of()) } else {
+    if m.owned { m.out.push_bytes(m.own.view_range(m.cut, m.own.len())) } else {
         // The line end lies right behind the line.
         if m.ended {
             m.out.push_bytes(d[m.from..m.to + 1])
@@ -255,7 +277,7 @@ priv fn Machine.matches(mut m: Machine, s: Script, d: [u8], re: u32) -> bool fai
     if which == LAST_USED { fail failed("no pattern was used before an empty one") }
     m.used = which
     let r = s.regexes[which.to_u64()]
-    let hit = if m.owned { r.find(m.own.view_of(), 0, mut m.work) is .Some(_) } else { r.find(d[m.from..m.to], 0, mut m.work) is .Some(_) }
+    let hit = if m.owned { r.find(m.own.view_range(m.cut, m.own.len()), 0, mut m.work) is .Some(_) } else { r.find(d[m.from..m.to], 0, mut m.work) is .Some(_) }
     if m.work.lost { fail failed("a pattern has too many ways to match a line") }
     hit
 }
@@ -312,7 +334,7 @@ priv fn Machine.in_range(mut m: Machine, s: Script, d: [u8], c: Command) -> bool
             // Lines may have been skipped, and the end with them.
             if m.line > m.spans[k].until {
                 m.spans[k].on = false
-                return if c.from is .Line { .. } { false } else { m.fits(s, d, c.from)? }
+                return false
             }
             m.line == m.spans[k].until
         }
@@ -390,7 +412,7 @@ priv fn Machine.turn(mut m: Machine, s: Script, d: [u8]) -> Then needs { std.sys
             .Print => m.print(d, mark),
             .PrintFirst => {
                 m.close_line(mark)
-                let t = if m.owned { m.own.view_of() } else { d[m.from..m.to] }
+                let t = if m.owned { m.own.view_range(m.cut, m.own.len()) } else { d[m.from..m.to] }
                 let n = std.bytes.find_byte(t, 0, t.len(), mark)
                 m.out.push_bytes(t[..n])
                 if n < t.len() || m.ended { m.out.push_byte(mark) } else { m.open = true }
@@ -404,8 +426,8 @@ priv fn Machine.turn(mut m: Machine, s: Script, d: [u8]) -> Then needs { std.sys
                 let t = m.text(d)
                 let n = std.bytes.find_byte(t, 0, t.len(), mark)
                 if n < t.len() {
-                    m.own_line(d)
-                    m.own.consume(n + 1)
+                    if !m.owned { m.own_line(d) }
+                    m.cut += n + 1
                     then = .Again
                 }
                 break
@@ -425,28 +447,34 @@ priv fn Machine.turn(mut m: Machine, s: Script, d: [u8]) -> Then needs { std.sys
             .Hold => {
                 m.hold_ended = m.ended
                 m.hold.clear()
-                if m.owned { m.hold.push_bytes(m.own.view_of()) } else { m.hold.push_bytes(d[m.from..m.to]) }
+                m.hold_cut = 0
+                if m.owned { m.hold.push_bytes(m.own.view_range(m.cut, m.own.len())) } else { m.hold.push_bytes(d[m.from..m.to]) }
             }
             .HoldAppend => {
                 m.hold_ended = m.ended
+                if m.hold_cut > m.hold.len() / 2 {
+                    m.hold.consume(m.hold_cut)
+                    m.hold_cut = 0
+                }
                 m.hold.push_byte(mark)
-                if m.owned { m.hold.push_bytes(m.own.view_of()) } else { m.hold.push_bytes(d[m.from..m.to]) }
+                if m.owned { m.hold.push_bytes(m.own.view_range(m.cut, m.own.len())) } else { m.hold.push_bytes(d[m.from..m.to]) }
             }
             .Get => {
                 m.ended = m.hold_ended
-                m.own.clear()
-                m.own.push_bytes(m.hold.view_of())
+                m.clear_own()
+                m.own.push_bytes(m.hold.view_range(m.hold_cut, m.hold.len()))
                 m.owned = true
             }
             .GetAppend => {
                 m.own_line(d)
                 m.ended = m.hold_ended
                 m.own.push_byte(mark)
-                m.own.push_bytes(m.hold.view_of())
+                m.own.push_bytes(m.hold.view_range(m.hold_cut, m.hold.len()))
             }
             .Swap => {
-                m.own_line(d)
+                if !m.owned { m.own_line(d) }
                 std.mem.swap(mut m.own, mut m.hold)
+                std.mem.swap(mut m.cut, mut m.hold_cut)
                 std.mem.swap(mut m.ended, mut m.hold_ended)
             }
             .Quit { code } => {
@@ -468,7 +496,7 @@ priv fn Machine.turn(mut m: Machine, s: Script, d: [u8]) -> Then needs { std.sys
             }
             .Visible { width } => {
                 m.close_line(mark)
-                if m.owned { show(m.own.view_of(), width, mut m.out) } else { show(d[m.from..m.to], width, mut m.out) }
+                if m.owned { show(m.own.view_range(m.cut, m.own.len()), width, mut m.out) } else { show(d[m.from..m.to], width, mut m.out) }
             }
             .FileName => {
                 m.close_line(mark)
@@ -476,7 +504,7 @@ priv fn Machine.turn(mut m: Machine, s: Script, d: [u8]) -> Then needs { std.sys
                 m.out.push_byte('\n')
             }
             .Empty => {
-                m.own.clear()
+                m.clear_own()
                 m.owned = true
             }
         }
@@ -499,7 +527,7 @@ priv fn Machine.write_to(mut m: Machine, s: Script, d: [u8], file: u32) needs { 
         return
     }
     let k = file.to_u64()
-    if m.owned { m.waiting[k].push_bytes(m.own.view_of()) } else { m.waiting[k].push_bytes(d[m.from..m.to]) }
+    if m.owned { m.waiting[k].push_bytes(m.own.view_range(m.cut, m.own.len())) } else { m.waiting[k].push_bytes(d[m.from..m.to]) }
     m.waiting[k].push_byte(line_end(s))
     if file == STDOUT {
         std.sys.Stdio.write_out(m.waiting[k].view_of())?
@@ -557,7 +585,7 @@ priv fn Machine.map(mut m: Machine, d: [u8], t: Table) {
         let b = m.own.byte(at)
         let c: u32 = b.to_u32()
         let len: u64 = 1
-        if b >= 128 { if (try std.bytes.decode_utf8_at(m.own.view_of(), at)) is .Ok(got) {
+        if b >= 128 { if (try std.bytes.decode_utf8_at(m.own.view_range(m.cut, m.own.len()), at)) is .Ok(got) {
             let one: u32 = got.c
             c = one
             len = got.len
@@ -581,7 +609,7 @@ priv fn Machine.replace(mut m: Machine, s: Script, d: [u8], x: Replace) -> bool 
     m.used = which
     let r = s.regexes[which.to_u64()]
     let mine = if m.owned { std.mem.take(mut m.own) } else { std.bytes.Bytes.new() }
-    let t = if m.owned { mine.view_of() } else { d[m.from..m.to] }
+    let t = if m.owned { mine.view_range(m.cut, mine.len()) } else { d[m.from..m.to] }
     m.spare.clear()
     let at: u64 = 0
     let copied: u64 = 0
@@ -589,6 +617,7 @@ priv fn Machine.replace(mut m: Machine, s: Script, d: [u8], x: Replace) -> bool 
     let before = NONE
     let done = false
     while at <= t.len() {
+        m.work.ready = false
         let .Some(hit) = r.find(t, at, mut m.work) else { break }
         // Right behind a match, nothing doesn't count as another one.
         if !(hit.lo == hit.hi && hit.lo == before) {
@@ -615,6 +644,7 @@ priv fn Machine.replace(mut m: Machine, s: Script, d: [u8], x: Replace) -> bool 
     }
     m.spare.push_bytes(t[copied..t.len()])
     m.own = std.mem.take(mut m.spare)
+    m.cut = 0
     m.spare = move mine
     m.owned = true
     true
@@ -694,6 +724,15 @@ fn Machine.run_piece(mut m: Machine, s: Script, d: [u8], from: u64, to: u64) nee
     m.at = from
     m.end = to
     let .Some(trigger) = s.trigger else {
+        if s.commands.len() == 1 && !s.settings.quiet && !s.settings.zero { if s.commands[0].act is .Map { table } { if s.commands[0].from is .Always && !s.commands[0].not && s.tables[table.to_u64()].far.is_empty() && s.tables[table.to_u64()].bytes[10] == '\n' {
+            let t = s.tables[table.to_u64()]
+            let start = m.out.len()
+            m.out.push_bytes(d[from..to])
+            let all = m.out.slice_mut(start, start + to - from)
+            for i in 0..all.len() { all[i] = t.bytes[all[i].to_u64()] }
+            m.open = to > from && d[to - 1] != '\n'
+            return
+        } } }
         let _ = m.run(s, d)?
         return
     }
@@ -705,12 +744,15 @@ fn Machine.run_piece(mut m: Machine, s: Script, d: [u8], from: u64, to: u64) nee
         }
     } }
     let whole = d[..to]
+    let turns: u64 = 0
+    let skipped: u64 = 0
     let first = s.trigger_re is .Some(_) && s.commands[0].from is .Match { .. }
     while m.at < to {
         let hit = trigger.find_bytes_at_scratch(whole, m.at, mut m.work.scratch)
         let lo = if hit is .Some(h) { h.lo } else { to }
         let start = if lo >= to { to } else if std.bytes.rfind_byte(d[m.at..lo], '\n') is .Some(i) { m.at + i + 1 } else { m.at }
         if start > m.at {
+            skipped += 1
             if s.rest is .Keep {
                 m.out.push_bytes(d[m.at..start])
                 m.open = start == to && d[to - 1] != '\n'
@@ -718,6 +760,12 @@ fn Machine.run_piece(mut m: Machine, s: Script, d: [u8], from: u64, to: u64) nee
             if s.counts { m.line += std.bytes.count_byte(d[m.at..start], '\n') }
         }
         m.at = start
+        turns += 1
+        // Where nearly every line is worked on, looking for them first is a waste.
+        if turns == 100 && skipped < 25 && !first {
+            let _ = m.run(s, d)?
+            return
+        }
         if !m.next(s, d, false)? { break }
         m.known = first
         let _ = m.turn(s, d)?
@@ -733,25 +781,108 @@ priv fn Machine.replace_piece(mut m: Machine, s: Script, d: [u8], x: Replace, tr
     let r = s.regexes[x.re.to_u64()]
     let to = m.end
     let whole = d[..to]
+    m.open = to > m.at && d[to - 1] != '\n'
+    if x.all && r.literal.len() == 1 && r.literal.byte(0) != '\n' {
+        let one: Option<u8> = if x.bits.len() == 1 { if x.bits[0] is .Text { text } { if text.len() == 1 { .Some(text.byte(0)) } else { .None } } else { .None } } else { .None }
+        if one is .Some(b) { change_byte(d[m.at..to], r.literal.byte(0), b, mut m.out) } else {
+            let copied = m.at
+            let hits = std.bytes.hits(r.literal.byte(0), m.at)
+            while hits.next(whole) is .Some(lo) {
+                m.out.push_bytes(d[copied..lo])
+                put(x, r, whole, regex.Span { lo, hi: lo + 1 }, s.settings.wide, mut m.work, mut m.out)
+                copied = lo + 1
+            }
+            m.out.push_bytes(d[copied..to])
+        }
+        return
+    }
     let copied = m.at
     m.work.lines = true
-    while m.at < to {
-        let .Some(hit) = trigger.find_bytes_at_scratch(whole, m.at, mut m.work.scratch) else { break }
-        m.out.push_bytes(d[copied..hit.lo])
-        put(x, r, whole, hit, s.settings.wide, mut m.work, mut m.out)
-        copied = hit.hi
-        m.at = if x.all { hit.hi } else { std.num.min<u64>(std.bytes.find_byte(d, hit.hi, to, '\n') + 1, to) }
+    if r.direct {
+        let c = lines.Cursor.new(m.at, to)
+        while c.at < to {
+            let start = c.at
+            let end = c.line_end(d)
+            let .Some(hi) = r.walk(whole, start, end, NONE, mut m.work) else { continue }
+            m.work.ready = true
+            m.out.push_bytes(d[copied..start])
+            put(x, r, whole, regex.Span { lo: start, hi }, s.settings.wide, mut m.work, mut m.out)
+            copied = hi
+        }
+    } else {
+        m.work.ready = false
+        while m.at < to {
+            let .Some(hit) = trigger.find_bytes_at_scratch(whole, m.at, mut m.work.scratch) else { break }
+            m.out.push_bytes(d[copied..hit.lo])
+            put(x, r, whole, hit, s.settings.wide, mut m.work, mut m.out)
+            copied = hit.hi
+            m.at = if x.all { hit.hi } else { std.num.min<u64>(std.bytes.find_byte(d, hit.hi, to, '\n') + 1, to) }
+        }
     }
     m.work.lines = false
     m.out.push_bytes(d[copied..to])
-    m.open = to > 0 && d[to - 1] != '\n'
+}
+
+/// Copies text and changes every byte `from` to `to`, 32 at a time.
+priv fn change_byte(d: [u8], from: u8, to: u8, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_bytes(d)
+    let t = out.slice_mut(start, start + d.len())
+    let (old, new) = (std.simd.u8x32.splat(from), std.simd.u8x32.splat(to))
+    let at: u64 = 0
+    while at + 32 <= d.len() {
+        let v = std.simd.u8x32.load(d, at)
+        std.simd.u8x32.store(std.simd.u8x32.select(v == old, new, v), mut t, at)
+        at += 32
+    }
+    while at < d.len() {
+        if d[at] == from { t[at] = to }
+        at += 1
+    }
+}
+
+/// A script that is just `/x/,/y/p` with `-n`, or `/x/,/y/d`: looks for one end after the other in the whole text.
+/// Says whether it was one.
+fn Machine.run_range(mut m: Machine, s: Script, d: [u8]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if s.commands.len() != 1 || s.settings.zero || s.settings.unbuffered { return false }
+    let c = s.commands[0]
+    let keep = c.act is .Print && s.settings.quiet
+    if c.not || !(keep || (c.act is .Delete && !s.settings.quiet)) { return false }
+    let .Match { re: a } = c.from else { return false }
+    let .Match { re: b } = c.to else { return false }
+    if a == LAST_USED || b == LAST_USED { return false }
+    let .Some(x) = s.regexes[a.to_u64()].in_lines() else { return false }
+    let .Some(y) = s.regexes[b.to_u64()].in_lines() else { return false }
+    let at: u64 = 0
+    let inside = false
+    while at < d.len() && !m.closed {
+        // The line that ends a range comes after the one that starts it.
+        let from = if inside { std.num.min<u64>(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len()) } else { at }
+        let hit: Option<regex.Span> = if from == d.len() { .None } else if inside { y.find_bytes_at_scratch(d, from, mut m.work.scratch) } else { x.find_bytes_at_scratch(d, from, mut m.work.scratch) }
+        let lo = if hit is .Some(h) { h.lo } else { d.len() }
+        let next = d.len()
+        if lo < d.len() { next = if inside { std.num.min<u64>(std.bytes.find_byte(d, lo, d.len(), '\n') + 1, d.len()) } else if std.bytes.rfind_byte(d[at..lo], '\n') is .Some(i) { at + i + 1 } else { at } }
+        if inside == keep && next > at {
+            m.close_line('\n')
+            // A long stretch goes out as it lies.
+            if next - at >= FULL && !m.keep {
+                m.flush()?
+                m.closed = !std.sys.Stdio.write_out_or_broken_pipe(d[at..next])?
+            } else { m.out.push_bytes(d[at..next]) }
+            m.open = d[next - 1] != '\n'
+            if m.out.len() >= FULL { m.flush()? }
+        }
+        at = next
+        inside = !inside
+    }
+    true
 }
 
 /// Output that goes out in order.
 struct Out { open: bool, closed: bool, line: u64 }
 
 priv fn Out.write(mut o: Out, text: std.bytes.Bytes, open: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if text.is_empty() || o.closed { return }
+    if o.closed || (text.is_empty() && !open) { return }
     if o.open { o.closed = !std.sys.Stdio.write_out_or_broken_pipe("\n")? }
     if !o.closed { o.closed = !std.sys.Stdio.write_out_or_broken_pipe(text.view_of())? }
     o.open = open

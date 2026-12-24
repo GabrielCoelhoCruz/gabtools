@@ -65,6 +65,9 @@ enum Step {
     Moved { slot: u32 },
     At { place: Place },
     Back { group: u32 },
+    /// Around the choices of a `|`.
+    Open,
+    Close,
     Done,
 }
 
@@ -84,12 +87,19 @@ pub struct Regex {
     priv wide: bool
     priv each_line: bool
     priv first: Vec<bool>
+    /// The pattern as plain text, if it is nothing more.
+    literal: std.bytes.Bytes
+    /// It starts with `^`, and from there on there is just one way to match. So the steps alone find the match.
+    direct: bool
 }
 
 /// Room to match in. `at[2 * n]` and `at[2 * n + 1]` are where group `n` starts and ends.
 pub struct Work {
     at: Vec<u64>
     priv best: Vec<u64>
+    /// How far each part of the pattern reached, in order. `OPEN` and `CLOSE` stand around the choices of a `|`.
+    priv log: Vec<u64>
+    priv best_log: Vec<u64>
     priv trail: Vec<(u32, u64)>
     priv todo: Vec<Later>
     priv scratch: regex.Scratch
@@ -97,12 +107,17 @@ pub struct Work {
     lost: bool
     /// The text is many lines, and `^` and `$` stand for the ends of each.
     lines: bool
+    /// `at` belongs to the match that was found last.
+    ready: bool
 }
 
 @derive(Copy)
-struct Later { step: u32, trail: u32, at: u64, least: u64 }
+struct Later { step: u32, trail: u32, log: u32, at: u64, least: u64 }
 
-pub fn Work.new() -> Work { Work { at: [], best: [], trail: [], todo: [], scratch: regex.Scratch.new(), lost: false, lines: false } }
+const OPEN: u64 = std.u64.MAX - 1
+const CLOSE: u64 = std.u64.MAX - 2
+
+pub fn Work.new() -> Work { Work { at: [], best: [], log: [], best_log: [], trail: [], todo: [], scratch: regex.Scratch.new(), lost: false, lines: false, ready: false } }
 
 struct Parser {
     p: Vec<u8>
@@ -516,7 +531,9 @@ pub fn compile(p: [u8], how: Dialect, options: Options) -> Regex fails { Bad } {
     let lined: Option<str> = if s.own || lined.contains("\\A") || lined.contains("\\z") { .None } else { .Some(if options.fold { "(?mi)${lined}" } else { "(?m)${lined}" }) }
     let (first, empty) = s.first_of(top)
     let unsure = s.own || s.unsure()
-    Regex { find, lined, sets: move s.sets, steps, slots, groups: s.groups.to_u64(), unsure, empty, wide: options.wide, each_line: options.each_line, first }
+    let literal = if options.fold { std.bytes.Bytes.new() } else { literal_of(steps, s.sets) }
+    let direct = !s.own && !options.each_line && one_way(steps)
+    Regex { find, lined, sets: move s.sets, steps, slots, groups: s.groups.to_u64(), unsure, empty, wide: options.wide, each_line: options.each_line, first, literal, direct }
 }
 
 /// Writes a node in the notation of the package `regex`. In `lines`, nothing but `^` and `$` meets a line end.
@@ -647,6 +664,7 @@ priv fn Parser.write_steps(s: Parser, node: u32, mut out: Vec<Step>, mut slots: 
         }
         .Alt { of } => {
             let ends: Vec<u64> = []
+            out.push(.Open)
             for i in 0..of.len() {
                 let split = out.len()
                 if i + 1 < of.len() { out.push(.Done) }
@@ -658,6 +676,7 @@ priv fn Parser.write_steps(s: Parser, node: u32, mut out: Vec<Step>, mut slots: 
                 }
             }
             for e in ends { out[e] = .Jump { to: out.len().to_u32() } }
+            out.push(.Close)
         }
         .Repeat { node, min, max } => {
             if s.nodes[node.to_u64()] is .One { set } {
@@ -699,7 +718,7 @@ priv fn sure_runs(sets: Vec<Chars>, mut steps: Vec<Step>) {
     for i in 0..steps.len() {
         let .Many { set, min, max, .. } = steps[i] else { continue }
         let k = i + 1
-        while steps[k] is .Save { .. } { k += 1 }
+        while steps[k] is .Save { .. } || steps[k] is .Close { k += 1 }
         let other = match steps[k] {
             .One { set } => set,
             .Many { set, min, .. } => if min > 0 { set } else { continue },
@@ -709,6 +728,38 @@ priv fn sure_runs(sets: Vec<Chars>, mut steps: Vec<Step>) {
         for b in 0..256u64 { if sets[set.to_u64()].kinds[b] != NO && sets[other.to_u64()].kinds[b] != NO { apart = false } }
         if apart { steps[i] = .Many { set, min, max, sure: true } }
     }
+}
+
+/// The text that the steps spell out, or nothing if they do anything else.
+priv fn literal_of(steps: Vec<Step>, sets: Vec<Chars>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..steps.len() - 1 {
+        let .One { set } = steps[i] else { return std.bytes.Bytes.new() }
+        let c = sets[set.to_u64()]
+        let only: Option<u8> = .None
+        for b in 0u32..256 { if c.kinds[b.to_u64()] != NO {
+            if only is .Some(_) || c.kinds[b.to_u64()] == ASK { return std.bytes.Bytes.new() }
+            only = .Some(b.to_u8())
+        } }
+        let .Some(b) = only else { return std.bytes.Bytes.new() }
+        out.push_byte(b)
+    }
+    out
+}
+
+priv fn one_way(steps: Vec<Step>) -> bool {
+    if !(steps[0] is .At { place: .Start }) { return false }
+    for i in 0..steps.len() {
+        match steps[i] {
+            .Split { .. } => return false,
+            .Many { sure, .. } => if !sure {
+                // At the very end, the most it can take is the longest match.
+                for k in i + 1..steps.len() { if !(steps[k] is .Save { .. } || steps[k] is .Done) { return false } }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Where the character at `at` ends if the set has it, else `at`.
@@ -750,13 +801,14 @@ priv fn holds(d: [u8], at: u64, place: Place, lines: bool) -> bool {
 /// How many steps a match may take where many ways through are tried.
 const PATIENCE: u64 = 20_000_000
 
-/// Follows the steps from `from`. With a `to`, the match has to end there. The places of the groups are in `w.at`.
-priv fn Regex.walk(r: Regex, d: [u8], from: u64, to: u64, mut w: Work) -> Option<u64> {
+/// Follows the steps from `from` and not beyond `end`. With a `to`, the match has to end there. The places of the groups
+/// are in `w.at`.
+fn Regex.walk(r: Regex, d: [u8], from: u64, end: u64, to: u64, mut w: Work) -> Option<u64> {
     w.at.clear()
     for _i in 0..r.slots { w.at.push(NONE) }
     w.trail.clear()
     w.todo.clear()
-    let end = if to == NONE { d.len() } else { to }
+    w.log.clear()
     let found: Option<u64> = .None
     let at = from
     let k: u64 = 0
@@ -782,9 +834,10 @@ priv fn Regex.walk(r: Regex, d: [u8], from: u64, to: u64, mut w: Work) -> Option
                     if n == min { least = at }
                 }
                 ok = n >= min
-                if ok && n > min && !sure { w.todo.push(Later { step: (k + 1).to_u32(), trail: w.trail.len().to_u32(), at, least }) }
+                if r.unsure { w.log.push(at) }
+                if ok && n > min && !sure { w.todo.push(Later { step: (k + 1).to_u32(), trail: w.trail.len().to_u32(), log: w.log.len().to_u32(), at, least }) }
             }
-            .Split { other } => w.todo.push(Later { step: other, trail: w.trail.len().to_u32(), at, least: NONE }),
+            .Split { other } => w.todo.push(Later { step: other, trail: w.trail.len().to_u32(), log: w.log.len().to_u32(), at, least: NONE }),
             .Jump { to } => {
                 k = to.to_u64()
                 continue
@@ -799,7 +852,15 @@ priv fn Regex.walk(r: Regex, d: [u8], from: u64, to: u64, mut w: Work) -> Option
                     w.at[g.to_u64()] = NONE
                 }
             }
-            .Moved { slot } => ok = at > w.at[slot.to_u64()],
+            .Moved { slot } => {
+                ok = at > w.at[slot.to_u64()]
+                if r.unsure { w.log.push(at) }
+            }
+            .Open => w.log.push(OPEN),
+            .Close => {
+                w.log.push(CLOSE)
+                w.log.push(at)
+            }
             .At { place } => ok = holds(d, at, place, r.each_line || w.lines),
             .Back { group } => {
                 let a = w.at[group.to_u64() * 2]
@@ -812,10 +873,12 @@ priv fn Regex.walk(r: Regex, d: [u8], from: u64, to: u64, mut w: Work) -> Option
                 if ok {
                     if !r.unsure { return .Some(at) }
                     let old = found ?? 0
-                    if found is .None || at > old || (at == old && better(w.at, w.best, r.groups)) {
+                    if found is .None || at > old || (at == old && better(w.log, w.best_log)) {
                         found = .Some(at)
                         w.best.clear()
                         w.best.append_copy(w.at)
+                        w.best_log.clear()
+                        w.best_log.append_copy(w.log)
                     }
                     ok = false
                 }
@@ -838,11 +901,14 @@ priv fn Regex.walk(r: Regex, d: [u8], from: u64, to: u64, mut w: Work) -> Option
             w.at[slot.to_u64()] = old
             w.trail.truncate(w.trail.len() - 1)
         }
+        w.log.truncate(l.log.to_u64())
         at = l.at
         k = l.step.to_u64()
         if l.least != NONE {
             at -= 1
             if r.wide { while at > l.least && d[at] & 0xc0 == 0x80 { at -= 1 } }
+            // The run that gives one back has said how far it got.
+            if r.unsure { w.log[w.log.len() - 1] = at }
             if at > l.least {
                 w.todo[last].at = at
                 continue
@@ -857,29 +923,54 @@ priv fn Regex.walk(r: Regex, d: [u8], from: u64, to: u64, mut w: Work) -> Option
     found
 }
 
-/// Whether the groups in `a` are the ones POSIX wants rather than those in `b`: from the left, each as long as it can be.
-priv fn better(a: Vec<u64>, b: Vec<u64>, groups: u64) -> bool {
-    for g in 1..groups + 1 {
-        let (x, y) = (a[g * 2], b[g * 2])
-        if x != y { return x < y }
-        let (p, q) = (a[g * 2 + 1], b[g * 2 + 1])
-        if p != q { return q == NONE || (p != NONE && p > q) }
-    }
+/// Whether the way in `a` is the one POSIX wants rather than that in `b`: from the left, each part as long as it can be.
+/// What a `|` chose counts as one part.
+priv fn better(a: Vec<u64>, b: Vec<u64>) -> bool {
+    let x = parts(a)
+    let y = parts(b)
+    for i in 0..std.num.min<u64>(x.len(), y.len()) { if x[i] != y[i] { return x[i] > y[i] } }
     false
+}
+
+priv fn parts(log: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    while i < log.len() {
+        if log[i] == OPEN { open.push(out.len()) } else if log[i] == CLOSE {
+            i += 1
+            out.truncate(open.pop() ?? 0)
+            out.push(log[i])
+        } else { out.push(log[i]) }
+        i += 1
+    }
+    out
 }
 
 /// The leftmost longest match from `from` on.
 @inline
 pub fn Regex.find(r: Regex, d: [u8], from: u64, mut w: Work) -> Option<regex.Span> {
+    if r.literal.len() > 0 {
+        let lo = std.bytes.find(d, from, d.len(), r.literal.view_of())
+        return if lo < d.len() { .Some(regex.Span { lo, hi: lo + r.literal.len() }) } else { .None }
+    }
+    if r.direct {
+        if from > 0 { return .None }
+        let hi = r.walk(d, 0, d.len(), NONE, mut w)
+        w.ready = true
+        return if hi is .Some(x) { .Some(regex.Span { lo: 0, hi: x }) } else { .None }
+    }
     if r.find is .Some(m) { return m.find_bytes_at_scratch(d, from, mut w.scratch) }
-    r.find_slowly(d, from, mut w)
+    let hit = r.find_slowly(d, from, mut w)
+    w.ready = true
+    hit
 }
 
 priv fn Regex.find_slowly(r: Regex, d: [u8], from: u64, mut w: Work) -> Option<regex.Span> {
     let at = from
     while at <= d.len() {
         if r.empty || (at < d.len() && r.first[d[at].to_u64()]) {
-            if r.walk(d, at, NONE, mut w) is .Some(hi) { return .Some(regex.Span { lo: at, hi }) }
+            if r.walk(d, at, d.len(), NONE, mut w) is .Some(hi) { return .Some(regex.Span { lo: at, hi }) }
         }
         at += 1
         if r.wide { while at < d.len() && d[at] & 0xc0 == 0x80 { at += 1 } }
@@ -889,7 +980,15 @@ priv fn Regex.find_slowly(r: Regex, d: [u8], from: u64, mut w: Work) -> Option<r
 
 /// Where the groups of a match that was found are, in `w.at`.
 pub fn Regex.groups_of(r: Regex, d: [u8], m: regex.Span, mut w: Work) {
-    let _ = r.walk(d, m.lo, m.hi, mut w)
+    if !w.ready { let _ = r.walk(d, m.lo, m.hi, m.hi, mut w) }
     w.at[0] = m.lo
     w.at[1] = m.hi
+}
+
+/// Finds the pattern in a text of many lines, where a match never leaves its line. Not every pattern can do that, and one
+/// that may match nothing doesn't.
+fn Regex.in_lines(r: Regex) -> Option<regex.Matcher> {
+    if r.empty { return .None }
+    let .Some(text) = r.lined else { return .None }
+    (try matcher(text, Options { wide: r.wide })).ok()
 }
