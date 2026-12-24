@@ -154,11 +154,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let job = Job { query, sorted, limit: args.limit ?? std.u64.MAX, scores: args.scores, end: if args.zero { 0 } else { '\n' } }
         let any = false
         provide { std.os.Libc, std.tasks.PoolTasks } {
-            let map = if args.words.len() > 1 && args.words[1] != "-" { lines.open(args.words[1])? } else {
-                let all = std.bytes.Bytes.new()
-                while std.sys.Stdio.read_in(mut all)? > 0 {}
-                std.ReadMap.from_bytes(move all)
-            }
+            let map = if args.words.len() > 1 && args.words[1] != "-" { lines.open(args.words[1])? } else { lines.input()? }
             defer lines.close(move map)
             for p in pick(map.view_of(), job) { if p.len() > 0 {
                 any = true

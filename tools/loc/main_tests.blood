@@ -16,6 +16,15 @@ test "a comment sign inside of a text is no comment" {
     assert counted("py", "'''\n# a\n'''\n# b\n") == (3, 1, 0)
 }
 
+test "a text or comment may start and end at any place of a block" {
+    for k in 0u64..140 {
+        let pad = ""
+        for _i in 0..k { pad.push("a") }
+        assert counted("c", "${pad}\"/* \\\" ${pad}\" // b\n  // ${pad}\n\n${pad}/2;\n") == (2, 1, 1)
+        assert counted("rs", "${pad}\"\n\n// ${pad}\n\"\n${pad} '\"' // b\n// c\n") == (4, 1, 1)
+    }
+}
+
 test "blocks nest only where the language says so" {
     assert counted("rs", "/* /* */\n*/\nx\n") == (1, 2, 0)
     assert counted("c", "/* /* */\n*/\nx\n") == (2, 1, 0)

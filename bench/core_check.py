@@ -3,7 +3,7 @@
 import os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-CORE = str(Path(__file__).resolve().parent.parent/'bin/core'); N = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+CORE = os.environ.get('CORE', str(Path(__file__).resolve().parent.parent/'bin/core')); N = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 BIG = int(os.environ.get('BIG', 0))  # lines in every file: from about 60,000, core works in parallel
 T = Path(tempfile.mkdtemp()); r = random.Random(seed); ENV = {**os.environ, 'LC_ALL': 'C'}
 def text():
@@ -42,8 +42,12 @@ def run(job):
     if a[0] == 'tac': src = Path(a[1]).read_bytes() if len(a) > 1 else data; same = x.stdout == b''.join(l+b'\n' for l in reversed(src.split(b'\n')[:-1] if src.endswith(b'\n') or not src else src.split(b'\n')))
     return same, a, x.stdout[:200], y.stdout[:200], x.stderr[:200], y.stderr[:200]
 with ThreadPoolExecutor(6) as ex: out = list(ex.map(run, [call(i) for i in range(N)]))
+# The end of a large file is read in pieces and searched in blocks. Those in /proc don't say how large they are.
+F = T/'long'; F.write_text(''.join('x' * r.choice([0, 1, 5, 30, 31, 32, 33, 64, 200]) + '\n' for _ in range(20_000)) + r.choice(['', 'end']))
+for q, ns in ((F, (0, 1, 2, 31, 32, 33, 1000, 2900, 19_999, 20_000, 99_999)), *(((Path('/proc/self/mountinfo'), (1, 3, 99_999)),) if os.path.exists('/proc/self/mountinfo') else ())):
+    out += [run((['tail', '-n', str(k), str(q)],)*2+(b'',)) for k in ns]
 bad = [o for o in out if not o[0]]; tools = {}
 for o in out: tools.setdefault(o[1][0], [0, 0])[0] += 1; tools[o[1][0]][1] += not o[0]
-print(f'{N} calls, {len(bad)} different', {k: v for k, v in tools.items()})
+print(f'{len(out)} calls, {len(bad)} different', {k: v for k, v in tools.items()})
 for o in bad[:int(os.environ.get('SHOW', 8))]: print([str(x).replace(str(T), 'T') for x in o[1]], '\n  core ', o[2], o[4], '\n  usual', o[3], o[5])
 sys.exit(bool(bad))

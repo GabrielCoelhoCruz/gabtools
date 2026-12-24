@@ -39,37 +39,20 @@ priv fn Found.new() -> Found { Found { by: [Counts {} for _l in LANGUAGES], file
 
 priv struct Job { lexers: Vec<Lexer>, endings: Map<str, u64>, wanted: Vec<bool>, each: bool }
 
-/// How much of a file is read at first. Most end before that.
-const FIRST: u64 = 65_536
-
-/// The whole of a file into `text`, which keeps its room for the next one. A file on a disk that gives less than it was
-/// asked for has ended. `made_up` ones, as in /proc, are read until nothing more comes.
-priv fn read_file(path: str, made_up: bool, mut text: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
-    text.clear()
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let want = FIRST
-    loop {
-        text.reserve(want)
-        let got = std.sys.Fs.read_some_max(fd, mut text, want)?
-        if got == 0 || (got < want && !made_up) { return }
-        want = std.num.min<u64>(want * 4, 16_777_216)
-    }
+/// The language a file is in, if it is to be counted.
+priv fn Found.language(mut out: Found, job: Job, name: [u8]) -> Option<u64> {
+    let .Some(i) = language_of(name, job.endings) else { out.unknown += 1; return .None }
+    if job.wanted[i] { .Some(i) } else { .None }
 }
 
-/// Counts one file, whose name decides what it is.
-priv fn take(mut out: Found, job: Job, path: str, name: [u8], made_up: bool, mut text: std.bytes.Bytes) needs { std.sys.Fs } {
-    let .Some(i) = language_of(name, job.endings) else { out.unknown += 1; return }
-    if !job.wanted[i] { return }
-    let read = try { read_file(path, made_up, mut text)?; true } catch { std.sys.IoError { .. } => false }
-    if !read { out.unreadable.push(path.clone()); return }
-    let d = text.view_of()
+/// Counts the text of one file.
+priv fn Found.count(mut out: Found, job: Job, i: u64, d: [u8]) -> Option<Counts> {
     let near = std.num.min<u64>(d.len(), 8_192)
     // A zero byte near the start marks a file that isn't text.
-    if std.bytes.find_byte(d, 0, near, 0) < near { out.binary += 1; return }
+    if std.bytes.find_byte(d, 0, near, 0) < near { out.binary += 1; return .None }
     let c = count(d, job.lexers[i])
     out.by[i].add(c)
-    if job.each { out.files.push(File { path: path.clone(), language: i, counts: c }) }
+    .Some(c)
 }
 
 priv fn name_of(path: str) -> [u8] from { path } {
@@ -80,16 +63,21 @@ priv fn name_of(path: str) -> [u8] from { path } {
 /// Counts what is below some folders while they are still being read, and some files.
 pub fn count_all(job: Job, folders: Vec<str>, files: Vec<str>, all: bool) -> Found needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
     let out = Found.new()
-    let text = std.bytes.Bytes.with_capacity(FIRST)
-    for f in files { take(mut out, job, f, name_of(f), true, mut text) }
+    for f in files { if out.language(job, name_of(f)) is .Some(i) {
+        let text = try std.sys.Fs.read(f)
+        if text is .Ok(d) { if out.count(job, i, d) is .Some(c) { if job.each { out.files.push(File { path: f.clone(), language: i, counts: c }) } } } else { out.unreadable.push(f.clone()) }
+    } }
     let w = tree.Walk.new(folders, tree.Options { all, batch: 32, made_up: true })
-    let parts = std.tasks.run_workers(tree.workers()) { _i =>
-        let me = tree.Worker.new()
+    let parts = w.run() { _i =>
+        let me = w.worker()
         let mine = Found.new()
-        let room = std.bytes.Bytes.with_capacity(FIRST)
+        let room = std.bytes.Bytes.new()
         while w.next(mut me) {
             if me.unreadable { mine.unreadable.push(if me.path == "" { "." } else { me.path.clone() }) }
-            for f in me.files { take(mut mine, job, me.path_of(f), me.name(f), me.made_up, mut room) }
+            while w.take(mut me) is .Some(f) { if mine.language(job, me.name(f)) is .Some(i) {
+                if !me.read(f, mut room) { mine.unreadable.push(me.path_of(f)); continue }
+                if mine.count(job, i, room.view_of()) is .Some(c) { if job.each { mine.files.push(File { path: me.path_of(f), language: i, counts: c }) } }
+            } }
         }
         mine
     }
