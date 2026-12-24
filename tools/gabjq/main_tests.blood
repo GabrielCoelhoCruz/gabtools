@@ -64,13 +64,19 @@ test "filters inside filters end with an error before the stack does" {
     provide { Maths } { assert ran("def f: [f]; f", "null")?.contains("aren't supported") }
 }
 
+test "the way back out of deep filters is as deep again" {
+    provide { Maths } { assert ran("def f: if . == 0 then 0 else (. - 1 | f) + 1 end; f", "2900")?.contains("aren't supported") }
+}
+
 test "a list is cut into pieces only where an element starts" {
     let text = "["
     for i in 0..40_000 { text.push("${if i > 0 { "," } else { "" }}{\"id\":${i},\"s\":\",{\\\"id\\\":\",\"in\":[{\"id\":1},{\"id\":2}]}") }
     text.push("] 5")
     provide { std.tasks.PoolTasks } {
         let at: u64 = 0
-        let got = read_list(text, mut at)
+        let from = list_cuts(text, 0) ?? []
+        assert from.len() > 0
+        let got = read_list(text, from, mut at)
         assert at == 0 || got is .Some(_)
         if got is .Some(all) {
             assert all.starts.len() == 40_000

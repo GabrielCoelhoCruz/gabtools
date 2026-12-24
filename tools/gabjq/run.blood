@@ -90,7 +90,10 @@ pub fn Run.new(h: Heap, style: Style, raw: u64) -> Run {
 }
 
 /// Runs the filter on one input. It prints to `out`.
-pub fn Run.input(mut r: Run, p: Program, doc: Doc, root: u32, v: Value) needs { Maths } fails { Fault } { if root == NONE { print(mut r, doc, v) } else { each(mut r, p, doc, root, 0, v, 0, 0)? } }
+pub fn Run.input(mut r: Run, p: Program, doc: Doc, root: u32, v: Value) needs { Maths } fails { Fault } {
+    r.stack = stack_place()
+    if root == NONE { print(mut r, doc, v)? } else { each(mut r, p, doc, root, 0, v, 0, 0)? }
+}
 
 /// Forgets all of the last input but `out`.
 pub fn Run.reset(mut r: Run, m: Mark) {
@@ -103,6 +106,8 @@ pub fn Run.reset(mut r: Run, m: Mark) {
     r.values.truncate(0)
     r.tries = 0
     r.levels = 0
+    r.h.deep = 0
+    r.h.too_deep = false
 }
 
 pub fn error(mut r: Run, what: str) -> Fault { Fault { stop: .Error, value: r.h.str(what), id: 0, past: std.u64.MAX } }
@@ -212,12 +217,19 @@ priv fn bind_all(mut r: Run, p: Program, doc: Doc, pattern: Pattern, home: u32, 
 /// Hands a value on.
 priv fn give(mut r: Run, p: Program, doc: Doc, to: u32, v: Value, path: u32) needs { Maths } fails { Fault } {
     let n = r.next[to]
+    if n is .Print {
+        print(mut r, doc, v)?
+        return
+    }
+    if n is .Collect { bin, paths } {
+        if paths && path == LOST { fail lost(mut r, doc, v) }
+        r.bins[bin].push(if paths { Value { kind: .Null, a: path, b: 0 } } else { v })
+        return
+    }
+    // All others go on from here, so the stack grows on the way back as well.
+    enter(mut r)?
     match n {
-        .Print => print(mut r, doc, v)
-        .Collect { bin, paths } => {
-            if paths && path == LOST { fail lost(mut r, doc, v) }
-            r.bins[bin].push(if paths { Value { kind: .Null, a: path, b: 0 } } else { v })
-        }
+        .Print | .Collect { .. } => {}
         .On { step, home, then } => each(mut r, p, doc, step, home, v, path, then)?
         .Paths { then } => {
             if path == LOST { fail lost(mut r, doc, v) }
@@ -287,6 +299,7 @@ priv fn give(mut r: Run, p: Program, doc: Doc, to: u32, v: Value, path: u32) nee
             r.next[to] = .Last { found: true, path }
         }
     }
+    r.levels -= 1
 }
 
 /// The path of a value that was made from another.
@@ -308,20 +321,23 @@ priv fn lost(mut r: Run, doc: Doc, v: Value) -> Fault {
 }
 
 @inline(never)
-priv fn print(mut r: Run, doc: Doc, v: Value) {
+priv fn print(mut r: Run, doc: Doc, v: Value) fails { Fault } {
+    let from = r.out.len()
     r.printed = true
     r.last_true = is_true(v)
     if r.inside {
         r.out.push_byte(',')
         line(mut r.out, r.style, 1)
         write(mut r.h, doc, v, r.style, 1, mut r.out)
-        return
-    }
-    if r.raw > 0 && is_text(v) {
+    } else if r.raw > 0 && is_text(v) {
         let x = plain(mut r.h, doc, v)
         r.out.push_bytes(bytes(r.h, doc, x))
     } else { write(mut r.h, doc, v, r.style, 0, mut r.out) }
-    if r.raw < 2 { r.out.push_byte('\n') }
+    if r.h.too_deep {
+        r.out.truncate(from)
+        fail refused(mut r, "a value more than 10000 levels deep isn't supported")
+    }
+    if !r.inside && r.raw < 2 { r.out.push_byte('\n') }
 }
 
 priv fn truth_of(mut r: Run, p: Program, doc: Doc, step: u32, home: u32, v: Value, then: u32) needs { Maths } fails { Fault } {
@@ -346,8 +362,7 @@ priv fn enter(mut r: Run) needs { Maths } fails { Fault } {
     r.levels += 1
     if r.levels % 8 != 0 { return }
     let here = stack_place()
-    if r.levels == 8 || here > r.stack { r.stack = here }
-    if r.stack - here > STACK { fail refused(mut r, "filters this deep inside each other aren't supported") }
+    if r.stack > here && r.stack - here > STACK { fail refused(mut r, "filters this deep inside each other aren't supported") }
 }
 
 /// Hands every value of a step to `then`.

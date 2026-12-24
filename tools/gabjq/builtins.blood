@@ -136,6 +136,7 @@ priv fn get_path(mut r: Run, doc: Doc, v: Value, path: Value) -> Value fails { F
 @inline(never)
 priv fn set_path(mut r: Run, doc: Doc, v: Value, keys: Vec<Value>, i: u64, x: Value) -> Value fails { Fault } {
     if i == keys.len() { return x }
+    if i > DEEPEST { fail refused(mut r, "a path of more than 10000 keys isn't supported") }
     let key = keys[i]
     if is_list(key) { fail error(mut r, "Cannot update field at array index of array") }
     // What the last key leads to is replaced, so it isn't looked at.
@@ -188,6 +189,7 @@ priv fn del_paths(mut r: Run, doc: Doc, v: Value, paths: Vec<Value>) -> Value fa
 /// every index means the list as it was.
 @inline(never)
 priv fn del_sorted(mut r: Run, doc: Doc, v: Value, paths: [Vec<Value>], depth: u64) -> Value fails { Fault } {
+    if depth > DEEPEST { fail refused(mut r, "a path of more than 10000 keys isn't supported") }
     let out = v
     let gone: Vec<Value> = []
     let i: u64 = 0
@@ -375,7 +377,7 @@ pub fn math(mut r: Run, doc: Doc, op: Op, a: Value, b: Value) -> Value fails { F
             let x = plain(mut r.h, doc, text)
             if n * size(x).to_f64() > 1e9 { fail refused(mut r, "a text of more than 1 GB isn't supported") }
             let from = r.h.text.len()
-            for _i in 0..n.to_u64() { push_text(mut r.h, doc, x) }
+            if size(x) > 0 { for _i in 0..n.to_u64() { push_text(mut r.h, doc, x) } }
             r.h.str_since(from)
         }
         .Div => {
@@ -389,12 +391,14 @@ pub fn math(mut r: Run, doc: Doc, op: Op, a: Value, b: Value) -> Value fails { F
 /// `a * b` of objects: where both have an object, those are merged too.
 @inline(never)
 priv fn merged(mut r: Run, doc: Doc, a: Value, b: Value) -> Value {
+    if !r.h.down() { return a }
     let out = a
     for m in members(mut r.h, doc, b) {
         let x = m.1
         if is_object(x) { if member_named(mut r.h, doc, out, m.0) is .Some(old) { if is_object(old) { x = merged(mut r, doc, old, x) } } }
         out = with_member(mut r.h, doc, out, m.0, x)
     }
+    r.h.deep -= 1
     out
 }
 
@@ -565,7 +569,12 @@ priv fn contains(mut r: Run, doc: Doc, a: Value, b: Value) -> bool fails { Fault
     same(mut r.h, doc, a, b)
 }
 
-priv fn contained(mut r: Run, doc: Doc, a: Value, b: Value) -> bool fails { Fault } { kind_name(a) == kind_name(b) && contains(mut r, doc, a, b)? }
+priv fn contained(mut r: Run, doc: Doc, a: Value, b: Value) -> bool fails { Fault } {
+    if kind_name(a) != kind_name(b) || !r.h.down() { return false }
+    let yes = contains(mut r, doc, a, b)?
+    r.h.deep -= 1
+    yes
+}
 
 // Text
 
@@ -1038,7 +1047,9 @@ priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, cou
 }
 
 priv fn flatten(mut r: Run, doc: Doc, v: Value, depth: f64, mut out: Vec<Value>) {
+    if !r.h.down() { return }
     for x in children(mut r.h, doc, v) { if is_list(x) && depth != 0.0 { flatten(mut r, doc, x, depth - 1.0, mut out) } else { out.push(x) } }
+    r.h.deep -= 1
 }
 
 @inline(never)

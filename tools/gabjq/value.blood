@@ -28,11 +28,15 @@ pub struct Heap {
     /// The list in the input that was last copied into the heap, to index it.
     opened: u64
     opened_as: Value
+    /// How many functions that go down into values are inside each other.
+    deep: u64
+    /// A value was too deep for them or to be written as text. Nothing that came of it may be shown.
+    too_deep: bool
 }
 
 const NOTHING: Value = Value { kind: .Null, a: 0, b: 0 }
 
-pub fn Heap.new() -> Heap { Heap { text: std.bytes.Bytes.new(), cells: [], rows: [], objects: [], slots: [], stamp: 1, opened: std.u64.MAX, opened_as: NOTHING } }
+pub fn Heap.new() -> Heap { Heap { text: std.bytes.Bytes.new(), cells: [], rows: [], objects: [], slots: [], stamp: 1, opened: std.u64.MAX, opened_as: NOTHING, deep: 0, too_deep: false } }
 
 pub fn Heap.mark(h: Heap) -> Mark { Mark { text: h.text.len(), cells: h.cells.len(), rows: h.rows.len(), objects: h.objects.len(), slots: h.slots.len() } }
 
@@ -503,6 +507,14 @@ priv fn rank(v: Value) -> u8 {
 }
 
 /// jq's order: null, false, true, numbers, texts, lists, objects.
+/// Goes one level down into a value. After a yes, `deep` has to be counted down again.
+pub fn Heap.down(mut h: Heap) -> bool {
+    if h.deep >= DEEPEST { h.too_deep = true }
+    if h.too_deep { return false }
+    h.deep += 1
+    true
+}
+
 pub fn compare(mut h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
     let (x, y) = (rank(a), rank(b))
     if x != y { return x.cmp(y) }
@@ -513,7 +525,15 @@ pub fn compare(mut h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
         let q = plain(mut h, doc, b)
         return std.bytes.cmp(bytes(h, doc, p), bytes(h, doc, q))
     }
-    if x == 5 {
+    if !h.down() { return .Equal }
+    let k = compare_inside(mut h, doc, a, b)
+    h.deep -= 1
+    k
+}
+
+/// Compares two lists or two objects.
+priv fn compare_inside(mut h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
+    if is_list(a) {
         let p = children(mut h, doc, a)
         let q = children(mut h, doc, b)
         for i in 0..std.num.min(p.len(), q.len()) {

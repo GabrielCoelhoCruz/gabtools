@@ -188,7 +188,7 @@ priv fn shift(mut t: Total, by: u64) {
 priv fn stream(job: Job, text: [u8], mut t: Total) needs { Maths, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let at = skip_blank(text, 0)
     if text.len() - at >= SPLIT && text[at] == '[' {
-        if read_list(text, mut at) is .Some(all) { show(mut t, on_list(job, text, move all.parts, all.starts))? }
+        if on_list(job, text, mut at) is .Some(all) { for d in move all { show(mut t, move d)? } }
     }
     if at >= text.len() || !(t.halted is .None) || !t.open { return }
     // The first value shows whether there are many.

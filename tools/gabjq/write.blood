@@ -13,6 +13,7 @@ pub struct Style {
 pub const COMPACT: Style = Style { indent: 0, tab: false, sorted: false, ascii: false }
 
 pub fn write(mut h: Heap, doc: Doc, v: Value, s: Style, depth: u64, mut out: std.bytes.Bytes) {
+    if depth > DEEPEST { h.too_deep = true; return }
     match v.kind {
         .Null => out.push_str("null")
         .False => out.push_str("false")

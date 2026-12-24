@@ -107,13 +107,13 @@ pub fn read_values(text: [u8]) -> Read needs { std.tasks.Tasks } {
     together(move pieces)
 }
 
-/// Reads a large list, the first value of a text, from `at` on, which goes behind it. `None` says that it has to be read
-/// in one go, and leaves `at` alone.
+/// Where a large list, the first value of a text, can be cut: the starts of some elements. `None` says that it has to be
+/// read in one go.
 ///
 /// The list is cut where an element seems to start: where the text looks as it does before the second one. That may be
 /// inside of a text or a deeper list. But the piece before a cut starts at an element and is read element by element. If
 /// it doesn't stop just at the cut, the cut was wrong, and nothing of this is used.
-pub fn read_list(text: [u8], mut at: u64) -> Option<Read> needs { std.tasks.Tasks } {
+priv fn list_cuts(text: [u8], at: u64) -> Option<Vec<u64>> needs { std.tasks.Tasks } {
     let first = skip_blank(text, at + 1)
     let reader = Reader.new()
     let nodes: Vec<Node> = []
@@ -137,15 +137,28 @@ pub fn read_list(text: [u8], mut at: u64) -> Option<Read> needs { std.tasks.Task
         let .Some(hit) = find(text, mark, near) else { break }
         from.push(hit + (second - end))
     }
+    .Some(from)
+}
+
+/// Whether pieces that stopped at these places make up the whole list. `at` then goes behind it.
+priv fn fits(text: [u8], from: Vec<u64>, stops: Vec<Option<u64>>, mut at: u64) -> bool {
+    for i in 0..stops.len() {
+        let .Some(stop) = stops[i] else { return false }
+        if i + 1 < from.len() { if stop != from[i + 1] { return false } } else {
+            if stop >= text.len() || text[stop] != ']' { return false }
+            at = stop + 1
+        }
+    }
+    true
+}
+
+/// Reads a large list from `at` on, which goes behind it. `None` leaves `at` alone.
+pub fn read_list(text: [u8], from: Vec<u64>, mut at: u64) -> Option<Read> needs { std.tasks.Tasks } {
     let numbers: Vec<u64> = [i for i in 0..from.len()]
     let pieces = std.tasks.par_map_dynamic(numbers, 1) { i => read_piece(text, from[i], if i + 1 < from.len() { from[i + 1] } else { text.len() }, true) }
-    for i in 0..pieces.len() {
-        if pieces[i].bad is .Some(_) { return .None }
-        if i + 1 < from.len() && pieces[i].at != from[i + 1] { return .None }
-    }
-    let close = pieces[pieces.len() - 1].at
-    if close >= text.len() || text[close] != ']' { return .None }
-    at = close + 1
+    let stops: Vec<Option<u64>> = []
+    for p in pieces { stops.push(if p.bad is .None { .Some(p.at) } else { .None }) }
+    if !fits(text, from, stops, mut at) { return .None }
     .Some(together(move pieces))
 }
 
@@ -169,58 +182,98 @@ priv fn shape_of(p: Program, root: u32) -> Shape {
     }
 }
 
-/// Runs the filter on a list whose elements start at these nodes.
-pub fn on_list(job: Job, text: [u8], move parts: Vec<Vec<Node>>, starts: Vec<u64>) -> Done needs { Maths, std.tasks.Tasks } {
-    let doc = Doc { text, parts }
+/// Runs the filter on a large list, the first value of a text, from `at` on, which goes behind it. `None` says that it
+/// has to be read in one go.
+pub fn on_list(job: Job, text: [u8], mut at: u64) -> Option<Vec<Done>> needs { Maths, std.tasks.Tasks } {
+    let .Some(from) = list_cuts(text, at) else { return .None }
     let shape = shape_of(job.program, job.root)
-    let failed: Option<bool> = .None
-    let halted: Option<u8> = .None
-    let (listed, f) = match shape { .Apart { f } => (false, f), .Listed { f } => (true, f), .Whole => (false, NONE) }
     if shape is .Whole {
+        let .Some(all) = read_list(text, from, mut at) else { return .None }
+        let doc = Doc { text, parts: move all.parts }
+        let failed: Option<bool> = .None
+        let halted: Option<u8> = .None
         let r = runner(job)
-        let v = list_of(mut r.h, doc, starts)
+        let v = list_of(mut r.h, doc, all.starts)
         let _ = step(mut r, job, doc, v, mut failed, mut halted)
-        return done_of(mut r, failed, halted, .None)
+        return .Some([done_of(mut r, failed, halted, .None)])
     }
-    let size = starts.len() / (std.tasks.Tasks.width() * 4) + 1
-    let shares: Vec<u64> = [i for i in 0..(starts.len() + size - 1) / size]
-    let done = std.tasks.par_map_dynamic(shares, 1) { k =>
-        let r = runner(job)
-        r.inside = listed
-        let mark = r.h.mark()
-        let ended: Option<bool> = .None
-        let stopped: Option<u8> = .None
-        for i in k * size..std.num.min<u64>((k + 1) * size, starts.len()) {
-            if !run_step(mut r, job, doc, f, at_node(doc, starts[i]), mut ended, mut stopped) || ended is .Some(true) { break }
+    let (listed, f) = match shape { .Apart { f } => (false, f), .Listed { f } => (true, f), .Whole => (false, NONE) }
+    let numbers: Vec<u64> = [i for i in 0..from.len()]
+    let pieces = std.tasks.par_map_dynamic(numbers, 1) { i => run_piece(job, text, from[i], if i + 1 < from.len() { from[i + 1] } else { text.len() }, listed, f) }
+    let stops: Vec<Option<u64>> = [p.1 for p in pieces]
+    if !fits(text, from, stops, mut at) { return .None }
+    .Some(put_together(job, move pieces, listed))
+}
+
+/// Runs a filter on the elements of a list between two places, each while it is read. Gives the place where it stopped,
+/// if all was in order. An error ends the filter, but the rest still has to be read.
+priv fn run_piece(job: Job, text: [u8], from: u64, to: u64, listed: bool, f: u32) -> (Done, Option<u64>) needs { Maths } {
+    let r = runner(job)
+    r.inside = listed
+    let mark = r.h.mark()
+    let ended: Option<bool> = .None
+    let halted: Option<u8> = .None
+    let at = from
+    let good = (try std.bytes.validate_utf8(text[from..to])) is .Ok(_)
+    let running = true
+    let reader = Reader.new()
+    let doc = Doc { text, parts: [[]] }
+    while good && at < to {
+        doc.parts[0].clear()
+        if (try read_value(text, mut at, mut reader, mut doc.parts[0])) is .Err(_) { good = false; break }
+        if running {
+            running = run_step(mut r, job, doc, f, at_node(doc, 0), mut ended, mut halted) && !(ended is .Some(true))
             r.reset(mark)
         }
-        done_of(mut r, ended, stopped, .None)
+        at = skip_blank(text, at)
+        if at >= text.len() || text[at] != ',' { break }
+        at = skip_blank(text, at + 1)
     }
-    let all = done_of(mut runner(job), .Some(false), .None, .None)
-    if listed { all.out.push_byte('[') }
-    for d in move done {
-        // The first piece starts with the comma that stands before every element.
-        all.out.push_bytes(if listed && all.out.len() == 1 && d.out.len() > 0 { d.out.view_range(1, d.out.len()) } else { d.out.view_of() })
-        all.errors.push(d.errors)
-        if d.printed {
-            all.printed = true
-            all.last_true = d.last_true
+    (done_of(mut r, ended, halted, .None), if good { .Some(at) } else { .None })
+}
+
+/// What the pieces printed, one after the other, up to the first error or halt. The last says what it all came to.
+priv fn put_together(job: Job, move pieces: Vec<(Done, Option<u64>)>, listed: bool) -> Vec<Done> needs { Maths } {
+    let out: Vec<Done> = []
+    let end = done_of(mut runner(job), .Some(false), .None, .None)
+    let first = true
+    for (d, _stop) in move pieces {
+        if listed && first && d.out.len() > 0 {
+            // It starts with the comma that stands before every element.
+            d.out.consume(1)
+            let open = done_of(mut runner(job), .None, .None, .None)
+            open.out.push_byte('[')
+            out.push(move open)
+            first = false
         }
-        if d.failed is .Some(true) {
-            all.failed = .Some(true)
-            // For -e, what an input printed before an error doesn't count.
-            all.printed = false
-            all.last_true = false
-            if listed { all.out.clear() }
-            return all
+        end.printed = end.printed || d.printed
+        if d.printed { end.last_true = d.last_true }
+        let failed = d.failed is .Some(true)
+        end.halted = d.halted
+        let over = failed || d.halted is .Some(_)
+        // The last piece tells all of this for the others.
+        d.printed = false
+        d.failed = .None
+        d.halted = .None
+        out.push(move d)
+        if !over { continue }
+        end.failed = .Some(failed)
+        if listed { for x in mut out { x.out.clear() } }
+        // For -e, what an input printed before an error doesn't count.
+        if failed || listed {
+            end.printed = false
+            end.last_true = false
         }
+        out.push(move end)
+        return out
     }
     if listed {
-        if all.out.len() > 1 { line(mut all.out, job.style, 0) }
-        all.out.push_byte(']')
-        if job.raw < 2 { all.out.push_byte('\n') }
-        all.printed = true
-        all.last_true = true
+        if first { end.out.push_byte('[') } else { line(mut end.out, job.style, 0) }
+        end.out.push_byte(']')
+        if job.raw < 2 { end.out.push_byte('\n') }
+        end.printed = true
+        end.last_true = true
     }
-    all
+    out.push(move end)
+    out
 }
