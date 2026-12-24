@@ -260,7 +260,56 @@ def compare_loc(top, want, some=False):
         check("loc", "all " + name, got["total"][name], sum(v[k] for v in ours.values()))
         check("loc", "all %s by language" % name, sum(l[name] for l in got["languages"]), got["total"][name])
 
-CHECKS = {"gabcsv": check_gabcsv, "loc": check_loc}
+# pick
+
+PARTS = ["foo", "bar", "Foo", "Bar", "main", "test", "README", "src", "lib", "x", "a", "b", "1", "23", "v2", "HTTPServer", "fooBar", "é", "Ünï", "日本", "Straße", "K"]
+JOINS = ["", "", "/", "_", "-", ".", " ", ":", ",", "|", "  ", "\t", "'", "$", "^", "!", "\\"]
+
+def one_line(): return "".join(rng.choice(PARTS) + rng.choice(JOINS) for _ in range(rng.choice([0, 1, 2, 3, 5, 9])))
+
+def one_term():
+    text = rng.choice(PARTS + ["fb", "fbr", "mt", "sl", "o", "oo", "ar", "rm", "hs", "f1", "a/b", "main.", "src/", "É", "fB"])
+    if rng.random() < 0.25: text = "".join(c for c in text + rng.choice(PARTS) if rng.random() < 0.7) or "a"
+    if rng.random() < 0.5: return text
+    return rng.choice(["'%s", "'%s'", "^%s", "%s$", "^%s$", "!%s", "!^%s", "!%s$", "!'%s", "!'%s'", "%s\\ ", "\\ %s", "!^%s$", "'%s$", "$%s"]) % text
+
+ODD = ["", " ", "|", "a |", "| a", "!", "'", "^", "$", "^$", "''", "!$", "a  b", " a ", "\\", "a\\ b", "a | b | c d", "a b | c", "!a | b", "''" + "'"]
+
+def check_pick():
+    def same(query, data, *flags):
+        ours, status, err = run("pick", *flags, "--", query, data=data)
+        more = {"-e": ["-e"], "-i": ["-i"], "-c": ["+i"], "-u": ["+s"], "-0": ["--read0", "--print0"]}
+        p = subprocess.run(["fzf", "--literal", *[m for f in flags for m in more[f]], "--filter", query], input=data, capture_output=True)
+        # fzf prints a byte that isn't UTF-8 as a question mark, pick prints it as it is.
+        check("pick", "%r %s in %r" % (query, flags, data[:300]), (status, ours.decode("utf-8", "replace")), (p.returncode, p.stdout.decode("utf-8", "replace")))
+    if shutil.which("fzf"):
+        for k in range(1200):
+            lines = [one_line() for _ in range(rng.choice([1, 3, 20, 200]))]
+            query = " ".join(one_term() for _ in range(rng.choice([1, 1, 1, 2, 3])))
+            if rng.random() < 0.1: query += " | " + one_term()
+            if rng.random() < 0.05: query = rng.choice(ODD)
+            data = "\n".join(lines).encode() + (b"\n" if rng.random() < 0.8 else b"")
+            if rng.random() < 0.03: data = data.replace("é".encode(), b"\xe9")
+            flags = [f for f in ("-e", "-i", "-c", "-u") if rng.random() < 0.1]
+            if "-i" in flags and "-c" in flags: flags.remove("-c")
+            if rng.random() < 0.05: flags.append("-0"); data = data.replace(b"\n", b"\0")
+            same(query, data, *flags)
+        # Long lines are scored in another way, and large inputs are shared among workers.
+        for size in (300, 20000, 60000):
+            data = "\n".join("".join(rng.choice("abc/ _Ax") for _ in range(rng.randrange(size))) for _ in range(30)).encode()
+            for query in ("abc", "ax/bA", "'abca", "cccccccccc", "^a c$"): same(query, data)
+        data = "\n".join("%s %d" % (one_line(), i) for i in range(200000)).encode()
+        for query in ("fb", "main 1", "'src !x", "1", "^foo 9$", "nothere", "!a", "é"): same(query, data)
+    else: print("pick: fzf isn't installed, so only its own rules are checked")
+    data = b"xfoo\nfoobar\nf-o-o\nfoo\nbar\n"
+    check("pick", "the best first", run("pick", "foo", data=data)[0], b"foo\nfoobar\nf-o-o\nxfoo\n")
+    check("pick", "only the best", run("pick", "-n", "2", "foo", data=data)[0], b"foo\nfoobar\n")
+    check("pick", "nothing found", run("pick", "zzz", data=data)[:2], (b"", 1))
+    many = "\n".join("%s %d" % (one_line(), i) for i in range(100000)).encode()
+    full = run("pick", "fb", data=many)[0].splitlines(True)
+    for n in (1, 10, 5000): check("pick", "the first %d of many" % n, run("pick", "-n", str(n), "fb", data=many)[0], b"".join(full[:n]))
+
+CHECKS = {"gabcsv": check_gabcsv, "loc": check_loc, "pick": check_pick}
 
 def main():
     for tool in WANTED:

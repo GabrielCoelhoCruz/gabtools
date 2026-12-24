@@ -1,0 +1,48 @@
+namespace pick
+
+/// The lines that fit a query, with a blank after each.
+priv fn picked(query: str, text: str) -> str needs { std.tasks.Tasks } {
+    let q = parse(query, false, .Smart)
+    let sorted = q.any { g => g.any { t => !t.unless } }
+    let out = std.bytes.Bytes.new()
+    for p in pick(text, Job { query: q, sorted, limit: std.u64.MAX, scores: false, end: ' ' }) { out.push_bytes(p) }
+    std.text.from_utf8_lossy(out)
+}
+
+test "the start of a word goes before the middle of one, and short lines before long ones" {
+    provide { std.tasks.PoolTasks } { assert picked("foo", "xfoo foobar f-o-o foo bar") == "foo foobar f-o-o xfoo " }
+}
+
+test "capitals count if the query has one" {
+    provide { std.tasks.PoolTasks } {
+        assert picked("fb", "fooBar FB") == "FB fooBar "
+        assert picked("fB", "fooBar FB") == "fooBar "
+    }
+}
+
+test "signs say how a word must fit" {
+    provide { std.tasks.PoolTasks } {
+        let text = "a/main.rs main.rs.bak domain xmain m-a-i-n"
+        assert picked("'main", text) == "main.rs.bak a/main.rs xmain domain "
+        assert picked("'main'", text) == "main.rs.bak a/main.rs "
+        assert picked("^main", text) == "main.rs.bak "
+        assert picked("main$$", text) == "xmain domain "
+        assert picked("!main", text) == "m-a-i-n "
+        assert picked("rs$$ | ^dom", text) == "domain a/main.rs "
+    }
+}
+
+test "a byte that isn't UTF-8 stays as it is and is no letter" {
+    provide { std.tasks.PoolTasks } {
+        let out = pick([97, 0xe9, 98, 10], Job { query: parse("ab", false, .Smart), sorted: true, limit: 1, scores: false, end: '\n' })
+        assert out[0].view_of().to_vec() == [97, 0xe9, 98, 10]
+    }
+}
+
+test "blanks belong to a word behind a backslash, and a bar needs a word before it" {
+    let q = parse("a\\ b c | d", false, .Smart)
+    assert q.len() == 2
+    assert q[0][0].text == [97, 32, 98]
+    assert q[1].len() == 2
+    assert parse("| a", false, .Smart).len() == 2
+}
