@@ -1,27 +1,31 @@
 /// Tables as JSON, with other separators, and sorted.
 namespace gabcsv
 
-/// The same table with another separator. Only fields that need quotes have them.
-pub fn convert(t: Table, to: u8) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad } {
+/// Some rows with another separator. Only fields that need quotes have them.
+priv fn converted(mut out: std.bytes.Bytes, t: Table, p: (u64, u64), to: u8) {
     let d = t.text
-    let first = std.bytes.Bytes.new()
-    if !t.head.is_empty() { push_converted(mut first, d, t.head, to) }
-    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
-        let out = std.bytes.Bytes.with_capacity(p.1 - p.0 + 64)
-        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
-        if is_simple(d[p.0..p.1], to) {
-            // Every separator is one, so the text can be copied whole.
-            while rows.next(d) {}
-            out.push_bytes(d[p.0..p.1])
-            if d[p.1 - 1] != '\n' { out.push_byte('\n') }
-            let n = out.len()
-            swap(mut out.slice_mut(0, n), t.sep, to)
-        } else { while rows.next(d) { push_converted(mut out, d, rows.fields, to) } }
-        Part { out, bad: move rows.bad }
+    if is_simple(d[p.0..p.1], to) {
+        // Every separator is one, so the text can be copied whole.
+        out.push_bytes(d[p.0..p.1])
+        if d[p.1 - 1] != '\n' { out.push_byte('\n') }
+        let n = out.len()
+        swap(mut out.slice_mut(0, n), t.sep, to)
+        return
     }
-    let all: Vec<std.bytes.Bytes> = [first]
-    all.append_move(joined(move parts)?)
-    all
+    let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+    while rows.next(d) { push_converted(mut out, d, rows.fields, to) }
+}
+
+priv fn push_converted(mut out: std.bytes.Bytes, d: [u8], fields: [Span], to: u8) {
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte(to) }
+        let f = fields[i]
+        if is_plain(d, f) { push_field(mut out, d[f.from..f.to], to) } else if fields.len() == 1 && f.to - f.from == 2 {
+            // A line with nothing on it would be no row.
+            out.push_str("\"\"")
+        } else { push_field(mut out, value(d, f), to) }
+    }
+    out.push_byte('\n')
 }
 
 /// Whether rows hold no quotes, carriage returns, empty lines or the byte `c`.
@@ -47,18 +51,6 @@ priv fn swap(mut d: [u8], a: u8, b: u8) {
     }
 }
 
-priv fn push_converted(mut out: std.bytes.Bytes, d: [u8], fields: [Span], to: u8) {
-    for i in 0..fields.len() {
-        if i > 0 { out.push_byte(to) }
-        let f = fields[i]
-        if is_plain(d, f) { push_field(mut out, d[f.from..f.to], to) } else if fields.len() == 1 && f.to - f.from == 2 {
-            // A line with nothing on it would be no row.
-            out.push_str("\"\"")
-        } else { push_field(mut out, value(d, f), to) }
-    }
-    out.push_byte('\n')
-}
-
 /// Whether a field is a number as JSON writes them, so that it can go out without quotes.
 priv fn is_json_number(d: [u8]) -> bool {
     let i: u64 = if d.len() > 0 && d[0] == '-' { 1 } else { 0 }
@@ -81,10 +73,8 @@ priv fn is_json_number(d: [u8]) -> bool {
     i == d.len()
 }
 
-/// An object for each row. All values are texts, unless `numbers` asks for numbers where a field is one.
-priv fn to_json(t: Table, numbers: bool, each_line: bool) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad, Complaint } {
-    let d = t.text
-    if !std.bytes.is_valid_utf8(d) { fail Complaint { what: "the text isn't UTF-8, so it can't become JSON" } }
+/// What stands before each value in an object, from the names in the header.
+priv fn json_keys(t: Table) -> Vec<std.bytes.Bytes> fails { Complaint } {
     let keys: Vec<std.bytes.Bytes> = []
     for i in 0..t.wide {
         let name = if i < t.names.len() { t.names[i].clone() } else { "${i + 1}" }
@@ -95,53 +85,40 @@ priv fn to_json(t: Table, numbers: bool, each_line: bool) -> Vec<std.bytes.Bytes
         key.push_byte(':')
         keys.push(move key)
     }
-    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
-        let out = std.bytes.Bytes.with_capacity((p.1 - p.0) * 2)
-        let scratch = std.bytes.Bytes.new()
-        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
-        while rows.next(d) {
-            // Every row starts with the comma behind the one before. The first row's is cut off.
-            if !each_line { out.push_str(",\n") }
-            for i in 0..rows.fields.len() {
-                out.push_bytes(keys[i])
-                let f = rows.fields[i]
-                if is_plain(d, f) {
-                    let v = d[f.from..f.to]
-                    if numbers && is_json_number(v) { out.push_bytes(v) } else { std.json.push_str_bytes(mut out, v) }
-                } else {
-                    scratch.clear()
-                    push_value(mut scratch, d, f)
-                    if numbers && is_json_number(scratch) { out.push_bytes(scratch) } else { std.json.push_str_bytes(mut out, scratch) }
-                }
-            }
-            out.push_byte('}')
-            if each_line { out.push_byte('\n') }
-        }
-        Part { out, bad: move rows.bad }
-    }
-    let rows = joined(move parts)?
-    if each_line { return rows }
-    let all: Vec<std.bytes.Bytes> = []
-    let open = std.bytes.Bytes.new()
-    open.push_byte('[')
-    all.push(move open)
-    let first = true
-    for r in move rows {
-        if first && r.len() > 0 {
-            r.consume(1)
-            first = false
-        }
-        all.push(move r)
-    }
-    let close = std.bytes.Bytes.new()
-    close.push_str(if first { "]\n" } else { "\n]\n" })
-    all.push(move close)
-    all
+    keys
 }
 
-/// A row to sort: a number that orders as its field does or starts to, where the field lies, and where the row does.
+/// An object for each row. All values are texts, unless `numbers` asks for numbers where a field is one. In an array
+/// every row starts with the comma behind the one before, so the first has one too many.
+priv fn objects_of(mut out: std.bytes.Bytes, t: Table, p: (u64, u64), keys: Vec<std.bytes.Bytes>, numbers: bool, each_line: bool) {
+    let d = t.text
+    let scratch = std.bytes.Bytes.new()
+    let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+    while rows.next(d) {
+        if !each_line { out.push_str(",\n") }
+        for i in 0..rows.fields.len() {
+            out.push_bytes(keys[i])
+            let f = rows.fields[i]
+            if is_plain(d, f) {
+                let v = d[f.from..f.to]
+                if numbers && is_json_number(v) { out.push_bytes(v) } else { std.json.push_str_bytes(mut out, v) }
+            } else {
+                scratch.clear()
+                push_value(mut scratch, d, f)
+                if numbers && is_json_number(scratch) { out.push_bytes(scratch) } else { std.json.push_str_bytes(mut out, scratch) }
+            }
+        }
+        out.push_byte('}')
+        if each_line { out.push_byte('\n') }
+    }
+}
+
+/// A row to sort: a number that orders as its field does or starts to, where the row lies, and where the field lies in it.
 @derive(Copy)
-priv struct Row { head: u64, field: Span, from: u64, to: u64 }
+priv struct Row { head: u64, from: u64, long: u32, field: u32, size: u32 }
+
+/// Rows dealt out to buckets, each of which can be sorted by itself: `spread[part][bucket]`.
+pub struct Dealt { spread: Vec<Vec<Vec<Row>>>, buckets: u64, numbers: bool, reverse: bool }
 
 /// A double as a number that orders as doubles do.
 priv fn ordered(x: f64) -> u64 {
@@ -152,94 +129,94 @@ priv fn ordered(x: f64) -> u64 {
 /// The double that `ordered` made this of.
 priv fn unordered(k: u64) -> f64 { std.f64.from_bits(if k >> 63 == 1 { k ^ 1u64 << 63 } else { ~k }) }
 
-priv fn compare(d: [u8], a: Row, b: Row, numbers: bool) -> Ordering {
-    if a.head != b.head || numbers { return a.head.cmp(b.head) }
-    if is_plain(d, a.field) && is_plain(d, b.field) { return std.bytes.cmp(d[a.field.from..a.field.to], d[b.field.from..b.field.to]) }
-    std.bytes.cmp(value(d, a.field), value(d, b.field))
+priv fn compare(d: [u8], a: Row, b: Row) -> Ordering {
+    if a.head != b.head || (a.size <= 8 && b.size <= 8 && is_plain(d, field_of(a)) && is_plain(d, field_of(b)) && a.size == b.size) { return a.head.cmp(b.head) }
+    let (f, g) = (field_of(a), field_of(b))
+    if is_plain(d, f) && is_plain(d, g) { return std.bytes.cmp(d[f.from..f.to], d[g.from..g.to]) }
+    std.bytes.cmp(value(d, f), value(d, g))
 }
 
-/// The rows by one column. Rows with equal fields stay as they are, also backwards.
-priv fn sort(t: Table, column: u64, numbers: bool, reverse: bool) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad } {
+@inline
+priv fn field_of(r: Row) -> Span { Span { from: r.from + r.field.to_u64(), to: r.from + r.field.to_u64() + r.size.to_u64() } }
+
+/// Deals the rows out by one column. Limits between the buckets come from a sample of the whole text.
+priv fn deal(t: Table, parts: Vec<(u64, u64)>, column: u64, numbers: bool, reverse: bool) -> Dealt needs { std.tasks.Tasks } fails { Bad } {
     let d = t.text
-    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
-        let rows: Vec<Row> = []
+    let wanted = if parts.len() < 2 { 1 } else { std.tasks.Tasks.width() * 4 }
+    let samples = std.tasks.par_map_dynamic(parts, 1) { p =>
+        let some: Vec<u64> = []
+        let rows = Rows.new(p.0, std.num.min<u64>(p.0 + 8_192, p.1), t.sep, t.wide)
+        while wanted > 1 && rows.next(d) { some.push(head_of(d, rows.fields[column], numbers) ?? 0) }
+        some
+    }
+    let sample: Vec<u64> = []
+    for s in samples { sample.append_copy(s) }
+    std.slice.sort_u64(mut sample)
+    let limits: Vec<u64> = []
+    for k in 1..wanted { if !sample.is_empty() {
+        let x = sample[k * sample.len() / wanted]
+        if limits.is_empty() || x > limits[limits.len() - 1] { limits.push(x) }
+    } }
+    let dealt = std.tasks.par_map_dynamic(parts, 1) { p =>
+        let hands: Vec<Vec<Row>> = [[] for _i in 0..limits.len() + 1]
         let wrong: Option<u64> = .None
         let table = Rows.new(p.0, p.1, t.sep, t.wide)
         while table.next(d) {
             let f = table.fields[column]
-            let head: u64 = 0
-            if numbers {
-                let x = if is_plain(d, f) { number(d[f.from..f.to]) } else { number(value(d, f)) }
-                // An empty field comes first.
-                if x is .Some(y) { head = ordered(y) } else if !(f.from == f.to || (f.to - f.from == 2 && d[f.from] == '"')) && wrong is .None { wrong = .Some(f.from) }
-            } else if is_plain(d, f) { head = lines.eight(d, f.from, f.to) } else {
-                let v = value(d, f)
-                head = lines.eight(v, 0, v.len())
-            }
-            rows.push(Row { head, field: f, from: table.fields[0].from, to: table.end })
+            let from = table.fields[0].from
+            let head = head_of(d, f, numbers)
+            if head is .None && wrong is .None { wrong = .Some(f.from) }
+            let h = head ?? 0
+            hands[bucket_of(limits, h)].push(Row { head: h, from, long: (table.end - from).to_u32(), field: (f.from - from).to_u32(), size: (f.to - f.from).to_u32() })
         }
-        sort_rows(d, mut rows, numbers, reverse)
-        (move rows, move table.bad, wrong)
+        (move hands, move table.bad, wrong)
     }
-    let count: u64 = 0
-    for p in parts {
-        if p.1 is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
-        if p.2 is .Some(at) { fail Bad { what: "a field that is no number", at } }
-        count += p.0.len()
+    let spread: Vec<Vec<Vec<Row>>> = []
+    for p in dealt { if p.1 is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } } }
+    for p in move dealt {
+        let (hands, _bad, wrong) = move p
+        if wrong is .Some(at) { fail Bad { what: "a field that is no number", at } }
+        spread.push(move hands)
     }
-    let first = std.bytes.Bytes.new()
-    if !t.head.is_empty() { push_whole(mut first, d, t.head) }
-    let all: Vec<std.bytes.Bytes> = [first]
-    if count == 0 { return all }
-    // Every part is in order. Limits between buckets come from a sample of all, then each bucket is put together by itself.
-    let sample: Vec<Row> = []
-    for p in parts {
-        let step = std.num.max<u64>(p.0.len() / 64, 1)
-        let i = step / 2
-        while i < p.0.len() {
-            sample.push(p.0[i])
-            i += step
-        }
-    }
-    sort_rows(d, mut sample, numbers, reverse)
-    let wanted = if parts.len() == 1 { 1 } else { std.tasks.Tasks.width() * 4 }
-    let limits: Vec<Row> = []
-    for k in 1..wanted { if !sample.is_empty() { limits.push(sample[k * sample.len() / wanted]) } }
-    let numbers_of: Vec<u64> = [k for k in 0..limits.len() + 1]
-    let done = std.tasks.par_map_dynamic(numbers_of, 1) { k =>
-        let mine: Vec<Row> = []
-        for p in parts {
-            let from = if k == 0 { 0 } else { place(d, p.0, limits[k - 1], numbers, reverse) }
-            let to = if k == limits.len() { p.0.len() } else { place(d, p.0, limits[k], numbers, reverse) }
-            if to > from { for r in p.0[from..to] { mine.push(r) } }
-        }
-        sort_rows(d, mut mine, numbers, reverse)
-        let size: u64 = 0
-        for r in mine { size += r.to - r.from + 1 }
-        let out = std.bytes.Bytes.with_capacity(size)
-        for r in mine {
-            out.push_bytes(d[r.from..r.to])
-            out.push_byte('\n')
-        }
-        out
-    }
-    all.append_move(move done)
-    all
+    Dealt { spread, buckets: limits.len() + 1, numbers, reverse }
 }
 
-priv fn sort_rows(d: [u8], mut rows: Vec<Row>, numbers: bool, reverse: bool) {
-    if reverse { rows.sort_by { a, b => compare(d, b, a, numbers) } } else { rows.sort_by { a, b => compare(d, a, b, numbers) } }
+/// The first eight bytes of a field, or its number. An empty field is the least number. `None`: it is none.
+@inline
+priv fn head_of(d: [u8], f: Span, numbers: bool) -> Option<u64> {
+    if !numbers {
+        if is_plain(d, f) { return .Some(lines.eight(d, f.from, f.to)) }
+        let v = value(d, f)
+        return .Some(lines.eight(v, 0, v.len()))
+    }
+    if f.from == f.to || (f.to - f.from == 2 && d[f.from] == '"') { return .Some(0) }
+    let x = if is_plain(d, f) { number(d[f.from..f.to]) } else { number(value(d, f)) }
+    if x is .Some(y) { .Some(ordered(y)) } else { .None }
 }
 
-/// How many of the sorted rows come before `limit`.
-priv fn place(d: [u8], rows: Vec<Row>, limit: Row, numbers: bool, reverse: bool) -> u64 {
-    let (low, high): (u64, u64) = (0, rows.len())
+/// How many limits a head reaches.
+@inline
+priv fn bucket_of(limits: Vec<u64>, head: u64) -> u64 {
+    let (low, high): (u64, u64) = (0, limits.len())
     while low < high {
         let middle = (low + high) / 2
-        let k = if reverse { compare(d, limit, rows[middle], numbers) } else { compare(d, rows[middle], limit, numbers) }
-        if k is .Less { low = middle + 1 } else { high = middle }
+        if limits[middle] <= head { low = middle + 1 } else { high = middle }
     }
     low
+}
+
+/// The rows of one bucket in order. Rows with equal fields stay as they are, also backwards.
+priv fn push_bucket(mut out: std.bytes.Bytes, d: [u8], all: Dealt, number: u64) {
+    let k = if all.reverse { all.buckets - 1 - number } else { number }
+    let rows: Vec<Row> = []
+    for p in all.spread { rows.append_copy(p[k]) }
+    if all.numbers {
+        if all.reverse { rows.sort_by { a, b => b.head.cmp(a.head) } } else { rows.sort_by { a, b => a.head.cmp(b.head) } }
+    } else if all.reverse { rows.sort_by { a, b => compare(d, b, a) } } else { rows.sort_by { a, b => compare(d, a, b) } }
+    for r in rows {
+        out.push_bytes(d[r.from..r.from + r.long.to_u64()])
+        out.push_byte('\n')
+    }
 }
 
 /// Where the objects of a JSON text start, in one array or one after the other.

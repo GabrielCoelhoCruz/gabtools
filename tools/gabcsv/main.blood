@@ -92,19 +92,10 @@ priv fn push_row(mut out: std.bytes.Bytes, d: [u8], fields: [Span], columns: [u6
     out.push_byte('\n')
 }
 
-pub fn select(t: Table, columns: Vec<u64>) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad } {
-    let d = t.text
-    let first = std.bytes.Bytes.new()
-    if !t.head.is_empty() { push_row(mut first, d, t.head, columns, t.sep) }
-    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
-        let out = std.bytes.Bytes.with_capacity((p.1 - p.0) / 2)
-        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
-        while rows.next(d) { push_row(mut out, d, rows.fields, columns, t.sep) }
-        Part { out, bad: move rows.bad }
-    }
-    let all: Vec<std.bytes.Bytes> = [first]
-    all.append_move(joined(move parts)?)
-    all
+/// Only some columns of some rows.
+priv fn selected(mut out: std.bytes.Bytes, t: Table, p: (u64, u64), columns: Vec<u64>) {
+    let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+    while rows.next(t.text) { push_row(mut out, t.text, rows.fields, columns, t.sep) }
 }
 
 @derive(Copy, Eq)
@@ -143,34 +134,32 @@ priv fn holds(v: [u8], rule: Rule, want: [u8], limit: f64) -> bool {
     match rule { .Less => x < limit, .AtMost => x <= limit, .More => x > limit, _ => x >= limit }
 }
 
-/// The rows for which a test of one column holds. A field that is no number is neither more nor less than one.
-pub fn filter(t: Table, column: u64, rule: Rule, want: str) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } fails { Bad, Complaint } {
-    let d = t.text
+/// What a field must be. For numbers, `limit` is what it is compared with.
+pub struct Test { column: u64, rule: Rule, want: str, limit: f64 }
+
+pub fn test_of(column: u64, rule: Rule, want: str) -> Test fails { Complaint } {
     let limit: f64 = 0.0
     if !(rule is .Same | .Differs | .Contains) {
         let .Some(x) = number(want) else { fail Complaint { what: "${want} is not a number" } }
         limit = x
     }
-    let first = std.bytes.Bytes.new()
-    if !t.head.is_empty() { push_whole(mut first, d, t.head) }
-    let parts = std.tasks.par_map_dynamic(cut(d, t.rows, t.sep), 1) { p =>
-        let out = std.bytes.Bytes.new()
-        let scratch = std.bytes.Bytes.new()
-        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
-        while rows.next(d) {
-            let f = rows.fields[column]
-            let yes = if is_plain(d, f) { holds(d[f.from..f.to], rule, want, limit) } else {
-                scratch.clear()
-                push_value(mut scratch, d, f)
-                holds(scratch, rule, want, limit)
-            }
-            if yes { push_whole(mut out, d, rows.fields) }
+    Test { column, rule, want: want.clone(), limit }
+}
+
+/// The rows for which a test holds. A field that is no number is neither more nor less than one.
+priv fn filtered(mut out: std.bytes.Bytes, t: Table, p: (u64, u64), x: Test) {
+    let d = t.text
+    let scratch = std.bytes.Bytes.new()
+    let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+    while rows.next(d) {
+        let f = rows.fields[x.column]
+        let yes = if is_plain(d, f) { holds(d[f.from..f.to], x.rule, x.want, x.limit) } else {
+            scratch.clear()
+            push_value(mut scratch, d, f)
+            holds(scratch, x.rule, x.want, x.limit)
         }
-        Part { out, bad: move rows.bad }
+        if yes { push_whole(mut out, d, rows.fields) }
     }
-    let all: Vec<std.bytes.Bytes> = [first]
-    all.append_move(joined(move parts)?)
-    all
 }
 
 priv fn push_whole(mut out: std.bytes.Bytes, d: [u8], fields: [Span]) {
@@ -274,6 +263,137 @@ priv fn columns_of(t: Table, list: str) -> Vec<u64> fails { Complaint, Bad } {
     out
 }
 
+/// What makes rows of rows, piece by piece.
+pub enum Work {
+    Select { columns: Vec<u64> },
+    Filter { rule: Test },
+    Convert { to: u8 },
+    Json { keys: Vec<std.bytes.Bytes>, numbers: bool, each_line: bool },
+    Sort { dealt: Dealt },
+}
+
+/// Work on a table that was found to be right, cut into pieces.
+pub struct Plan { work: Work, cuts: Vec<(u64, u64)>, count: u64 }
+
+pub fn Plan.new(t: Table, move work: Work) -> Plan needs { std.tasks.Tasks } fails { Bad } {
+    // Small pieces, so that what is made of one stays in the processor's cache until it is printed.
+    let long = t.text.len() - t.rows
+    let count = lines.share(long)
+    let cuts = cut_into(t.text, t.rows, t.sep, if count < 2 { count } else { std.num.max<u64>(count, long / 262_144) })
+    // Sorting has already read all rows.
+    if work is .Sort { dealt } { return Plan { count: dealt.buckets, work, cuts } }
+    let wrong = std.tasks.par_map_dynamic(cuts, 1) { p =>
+        let rows = Rows.new(p.0, p.1, t.sep, t.wide)
+        while rows.next(t.text) {}
+        move rows.bad
+    }
+    for w in wrong { if w is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } } }
+    Plan { count: cuts.len(), work, cuts }
+}
+
+/// Makes one piece, in place of what `out` held.
+pub fn Plan.piece(p: Plan, t: Table, k: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    match p.work {
+        .Select { columns } => selected(mut out, t, p.cuts[k], columns)
+        .Filter { rule: x } => filtered(mut out, t, p.cuts[k], x)
+        .Convert { to } => converted(mut out, t, p.cuts[k], to)
+        .Json { keys, numbers, each_line } => objects_of(mut out, t, p.cuts[k], keys, numbers, each_line)
+        .Sort { dealt } => push_bucket(mut out, t.text, dealt, k)
+    }
+}
+
+/// What comes before all pieces.
+pub fn Plan.start(p: Plan, t: Table) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if p.work is .Json { each_line, .. } {
+        if !each_line { out.push_byte('[') }
+        return out
+    }
+    if t.head.is_empty() { return out }
+    match p.work {
+        .Select { columns } => push_row(mut out, t.text, t.head, columns, t.sep)
+        .Convert { to } => push_converted(mut out, t.text, t.head, to)
+        _ => push_whole(mut out, t.text, t.head)
+    }
+    out
+}
+
+/// Prints the pieces in their order while others are still being made.
+priv fn print_plan(p: Plan, t: Table) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !std.sys.Stdio.write_out_or_broken_pipe(p.start(t).view_of())? { return }
+    let listed = p.work is .Json { each_line: false, .. }
+    if p.count < 2 {
+        let first = true
+        if p.count == 1 {
+            let out = std.bytes.Bytes.new()
+            p.piece(t, 0, mut out)
+            let _ = print_piece(out, listed, mut first)?
+        }
+        if listed { std.sys.Stdio.write_out(if first { "]\n" } else { "\n]\n" })? }
+        return
+    }
+    let done: std.sync.Channel<(u64, std.bytes.Bytes)> = std.sync.Channel.unbounded()
+    // Room for a few pieces goes round. A worker takes some before it takes a number, so the next piece to print always
+    // has room, and nobody runs far ahead.
+    let room: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.unbounded()
+    let workers = std.num.min<u64>(std.tasks.Tasks.width(), p.count)
+    for _i in 0..workers * 2 { let _ = room.send(std.bytes.Bytes.new()) }
+    let taken = std.sync.Atomic.new<u64>(0)
+    let ended = std.tasks.run_workers(workers + 1) { w =>
+        if w == 0 {
+            let failed = print_in_order(done, room, p.count, listed)
+            room.close()
+            failed
+        } else {
+            while (try room.recv()) is .Ok(empty) {
+                let k = taken.fetch_add(1, .Relaxed)
+                if k >= p.count { break }
+                let out = empty
+                p.piece(t, k, mut out)
+                let _ = done.send((k, out))
+            }
+            Option<std.sys.IoError>.None
+        }
+    }
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move room)
+    for e in move ended { if e is .Some(x) { fail x } }
+}
+
+/// Prints one piece. The first row of a JSON array loses the comma before it. False says that nobody reads any more.
+priv fn print_piece(out: std.bytes.Bytes, listed: bool, mut first: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if out.len() == 0 { return true }
+    let from: u64 = if listed && first { 1 } else { 0 }
+    first = false
+    std.sys.Stdio.write_out_or_broken_pipe(out.view_range(from, out.len()))?
+}
+
+/// Prints `count` pieces by their numbers, in whatever order they come, and gives their room back.
+priv fn print_in_order(texts: std.sync.Channel<(u64, std.bytes.Bytes)>, room: std.sync.Channel<std.bytes.Bytes>, count: u64, listed: bool) -> Option<std.sys.IoError> needs { std.sys.Stdio } {
+    let waiting: Vec<Option<std.bytes.Bytes>> = [.None for _i in 0..count]
+    let next: u64 = 0
+    let failed: Option<std.sys.IoError> = .None
+    let (open, first) = (true, true)
+    while next < count {
+        let got: Option<(u64, std.bytes.Bytes)> = try texts.recv()
+        let .Some((k, text)) = got else { break }
+        waiting[k] = .Some(text)
+        while next < count && waiting[next] is .Some(_) {
+            let ready = std.mem.replace(mut waiting[next], .None) ?? std.bytes.Bytes.new()
+            if open {
+                let wrote = try print_piece(ready, listed, mut first)
+                open = wrote is .Ok(true)
+                if wrote is .Err(e) { failed = .Some(e) }
+            }
+            let _ = room.send(ready)
+            next += 1
+        }
+    }
+    if open && listed { if (try std.sys.Stdio.write_out(if first { "]\n" } else { "\n]\n" })) is .Err(e) { failed = .Some(e) } }
+    failed
+}
+
 priv fn print_all(parts: Vec<std.bytes.Bytes>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     for p in parts { if p.len() > 0 { if !std.sys.Stdio.write_out_or_broken_pipe(p.view_of())? { return } } }
 }
@@ -313,16 +433,27 @@ priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.task
             for i in 0..t.wide { out.push("${i + 1}\t${if i < t.names.len() { t.names[i].clone() } else { "" }}\n") }
             std.sys.Stdio.write_out(out)?
         }
-        "select" => print_all(select(t, columns_of(t, w[1])?)?)?
+        "stats" => std.sys.Stdio.write_out(stats(t, t.column(w[1])?)?)?
+        _ => print_plan(Plan.new(t, work_of(t, args)?)?, t)?
+    }
+}
+
+/// The work that a command asks for.
+priv fn work_of(t: Table, args: Args) -> Work needs { std.tasks.Tasks } fails { Bad, Complaint } {
+    let w: [str] = args.words
+    match w[0] {
+        "select" => .Select { columns: columns_of(t, w[1])? }
         "filter" => {
             let .Some(rule) = rule_of(w[2]) else { fail Complaint { what: "there is no comparison ${w[2]}. See gabcsv --help" } }
-            print_all(filter(t, t.column(w[1])?, rule, w[3])?)?
+            .Filter { rule: test_of(t.column(w[1])?, rule, w[3])? }
         }
-        "sort" => print_all(sort(t, t.column(w[1])?, args.numbers, args.reverse)?)?
-        "stats" => std.sys.Stdio.write_out(stats(t, t.column(w[1])?)?)?
-        "to-json" => print_all(to_json(t, args.numbers, args.lines)?)?
-        "to-tsv" => print_all(convert(t, '\t')?)?
-        _ => print_all(convert(t, ',')?)?
+        "sort" => .Sort { dealt: deal(t, cut(t.text, t.rows, t.sep), t.column(w[1])?, args.numbers, args.reverse)? }
+        "to-json" => {
+            if !std.bytes.is_valid_utf8(t.text) { fail Complaint { what: "the text isn't UTF-8, so it can't become JSON" } }
+            .Json { keys: json_keys(t)?, numbers: args.numbers, each_line: args.lines }
+        }
+        "to-tsv" => .Convert { to: '\t' }
+        _ => .Convert { to: ',' }
     }
 }
 

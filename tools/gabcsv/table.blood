@@ -105,8 +105,9 @@ pub fn Scan.fault(s: Scan) -> Option<Bad> {
 
 /// Cuts `from..d.len()` after row ends. Whether a cut is inside of quotes depends on all quotes before it, which are
 /// counted first.
-pub fn cut(d: [u8], from: u64, sep: u8) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
-    let count = lines.share(d.len() - from)
+pub fn cut(d: [u8], from: u64, sep: u8) -> Vec<(u64, u64)> needs { std.tasks.Tasks } { cut_into(d, from, sep, lines.share(d.len() - from)) }
+
+pub fn cut_into(d: [u8], from: u64, sep: u8, count: u64) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
     if count < 2 { return if from < d.len() { [(from, d.len())] } else { [] } }
     let size = (d.len() - from) / count + 1
     let rough: Vec<(u64, u64)> = []
