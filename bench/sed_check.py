@@ -80,7 +80,8 @@ def random_case(i):
     big = i % 12 == 0; state['empty'] = False
     while True:
         script = '\n'.join(command(ere) for _ in range(1 if big and r.random() < .6 else pick(1, 1, 2, 3)))
-        if not ('D' in script and re.search('[HGx]', script)): break  # together they can double the text with every line
+        # Together these can double the text with every line, and on many lines G and H alone make too much of it.
+        if not ('D' in script and re.search('[HGx]', script)) and not (big and re.search('[HG]', script)): break
     if quiet: script += '\n' + pick('p', '/a/p', '$p', '2,4p' if GNU else '/b/,4p')
     data = [r.choice(BIG)] if big else [text() for _ in range(pick(1, 1, 1, 2))]
     if GNU and state['empty']: data = [HARD.sub('n', d) for d in data]  # GNU finds empty matches inside a character of several bytes

@@ -1,0 +1,449 @@
+/// Numbers and text: reading one from the other, and `printf`.
+namespace gabawk
+
+const TENS: [f64; 23] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+
+@inline
+fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// The decimal number that starts at `from`, and where it ends. Without one, that is `from`.
+fn number_at(d: [u8], from: u64) -> (f64, u64) {
+    let at = from
+    let minus = at < d.len() && d[at] == '-'
+    if at < d.len() && (minus || d[at] == '+') { at += 1 }
+    let start = at
+    let n: u64 = 0
+    let point: u64 = 0
+    let digits: u64 = 0
+    while at < d.len() && d[at] >= '0' && d[at] <= '9' {
+        if digits < 18 { n = n * 10 + (d[at] - '0').to_u64() }
+        if n > 0 { digits += 1 }
+        at += 1
+    }
+    let any = at > start
+    if at < d.len() && d[at] == '.' {
+        let k = at + 1
+        while k < d.len() && d[k] >= '0' && d[k] <= '9' {
+            if digits < 18 {
+                n = n * 10 + (d[k] - '0').to_u64()
+                point += 1
+            }
+            if n > 0 { digits += 1 }
+            k += 1
+        }
+        if any || k > at + 1 {
+            any = true
+            at = k
+        }
+    }
+    if !any { return (0.0, from) }
+    let power: i64 = 0
+    if at < d.len() && (d[at] == 'e' || d[at] == 'E') {
+        let k = at + 1
+        let down = k < d.len() && d[k] == '-'
+        if k < d.len() && (down || d[k] == '+') { k += 1 }
+        let first = k
+        while k < d.len() && d[k] >= '0' && d[k] <= '9' {
+            power = std.num.min<i64>(power * 10 + (d[k] - '0').to_i64(), 99_999)
+            k += 1
+        }
+        if k > first {
+            at = k
+            if down { power = -power }
+        }
+    }
+    let scale = power - point.to_i64()
+    // Up to 2^53 and 10^22 both parts are exact, and so is one rounding.
+    let x = if digits < 18 && n <= 9_007_199_254_740_992 && scale >= -22 && scale <= 22 {
+        if scale < 0 { n.to_f64() / TENS[(-scale).to_u64()] } else { n.to_f64() * TENS[scale.to_u64()] }
+    } else { std.num.parse_f64_bytes(d[start..at]) catch { std.Malformed { .. } => slow_number(d[start..at], power) } }
+    (if minus { -x } else { x }, at)
+}
+
+/// Notations the library doesn't take: `5.` and `.5`, and what is too large or too small for it.
+priv fn slow_number(d: [u8], power: i64) -> f64 {
+    let fixed: Vec<u8> = ['0']
+    for i in 0..d.len() {
+        fixed.push(d[i])
+        if d[i] == '.' && (i + 1 == d.len() || d[i + 1] < '0' || d[i + 1] > '9') { fixed.push('0') }
+    }
+    std.num.parse_f64_bytes(fixed) catch { std.Malformed { .. } => if power > 0 { std.f64.INFINITY } else { 0.0 } }
+}
+
+/// The number a text starts with, or 0.
+@inline
+fn number_of(d: [u8]) -> f64 {
+    let at: u64 = 0
+    while at < d.len() && is_blank(d[at]) { at += 1 }
+    number_at(d, at).0
+}
+
+/// The number that a text is, if it is nothing else.
+fn whole_number(d: [u8]) -> Option<f64> {
+    let at: u64 = 0
+    while at < d.len() && is_blank(d[at]) { at += 1 }
+    if at == d.len() || d[at] > '9' { return .None }
+    let (x, end) = number_at(d, at)
+    if end == at { return .None }
+    while end < d.len() && is_blank(d[end]) { end += 1 }
+    if end == d.len() { .Some(x) } else { .None }
+}
+
+const NINE18: f64 = 9.2e18
+
+/// A number as text: a whole one in full, any other by `how`.
+@inline
+fn push_number(mut out: std.bytes.Bytes, x: f64, how: Shape) {
+    if x > -NINE18 && x < NINE18 {
+        let n = x.to_i64()
+        if n.to_f64() == x {
+            if n >= 0 && n < 10 { out.push_byte('0' + n.to_u8()) } else { out.push_i64(n) }
+            return
+        }
+    } else if x == x.trunc() && x.is_finite() {
+        push_float(mut out, x, Spec { kind: 'g', precision: 30 })
+        return
+    }
+    if how.simple { push_six(mut out, x) } else { how.write_number(mut out, x) }
+}
+
+/// `%.6g`, the usual form.
+priv fn push_six(mut out: std.bytes.Bytes, x: f64) {
+    let a = x.abs()
+    // Six digits with the point among them. Where the last one is a close call, the long way decides.
+    if a >= 0.0001 && a < 999_999.0 {
+        let places: u64 = 5
+        let limit = 10.0
+        while a >= limit {
+            limit *= 10.0
+            places -= 1
+        }
+        while a < limit / 10.0 {
+            limit /= 10.0
+            places += 1
+        }
+        let scaled = a * TENS[places]
+        let n = scaled.to_u64()
+        let rest = scaled - n.to_f64()
+        if (rest < 0.499_999 || rest > 0.500_001) && scaled >= 100_000.0 && scaled < 999_999.0 {
+            if rest > 0.5 { n += 1 }
+            while places > 0 && n % 10 == 0 {
+                n /= 10
+                places -= 1
+            }
+            if x < 0.0 { out.push_byte('-') }
+            let unit: u64 = 1
+            for _i in 0..places { unit *= 10 }
+            out.push_u64(n / unit)
+            if places > 0 {
+                out.push_byte('.')
+                let part = n % unit
+                unit /= 10
+                while unit > 0 {
+                    out.push_byte('0' + (part / unit % 10).to_u8())
+                    unit /= 10
+                }
+            }
+            return
+        }
+    }
+    push_float(mut out, x, Spec { kind: 'g', precision: 6 })
+}
+
+/// One `%` of a format.
+@derive(Copy)
+struct Spec {
+    kind: u8
+    left: bool = false
+    plus: bool = false
+    space: bool = false
+    other: bool = false
+    zero: bool = false
+    width: u64 = 0
+    /// `NONE` if there is none.
+    precision: u64 = std.u64.MAX
+    /// A `*` takes them from the arguments.
+    star_width: bool = false
+    star_precision: bool = false
+}
+
+const NONE: u64 = std.u64.MAX
+
+enum Bit { Text { text: std.bytes.Bytes }, Spec { spec: Spec } }
+
+/// A format, taken apart. `needs` says how many arguments it takes.
+struct Shape { bits: Vec<Bit>, needs: u64, simple: bool, text: Vec<u8> }
+
+fn shape_of(d: [u8]) -> Shape fails { Stop } {
+    let s = Shape { bits: [], needs: 0, simple: std.bytes.eq(d, "%.6g"), text: d.to_vec() }
+    let text = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        if d[at] != '%' {
+            text.push_byte(d[at])
+            at += 1
+            continue
+        }
+        if at + 1 < d.len() && d[at + 1] == '%' {
+            text.push_byte('%')
+            at += 2
+            continue
+        }
+        let x = Spec { kind: 0 }
+        at += 1
+        while at < d.len() {
+            match d[at] {
+                '-' => x.left = true,
+                '+' => x.plus = true,
+                ' ' => x.space = true,
+                '#' => x.other = true,
+                '0' => x.zero = true,
+                _ => break,
+            }
+            at += 1
+        }
+        if at < d.len() && d[at] == '*' {
+            x.star_width = true
+            s.needs += 1
+            at += 1
+        }
+        while at < d.len() && d[at] >= '0' && d[at] <= '9' {
+            x.width = std.num.min<u64>(x.width * 10 + (d[at] - '0').to_u64(), 100_000_000)
+            at += 1
+        }
+        if at < d.len() && d[at] == '.' {
+            at += 1
+            x.precision = 0
+            if at < d.len() && d[at] == '*' {
+                x.star_precision = true
+                s.needs += 1
+                at += 1
+            }
+            while at < d.len() && d[at] >= '0' && d[at] <= '9' {
+                x.precision = std.num.min<u64>(x.precision * 10 + (d[at] - '0').to_u64(), 100_000_000)
+                at += 1
+            }
+        }
+        while at < d.len() && (d[at] == 'l' || d[at] == 'h' || d[at] == 'j' || d[at] == 'z' || d[at] == 'q' || d[at] == 'L') { at += 1 }
+        if at == d.len() { fail stop("a format ends inside a %") }
+        x.kind = if d[at] == 'i' { 'd' } else { d[at] }
+        if std.bytes.find_byte("dcsouxXeEfFgG", 0, 13, x.kind) == 13 { fail stop("a format has %${std.text.from_utf8_lossy([d[at]])}, which isn't supported") }
+        at += 1
+        s.needs += 1
+        if text.len() > 0 { s.bits.push(.Text { text: std.mem.take(mut text) }) }
+        s.bits.push(.Spec { spec: x })
+    }
+    if text.len() > 0 { s.bits.push(.Text { text: move text }) }
+    s
+}
+
+/// A number by a format like `CONVFMT`, which has one `%`.
+priv fn Shape.write_number(s: Shape, mut out: std.bytes.Bytes, x: f64) {
+    for b in s.bits {
+        match b {
+            .Text { text } => out.push_bytes(text.view_of()),
+            .Spec { spec } => push_spec(mut out, x, spec),
+        }
+    }
+}
+
+/// A number by one `%`, whatever kind of number that wants.
+fn push_spec(mut out: std.bytes.Bytes, x: f64, s: Spec) {
+    match s.kind {
+        'd' => {
+            let n = if x.is_nan() { 0i64 } else if x >= 9_223_372_036_854_775_807.0 { std.i64.MAX } else if x <= -9_223_372_036_854_775_808.0 { std.i64.MIN } else { x.to_i64() }
+            let minus = n < 0
+            let size = if minus { (-(n + 1)).to_u64() + 1 } else { n.to_u64() }
+            push_whole(mut out, minus, "", size, s)
+        }
+        'o' | 'u' | 'x' | 'X' => {
+            let n = if x.is_nan() { 0u64 } else if x >= 18_446_744_073_709_551_615.0 { std.u64.MAX } else if x < 0.0 { if x <= -9_223_372_036_854_775_808.0 { 1u64 << 63 } else { 0u64.wrapping_sub((-x).to_u64()) } } else { x.to_u64() }
+            push_whole(mut out, false, if s.other && n != 0 { if s.kind == 'x' { "0x" } else if s.kind == 'X' { "0X" } else { "" } } else { "" }, n, s)
+        }
+        _ => push_float(mut out, x, s),
+    }
+}
+
+fn pad(mut out: std.bytes.Bytes, b: u8, n: u64) { for _i in 0..n { out.push_byte(b) } }
+
+priv fn sign_of(minus: bool, s: Spec) -> str { if minus { "-" } else if s.plus { "+" } else if s.space { " " } else { "" } }
+
+priv fn push_whole(mut out: std.bytes.Bytes, minus: bool, front: str, n: u64, s: Spec) {
+    let digits = [0u8; 24]
+    let k: u64 = 24
+    let base: u64 = if s.kind == 'o' { 8 } else if s.kind == 'x' || s.kind == 'X' { 16 } else { 10 }
+    let rest = n
+    while rest > 0 {
+        k -= 1
+        let v = (rest % base).to_u8()
+        digits[k] = if v < 10 { '0' + v } else if s.kind == 'X' { 'A' + v - 10 } else { 'a' + v - 10 }
+        rest /= base
+    }
+    let sign = if s.kind == 'd' { sign_of(minus, s) } else { "" }
+    let least: u64 = if s.precision == NONE { 1 } else { s.precision }
+    if s.kind == 'o' && s.other { least = std.num.max<u64>(least, 24 - k + 1) }
+    let zeros = if least > 24 - k { least - (24 - k) } else { 0 }
+    let len = sign.len() + front.len() + zeros + 24 - k
+    let room = if s.width > len { s.width - len } else { 0 }
+    let fill = s.zero && !s.left && s.precision == NONE
+    if !s.left && !fill { pad(mut out, ' ', room) }
+    out.push_str(sign)
+    out.push_str(front)
+    pad(mut out, '0', zeros + (if fill { room } else { 0 }))
+    out.push_bytes(digits[k..24])
+    if s.left { pad(mut out, ' ', room) }
+}
+
+/// `%e`, `%f` and `%g`.
+priv fn push_float(mut out: std.bytes.Bytes, x: f64, s: Spec) {
+    let minus = x.to_bits() >> 63 == 1 && !x.is_nan()
+    let a = x.abs()
+    let big = s.kind == 'E' || s.kind == 'G' || s.kind == 'F'
+    let body = ""
+    if !x.is_finite() { body = if x.is_nan() { if big { "NAN" } else { "nan" } } else if big { "INF" } else { "inf" } } else {
+        let precision = if s.precision == NONE { 6 } else { s.precision }
+        if s.kind == 'f' || s.kind == 'F' {
+            body = fixed(a, precision)
+            if s.other && precision == 0 { body.push(".") }
+        } else if s.kind == 'e' || s.kind == 'E' { body = scientific(a, precision, big, s.other) } else {
+            if precision == 0 { precision = 1 }
+            let t = scientific(a, precision - 1, big, false)
+            let e = std.bytes.find_byte2(t, 0, t.len(), 'e', 'E')
+            let power = std.num.parse_i64(if t.byte(e + 1) == '+' { t[e + 2..] } else { t[e + 1..] }) ?? 0
+            let digits: Vec<u8> = []
+            for b in std.bytes.of_str(t[..e]) { if b != '.' { digits.push(b) } }
+            if !s.other { while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) } }
+            let line = std.bytes.Bytes.new()
+            if power < -4 || power >= precision.to_i64() {
+                line.push_byte(digits[0])
+                if digits.len() > 1 || s.other { line.push_byte('.') }
+                line.push_bytes(digits[1..])
+                line.push_str(t[e..])
+            } else if power < 0 {
+                line.push_str("0.")
+                pad(mut line, '0', (-power).to_u64() - 1)
+                line.push_bytes(digits)
+            } else {
+                let whole = power.to_u64() + 1
+                for i in 0..std.num.max<u64>(whole, digits.len()) {
+                    if i == whole { line.push_byte('.') }
+                    line.push_byte(if i < digits.len() { digits[i] } else { '0' })
+                }
+                if s.other && digits.len() <= whole { line.push_byte('.') }
+            }
+            body = line.to_str() ?? ""
+        }
+    }
+    let sign = sign_of(minus, s)
+    let len = sign.len() + body.len()
+    let room = if s.width > len { s.width - len } else { 0 }
+    let fill = s.zero && !s.left && x.is_finite()
+    if !s.left && !fill { pad(mut out, ' ', room) }
+    out.push_str(sign)
+    if fill { pad(mut out, '0', room) }
+    out.push_str(body)
+    if s.left { pad(mut out, ' ', room) }
+}
+
+/// Every digit of a number, and how many of them stand before the point (fewer than none, if zeros follow it).
+/// A number is a whole one times a power of 2, and so a longer whole one with the point somewhere in it.
+priv fn all_digits(a: f64) -> (Vec<u8>, i64) {
+    let bits = a.to_bits()
+    let power = (bits >> 52 & 0x7ff).to_i64()
+    let m = bits & 0xf_ffff_ffff_ffff
+    if power == 0 { power = 1 } else { m |= 1u64 << 52 }
+    power -= 1075
+    if m == 0 { return ([], 1) }
+    while m & 1 == 0 {
+        m >>= 1
+        power += 1
+    }
+    // Nine digits in each part, the lowest first.
+    let parts: Vec<u64> = [m % 1_000_000_000, m / 1_000_000_000]
+    let times: u64 = if power < 0 { 5 } else { 2 }
+    for _i in 0..power.abs().to_u64() {
+        let carry: u64 = 0
+        for k in 0..parts.len() {
+            let x = parts[k] * times + carry
+            parts[k] = x % 1_000_000_000
+            carry = x / 1_000_000_000
+        }
+        if carry > 0 { parts.push(carry) }
+    }
+    let digits: Vec<u8> = []
+    for k in 0..parts.len() {
+        let unit: u64 = 100_000_000
+        while unit > 0 {
+            let digit = (parts[parts.len() - 1 - k] / unit % 10).to_u8()
+            if digit > 0 || digits.len() > 0 { digits.push('0' + digit) }
+            unit /= 10
+        }
+    }
+    let before = digits.len().to_i64() + std.num.min<i64>(power, 0)
+    (digits, before)
+}
+
+/// Leaves `keep` digits, rounding a half to the even one. True if that took one more digit in front.
+priv fn round_to(mut digits: Vec<u8>, keep: i64) -> bool {
+    if keep >= digits.len().to_i64() { return false }
+    if keep < 0 {
+        digits.clear()
+        return false
+    }
+    let n = keep.to_u64()
+    let up = digits[n] > '5' || (digits[n] == '5' && (n + 1 < digits.len() && !all_zero(digits, n + 1) || n > 0 && digits[n - 1] & 1 == 1))
+    digits.truncate(n)
+    if !up { return false }
+    while n > 0 && digits[n - 1] == '9' {
+        digits[n - 1] = '0'
+        n -= 1
+    }
+    if n > 0 {
+        digits[n - 1] += 1
+        return false
+    }
+    // Nothing but nines: a 1 with as many zeros.
+    if digits.is_empty() { digits.push('1') } else {
+        digits[0] = '1'
+        digits.push('0')
+    }
+    true
+}
+
+priv fn all_zero(digits: [u8], from: u64) -> bool {
+    for i in from..digits.len() { if digits[i] != '0' { return false } }
+    true
+}
+
+/// `%f` without a sign, exact however many digits are asked for.
+priv fn fixed(a: f64, precision: u64) -> str {
+    if precision <= 15 && a < 1e15 { return std.text.fmt_f64_fixed_ties_even(a, precision) }
+    let (digits, before) = all_digits(a)
+    if round_to(mut digits, before + precision.to_i64()) { before += 1 }
+    let out = std.bytes.Bytes.new()
+    if before <= 0 { out.push_byte('0') }
+    for i in 0..std.num.max<i64>(before, 0) { out.push_byte(if i.to_u64() < digits.len() { digits[i.to_u64()] } else { '0' }) }
+    if precision > 0 {
+        out.push_byte('.')
+        for i in before..before + precision.to_i64() { out.push_byte(if i >= 0 && i.to_u64() < digits.len() { digits[i.to_u64()] } else { '0' }) }
+    }
+    out.to_str() ?? ""
+}
+
+/// `1.5e+03`, with two digits or more behind the `e`.
+priv fn scientific(a: f64, precision: u64, big: bool, point: bool) -> str {
+    let (digits, before) = all_digits(a)
+    if round_to(mut digits, precision.to_i64() + 1) { before += 1 }
+    let out = std.bytes.Bytes.new()
+    for i in 0..precision + 1 {
+        if i == 1 { out.push_byte('.') }
+        out.push_byte(if i < digits.len() { digits[i] } else { '0' })
+    }
+    if point && precision == 0 { out.push_byte('.') }
+    let power = before - 1
+    out.push_byte(if big { 'E' } else { 'e' })
+    out.push_byte(if power < 0 { '-' } else { '+' })
+    if power.abs() < 10 { out.push_byte('0') }
+    out.push_i64(power.abs())
+    out.to_str() ?? ""
+}

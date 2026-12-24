@@ -1,0 +1,204 @@
+/// Files and commands that a program reads from or writes to by itself.
+namespace gabawk
+
+pub bundle World = { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+
+/// How much is gathered before it is written, and how much is read at once.
+const FULL: u64 = 262_144
+
+/// The commands that run beside the program. Readers and sinks know theirs by its place here.
+struct Children { ins: Vec<std.sys.ReadPipeChild>, outs: Vec<std.sys.PipeChild> }
+
+fn Children.new() -> Children { Children { ins: Vec.new_linear<std.sys.ReadPipeChild>(), outs: Vec.new_linear<std.sys.PipeChild>() } }
+
+/// Something that is written to.
+struct Sink { name: std.bytes.Bytes, to: Target, text: std.bytes.Bytes, child: u64, broken: bool }
+
+/// Where text comes from.
+enum Origin {
+    Input,
+    /// A file, and how much of it was read.
+    File { path: str, at: u64 },
+    /// A command. `child` says which.
+    Command,
+    Over,
+}
+
+/// Something that is read record by record. `text` from `at` on is still to come.
+struct Reader { name: std.bytes.Bytes, from: Origin, child: u64, is_command: bool, text: std.bytes.Bytes, at: u64 }
+
+fn Reader.new(name: [u8], move from: Origin) -> Reader {
+    let is_command = from is .Command
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(name)
+    Reader { name: own, from: move from, child: NONE, is_command, text: std.bytes.Bytes.new(), at: 0 }
+}
+
+fn failed(why: str, name: [u8]) -> Stop { Stop { why: "${why} ${std.text.from_utf8_lossy(name)}" } }
+
+priv fn shell(command: [u8]) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = []
+    for a in ["/bin/sh", "-c"] {
+        let b = std.bytes.Bytes.new()
+        b.push_str(a)
+        argv.push(move b)
+    }
+    let last = std.bytes.Bytes.new()
+    last.push_bytes(command)
+    argv.push(move last)
+    std.sys.RawCommand.new(move argv)
+}
+
+priv fn like_ours(stdin: std.sys.StdinMode) -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true } }
+
+/// What a command ended with, as `system` and `close` tell it.
+priv fn code_of(e: std.sys.Exit) -> f64 {
+    match e {
+        .Code { code } => code.to_f64(),
+        .Signal { number } => 256.0 + number.to_f64(),
+        .Unknown => -1.0,
+    }
+}
+
+fn run_command(command: [u8]) -> f64 needs { World } {
+    let ran = try std.sys.run_raw_inherit(shell(command), like_ours(.Inherit))
+    if ran is .Ok(e) { code_of(e) } else { -1.0 }
+}
+
+fn open_command(command: [u8], mut c: Children) -> Option<Reader> needs { World } {
+    let child = std.sys.spawn_stdout_raw(shell(command), like_ours(.Inherit)) catch { std.sys.IoError { .. } => { return .None } }
+    let r = Reader.new(command, .Command)
+    r.child = c.ins.len()
+    c.ins.push(move child)
+    .Some(move r)
+}
+
+/// Opens a file to read. One that isn't a plain file, as a terminal or a pipe, is read by `cat` as it comes.
+fn open_file(name: [u8], mut c: Children) -> Option<Reader> needs { World } {
+    if std.bytes.eq(name, "-") || std.bytes.eq(name, "/dev/stdin") { return .Some(Reader.new(name, .Input)) }
+    let path = std.bytes.to_str(name) catch { std.Malformed { .. } => { return .None } }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => { return .None } }
+    if stat.kind is .Dir { return .None }
+    if stat.kind is .File {
+        let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => { return .None } }
+        std.sys.Fs.close_quiet(move fd)
+        return .Some(Reader.new(name, .File { path, at: 0 }))
+    }
+    let quoted = std.bytes.Bytes.new()
+    quoted.push_str("cat -- '")
+    quoted.push_str(path.replace("'", "'\\''"))
+    quoted.push_byte('\'')
+    let .Some(r) = open_command(quoted.view_of(), mut c) else { return .None }
+    r.is_command = false
+    r.name.clear()
+    r.name.push_bytes(name)
+    .Some(move r)
+}
+
+/// Gets more text. Says whether there was any.
+fn Reader.refill(mut r: Reader, mut c: Children) -> bool needs { World } fails { Stop } {
+    if r.at > 0 {
+        r.text.consume(r.at)
+        r.at = 0
+    }
+    let got: u64 = 0
+    match r.from {
+        .Input => {
+            r.text.reserve(FULL)
+            got = std.sys.Stdio.read_in(mut r.text) catch { std.sys.IoError { .. } => { fail failed("cannot read", "standard input") } }
+        }
+        .File { path, at } => {
+            let (name, from) = (path.clone(), at)
+            got = read_part(name, from, mut r.text) catch { std.sys.IoError { .. } => { fail failed("cannot read", name) } }
+            r.from = .File { path: name, at: from + got }
+        }
+        .Command => got = c.ins[r.child].read_some(mut r.text) catch { std.sys.IoError { .. } => 0 },
+        .Over => {}
+    }
+    got > 0
+}
+
+priv fn read_part(path: str, from: u64, mut text: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_at(fd, from, FULL, mut text)?
+}
+
+/// The next record, into `out`. Says whether there was one.
+fn Reader.next(mut r: Reader, how: Ending, mut work: gabsed.Work, mut out: std.bytes.Bytes, mut c: Children) -> bool needs { World } fails { Stop } {
+    let whole = false
+    loop {
+        if next_record(r.text.view_range(r.at, r.text.len()), 0, how, whole, mut work) is .Some((from, to, next)) {
+            out.clear()
+            out.push_bytes(r.text.view_range(r.at + from, r.at + to))
+            // After a paragraph more empty lines may follow. They are skipped with the next one.
+            r.at += next
+            return true
+        }
+        if whole { return false }
+        if !r.refill(mut c)? { whole = true }
+    }
+}
+
+/// Waits for the end of the command that a reader reads from. Those behind it move up.
+fn Children.close_in(mut c: Children, at: u64) -> f64 needs { World } {
+    match move c.ins.try_remove(at) {
+        .Some(child) => {
+            let e = try std.sys.ReadPipeChild.close(move child)
+            if e is .Ok(x) { code_of(x) } else { -1.0 }
+        }
+        .None => 0.0,
+    }
+}
+
+fn Children.close_out(mut c: Children, at: u64) -> f64 needs { World } {
+    match move c.outs.try_remove(at) {
+        .Some(child) => {
+            let e = try std.sys.PipeChild.close_exit(move child)
+            if e is .Ok(x) { code_of(x) } else { -1.0 }
+        }
+        .None => 0.0,
+    }
+}
+
+/// Ends what still runs.
+fn Children.close(move c: Children) needs { World } {
+    let Children { ins, outs } = move c
+    for x in move outs { let _ = try std.sys.PipeChild.close_exit(move x) }
+    for x in move ins { let _ = try std.sys.ReadPipeChild.close(move x) }
+}
+
+fn open_sink(name: [u8], to: Target, mut c: Children) -> Sink needs { World } fails { Stop } {
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(name)
+    let s = Sink { name: own, to, text: std.bytes.Bytes.new(), child: NONE, broken: false }
+    if to is .Command {
+        std.sys.Process.ignore_sigpipe()
+        let child = std.sys.spawn_stdin_raw(shell(name), like_ours(.Pipe)) catch { std.sys.IoError { .. } => { fail failed("cannot run", name) } }
+        s.child = c.outs.len()
+        c.outs.push(move child)
+        return s
+    }
+    if std.bytes.eq(name, "/dev/stderr") || std.bytes.eq(name, "/dev/stdout") || std.bytes.eq(name, "-") { return s }
+    let path = std.bytes.to_str(name) catch { std.Malformed { .. } => { fail failed("cannot write", name) } }
+    let fd = std.sys.Fs.open(path, if to is .File { .Truncate } else { .Append }) catch { std.sys.IoError { .. } => { fail failed("cannot write", name) } }
+    std.sys.Fs.close_quiet(move fd)
+    s
+}
+
+fn Sink.flush(mut s: Sink, mut c: Children) needs { World } fails { Stop } {
+    if s.text.is_empty() || s.broken { return }
+    let done = try {
+        if s.child != NONE {
+            // A command that has ended wants no more.
+            if (try c.outs[s.child].write_all(s.text.view_of())) is .Err(_) { s.broken = true }
+        } else if std.bytes.eq(s.name.view_of(), "/dev/stderr") { std.sys.Stdio.write_err_bytes(s.text.view_of())? } else {
+            let path = std.bytes.to_str(s.name.view_of()) ?? ""
+            let fd = std.sys.Fs.open(path, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, s.text.view_of())?
+        }
+    }
+    if done is .Err(_) { fail failed("cannot write", s.name.view_of()) }
+    s.text.clear()
+}

@@ -65,7 +65,7 @@ enum Step {
     Moved { slot: u32 },
     At { place: Place },
     Back { group: u32 },
-    /// Around the choices of a `|`.
+    /// Around the choices of a `|` and the rounds of a repeated group.
     Open,
     Close,
     Done,
@@ -97,12 +97,13 @@ pub struct Regex {
 pub struct Work {
     at: Vec<u64>
     priv best: Vec<u64>
-    /// How far each part of the pattern reached, in order. `OPEN` and `CLOSE` stand around the choices of a `|`.
+    /// How far each part of the pattern reached, in order. `OPEN` and `CLOSE` stand around the choices of a
+    /// `|` and the rounds of a repeated group.
     priv log: Vec<u64>
     priv best_log: Vec<u64>
     priv trail: Vec<(u32, u64)>
     priv todo: Vec<Later>
-    priv scratch: regex.Scratch
+    scratch: regex.Scratch
     /// A pattern had too many ways to match.
     lost: bool
     /// The text is many lines, and `^` and `$` stand for the ends of each.
@@ -684,6 +685,7 @@ priv fn Parser.write_steps(s: Parser, node: u32, mut out: Vec<Step>, mut slots: 
                 return
             }
             let (from, to) = s.inside(node)
+            out.push(.Open)
             for _i in 0..min {
                 if to > 0 { out.push(.Clear { from, to }) }
                 s.write_steps(node, mut out, mut slots)?
@@ -699,6 +701,7 @@ priv fn Parser.write_steps(s: Parser, node: u32, mut out: Vec<Step>, mut slots: 
                 out.push(.Moved { slot })
                 out.push(.Jump { to: top.to_u32() })
                 out[top] = .Split { other: out.len().to_u32() }
+                out.push(.Close)
                 return
             }
             let splits: Vec<u64> = []
@@ -709,6 +712,7 @@ priv fn Parser.write_steps(s: Parser, node: u32, mut out: Vec<Step>, mut slots: 
                 s.write_steps(node, mut out, mut slots)?
             }
             for k in splits { out[k] = .Split { other: out.len().to_u32() } }
+            out.push(.Close)
         }
     }
 }
@@ -856,8 +860,8 @@ fn Regex.walk(r: Regex, d: [u8], from: u64, end: u64, to: u64, mut w: Work) -> O
                 ok = at > w.at[slot.to_u64()]
                 if r.unsure { w.log.push(at) }
             }
-            .Open => w.log.push(OPEN),
-            .Close => {
+            .Open => if r.unsure { w.log.push(OPEN) }
+            .Close => if r.unsure {
                 w.log.push(CLOSE)
                 w.log.push(at)
             }
@@ -924,7 +928,7 @@ fn Regex.walk(r: Regex, d: [u8], from: u64, end: u64, to: u64, mut w: Work) -> O
 }
 
 /// Whether the way in `a` is the one POSIX wants rather than that in `b`: from the left, each part as long as it can be.
-/// What a `|` chose counts as one part.
+/// What a `|` chose counts as one part, and so do all rounds of a repeated group.
 priv fn better(a: Vec<u64>, b: Vec<u64>) -> bool {
     let x = parts(a)
     let y = parts(b)
@@ -938,9 +942,16 @@ priv fn parts(log: Vec<u64>) -> Vec<u64> {
     let i: u64 = 0
     while i < log.len() {
         if log[i] == OPEN { open.push(out.len()) } else if log[i] == CLOSE {
+            // How far the whole reached counts before what is inside.
             i += 1
-            out.truncate(open.pop() ?? 0)
-            out.push(log[i])
+            let from = open.pop() ?? 0
+            out.push(0)
+            let k = out.len() - 1
+            while k > from {
+                out[k] = out[k - 1]
+                k -= 1
+            }
+            out[from] = log[i]
         } else { out.push(log[i]) }
         i += 1
     }
