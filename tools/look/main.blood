@@ -113,38 +113,17 @@ priv fn is_binary(text: [u8]) -> bool {
     std.bytes.find_byte(text, 0, near, 0) < near
 }
 
-/// How much of a file is read at first. Most end before that.
-const FIRST: u64 = 65_536
-
-/// The whole of a file into `text`, which keeps its room for the next one. A file on a disk that gives less than it was
-/// asked for has ended, which saves asking again. `made_up` ones, as in /proc, are read until nothing more comes.
-priv fn read_file(path: str, made_up: bool, mut text: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
-    text.clear()
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let want = FIRST
-    loop {
-        // It reads no more than there is room for.
-        text.reserve(want)
-        let got = std.sys.Fs.read_some_max(fd, mut text, want)?
-        if got == 0 || (got < want && !made_up) { return }
-        want = std.num.min<u64>(want * 4, 16_777_216)
-    }
-}
-
 /// Searches the files below `roots` while the folders are still being read.
 pub fn search_all(roots: Vec<str>, all: bool, m: regex.Matcher, keep: u64, width: u64) -> Vec<Found> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
     let w = tree.Walk.new(roots, tree.Options { all, batch: 32, made_up: true })
-    let parts = std.tasks.run_workers(tree.workers()) { _i =>
-        let me = tree.Worker.new()
+    let parts = w.run() { _i =>
+        let me = w.worker()
         let mine: Vec<Found> = []
-        let text = std.bytes.Bytes.with_capacity(FIRST)
-        while w.next(mut me) { for f in me.files {
-            let path = me.path_of(f)
-            let read = try { read_file(path, me.made_up, mut text)?; true } catch { std.sys.IoError { .. } => false }
-            if !read { mine.push(Found { path, total: 0, hits: [], unreadable: true }) } else if !is_binary(text.view_of()) {
+        let text = std.bytes.Bytes.new()
+        while w.next(mut me) { while w.take(mut me) is .Some(f) {
+            if !me.read(f, mut text) { mine.push(Found { path: me.path_of(f), total: 0, hits: [], unreadable: true }) } else if !is_binary(text.view_of()) {
                 let (total, hits) = search(unmarked(text.view_of()), m, keep, width)
-                if total > 0 { mine.push(Found { path, total, hits, unreadable: false }) }
+                if total > 0 { mine.push(Found { path: me.path_of(f), total, hits, unreadable: false }) }
             }
         } }
         mine
@@ -254,7 +233,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             return 0
         }
         let roots = args.words[1..].to_vec()
-        for p in roots { let _ = std.sys.Fs.stat(p)? }
         if roots.is_empty() { roots.push(".") }
         let m = regex.Matcher.compile(regex_text(args.words[0], args.fixed, args.ignore_case), regex.CompileOptions { budget: .Runtime })?
         let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {

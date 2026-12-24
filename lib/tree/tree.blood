@@ -1,18 +1,23 @@
-/// Walks folders on all processors. Whoever uses it starts the workers, and each asks for one folder after the other:
+/// Walks folders on all processors. Every worker asks for one folder after the other:
 ///
 ///     let w = tree.Walk.new(roots, tree.Options {})
-///     let found = std.tasks.run_workers(tree.workers()) { _i =>
-///         let me = tree.Worker.new()
-///         while w.next(mut me) { for f in me.files { ... me.name(f) ... } }
+///     let found = w.run() { _i =>
+///         let me = w.worker()
+///         while w.next(mut me) { while w.take(mut me) is .Some(f) { ... me.name(f) ... } }
 ///     }
 ///     w.close()
 ///
+/// The first worker is alone until there is enough to do: a small tree is done before others would have started.
 /// A worker keeps the folders it finds, and gives half of them away when another has nothing to do.
 namespace tree
 
 /// A file in the folder that a worker holds. Its name is in the worker's `names`, with a zero byte behind it.
 @derive(Copy)
 pub struct Item { off: u32, len: u32, size: u64, changed: i64 }
+
+/// A folder in the one that a worker holds. Its name is in `names` too, with a slash behind it.
+@derive(Copy)
+pub struct Folder { off: u32, len: u32, number: u64 }
 
 pub struct Options {
     /// Also hidden and ignored files.
@@ -28,8 +33,12 @@ pub struct Options {
 /// Something to do: a folder to read, or files of one that is too large for one worker.
 ///
 /// `below` is where the part of the path starts that lies below the root.
-priv struct Job { path: str, below: u64, depth: u64, up: u64, rules: u64, files: Option<Batch> }
+priv struct Job { path: str, below: u64, depth: u64, number: u64, up: u64, rules: u64, files: Option<Batch> }
 priv struct Batch { names: std.bytes.Bytes, items: Vec<Item>, made_up: bool }
+
+/// What a folder holds, before the ignore rules.
+@derive(Copy)
+priv struct Entry { item: Item, folder: bool, hidden: bool }
 
 /// The ignore rules that hold in a folder, and whether it is in a git checkout.
 priv struct Rules { all: walk.RootIgnore, repo: bool }
@@ -42,33 +51,98 @@ pub linear struct Walk {
     priv idle: std.sync.Atomic<u64>
     priv rules: std.sync.Mutex<Vec<Rules>>
     priv numbers: std.sync.Atomic<u64>
+    /// Whether the first worker is no longer alone.
+    priv helped: std.sync.Atomic<bool>
     priv options: Options
 }
 
+///
+/// `take` gives the files one by one and lets others have the rest. Who needs them all at once goes through `files`.
 pub struct Worker {
     /// The folder at hand. Empty is the one the program runs in.
     path: str
     below: u64
-    /// Its number, counted from 1, and that of the folder it is in. Files that are given in parts have the same.
+    /// Its number, counted from 1, and that of the folder it is in, which is lower. Files that are given in parts have
+    /// the same.
     number: u64
     up: u64
     files: Vec<Item>
+    /// The folders in it. They come later, perhaps to other workers.
+    folders: Vec<Folder>
     names: std.bytes.Bytes
     made_up: bool
     /// Not all of the folder could be read.
     unreadable: bool
+    /// How many of `files` were taken.
+    priv taken: u64
+    /// The open folder that the files are in, or -1.
+    priv dir: i32
+    /// Whether no other worker has started, and about how much this one has done since: a byte read is 1.
+    priv alone: bool
+    priv done: u64
     priv mine: Vec<Job>
     priv rules: Vec<Option<Rules>>
     priv buffer: std.bytes.Bytes
-    priv raw: Vec<walk.RawDirItem>
+    priv raw: Vec<Entry>
+    priv bulk: Vec<walk.RawDirItem>
 }
 
-pub fn Worker.new() -> Worker { Worker { path: "", below: 0, number: 0, up: 0, files: [], names: std.bytes.Bytes.new(), made_up: false, unreadable: false, mine: [], rules: [], buffer: std.bytes.Bytes.new(), raw: [] } }
+priv fn Worker.new() -> Worker { Worker { path: "", below: 0, number: 0, up: 0, files: [], folders: [], names: std.bytes.Bytes.new(), made_up: false, unreadable: false, taken: 0, dir: -1, alone: false, done: 0, mine: [], rules: [], buffer: std.bytes.Bytes.new(), raw: [], bulk: [] } }
 
 pub fn Worker.name(w: Worker, f: Item) -> [u8] from { w } { w.names.view_range(f.off.to_u64(), f.off.to_u64() + f.len.to_u64()) }
 
 /// The path of a file, and from which byte on it lies below the root.
 pub fn Worker.path_of(w: Worker, f: Item) -> str { join(w.path, std.text.from_utf8_lossy(w.name(f))) }
+
+/// How much of a file is read at first. Most end before that.
+priv const FIRST: u64 = 65_536
+
+/// The whole of a file into `text`, which keeps its room for the next one. A file on a disk that gives less than it was
+/// asked for has ended, which saves asking again. Made up ones are read until nothing more comes. False: it can't be read.
+pub fn Worker.read(mut w: Worker, f: Item, mut text: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.os.Libc } {
+    text.clear()
+    try {
+        let fd = open(w, f)?
+        defer std.os.close_quiet(move fd)
+        let want = FIRST
+        loop {
+            // It reads no more than there is room for.
+            text.reserve(want)
+            let got = std.sys.Fs.read_some_max(fd, mut text, want)?
+            if got == 0 || (got < want && !w.made_up) { break }
+            want = std.num.min<u64>(want * 4, 16_777_216)
+        }
+        w.done += text.len() + A_FILE
+        true
+    } catch { std.os.Errno { .. } => false, std.sys.IoError { .. } => false }
+}
+
+/// From its open folder a file is found without going down the whole path again.
+priv fn open(w: Worker, f: Item) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let at = std.os.DirFd.from_raw(if w.dir >= 0 { w.dir } else { std.os.AT_FDCWD })
+    defer { let _ = std.os.DirFd.into_raw(move at) }
+    if w.dir >= 0 { at.open_file_at_in(w.names, f.off.to_u64(), f.len.to_u64())? } else {
+        let path = std.bytes.Bytes.new()
+        push_path(mut path, w, f)
+        at.open_at_bytes(path, std.os.O_RDONLY, 0)?
+    }
+}
+
+/// Adds the path of a file to a text, byte by byte as the system knows it.
+pub fn push_path(mut out: std.bytes.Bytes, w: Worker, f: Item) {
+    if w.path != "" {
+        out.push_str(w.path)
+        if !w.path.ends_with("/") { out.push_byte('/') }
+    }
+    out.push_bytes(w.name(f))
+}
+
+/// What opening a file, or reading a folder, costs beside reading so many bytes.
+priv const A_FILE: u64 = 30_000
+/// A worker that has done so much alone gets help if there is more to do.
+priv const ENOUGH: u64 = 3_000_000
+/// So many jobs that wait are worth help at once.
+priv const MANY: u64 = 12
 
 /// How many workers are worth it.
 pub fn workers() -> u64 needs { std.tasks.Tasks } { std.num.min<u64>(std.tasks.Tasks.width(), 16) }
@@ -76,31 +150,82 @@ pub fn workers() -> u64 needs { std.tasks.Tasks } { std.num.min<u64>(std.tasks.T
 /// A walk through `roots`. Those that are no folders are left out.
 pub fn Walk.new(roots: Vec<str>, move options: Options) -> Walk needs { std.sys.Fs } {
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
-    let rules: Vec<Rules> = []
+    let count: u64 = 0
     for root in roots {
         let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other }
         if !(kind is .Dir) { continue }
         let path: str = if root == "." { "" } else { root.clone() }
         let below = if path == "" { 0 } else if path.ends_with("/") { path.len() } else { path.len() + 1 }
-        let _ = jobs.send(Job { path, below, depth: 0, up: 0, rules: rules.len(), files: .None })
-        rules.push(root_rules(root, options.all))
+        count += 1
+        let _ = jobs.send(Job { path, below, depth: 0, number: count, up: 0, rules: 0, files: .None })
     }
-    let count = rules.len()
     if count == 0 { jobs.close() }
-    Walk { jobs, open: std.sync.Atomic.new<u64>(count), idle: std.sync.Atomic.new<u64>(0), rules: std.sync.Mutex.new(rules), numbers: std.sync.Atomic.new<u64>(1), options }
+    Walk { jobs, open: std.sync.Atomic.new<u64>(count), idle: std.sync.Atomic.new<u64>(0), rules: std.sync.Mutex.new<Vec<Rules>>([]), numbers: std.sync.Atomic.new<u64>(count + 1), helped: std.sync.Atomic.new<bool>(false), options }
 }
 
 pub fn Walk.close(move w: Walk) {
-    let Walk { jobs, open, idle, rules, numbers, options: _ } = move w
+    let Walk { jobs, open, idle, rules, numbers, helped, options: _ } = move w
     std.sync.Channel.release(move jobs)
     let _ = std.sync.Atomic.into_inner<u64>(move open)
     let _ = std.sync.Atomic.into_inner<u64>(move idle)
     let _ = std.sync.Atomic.into_inner<u64>(move numbers)
+    let _ = std.sync.Atomic.into_inner<bool>(move helped)
     let _ = std.sync.Mutex.into_inner(move rules)
 }
 
-/// Gives the worker its next folder. False says that there are no more.
+/// Runs workers until the walk is over and gives what each found.
+pub fn Walk.run<T: std.Portable>(w: Walk, work: |u64| -> T from {}) -> Vec<T> needs { std.tasks.Tasks } {
+    // Counts as a job of its own, so that the walk isn't over while the first worker may still give files away.
+    let _ = w.open.fetch_add(1, .AcqRel)
+    let out = [work(0)]
+    w.helped.store(true, .Release)
+    if w.open.fetch_sub(1, .AcqRel) > 1 { out.append_move(std.tasks.run_workers(workers(), work)) }
+    out
+}
+
+/// A worker for `run`.
+pub fn Walk.worker(w: Walk) -> Worker {
+    let me = Worker.new()
+    me.alone = !w.helped.load(.Acquire)
+    me
+}
+
+/// The worker's next file in its folder. One that is alone and has done enough leaves the rest to others.
+pub fn Walk.take(w: Walk, mut me: Worker) -> Option<Item> {
+    if me.taken >= me.files.len() { return .None }
+    if me.alone && me.done >= ENOUGH {
+        let n: u64 = 0
+        while me.files.len() > me.taken {
+            give_files(mut me, std.num.min<u64>(me.files.len() - me.taken, 8))
+            n += 1
+        }
+        let _ = w.open.fetch_add(n, .AcqRel)
+        return .None
+    }
+    me.taken += 1
+    .Some(me.files[me.taken - 1])
+}
+
+/// Makes a job of the last `n` files of the folder at hand.
+priv fn give_files(mut me: Worker, n: u64) {
+    let names = std.bytes.Bytes.new()
+    let items: Vec<Item> = []
+    for f in me.files[me.files.len() - n..] {
+        items.push(Item { off: names.len().to_u32(), len: f.len, size: f.size, changed: f.changed })
+        names.push_bytes(me.name(f))
+        names.push_byte(0)
+    }
+    me.files.truncate(me.files.len() - n)
+    me.mine.push(Job { path: me.path.clone(), below: me.below, depth: 1, number: me.number, up: me.up, rules: 0, files: .Some(Batch { names, items, made_up: me.made_up }) })
+}
+
+/// Gives the worker its next folder. False says that there are no more, or that others should go on.
 pub fn Walk.next(w: Walk, mut me: Worker) -> bool needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    leave(mut me)
+    if me.alone && !me.mine.is_empty() && (me.done >= ENOUGH || me.mine.len() >= MANY) {
+        while (try me.mine.pop()) is .Ok(j) { let _ = w.jobs.send(j) }
+        return false
+    }
     if me.mine.len() > 1 && w.idle.load(.Relaxed) > 0 {
         // The oldest are nearest to the root and lead to the most work.
         let keep: Vec<Job> = []
@@ -109,32 +234,41 @@ pub fn Walk.next(w: Walk, mut me: Worker) -> bool needs { std.sys.Fs, std.os.Lib
         while (try keep.pop()) is .Ok(j) { me.mine.push(j) }
     }
     let job: Option<Job> = try me.mine.pop()
+    if job is .None && me.alone {
+        job = w.jobs.try_recv().ok()
+        if job is .None { return false }
+    }
     if job is .None {
         let _ = w.idle.fetch_add(1, .AcqRel)
         job = try w.jobs.recv()
         let _ = w.idle.fetch_sub(1, .AcqRel)
     }
     let .Some(got) = move job else { return false }
-    let Job { path, below, depth, up, rules, files } = move got
+    let Job { path, below, depth, number, up, rules, files } = move got
     me.path = move path
     me.below = below
+    me.number = number
     me.up = up
+    me.folders.clear()
     me.unreadable = false
+    me.taken = 0
     match move files {
         .Some(b) => {
             let Batch { names, items, made_up } = move b
             me.names = move names
             me.files = move items
             me.made_up = made_up
-            me.number = up
         }
-        .None => {
-            me.number = w.numbers.fetch_add(1, .Relaxed)
-            read(w, mut me, depth, rules)
-        }
+        .None => read(w, mut me, depth, rules)
     }
     if w.open.fetch_sub(1, .AcqRel) == 1 { w.jobs.close() }
     true
+}
+
+/// Closes the folder at hand.
+priv fn leave(mut me: Worker) needs { std.os.Libc } {
+    if me.dir >= 0 { std.os.DirFd.close_quiet(std.os.DirFd.from_raw(me.dir)) }
+    me.dir = -1
 }
 
 /// Reads the folder at hand: its files stay with the worker, its folders become jobs.
@@ -143,36 +277,38 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
     me.files.clear()
     me.names.clear()
     me.raw.clear()
-    let found = walk.DirMeta { local_git: .None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    me.done += A_FILE
+    // The rules of a root are collected with those above it.
+    let root: Option<Rules> = .None
+    let found: Option<walk.DirMeta> = .None
     try {
         let dir = std.os.DirFd.open_dir(if me.path == "" { "." } else { me.path })?
-        defer std.os.DirFd.close_quiet(move dir)
+        defer me.dir = std.os.DirFd.into_raw(move dir)
         me.made_up = w.options.made_up && dir.is_linux_kernfs()
-        found = walk.list_dir_raw(dir, walk.RawListConfig { scan_ignore_dots: !all, sort_entries: false, files_and_dirs_only: true, nul_terminate: true, want_meta: w.options.sizes }, { _name => true }, mut me.buffer, mut me.names, mut me.raw)?
-        if w.options.sizes {
+        let dots = list(dir, mut me, !all, w.options.sizes)?
+        found = .Some(dots)
+        if depth == 0 && !all { root = .Some(root_rules(me.path, dir, dots)) }
+        if w.options.sizes && me.bulk.is_empty() {
             let st = std.sys.zero_stat()
             for x in mut me.raw {
-                if x.meta.present || !(x.kind is .File) { continue }
-                let asked: Option<()> = try dir.fstatat_in(me.names, x.off.to_u64(), x.len.to_u64(), mut st, std.os.AT_SYMLINK_NOFOLLOW)
+                if x.folder { continue }
+                let asked: Option<()> = try dir.fstatat_in(me.names, x.item.off.to_u64(), x.item.len.to_u64(), mut st, std.os.AT_SYMLINK_NOFOLLOW)
                 if asked is .None { me.unreadable = true } else {
                     let about = std.sys.stat_meta(st)
-                    x.meta.size = about.len
-                    x.meta.mtime_ns = about.modified.ns
+                    x.item.size = about.len
+                    x.item.changed = about.modified.ns
                 }
             }
         }
     } catch { std.os.Errno { .. } => me.unreadable = true }
-    // The rules of a root were collected with those above it.
-    let own = if all || depth == 0 { rules } else { rules_in(w, mut me, found, rules) }
+    if me.raw.is_empty() { return }
+    let own = if all { rules } else if depth > 0 { if found is .Some(dots) { rules_in(w, mut me, dots, rules) } else { rules } } else { add_rules(w, root ?? rules_of(walk.Ignore.empty(), false)) }
     if !all { have(w, mut me, own) }
-    let number = me.number
     let scratch = walk.EntryScratch.new()
-    let before = me.mine.len()
     let rel: [u8] = if me.below > me.path.len() { "" } else { me.path[me.below..me.path.len()] }
     for x in me.raw {
-        let folder = x.kind is .Dir
-        let from = x.off.to_u64()
-        let name = me.names.view_range(from, from + x.len.to_u64())
+        let folder = x.folder
+        let name = me.name(x.item)
         if !all {
             if folder && std.bytes.eq(name, ".git") { continue }
             let verdict: Option<bool> = if me.rules[own] is .Some(r) {
@@ -181,21 +317,59 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
             } else { .None }
             if verdict is .Some(true) || ((x.hidden || name[0] == '.') && !(verdict is .Some(false))) { continue }
         }
-        if folder { me.mine.push(Job { path: join(me.path, std.text.from_utf8_lossy(name)), below: me.below, depth: depth + 1, up: number, rules: own, files: .None }) } else { me.files.push(Item { off: x.off, len: x.len, size: x.meta.size, changed: x.meta.mtime_ns }) }
+        if folder { me.folders.push(Folder { off: x.item.off, len: x.item.len, number: 0 }) } else { me.files.push(x.item) }
+    }
+    let before = me.mine.len()
+    let number = if me.folders.is_empty() { 0 } else { w.numbers.fetch_add(me.folders.len(), .Relaxed) }
+    for f in mut me.folders {
+        f.number = number
+        number += 1
+        me.mine.push(Job { path: join(me.path, std.text.from_utf8_lossy(me.names.view_range(f.off.to_u64(), f.off.to_u64() + f.len.to_u64()))), below: me.below, depth: depth + 1, number: f.number, up: me.number, rules: own, files: .None })
     }
     let batch = w.options.batch
-    while batch > 0 && me.files.len() > batch * 2 {
-        let names = std.bytes.Bytes.new()
-        let items: Vec<Item> = []
-        for f in me.files[me.files.len() - batch..] {
-            items.push(Item { off: names.len().to_u32(), len: f.len, size: f.size, changed: f.changed })
-            names.push_bytes(me.name(f))
-            names.push_byte(0)
-        }
-        me.files.truncate(me.files.len() - batch)
-        me.mine.push(Job { path: me.path.clone(), below: me.below, depth, up: number, rules: own, files: .Some(Batch { names, items, made_up: me.made_up }) })
-    }
+    while batch > 0 && me.files.len() > batch * 2 { give_files(mut me, batch) }
     let _ = w.open.fetch_add(me.mine.len() - before, .AcqRel)
+}
+
+/// How much the system is asked for at once of what a folder holds. Few hold more.
+priv const LISTED: u64 = 32_768
+
+/// The files and folders in `dir`, and which ignore files are among them if it is asked for.
+priv fn list(dir: std.os.DirFd, mut me: Worker, dots: bool, sizes: bool) -> walk.DirMeta needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
+    me.bulk.clear()
+    if sizes && std.os.target_os() == 1 {
+        // macOS gives the sizes along with the names.
+        let found = walk.list_dir_raw(dir, walk.RawListConfig { scan_ignore_dots: dots, sort_entries: false, files_and_dirs_only: true, nul_terminate: true, want_meta: true }, { _name => true }, mut me.buffer, mut me.names, mut me.bulk)?
+        for x in me.bulk { if x.kind is .Dir {
+            let behind = me.names.slice_mut(x.off.to_u64() + x.len.to_u64(), x.off.to_u64() + x.len.to_u64() + 1)
+            behind[0] = '/'
+        } }
+        let all = true
+        for x in me.bulk {
+            all = all && (x.meta.present || !(x.kind is .File))
+            me.raw.push(Entry { item: Item { off: x.off, len: x.len, size: x.meta.size, changed: x.meta.mtime_ns }, folder: x.kind is .Dir, hidden: x.hidden })
+        }
+        if !all { me.bulk.clear() }
+        return found
+    }
+    let found = walk.DirMeta { local_git: .None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    let st = std.sys.zero_stat()
+    let at = std.os.DirCursor.new()
+    while at.read_chunk(dir, mut me.buffer, LISTED)? {
+        while at.next_in_chunk(me.buffer)? is .Some(e) {
+            let name = me.buffer.view_range(e.name_off, e.name_off + e.name_len)
+            let kind = walk.resolve_dirent_kind(dir, me.buffer, e, mut st)
+            if dots && name[0] == '.' {
+                if std.bytes.eq(name, ".git") { if !(kind is .Other) { found.local_git = .Some(kind) } } else if std.bytes.eq(name, ".gitignore") { found.has_gitignore = true } else if std.bytes.eq(name, ".ignore") { found.has_ignore = true } else if std.bytes.eq(name, ".rgignore") { found.has_rgignore = true }
+            }
+            if !(kind is .File | .Dir) { continue }
+            if me.names.len() + name.len() > std.u32.MAX.to_u64() { fail std.os.Errno { code: std.os.ENOMEM } }
+            me.raw.push(Entry { item: Item { off: me.names.len().to_u32(), len: name.len().to_u32(), size: 0, changed: 0 }, folder: kind is .Dir, hidden: e.hidden })
+            me.names.push_bytes(name)
+            me.names.push_byte(if kind is .Dir { '/' } else { 0 })
+        }
+    }
+    found
 }
 
 /// The number of the rules that hold in the folder at hand: those of the folder above, or new ones if it adds any.
@@ -214,6 +388,10 @@ priv fn rules_in(w: Walk, mut me: Worker, found: walk.DirMeta, above: u64) -> u6
     if found.has_gitignore && repo { load(mut r, me.path, rel, ".gitignore", .Gitignore) }
     if found.has_ignore { load(mut r, me.path, rel, ".ignore", .Ignore) }
     if found.has_rgignore { load(mut r, me.path, rel, ".rgignore", .Rgignore) }
+    add_rules(w, r)
+}
+
+priv fn add_rules(w: Walk, r: Rules) -> u64 {
     w.rules.with { mut list =>
         list.push(r.clone())
         list.len() - 1
@@ -231,13 +409,11 @@ priv fn have(w: Walk, mut me: Worker, number: u64) {
 priv fn rules_of(move ignore: walk.Ignore, repo: bool) -> Rules { Rules { all: walk.RootIgnore { root: ignore, global: walk.Ignore.empty(), custom: walk.Ignore.empty(), in_repo: repo }, repo } }
 
 /// The rules above and in the folder a search starts in, as the library's own walk collects them.
-priv fn root_rules(root: str, all: bool) -> Rules needs { std.sys.Fs } {
-    if all { return rules_of(walk.Ignore.empty(), false) }
-    let opts = walk.Options.new([root.clone()])
-    opts.max_depth = 1
-    let w = walk.Walk.new(opts)
-    let _ = w.next()
-    rules_of(w.ig.clone(), w.repo)
+priv fn root_rules(path: str, dir: std.os.DirFd, found: walk.DirMeta) -> Rules needs { std.sys.Fs, std.os.Libc } {
+    let errors: Vec<str> = []
+    let r = walk.build_root_ignore_options(if path == "" { "." } else { path }, dir, found, .RepoOnly, .None, walk.IgnoreOptions {}, mut errors)
+    let repo = r.in_repo
+    rules_of(r.root.clone(), repo)
 }
 
 priv fn load(mut r: Rules, folder: str, rel: str, name: str, tier: walk.Tier) needs { std.sys.Fs } {
@@ -256,10 +432,10 @@ pub fn files(roots: Vec<str>, all: bool) -> Vec<File> needs { std.sys.Fs, std.os
     let out: Vec<File> = []
     for root in roots { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))) is .Ok(s) { if s.kind is .File { out.push(File { path: root.clone(), below: 0 }) } } }
     let w = Walk.new(roots, Options { all })
-    let parts = std.tasks.run_workers(workers()) { _i =>
-        let me = Worker.new()
+    let parts = w.run() { _i =>
+        let me = w.worker()
         let mine: Vec<File> = []
-        while w.next(mut me) { for f in me.files { mine.push(File { path: me.path_of(f), below: me.below }) } }
+        while w.next(mut me) { while w.take(mut me) is .Some(f) { mine.push(File { path: me.path_of(f), below: me.below }) } }
         mine
     }
     w.close()

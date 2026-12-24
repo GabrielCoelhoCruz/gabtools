@@ -35,7 +35,7 @@ priv struct Folder { number: u64, up: u64, path: str, size: u64 }
 /// Reads a tree and adds every file to all folders above it. Of the files, it keeps the `keep` largest.
 pub fn measure(root: str, keep: u64) -> Total needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
     let w = tree.Walk.new([root.clone()], tree.Options { all: true, sizes: true })
-    let shares = std.tasks.run_workers(tree.workers()) { _i => weigh_some(w, keep) }
+    let shares = w.run() { _i => weigh_some(w, keep) }
     w.close()
     let t = Total { folders: [], files: [], size: 0, count: 0, unreadable: 0 }
     let above: Vec<u64> = []
@@ -70,7 +70,7 @@ pub fn measure(root: str, keep: u64) -> Total needs { std.sys.Fs, std.os.Libc, w
 
 priv fn weigh_some(w: tree.Walk, keep: u64) -> Share needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
     let s = Share { folders: [], files: [], count: 0, unreadable: 0 }
-    let me = tree.Worker.new()
+    let me = w.worker()
     // No file up to this size can be among the largest.
     let least: u64 = if keep > 0 { 0 } else { std.u64.MAX }
     while w.next(mut me) {
