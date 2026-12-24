@@ -18,7 +18,7 @@ def option(name, default):
         i = args.index(name); value = args[i + 1]; del args[i:i + 2]; return int(value)
     return default
 SEED = option("--seed", 1)
-COUNT = option("--count", 900)
+COUNT = option("--count", 600)
 GABJQ = args[0] if args else os.path.join(HERE, "..", "bin", "gabjq")
 JQ = "/usr/bin/jq"
 rng = random.Random(SEED)

@@ -16,6 +16,7 @@ pub fn mean(v: Vec<f64>) -> f64 {
 
 /// How one command compares with another: how many times as long it takes, and the range in which that lies. With too
 /// few rounds no range can be given.
+@derive(Copy)
 pub struct Verdict { ratio: f64, range: Option<(f64, f64)> }
 
 /// If the range holds 1, the difference is within the noise.
