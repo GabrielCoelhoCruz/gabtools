@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gabtools numbers</title>
+<style>
+:root { color-scheme: light dark; --bg: #fff; --ink: #191919; --soft: #666; --line: #e4e4e0; --mine: #257de0; --other: #c2c2be }
+@media (prefers-color-scheme: dark) { :root { --bg: #141414; --ink: #f0f0f0; --soft: #a3a3a3; --line: #2e2e2e; --mine: #338ced; --other: #5a5a5a } }
+* { box-sizing: border-box; margin: 0 }
+body { background: var(--bg); color: var(--ink); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; max-width: 1000px; margin: auto; padding: 48px 16px 64px }
+h1 { font-size: 16px; font-weight: 600 }
+.hero { font-size: clamp(64px, 14vw, 128px); font-weight: 700; line-height: 1; letter-spacing: -.04em; margin: 32px 0 8px }
+.lead { font-size: 20px; max-width: 34em }
+.score { color: var(--soft); margin-top: 8px }
+nav:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px 20px; border-bottom: 1px solid var(--line); margin: 48px 0 28px }
+button { font: inherit; color: var(--soft); background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 0; margin-bottom: -1px; cursor: pointer }
+button:hover { color: var(--ink) }
+button[aria-selected=true] { color: var(--ink); font-weight: 600; border-color: var(--mine) }
+button:focus-visible { outline: 2px solid var(--mine); outline-offset: 2px }
+section { margin-bottom: 40px }
+.js h2 { display: none }
+h2 { font-size: 20px; margin-bottom: 12px }
+.n { color: var(--soft); margin-bottom: 20px }
+.g { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); gap: 32px 48px }
+h3 { font-size: 15px; font-weight: 600 }
+.v { color: var(--soft); font-size: 13px; margin-bottom: 8px }
+.r { display: grid; grid-template-columns: 76px 1fr 64px; gap: 8px; align-items: center; font-size: 13px; line-height: 22px; color: var(--soft) }
+.r b { display: block; height: 14px; border-radius: 0 3px 3px 0; background: var(--other) }
+.r em { font-style: normal; text-align: right; font-variant-numeric: tabular-nums }
+.me { color: var(--ink); font-weight: 600 }
+.me b { background: var(--mine) }
+footer { border-top: 1px solid var(--line); padding-top: 20px; margin-top: 48px; color: var(--soft); font-size: 13px }
+</style>
+<body>
+<h1>gabtools</h1>
+<p class="hero">{{best}}×</p>
+<p class="lead">faster than ripgrep at searching a 45 MB log.</p>
+<p class="score">{{score}}</p>
+<nav role="tablist" aria-label="Kinds of jobs" hidden>{{tabs}}</nav>
+<main>{{panels}}</main>
+<footer>24 December 2026, a Linux server with 12 cores, medians of 9 rounds in which the programs took turns. Every answer was compared. “Blood repo” is the tools in Blood's own repository. “Maria” is github.com/maria-rcks. Shorter is better. Hold the pointer over a bar for its fastest and slowest run.</footer>
+</body>
+<script>
+const tabs = [...document.querySelectorAll('[role=tab]')], panels = [...document.querySelectorAll('[role=tabpanel]')]
+const show = (n) => tabs.forEach((t, i) => { t.setAttribute('aria-selected', i === n); t.tabIndex = i === n ? 0 : -1; panels[i].hidden = i !== n })
+tabs.forEach((t, i) => {
+  t.onclick = () => show(i)
+  t.onkeydown = (e) => { const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (d) { const n = (i + d + tabs.length) % tabs.length; show(n); tabs[n].focus() } }
+})
+document.documentElement.classList.add('js'); document.querySelector('nav').hidden = false; show(0)
+</script>
+</html>

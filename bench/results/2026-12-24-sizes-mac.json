@@ -1,0 +1,47 @@
+{
+ "look": {
+  "mine": 1641985,
+  "usual": 6589088,
+  "name": "rg"
+ },
+ "files": {
+  "mine": 1013730,
+  "usual": 3020288,
+  "name": "fd"
+ },
+ "jslook": {
+  "mine": 598291,
+  "usual": 734352,
+  "name": "jq"
+ },
+ "gsh": {
+  "mine": 401200,
+  "usual": 667584,
+  "name": "bash"
+ },
+ "nums": {
+  "mine": 814785,
+  "usual": 154112,
+  "name": "awk"
+ },
+ "dif": {
+  "mine": 730512,
+  "usual": 122176,
+  "name": "diff"
+ },
+ "weigh": {
+  "mine": 848034,
+  "usual": 69968,
+  "name": "du"
+ },
+ "shrink": {
+  "mine": 797251,
+  "usual": 89376,
+  "name": "gzip"
+ },
+ "fetch": {
+  "mine": 1758290,
+  "usual": 272624,
+  "name": "curl"
+ }
+}

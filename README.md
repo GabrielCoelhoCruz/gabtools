@@ -39,43 +39,14 @@ Each tool has `--help`.
 
 ## Numbers
 
-### Against the Blood repository's tools and Maria's
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
+  <img src="docs/numbers-light.svg" width="760" alt="Bars for eight jobs. gabtools is fastest at searching a 45 MB file, 8.9 ms beside 22.2 ms for ripgrep, at statistics of a column, the shape of 200,000 records and counting equal lines. The Blood repository's tools are faster at searching a folder, diff and sorting, and Maria's shell is faster at counting to 300,000.">
+</picture>
 
-Wall time in ms, medians of 9 rounds in which the sides took turns, 24 December 2026, on a 12-core Linux server. All were built with Blood 0.0.20. "Site" is the tools in Blood's own repository, such as `bgrep`, `bsort` and `bjq`. "Maria" is [Maria's tools](https://github.com/maria-rcks). "Usual" is `rg`, `fd`, `jq`, `mawk`, bash and GNU's tools. "Mine before" is gabtools the day before. Every answer was compared.
+Fastest in 9 of 29 jobs, level in 1, behind in 19. [All numbers](docs/numbers.md), or open `docs/index.html` in a browser.
 
-| Job | Usual | Site | Maria | Mine before | Mine |
-|---|---|---|---|---|---|
-| search a folder, many hits | 42.1 | 43.1 | 213 | 60.3 | 43.6 |
-| search a folder, few hits | 37.4 | 34.2 | 207 | 64.7 | 40.6 |
-| search a folder, pattern | 35.2 | 33.2 | 191 | 54.2 | 39.9 |
-| search a 45 MB file | 22.2 | 20.7 | 12.7 | 52.4 | 8.9 |
-| find by name | 18.3 | 9.8 | 12.7 | 17.6 | 17.5 |
-| count equal lines, 300 kinds | 232 | 98.2 | 128 | 35.7 | 12.6 |
-| count equal lines, all differ | 750 | 910 | 399 | 1,509 | 209 |
-| statistics of a column | 410 | 360 | - | 482 | 66.4 |
-| shape of 200,000 records | 15,867 | 2,472 | - | 266 | 242 |
-| diff, 200,000 lines | 111 | 13.9 | 33.9 | 32.1 | 15.1 |
-| sort words | 329 | 55.7 | 205 | 911 | 85.1 |
-| sort a log | 317 | 91.0 | 256 | 1,702 | 109 |
-| sort by number | 415 | 56.4 | 255 | 1,152 | 93.3 |
-| count words | 62.8 | 9.8 | 11.9 | 66.4 | 11.5 |
-| count lines | 10.1 | 8.0 | 9.1 | 15.6 | 7.5 |
-| uniq -c | 127 | - | 75.6 | 91.8 | 38.6 |
-| cut a field | 97.6 | - | 45.1 | 106 | 31.2 |
-| cat | 69.2 | - | 61.4 | 100 | 72.9 |
-| last 1,000 lines | 1.1 | - | 0.6 | 1.3 | 1.1 |
-| first 10 lines | 1.1 | - | 0.6 | 1.1 | 1.0 |
-| sha256 | 38.4 | 32.9 | 34.2 | 56.7 | 37.2 |
-| git summary | 26.9 | - | 30.0 | 21.8 | 21.9 |
-| folder sizes | 114 | 30.1 | - | 53.7 | 41.9 |
-| shell: start | 2.8 | - | 1.3 | 1.3 | 1.6 |
-| shell: count to 300,000 | 1,255 | - | 84.9 | 430 | 118 |
-| shell: read 20,000 lines | 152 | - | 11.4 | 182 | 20.6 |
-| shell: start 300 programs | 385 | - | 301 | 310 | 309 |
-| shell: 300 pipes | 537 | - | 332 | 341 | 337 |
-| shell: 3,000 $(echo) | 2,289 | - | 3.6 | 278 | 5.4 |
-
-Many of these run on all cores, so they use more processor time than a tool on one core. `bench/results` has both times and the range. Maria's tools start faster because they are linked without a C library to load, which macOS doesn't allow. `bsort` stays ahead at sorting. Maria's tools don't run on macOS, so this race needs Linux: `bench/three.py`.
+A Linux server with 12 cores, 24 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. "Maria" is [Maria's tools](https://github.com/maria-rcks), which don't run on macOS. They start faster because they are linked without a C library to load, which macOS doesn't allow. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core.
 
 ### On a Mac
 
@@ -108,4 +79,4 @@ Apple M5 Pro, medians of 5, on a busy machine (load 33 to 48):
 
 ## Work on it
 
-`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), `bench/gsh_check.py` and `bench/tree_check.py FOLDER`. `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` lists folders.
+`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), `bench/gsh_check.py` and `bench/tree_check.py FOLDER`. `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` lists folders. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.

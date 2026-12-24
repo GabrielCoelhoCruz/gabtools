@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Draws the numbers in bench/results: docs/numbers-{light,dark}.svg, docs/numbers.md and docs/index.html.
+
+chart.py [RACE.json]    The race comes from three.py --json, the sizes from sizes.py.
+"""
+import json, sys
+from html import escape as esc
+from pathlib import Path
+R = Path(__file__).resolve().parent.parent; D = R/'docs'; B = R/'bench/results'
+RACE = json.loads(Path(sys.argv[1] if len(sys.argv) > 1 else B/'2026-12-24-after.json').read_text())
+ROUGH = json.loads((B/'2026-12-23-mac-rough.json').read_text()); SIZES = json.loads((B/'2026-12-24-sizes-mac.json').read_text())
+TIE = 1.03  # closer than this is level
+
+# job: (my tool, the usual one). Every job of the race has to be in one group.
+GROUPS = {
+ 'Grep': {'search a 45 MB file': ('look', 'ripgrep'), 'search a folder, many hits': ('look', 'ripgrep'), 'search a folder, few hits': ('look', 'ripgrep'), 'search a folder, pattern': ('look', 'ripgrep'), 'find by name': ('files', 'fd')},
+ 'Tools': {'count equal lines, 300 kinds': ('tally', 'GNU'), 'count equal lines, all differ': ('tally', 'GNU'), 'diff, 200,000 lines': ('dif', 'GNU'), 'sort words': ('core', 'GNU'), 'sort a log': ('core', 'GNU'), 'count words': ('core', 'GNU'), 'count lines': ('core', 'GNU'), 'uniq -c': ('core', 'GNU'), 'cut a field': ('core', 'GNU'), 'cat': ('core', 'GNU'), 'last 1,000 lines': ('core', 'GNU'), 'first 10 lines': ('core', 'GNU'), 'sha256': ('core', 'GNU'), 'git summary': ('gitlook', 'git'), 'folder sizes': ('weigh', 'GNU')},
+ 'JSON': {'shape of 200,000 records': ('jslook', 'jq')},
+ 'Floats': {'statistics of a column': ('nums', 'mawk'), 'sort by number': ('core', 'GNU')},
+ 'Shell': {'shell: start': ('gsh', ''), 'shell: count to 300,000': ('gsh', ''), 'shell: read 20,000 lines': ('gsh', ''), 'shell: start 300 programs': ('gsh', ''), 'shell: 300 pipes': ('gsh', ''), 'shell: 3,000 $(echo)': ('gsh', '')},
+}
+FRONT = ['search a 45 MB file', 'search a folder, pattern', 'statistics of a column', 'shape of 200,000 records', 'diff, 200,000 lines', 'sort words', 'count equal lines, all differ', 'shell: count to 300,000']
+assert sorted(j for g in GROUPS.values() for j in g) == sorted(RACE), 'GROUPS and the race have different jobs'
+NAMES = {'site': 'Blood repo', 'maria': 'Maria', 'bash': 'bash', 'dash': 'dash'}
+
+def ms(x): return f'{x/1000:.1f} s' if x >= 1000 else f'{x:.0f} ms' if x >= 100 else f'{x:.1f} ms'
+def mb(x): return f'{x/1e6:.1f} MB' if x >= 1e6 else f'{x/1e3:.0f} KB'
+def title(j): j = j.removeprefix('shell: '); return j if j.split()[0] in ('uniq', 'cat', 'sha256') else j[0].upper()+j[1:]
+def bars(rows, mine, usual):  # [(name, value, is mine, range)], fastest first
+    return sorted(((mine if s == 'mine' else NAMES.get(s, usual), x['median'], s == 'mine', f"{ms(x['min'])} to {ms(x['max'])}" if 'min' in x else '') for s, x in rows.items()), key=lambda b: b[1])
+def against(b):  # my place beside the best other: ('faster' | 'level' | 'slower', factor, its name)
+    m = next(x[1] for x in b if x[2]); n, o = min(((x[0], x[1]) for x in b if not x[2]), key=lambda x: x[1]); f = max(o/m, m/o)
+    return ('level' if f <= TIE else 'faster' if m < o else 'slower'), f, n
+def verdict(b): w, f, n = against(b); return f'level with {n}' if w == 'level' else f'{f:.2f}x {w} than {n}'
+ALL = {j: bars(RACE[j], *names) for g in GROUPS.values() for j, names in g.items()}
+W = [against(b)[0] for b in ALL.values()]
+SCORE = f"Fastest in {W.count('faster')} of {len(W)} jobs, level in {W.count('level')}, behind in {W.count('slower')}."
+
+def svg(ink, soft, mine, other):
+    out, y0, y = [], 0, [0, 0]
+    for i, j in enumerate(FRONT):
+        c = i % 2; x = c*402; y0 = y[c]; b = ALL[j]; top = max(v[1] for v in b)
+        out.append(f'<text x="{x}" y="{y0+13}" font-size="15" font-weight="600" fill="{ink}">{esc(j[0].upper()+j[1:])}</text>')
+        for k, (n, v, me, _) in enumerate(b):
+            t = y0+26+k*21; w = max(3, v/top*205); q = min(3, w/2); a = f'fill="{ink}" font-weight="600"' if me else f'fill="{soft}"'
+            out.append(f'<text x="{x}" y="{t+11}" font-size="13" {a}>{esc(n)}</text><path fill="{mine if me else other}" d="M{x+82},{t}h{w-q:.1f}a{q:.1f},{q:.1f} 0 0 1 {q:.1f},{q:.1f}v{14-2*q:.1f}a{q:.1f},{q:.1f} 0 0 1 -{q:.1f},{q:.1f}h-{w-q:.1f}z"/><text x="{x+82+w+7:.1f}" y="{t+11}" font-size="13" {a}>{ms(v)}</text>')
+        y[c] = y0+26+len(b)*21+22
+        if c: y = [max(y)]*2
+    return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 {max(y)-22}" font-family="-apple-system,BlinkMacSystemFont,\'Segoe UI\',Helvetica,Arial,sans-serif">'+''.join(out)+'</svg>\n'
+
+def markdown():
+    o = ['# All numbers', '', '<!-- bench/chart.py writes this file. -->', '',
+     '24 December 2026, a Linux server with 12 cores, everything built with Blood 0.0.20. Wall time in ms, the median of 9 rounds in which the programs took turns. Every answer was compared.', '',
+     '- **Blood repo**: the tools in [Blood\'s own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.', '- **Maria**: [Maria\'s tools](https://github.com/maria-rcks).', '- **Usual**: ripgrep, fd, jq, mawk, git and GNU\'s tools.', '',
+     'The last column compares with the fastest of the others. Within 3 in 100 counts as level.', '', f'**{SCORE}**', '',
+     'Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.', '', 'To repeat it: `bench/three.py --json FILE`, then `bench/chart.py FILE`.', '']
+    num = lambda r, s: f"{r[s]['median']:,.1f}" if s in r else '-'
+    for g, jobs in GROUPS.items():
+        sides = ['mine', 'bash', 'dash', 'maria'] if g == 'Shell' else ['mine', 'usual', 'site', 'maria']
+        o += [f'## {g}', '', '| Job | gabtools | '+' | '.join({'usual': 'Usual', **NAMES}[s] for s in sides[1:])+' | Against the best other |', '|---|--:|--:|--:|--:|---|']
+        o += [f"| {title(j)}, `{t[0]}` | "+' | '.join(num(RACE[j], s) for s in sides)+f' | {verdict(ALL[j])} |' for j, t in jobs.items()]+['']
+    o += ['## Zlib and images', '', 'Rough: 23 December 2026 on an Apple M5 Pro that was very busy (load 45 to 100). Not in the count above.', '', '| Job | gabtools | Usual |', '|---|--:|--:|']
+    o += [f"| {title(j)} | {x['mine']['median']:,} | {x['usual']['median']:,} ({u}) |" for (j, x), u in zip(ROUGH.items(), ('gzip', 'sips'))]
+    o += ['', '## Size', '', 'The program file on an Apple M5 Pro, only the part for its processor. Shared libraries don\'t count, and most of the usual programs do more.', '', '| Tool | Size | Beside | Its size |', '|---|--:|---|--:|']
+    return '\n'.join(o+[f"| `{m}` | {mb(x['mine'])} | `{x['name']}` | {mb(x['usual'])} |" for m, x in SIZES.items()])+'\n'
+
+def card(name, b, show, note):
+    top = max(v[1] for v in b)
+    return f'<article><h3>{esc(name)}</h3><p class="v">{esc(note)}</p>'+''.join(f'<div class="r{" me" if me else ""}"'+(f' title="{esc(r)}"' if r else '')+f'><span>{esc(n)}</span><i><b style="width:{max(.8, v/top*100):.1f}%"></b></i><em>{show(v)}</em></div>' for n, v, me, r in b)+'</article>'
+def page():
+    tabs = {g: ('', [card(title(j), ALL[j], ms, verdict(ALL[j])) for j in jobs]) for g, jobs in GROUPS.items()}
+    rough = 'A rough number, from a Mac that was very busy. Not in the count at the top.'
+    for g, (j, x), names in zip(('Zlib', 'Images'), ROUGH.items(), (('shrink', 'gzip'), ('img', 'sips'))): b = bars(x, *names); tabs[g] = (rough, [card(title(j), b, ms, verdict(b))])
+    def sized(m, x): b = sorted([(m, x['mine'], True, ''), (x['name'], x['usual'], False, '')], key=lambda b: b[1]); w, f, n = against(b); return card(f"{m} and {x['name']}", b, mb, f'same size as {n}' if w == 'level' else f"{f:.2f}x {'smaller' if w == 'faster' else 'larger'} than {n}")
+    tabs['Size'] = ("The program file on an Apple M5 Pro. Shared libraries don't count, and most of the usual programs do more.", [sized(m, x) for m, x in SIZES.items()])
+    r = RACE['search a 45 MB file']; best = f"{r['usual']['median']/r['mine']['median']:.2f}"
+    nav = ''.join(f'<button role="tab" id="t{i}" aria-controls="p{i}">{g}</button>' for i, g in enumerate(tabs))
+    body = ''.join(f'<section role="tabpanel" id="p{i}" aria-labelledby="t{i}"><h2>{g}</h2>'+(f'<p class="n">{n}</p>' if n else '')+f'<div class="g">{"".join(c)}</div></section>' for i, (g, (n, c)) in enumerate(tabs.items()))
+    return (R/'bench/page.html').read_text().replace('{{best}}', best).replace('{{score}}', SCORE).replace('{{tabs}}', nav).replace('{{panels}}', body)
+
+D.mkdir(exist_ok=True)
+(D/'numbers-light.svg').write_text(svg('#191919', '#666666', '#257de0', '#c2c2be')); (D/'numbers-dark.svg').write_text(svg('#f0f0f0', '#a3a3a3', '#338ced', '#5a5a5a'))
+(D/'numbers.md').write_text(markdown()); (D/'index.html').write_text(page())
+print(SCORE)

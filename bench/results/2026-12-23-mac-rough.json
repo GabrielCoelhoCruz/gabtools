@@ -1,0 +1,4 @@
+{
+ "pack a 20 MB log": {"usual": {"median": 7092}, "mine": {"median": 1815}},
+ "4000x3000 PNG to a small JPEG": {"usual": {"median": 1981}, "mine": {"median": 1624}}
+}
