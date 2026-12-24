@@ -53,5 +53,15 @@
   "mine": 831313,
   "usual": 5462370,
   "name": "fzf"
+ },
+ "gabcat": {
+  "mine": 1031459,
+  "usual": 6430352,
+  "name": "bat"
+ },
+ "gabsql": {
+  "mine": 1311331,
+  "usual": 1635552,
+  "name": "sqlite3"
  }
 }
