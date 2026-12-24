@@ -52,10 +52,10 @@ Each tool has `--help`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs. gabtools is fastest at searching a 36 MB file, 1.7 ms beside 6.3 ms for ripgrep, at replacing with a pattern, counting by a field, taking one field of each JSON record, joining two SQLite tables, turning Markdown into HTML, sorting words and counting to 300,000 in a shell. The Blood repository's tools are faster at finding files by name and counting lines of code.">
+  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs. gabtools is fastest at searching a 36 MB file, 1.7 ms beside 6.3 ms for ripgrep, at finding files by name, replacing with a pattern, counting by a field, taking one field of each JSON record, joining two SQLite tables, turning Markdown into HTML and counting to 300,000 in a shell. Sorting words is level with the Blood repository\'s tool, and Maria\'s grep is a little faster in 40 small files.">
 </picture>
 
-Fastest in 38 of 52 jobs, level in 8, behind in 6. [All numbers](docs/numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
+Fastest in 62 of 78 jobs, level in 12, behind in 4. [All numbers](docs/numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
 
 Linux on an Intel i5-13600K, 24 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. "Maria" is [Maria's tools](https://github.com/maria-rcks), which don't run on macOS. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.
 
@@ -64,7 +64,7 @@ Linux on an Intel i5-13600K, 24 December 2026. "Blood repo" is the tools in Bloo
 - `look` counts matching lines, leaves out binary files, and follows `.gitignore`. `-a` searches everything but binary files.
 - `tally` compares whole lines. `uniq` stops at a zero byte.
 - `core` refuses options it doesn't know. `bench/core_check.py` makes random calls beside the macOS tools. `cut` and `uniq` end a last line that the file leaves open, as GNU's do.
-- `gsh` refuses what it doesn't know, such as `eval`, `source`, `select` and `<( )`, before it runs anything. `bench/gsh_check.py` compares it with bash. Don't use it as `/bin/sh`.
+- `gsh` refuses what it doesn't know, such as `eval`, `source`, `select` and `<( )`, before it runs anything. `bench/gsh_check.py` compares it with bash. It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. That makes it slower than Maria's shell there. Don't use it as `/bin/sh`.
 - `gabsed`, `gabawk` and `gabjq` refuse what they don't know in the same way. In a group with `|`, `gabsed` takes the longest choice, as POSIX and macOS do, and GNU's the first. `gabawk` counts bytes, not letters.
 - `gabsql` reads one `SELECT`. It refuses window functions, JSON functions, UTF-16 databases and a few more. A sum of decimals over a join can differ from SQLite's in the last digits.
 - `gabtoml` writes dates, `inf` and `nan` as text in JSON. `fmt` ends lines with `\n`.

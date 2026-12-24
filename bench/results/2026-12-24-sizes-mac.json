@@ -1,66 +1,66 @@
 {
  "look": {
-  "mine": 1658625,
+  "mine": 1659041,
   "usual": 6589088,
   "name": "rg"
  },
  "files": {
-  "mine": 1113074,
+  "mine": 1146594,
   "usual": 3020288,
   "name": "fd"
  },
  "gsh": {
-  "mine": 683136,
+  "mine": 749392,
   "usual": 667584,
   "name": "bash"
  },
  "dif": {
-  "mine": 730512,
+  "mine": 763600,
   "usual": 122176,
   "name": "diff"
  },
  "weigh": {
-  "mine": 1046882,
+  "mine": 1080418,
   "usual": 69968,
   "name": "du"
  },
  "shrink": {
-  "mine": 980435,
+  "mine": 1030355,
   "usual": 89376,
   "name": "gzip"
  },
  "fetch": {
-  "mine": 1758290,
+  "mine": 1824834,
   "usual": 272624,
   "name": "curl"
  },
  "gabjq": {
-  "mine": 1989266,
+  "mine": 2039138,
   "usual": 734352,
   "name": "jq"
  },
  "gabsed": {
-  "mine": 1261683,
+  "mine": 1278515,
   "usual": 88032,
   "name": "sed"
  },
  "gabawk": {
-  "mine": 1560835,
+  "mine": 1594275,
   "usual": 154112,
   "name": "awk"
  },
  "pick": {
-  "mine": 831313,
+  "mine": 881329,
   "usual": 5462370,
   "name": "fzf"
  },
  "gabcat": {
-  "mine": 1031459,
+  "mine": 1081507,
   "usual": 6430352,
   "name": "bat"
  },
  "gabsql": {
-  "mine": 1311331,
+  "mine": 1377795,
   "usual": 1635552,
   "name": "sqlite3"
  }
