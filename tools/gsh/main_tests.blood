@@ -1,9 +1,11 @@
 namespace gsh
 
 priv fn why(script: str) -> str {
-    let names: Map<str, bool> = Map.new()
-    let code = Code { bodies: [], heres: [] }
-    let read = try parse(script, false, mut names, mut code)
+    let p = new_parser()
+    p.check = true
+    p.src = std.bytes.of_str(script)
+    p.end = script.len()
+    let read = try read_all(mut p)
     if read is .Err(e) { "${e.line}: ${e.why}" } else { "" }
 }
 
@@ -23,11 +25,15 @@ test "sums are checked while the script is read" {
 /// What a script writes, up to the end of its last line.
 priv fn said(script: str) -> str needs { std.sys.Env, World } {
     let sh = new_shell(["gsh", "one", "two words"])
-    let code = Code { bodies: [], heres: [] }
-    let read = try parse(script, false, mut sh.names, mut code)
+    sh.src = std.bytes.of_str(script)
+    let fine = try check_script(mut sh, 0)
+    if fine is .Err(_) { return "refused" }
     supply(mut sh, false)
+    let p = new_parser()
+    p.end = script.len()
+    let read = try next_commands(mut sh, mut p)
     let .Ok(list) = read else { return "refused" }
-    let text = try capture(mut sh, code, list, TERMINAL)
+    let text = try capture(mut sh, p.code, list, TERMINAL)
     if text is .Ok(t) { t } else { "stopped" }
 }
 

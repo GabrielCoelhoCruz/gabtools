@@ -15,6 +15,7 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         return -126
     } }
     fresh_env(mut sh)
+    if fds.read == sh.own { sh.own = -1 }
     let pid = std.sys.SpawnPid { value: 0 }
     let acts = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
@@ -121,6 +122,13 @@ priv fn status_of(value: i32) -> u8 {
     if signal == 0 { ((value >> 8) & 255).to_u8() } else { (128 + signal).to_u8() }
 }
 
+/// Makes a copy of the shell, which could read from the same pipe.
+priv fn fork_shell(mut sh: Shell) -> i32 needs { Os } {
+    sh.own = -1
+    sh.forks += 1
+    Os.fork()
+}
+
 /// A copy of the shell starts here.
 priv fn become_child(mut sh: Shell) needs { World } {
     sh.child = true
@@ -131,6 +139,12 @@ priv fn become_child(mut sh: Shell) needs { World } {
     sh.traps.retain { t => t.action == "" && t.signal != 0 }
     unguard(mut sh)
     sh.leaving = -1
+    // Both would write to it.
+    if sh.peek.read >= 0 {
+        let _ = Os.close(sh.peek.read)
+        let _ = Os.close(sh.peek.write)
+        sh.peek = std.sys.PipePair { read: -1, write: -1 }
+    }
 }
 
 priv fn end_child(mut sh: Shell, code: Code, done: Result<(), Stop>, fds: Fds) needs { World } {
@@ -267,8 +281,7 @@ priv fn notice(mut sh: Shell, code: Code, fds: Fds) needs { World } fails { Stop
 
 /// Runs the action of a trap. It was read once already, but variables may have been put into it since.
 priv fn run_text(mut sh: Shell, code: Code, text: str, fds: Fds) needs { World } fails { Stop } {
-    let own = Code { bodies: [], heres: [] }
-    let read = try parse(text, true, mut sh.names, mut own)
+    let read = try parse_late(text, mut sh.names)
     fit(mut sh)
     match read {
         .Ok(list) => run_list(mut sh, code, list, fds, false)?

@@ -25,7 +25,7 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
                 return regex(mut sh, x, pattern, fds)?
             }
             if op == "=" || op == "!=" {
-                let hit = if right.plain && right.parts[0] is .Text { text, .. } { text == x } else { matches(expand_pattern(mut sh, code, right, fds)?, x) }
+                let hit = fits(mut sh, code, right, x, fds)?
                 return hit == (op == "=")
             }
             let y = expand_one(mut sh, code, right, fds)?
@@ -111,25 +111,29 @@ priv fn late_subscript(mut sh: Shell, text: str) -> Subscript {
     sub
 }
 
-/// The places C puts into its answer are 32 or 64 bits wide, which each library decides for itself.
-@inline(never)
-priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { World } fails { Stop } {
-    let re: [u64; 32] = [0; 32]
-    if pattern == "" { return true }
-    if !sh.wide {
-        // Without this C takes each byte for a character.
-        let kind: i32 = if std.os.linux() { 0 } else { 2 }
-        if Os.setlocale(kind, "C.UTF-8\u{0}") == 0 { let _ = Os.setlocale(kind, "en_US.UTF-8\u{0}") }
-        sh.wide = true
-    }
-    if Os.regcomp(mut re, "${pattern}\u{0}", 1) != 0 {
-        complain(mut sh, fds, "`${pattern}` is no pattern for =~")
-        fail Stop.Exit { code: 2 }
-    }
-    let at: [i32; 128] = [-1; 128]
-    let hit = Os.regexec(re, "${text}\u{0}", 32, mut at, 0) == 0
+/// A pattern behind =~ as C keeps it.
+struct Compiled { pattern: str, re: [u64; 32], groups: u64 }
+
+const MOST_COMPILED: u64 = 16
+
+/// What has to be done once before C reads patterns. The places it puts into its answers are 32 or 64 bits wide, which
+/// each library decides for itself.
+@cold
+priv fn ready_regex(mut sh: Shell) needs { Os } {
+    // Without this C takes each byte for a character.
+    let kind: i32 = if std.os.linux() { 0 } else { 2 }
+    if Os.setlocale(kind, "C.UTF-8\u{0}") == 0 { let _ = Os.setlocale(kind, "en_US.UTF-8\u{0}") }
+    let probe: [u64; 32] = [0; 32]
+    let two: [i32; 4] = [-1; 4]
+    let _ = Os.regcomp(mut probe, "b\u{0}", 1)
+    let _ = Os.regexec(probe, "ab\u{0}", 1, mut two, 0)
+    Os.regfree(mut probe)
+    sh.wide = if two[1] == 2 { 1 } else { 2 }
+}
+
+/// How many pieces a pattern gives: the whole and one for each `(`.
+priv fn groups_in(d: [u8]) -> u64 {
     let groups: u64 = 1
-    let d: [u8] = pattern
     let class = false
     let i: u64 = 0
     while i < d.len() {
@@ -142,20 +146,38 @@ priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { 
         } else if d[i] == '(' { groups += 1 }
         i += 1
     }
-    Os.regfree(mut re)
+    groups
+}
+
+/// The place of a pattern among those the shell keeps, which are the last few.
+priv fn compiled(mut sh: Shell, pattern: str, fds: Fds) -> u64 needs { World } fails { Stop } {
+    for i in 0..sh.compiled.len() { if sh.compiled[i].pattern == pattern { return i } }
+    let c = Compiled { pattern: pattern.clone(), re: [0; 32], groups: groups_in(pattern) }
+    if Os.regcomp(mut c.re, "${pattern}\u{0}", 1) != 0 {
+        complain(mut sh, fds, "`${pattern}` is no pattern for =~")
+        fail Stop.Exit { code: 2 }
+    }
+    if sh.compiled.len() == MOST_COMPILED { if (try sh.compiled.remove(0)) is .Ok(old) { Os.regfree(mut old.re) } }
+    sh.compiled.push(c)
+    sh.compiled.len() - 1
+}
+
+@inline(never)
+priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { World } fails { Stop } {
+    if pattern == "" { return true }
+    if sh.wide == 0 { ready_regex(mut sh) }
+    let c = compiled(mut sh, pattern, fds)?
+    let at: [i32; 128] = [-1; 128]
+    let hit = Os.regexec(sh.compiled[c].re, "${text}\u{0}", 32, mut at, 0) == 0
     let found: Vec<str> = []
     if hit {
-        let probe: [u64; 32] = [0; 32]
-        let two: [i32; 4] = [-1; 4]
-        let _ = Os.regcomp(mut probe, "b\u{0}", 1)
-        let _ = Os.regexec(probe, "ab\u{0}", 1, mut two, 0)
-        Os.regfree(mut probe)
-        let width: u64 = if two[1] == 2 { 1 } else { 2 }
+        let groups = sh.compiled[c].groups
         if groups > 32 { wrong(mut sh, fds, "a pattern for =~ has more than 31 groups")? }
+        let d: [u8] = text
         for g in 0..groups {
-            let a = at[g * 2 * width]
-            let b = at[(g * 2 + 1) * width]
-            found.push(if a < 0 { "" } else { text_of(std.bytes.of_str(text).view_of()[a.to_u64()..b.to_u64()]) })
+            let a = at[g * 2 * sh.wide]
+            let b = at[(g * 2 + 1) * sh.wide]
+            found.push(if a < 0 { "" } else { text_of(d[a.to_u64()..b.to_u64()]) })
         }
     }
     put_list(mut sh, REMATCH, found, fds)?

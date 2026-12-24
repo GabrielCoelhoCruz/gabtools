@@ -1,0 +1,81 @@
+// The elements of a list, which may have gaps: a[2]=x and a[9]=y are two.
+namespace gsh
+
+/// An element and its number. A gap has the number -1.
+pub struct Cell { at: i64, text: str }
+
+/// The first `straight` cells stand at the place of their number, and `gaps` of them are gaps. Those behind them have no
+/// gaps and are sorted, for numbers that are far from the rest. The last cell is never a gap.
+pub struct List { cells: Vec<Cell>, straight: u64, gaps: u64 }
+
+priv fn new_list() -> List { List { cells: [], straight: 0, gaps: 0 } }
+
+priv fn list_of(move texts: Vec<str>) -> List {
+    let cells: Vec<Cell> = Vec.with_capacity(texts.len())
+    for t in texts { cells.push(Cell { at: cells.len().to_i64(), text: t.clone() }) }
+    List { straight: cells.len(), gaps: 0, cells }
+}
+
+/// The number behind the last one.
+priv fn end_of(l: List) -> i64 { if l.cells.is_empty() { 0 } else { l.cells[l.cells.len() - 1].at + 1 } }
+
+/// Where an element is or would be.
+priv fn place_in(l: List, n: i64) -> u64 {
+    let i = n.to_u64()
+    if i < l.straight { return i }
+    let low = l.straight
+    let high = l.cells.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if l.cells[mid].at < n { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// The place of an element that is there.
+priv fn find_in(l: List, n: i64) -> Option<u64> {
+    let i = place_in(l, n)
+    if i < l.cells.len() && l.cells[i].at == n { .Some(i) } else { .None }
+}
+
+/// Adds an element that isn't there yet.
+priv fn add_to(mut l: List, n: i64, move text: str) {
+    let i = n.to_u64()
+    let cell = Cell { at: n, text }
+    if i < l.straight {
+        l.cells[i] = cell
+        l.gaps -= 1
+        return
+    }
+    // Up to about half may be gaps, so that most lists stay straight.
+    if l.cells.len() == l.straight && i <= (l.straight - l.gaps) * 2 + 16 {
+        while l.cells.len() < i {
+            l.cells.push(Cell { at: -1, text: "" })
+            l.gaps += 1
+        }
+        l.cells.push(cell)
+        l.straight = l.cells.len()
+        return
+    }
+    let place = place_in(l, n)
+    if place == l.cells.len() { l.cells.push(cell) } else { let _ = try l.cells.insert(place, cell) }
+}
+
+priv fn take_from(mut l: List, n: i64) {
+    let .Some(i) = find_in(l, n) else { return }
+    if i >= l.straight { let _ = try l.cells.remove(i) } else {
+        l.cells[i] = Cell { at: -1, text: "" }
+        l.gaps += 1
+    }
+    while l.cells.len() == l.straight && l.straight > 0 && l.cells[l.straight - 1].at < 0 {
+        let _ = l.cells.try_pop()
+        l.straight -= 1
+        l.gaps -= 1
+    }
+    // A list that is used as a queue must not keep all it ever had.
+    if l.gaps > 64 && l.gaps > l.cells.len() / 4 * 3 {
+        l.cells.retain { c => c.at >= 0 }
+        l.straight = 0
+        l.gaps = 0
+    }
+}
