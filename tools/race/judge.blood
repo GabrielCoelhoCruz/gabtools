@@ -1,0 +1,49 @@
+/// What the times say.
+namespace race
+
+pub fn median(v: Vec<f64>) -> f64 {
+    let s = v.clone()
+    std.slice.sort_f64_stable(mut s)
+    let half = s.len() / 2
+    if s.len() % 2 == 1 { s[half] } else { (s[half - 1] + s[half]) / 2.0 }
+}
+
+pub fn mean(v: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for x in v { sum += x }
+    sum / v.len().to_f64()
+}
+
+/// How one command compares with another: how many times as long it takes, and the range in which that lies. With too
+/// few rounds no range can be given.
+pub struct Verdict { ratio: f64, range: Option<(f64, f64)> }
+
+/// If the range holds 1, the difference is within the noise.
+pub fn Verdict.differs(v: Verdict) -> bool { if v.range is .Some(r) { r.0 > 1.0 || r.1 < 1.0 } else { false } }
+
+/// Compares two commands round by round, as both ran under the same conditions there.
+///
+/// Every round gives a ratio. If the two were equally fast, it would be above or below 1 like a coin falls. The range
+/// leaves out so many of the lowest and of the highest ratios that it misses the true one in at most 1 of 100 races.
+pub fn compare(best: Vec<f64>, other: Vec<f64>) -> Verdict {
+    let ratios: Vec<f64> = [other[i] / best[i] for i in 0..best.len()]
+    std.slice.sort_f64_stable(mut ratios)
+    let n = ratios.len()
+    let k = left_out(n)
+    Verdict { ratio: median(ratios), range: if k == 0 { .None } else { .Some((ratios[k - 1], ratios[n - k])) } }
+}
+
+/// The place, counted from 1, of the lowest ratio in the range. 0 if `n` rounds are too few.
+pub fn left_out(n: u64) -> u64 {
+    // The chance that a fair coin falls on one side `i` times out of `n`. Its logarithm, as it can be very small.
+    let chance = -(n.to_f64()) * 0.6931471805599453
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        sum += chance.exp()
+        if 2.0 * sum > 0.01 { break }
+        chance += ((n - i).to_f64() / (i + 1).to_f64()).ln()
+        i += 1
+    }
+    i
+}

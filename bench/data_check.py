@@ -309,12 +309,80 @@ def check_pick():
     full = run("pick", "fb", data=many)[0].splitlines(True)
     for n in (1, 10, 5000): check("pick", "the first %d of many" % n, run("pick", "-n", str(n), "fb", data=many)[0], b"".join(full[:n]))
 
-CHECKS = {"gabcsv": check_gabcsv, "loc": check_loc, "pick": check_pick}
+# race
+
+def rank(n):
+    """How many of n ratios lie outside of the range on each side: at most 1 in 100 for both."""
+    k, sum = 0, 0.0
+    while k < n:
+        sum += math.comb(n, k) * 0.5 ** n
+        if 2 * sum > 0.01: break
+        k += 1
+    return k
+
+def check_race():
+    top = tempfile.mkdtemp(prefix="race")
+    try:
+        log = os.path.join(top, "log")
+        def order(count, *flags):
+            open(log, "w").close()
+            out, status, err = run("race", *flags, *["echo %s >> %s" % ("abc"[i], log) for i in range(count)])
+            with open(log) as f: return f.read().replace("\n", ""), status
+        check("race", "they take turns", order(3, "-w", "1", "-r", "4"), ("abc" + "abc" + "cba" + "abc" + "cba", 0))
+        check("race", "no warm-up", order(2, "-w", "0", "-r", "3"), ("abbaab", 0))
+        check("race", "one command", order(1, "-w", "2", "-r", "5"), ("a" * 7, 0))
+        check("race", "a failure ends it", order(1, "false"), ("", 1))
+        out, status, err = run("race", "-r", "3", "true", "exit 7")
+        check("race", "a failure is told", (out, status, "exit 7" in err and "status 7" in err), (b"", 1, True))
+        out, status, err = run("race", "-r", "3", "true", "/no/such/thing")
+        check("race", "a command that isn't there", (out, status, "/no/such/thing" in err), (b"", 1, True))
+        got = json.loads(run("race", "-i", "-r", "3", "--json", "true", "exit 7")[0])
+        check("race", "a failure can be let through", [r["statuses"] for r in got["results"]], [[0, 0, 0], [7, 7, 7]])
+        got = json.loads(run("race", "-i", "-r", "2", "--json", "true", "kill -9 $$")[0])
+        check("race", "a signal", got["results"][1]["statuses"], [137, 137])
+        marks = os.path.join(top, "marks")
+        run("race", "-w", "1", "-r", "2", "-p", "echo p >> " + marks, "echo a >> " + marks, "echo b >> " + marks)
+        with open(marks) as f: check("race", "what to run before each", f.read().replace("\n", ""), "papbpapbpbpa")
+        for commands, runs in [(["sleep 0.06", "sleep 0.02"], 10), (["sleep 0.02", "true", "sleep 0.02"], 12), (["true", "true"], 40), (["true", "true"], 5)]:
+            got = json.loads(run("race", "-r", str(runs), "--json", *commands)[0])
+            check("race", "the commands", [r["command"] for r in got["results"]], commands)
+            for r in got["results"]:
+                t = r["times"]
+                near = len(t) == runs and all(math.isclose(r[k], v, rel_tol=1e-6) for k, v in [("median", statistics.median(t)), ("min", min(t)), ("max", max(t)), ("mean", statistics.fmean(t))])
+                check("race", "the numbers of %s" % r["command"], near, True)
+                wait = float(r["command"].split()[1]) if "sleep" in r["command"] else 0
+                check("race", "%s takes its time" % r["command"], wait <= min(t) and min(t) < wait + 0.5, True)
+            medians = [r["median"] for r in got["results"]]
+            best = medians.index(min(medians))
+            check("race", "the fastest", got["fastest"], best)
+            for c in got["comparisons"]:
+                a, b = got["results"][best]["times"], got["results"][c["index"]]["times"]
+                ratios = sorted(y / x for x, y in zip(a, b))
+                k = rank(runs)
+                low, high = (ratios[k - 1], ratios[runs - k]) if k else (None, None)
+                right = math.isclose(c["ratio"], statistics.median(ratios), rel_tol=1e-6) and c["differs"] == (k > 0 and not low <= 1 <= high)
+                if k: right = right and math.isclose(c["low"], low, rel_tol=1e-6) and math.isclose(c["high"], high, rel_tol=1e-6)
+                else: right = right and c["low"] is None and c["high"] is None
+                check("race", "comparing %s in %d rounds" % (commands, runs), right or c, True)
+        check("race", "a large difference is seen", b"noise" in run("race", "-r", "10", "sleep 0.06", "sleep 0.01")[0], False)
+        # By its rule, 1 in 100 such races is judged wrong.
+        calm = sum(b"within the noise" in run("race", "-r", "15", "sleep 0.01", "sleep 0.01")[0] for _ in range(5))
+        check("race", "no difference between a command and itself", calm >= 4, True)
+        busy = json.loads(run("race", "-r", "3", "--json", sys.executable + " -c \"while __import__('time').process_time() < 0.2: pass\"")[0])["results"][0]
+        check("race", "processor time", 0.15 < busy["user"] + busy["system"] < 0.6, True)
+        start = time.time()
+        got = json.loads(run("race", "--json", "sleep 0.01")[0])
+        check("race", "without -r at least ten rounds and three seconds", len(got["results"][0]["times"]) >= 10 and 3 <= time.time() - start < 6, True)
+        check("race", "no command", run("race")[:2], (b"", 2))
+        check("race", "no rounds", run("race", "-r", "0", "true")[:2], (b"", 2))
+    finally: shutil.rmtree(top)
+
+CHECKS = {"gabcsv": check_gabcsv, "loc": check_loc, "pick": check_pick, "race": check_race}
 
 def main():
     for tool in WANTED:
         start = time.time()
-        if tool in CHECKS: CHECKS[tool]()
+        CHECKS[tool]()
         print("%s: %d checks. %.0f s" % (tool, count.get(tool, 0), time.time() - start))
     print("%d different" % len(wrong))
     sys.exit(1 if wrong else 0)
