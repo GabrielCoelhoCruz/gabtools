@@ -1,0 +1,805 @@
+/// Reading TOML: one pass over a piece of the text that checks it and writes its values as JSON.
+///
+/// What a table header or a dotted key refers to depends on everything before it, so a reader only notes those. `Tree`
+/// puts them together afterwards.
+namespace gabtoml
+
+/// What is wrong with the text, and where.
+pub struct Bad { what: str, at: u64 }
+
+/// How many lists and tables may lie inside each other, and how many parts a key may have.
+const DEEPEST: u64 = 500
+
+/// A key: its text as JSON has it between the quotes, `size` bytes from `from` on in the reader's output. `at` is its
+/// place in the source, counted from the start of the piece.
+@derive(Copy)
+pub struct Key { hash: u32, from: u32, size: u32, at: u32 }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// `[a.b]`, its key in `names`.
+    Table,
+    /// `[[a.b]]`, likewise.
+    List,
+    /// Statements with simple keys one after the other, their keys in `keys`.
+    Plain,
+    /// One statement with a dotted key, its parts in `names`.
+    Dotted,
+}
+
+/// Something that a piece of the text holds. `from` and `to` are its keys, `start` and `end` its JSON in the output:
+/// for `Plain` the members, for `Dotted` the value. `lead` is where the statement before a header ended.
+///
+/// If a header is the same `[[a]]` as the one before, the element before is closed and the new one goes on in the same
+/// `Plain`: its JSON is `"x":1},{"x":2`. `closed` counts those before the last, and only the last one's keys are kept.
+@derive(Copy)
+pub struct Item { kind: Kind, from: u32, to: u32, closed: u32, start: u32, end: u32, at: u32, lead: u32 }
+
+/// Headers are dealt out by the hash of their key's first part, so that several processors can put tables together.
+pub const SHARES: u64 = 16
+
+/// Which share a key at the top of the document belongs to.
+@inline
+pub fn share_of(k: Key) -> u64 { (k.hash >> 28).to_u64() }
+
+/// What was read of the text from `from` to `stop`. `after` is where the last statement ended, behind its line end.
+/// `heads` has the places of the headers in `items`, by their share.
+pub struct Piece { from: u64, stop: u64, after: u64, out: std.bytes.Bytes, keys: Vec<Key>, names: Vec<Key>, items: Vec<Item>, heads: Vec<Vec<u32>>, bad: Option<Bad> }
+
+/// Which version of TOML to read, whether to keep all keys, for edits, and whether to forget all values, for a check.
+@derive(Copy)
+pub struct Rules { new: bool = false, keep: bool = false, forget: bool = false }
+
+pub struct Reader {
+    rules: Rules
+    out: std.bytes.Bytes
+    keys: Vec<Key>
+    names: Vec<Key>
+    items: Vec<Item>
+    heads: Vec<Vec<u32>>
+    /// Where the piece starts.
+    base: u64
+    deep: u64
+    seen: Seen
+}
+
+pub fn Reader.new(rules: Rules, base: u64, size: u64) -> Reader {
+    Reader { rules, out: std.bytes.Bytes.with_capacity(size + size / 4 + 64), keys: [], names: [], items: [], heads: [[] for _i in 0..SHARES], base, deep: 0, seen: Seen.new() }
+}
+
+/// Finds out whether a key occurs twice. `bits` settles it for most small tables, `table` for large ones.
+struct Seen { bits: u64, table: Vec<u32>, count: u64 }
+
+const FEW: u64 = 24
+
+pub fn Seen.new() -> Seen { Seen { bits: 0, table: [], count: 0 } }
+
+@inline
+priv fn Seen.clear(mut s: Seen) {
+    s.bits = 0
+    s.count = 0
+}
+
+/// Whether the last of the keys equals one before it. Every key from `first` on must have been asked for.
+@inline
+priv fn Seen.twice(mut s: Seen, out: std.bytes.Bytes, keys: Vec<Key>, first: u64) -> bool {
+    let last = keys.len() - 1
+    let k = keys[last]
+    s.count += 1
+    if s.count > FEW { return s.in_table(out, keys, first) }
+    let bit = 1u64 << (k.hash >> 26).to_u64()
+    if s.bits & bit != 0 { for i in first..last { if same_key(out, keys[i], out, k) { return true } } }
+    s.bits |= bit
+    false
+}
+
+priv fn Seen.in_table(mut s: Seen, out: std.bytes.Bytes, keys: Vec<Key>, first: u64) -> bool {
+    let last = keys.len() - 1
+    if s.count == FEW + 1 || s.count * 2 > s.table.len() {
+        let size: u64 = 64
+        while size < s.count * 4 { size *= 2 }
+        s.table.clear()
+        s.table.reserve(size)
+        for _i in 0..size { s.table.push(0) }
+        for i in first..last { let _ = s.place(out, keys, i) }
+    }
+    s.place(out, keys, last)
+}
+
+priv fn Seen.place(mut s: Seen, out: std.bytes.Bytes, keys: Vec<Key>, i: u64) -> bool {
+    let mask = s.table.len() - 1
+    let slot = keys[i].hash.to_u64() & mask
+    while s.table[slot] != 0 {
+        if same_key(out, keys[s.table[slot] - 1], out, keys[i]) { return true }
+        slot = (slot + 1) & mask
+    }
+    s.table[slot] = (i + 1).to_u32()
+    false
+}
+
+@inline
+pub fn key_text(out: std.bytes.Bytes, k: Key) -> [u8] from { out } { out.view_range(k.from.to_u64(), k.from.to_u64() + k.size.to_u64()) }
+
+@inline
+pub fn same_key(a: std.bytes.Bytes, x: Key, b: std.bytes.Bytes, y: Key) -> bool { x.hash == y.hash && x.size == y.size && std.bytes.eq(key_text(a, x), key_text(b, y)) }
+
+@inline
+@overflow(wrap)
+pub fn hash_of(d: [u8]) -> u32 {
+    let n = d.len()
+    let h: u64 = n * 0x9e37_79b9_7f4a_7c15
+    let at: u64 = 0
+    while at + 8 <= n {
+        h = (h ^ (h >> 29) ^ std.bytes.load_u64_le(d, at)) * 0xff51_afd7_ed55_8ccd
+        at += 8
+    }
+    let x: u64 = 0
+    while at < n {
+        x = (x << 8) | d[at].to_u64()
+        at += 1
+    }
+    h = (h ^ (h >> 31) ^ x) * 0xff51_afd7_ed55_8ccd
+    ((h ^ (h >> 29)) >> 16).to_u32()
+}
+
+// Between values
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_bare(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '-' }
+
+/// The byte at a place, or 0 behind the end. A 0 is allowed nowhere, so it never is taken for something else.
+@inline
+pub fn byte_at(d: [u8], at: u64) -> u8 { if at < d.len() { d[at] } else { 0 } }
+
+@inline
+pub fn skip_blank(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+    at
+}
+
+/// How long the line end at `at` is: 0 if there is none.
+@inline
+pub fn line_end(d: [u8], at: u64) -> u64 {
+    let c = byte_at(d, at)
+    if c == '\n' { 1 } else if c == '\r' && byte_at(d, at + 1) == '\n' { 2 } else { 0 }
+}
+
+/// The first byte from `from` on that is `a`, `b`, a backslash, a control character or a delete.
+@inline
+priv fn stop_at(d: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let at = from
+    while at + 32 <= d.len() {
+        let v = std.simd.u8x32.load(d, at)
+        let hits = ((v == std.simd.u8x32.splat(a)) | (v == std.simd.u8x32.splat(b)) | (v == std.simd.u8x32.splat('\\')) | (v < std.simd.u8x32.splat(' ')) | (v == std.simd.u8x32.splat(127))).bitmask()
+        if hits != 0 { return at + hits.trailing_zeros().to_u64() }
+        at += 32
+    }
+    while at < d.len() && d[at] != a && d[at] != b && d[at] != '\\' && d[at] >= ' ' && d[at] != 127 { at += 1 }
+    at
+}
+
+/// Where the comment at `from` ends: at the line end or the end of the text.
+pub fn comment_end(d: [u8], from: u64) -> u64 fails { Bad } {
+    let at = from
+    loop {
+        at = stop_at(d, at, 127, 127)
+        if at >= d.len() || line_end(d, at) > 0 { return at }
+        if d[at] != '\t' && d[at] != '\\' { fail Bad { what: "a control character in a comment", at } }
+        at += 1
+    }
+}
+
+/// Goes over blanks, line ends and comments.
+@inline
+pub fn skip_all(d: [u8], from: u64) -> u64 fails { Bad } {
+    let at = from
+    loop {
+        let c = byte_at(d, at)
+        if c == ' ' || c == '\t' || c == '\n' { at += 1 } else if c == '#' { at = comment_end(d, at)? } else if c == '\r' && line_end(d, at) == 2 { at += 2 } else { return at }
+    }
+}
+
+/// From the end of a statement to the start of the next line.
+@inline
+priv fn finish_line(d: [u8], from: u64) -> u64 fails { Bad } {
+    let at = skip_blank(d, from)
+    if byte_at(d, at) == '#' && at < d.len() { at = comment_end(d, at)? }
+    if at >= d.len() { return at }
+    let n = line_end(d, at)
+    if n == 0 { fail Bad { what: "expected the end of the line", at } }
+    at + n
+}
+
+// Keys
+
+/// Reads one part of a key and writes it as JSON. Gives the place behind it.
+@inline
+pub fn Reader.part(mut r: Reader, d: [u8], from: u64, mut key: Key) -> u64 fails { Bad } {
+    let c = byte_at(d, from)
+    let start = r.out.len()
+    let at = from
+    if c == '"' || c == '\'' {
+        if byte_at(d, from + 1) == c && byte_at(d, from + 2) == c { fail Bad { what: "a key can't have several lines", at: from } }
+        at = r.text(d, from)?
+    } else {
+        while at < d.len() && is_bare(d[at]) { at += 1 }
+        if at == from { fail Bad { what: "expected a key", at: from } }
+        r.out.push_byte('"')
+        r.out.push_bytes(d[from..at])
+        r.out.push_byte('"')
+    }
+    let end = r.out.len()
+    key = Key { hash: hash_of(r.out.view_range(start + 1, end - 1)), from: (start + 1).to_u32(), size: (end - start - 2).to_u32(), at: (from - r.base).to_u32() }
+    at
+}
+
+/// Reads the rest of a dotted key into `names`, from the first dot on. Gives the place of what follows.
+pub fn Reader.rest(mut r: Reader, d: [u8], from: u64) -> u64 fails { Bad } {
+    let at = from
+    let count: u64 = 1
+    while byte_at(d, at) == '.' {
+        count += 1
+        if count > DEEPEST { fail Bad { what: "a key with more than ${DEEPEST} parts", at } }
+        let key = Key { hash: 0, from: 0, size: 0, at: 0 }
+        at = skip_blank(d, r.part(d, skip_blank(d, at + 1), mut key)?)
+        r.names.push(key)
+    }
+    at
+}
+
+// Values
+
+/// Reads the value at `at` and writes it as JSON. Gives the place behind it.
+pub fn Reader.value(mut r: Reader, d: [u8], at: u64) -> u64 fails { Bad } {
+    let c = byte_at(d, at)
+    if c == '"' || c == '\'' { return r.text(d, at)? }
+    if c == '[' || c == '{' {
+        if r.deep >= DEEPEST { fail Bad { what: "more than ${DEEPEST} levels", at } }
+        r.deep += 1
+        let end = if c == '[' { r.list(d, at)? } else { r.inline(d, at)? }
+        r.deep -= 1
+        return end
+    }
+    if c == 't' && std.bytes.starts_with(d[at..], "true") {
+        r.out.push_str("true")
+        return at + 4
+    }
+    if c == 'f' && std.bytes.starts_with(d[at..], "false") {
+        r.out.push_str("false")
+        return at + 5
+    }
+    r.number(d, at)?
+}
+
+priv fn Reader.list(mut r: Reader, d: [u8], from: u64) -> u64 fails { Bad } {
+    r.out.push_byte('[')
+    let at = skip_all(d, from + 1)?
+    while byte_at(d, at) != ']' {
+        if at >= d.len() { fail Bad { what: "a list without an end", at: from } }
+        at = skip_all(d, r.value(d, at)?)?
+        let c = byte_at(d, at)
+        if c == ',' {
+            at = skip_all(d, at + 1)?
+            if byte_at(d, at) != ']' { r.out.push_byte(',') }
+        } else if c != ']' { fail if at >= d.len() { Bad { what: "a list without an end", at: from } } else { Bad { what: "expected a comma or ]", at } } }
+    }
+    r.out.push_byte(']')
+    at + 1
+}
+
+/// The key and the value of a member of an inline table: the parts of its key in `names`, and its JSON.
+@derive(Copy)
+priv struct Pair { name: u64, parts: u64, start: u64, end: u64 }
+
+/// Blanks inside of an inline table. From TOML 1.1 on, it can have several lines.
+@inline
+priv fn Reader.inner_blank(r: Reader, d: [u8], at: u64) -> u64 fails { Bad } { if r.rules.new { skip_all(d, at)? } else { skip_blank(d, at) } }
+
+priv fn Reader.inline(mut r: Reader, d: [u8], from: u64) -> u64 fails { Bad } {
+    let start = r.out.len()
+    let first = r.names.len()
+    r.out.push_byte('{')
+    let seen = Seen.new()
+    // Only once a key has dots are the members written anew at the end.
+    let pairs: Vec<Pair> = []
+    let at = r.inner_blank(d, from + 1)?
+    while byte_at(d, at) != '}' {
+        if at >= d.len() { fail Bad { what: "an inline table without an end", at: from } }
+        let name = r.names.len()
+        let key = Key { hash: 0, from: 0, size: 0, at: 0 }
+        let key_at = at
+        at = skip_blank(d, r.part(d, at, mut key)?)
+        r.names.push(key)
+        if byte_at(d, at) == '.' {
+            if pairs.is_empty() { r.pairs_so_far(first, name, mut pairs) }
+            at = r.rest(d, at)?
+            pairs.push(Pair { name, parts: r.names.len() - name, start: 0, end: 0 })
+        } else if !pairs.is_empty() { pairs.push(Pair { name, parts: 1, start: 0, end: 0 }) } else if seen.twice(r.out, r.names, first) { fail Bad { what: "a key for the second time", at: key_at } }
+        if byte_at(d, at) != '=' { fail Bad { what: "expected = behind the key", at } }
+        r.out.push_byte(':')
+        let value = r.out.len()
+        at = r.inner_blank(d, r.value(d, skip_blank(d, at + 1))?)?
+        if !pairs.is_empty() {
+            let last = pairs.len() - 1
+            pairs[last].start = value
+            pairs[last].end = r.out.len()
+        }
+        let c = byte_at(d, at)
+        if c == ',' {
+            at = r.inner_blank(d, at + 1)?
+            if byte_at(d, at) != '}' { r.out.push_byte(',') } else if !r.rules.new { fail Bad { what: "a comma before }, which TOML 1.0 doesn't have", at } }
+        } else if c != '}' { fail if at >= d.len() { Bad { what: "an inline table without an end", at: from } } else { Bad { what: "expected a comma or }", at } } }
+    }
+    r.out.push_byte('}')
+    if !pairs.is_empty() {
+        let new = std.bytes.Bytes.new()
+        r.grouped(pairs, 0, mut new)?
+        r.out.truncate(start)
+        r.out.push_bytes(new)
+    }
+    r.names.truncate(first)
+    at + 1
+}
+
+/// The members of an inline table that were read before the first dotted key, whose name is at `to`.
+priv fn Reader.pairs_so_far(r: Reader, from: u64, to: u64, mut pairs: Vec<Pair>) {
+    for i in from..to {
+        let k = r.names[i]
+        // Its value goes from behind the colon to the comma before the next key.
+        pairs.push(Pair { name: i, parts: 1, start: k.from.to_u64() + k.size.to_u64() + 2, end: r.names[i + 1].from.to_u64() - 2 })
+    }
+}
+
+/// Writes members whose first `level` parts are the same, with those that share the next part as a table.
+priv fn Reader.grouped(r: Reader, pairs: Vec<Pair>, level: u64, mut to: std.bytes.Bytes) fails { Bad } {
+    let seen: Map<Vec<u8>, u64> = Map.new()
+    let groups: Vec<Vec<Pair>> = []
+    for p in pairs {
+        let k = r.names[p.name + level]
+        let text: Vec<u8> = key_text(r.out, k).to_vec()
+        if seen.lookup(text) is .Some(g) {
+            if p.parts == level + 1 || groups[g][0].parts == level + 1 { fail Bad { what: "a key for the second time", at: r.base + k.at.to_u64() } }
+            groups[g].push(p)
+        } else {
+            seen.insert(move text, groups.len())
+            groups.push([p])
+        }
+    }
+    to.push_byte('{')
+    for g in 0..groups.len() {
+        let p = groups[g][0]
+        if g > 0 { to.push_byte(',') }
+        to.push_byte('"')
+        to.push_bytes(key_text(r.out, r.names[p.name + level]))
+        to.push_str("\":")
+        if p.parts == level + 1 { to.push_bytes(r.out.view_range(p.start, p.end)) } else { r.grouped(groups[g], level + 1, mut to)? }
+    }
+    to.push_byte('}')
+}
+
+// Text
+
+/// Reads the text whose quote is at `from`.
+@inline
+priv fn Reader.text(mut r: Reader, d: [u8], from: u64) -> u64 fails { Bad } {
+    let quote = d[from]
+    let at = stop_at(d, from + 1, quote, '"')
+    // Most texts have nothing in them that needs care.
+    if byte_at(d, at) == quote && (at > from + 1 || byte_at(d, at + 1) != quote) {
+        r.out.push_byte('"')
+        r.out.push_bytes(d[from + 1..at])
+        r.out.push_byte('"')
+        return at + 1
+    }
+    r.odd_text(d, from)?
+}
+
+priv fn Reader.odd_text(mut r: Reader, d: [u8], from: u64) -> u64 fails { Bad } {
+    let quote = d[from]
+    let long = byte_at(d, from + 1) == quote && byte_at(d, from + 2) == quote
+    let at = from + (if long { 3 } else { 1 })
+    // A line end right behind the quotes doesn't count.
+    if long { at += line_end(d, at) }
+    r.out.push_byte('"')
+    loop {
+        let stop = stop_at(d, at, quote, '"')
+        r.out.push_bytes(d[at..stop])
+        at = stop
+        if at >= d.len() { fail Bad { what: "text without an end", at: from } }
+        let c = d[at]
+        if c == quote {
+            let n: u64 = 1
+            if long { while n < 5 && byte_at(d, at + n) == quote { n += 1 } }
+            // Up to two quotes may stand right before the three that end it.
+            let inside = if !long { 0 } else if n < 3 { n } else { n - 3 }
+            for _i in 0..inside { if quote == '"' { r.out.push_str("\\\"") } else { r.out.push_byte('\'') } }
+            at += n
+            if !long || n >= 3 {
+                r.out.push_byte('"')
+                return at
+            }
+        } else if c == '"' {
+            r.out.push_str("\\\"")
+            at += 1
+        } else if c == '\\' {
+            if quote == '"' { at = r.escape(d, at, long)? } else {
+                r.out.push_str("\\\\")
+                at += 1
+            }
+        } else if c == '\t' {
+            r.out.push_str("\\t")
+            at += 1
+        } else {
+            let n = line_end(d, at)
+            if n == 0 { fail Bad { what: "a control character in text", at } }
+            if !long { fail Bad { what: "text without an end on its line", at: from } }
+            r.out.push_str("\\n")
+            at += n
+        }
+    }
+}
+
+/// Reads what a backslash starts.
+priv fn Reader.escape(mut r: Reader, d: [u8], at: u64, long: bool) -> u64 fails { Bad } {
+    let c = byte_at(d, at + 1)
+    let digits: u64 = match c {
+        '"' | '\\' | 'b' | 'f' | 'n' | 'r' | 't' => {
+            r.out.push_bytes(d[at..at + 2])
+            return at + 2
+        }
+        'u' => 4, 'U' => 8
+        'x' => if r.rules.new { 2 } else { 0 }
+        _ => 0
+    }
+    if c == 'e' && r.rules.new {
+        push_scalar(mut r.out, 27)
+        return at + 2
+    }
+    if long && digits == 0 {
+        // At the end of a line, it takes away all blanks and line ends that follow.
+        let end = skip_blank(d, at + 1)
+        if line_end(d, end) > 0 {
+            while line_end(d, end) > 0 { end = skip_blank(d, end + line_end(d, end)) }
+            return end
+        }
+    }
+    let code: u64 = 0
+    for i in 0..digits {
+        let h = byte_at(d, at + 2 + i)
+        let x: u8 = if is_digit(h) { h - '0' } else if h >= 'a' && h <= 'f' { h - 'a' + 10 } else if h >= 'A' && h <= 'F' { h - 'A' + 10 } else { fail Bad { what: "a bad escape", at } }
+        code = code * 16 + x.to_u64()
+    }
+    if digits == 0 { fail Bad { what: "a bad escape", at } }
+    if code > 0x10_ffff || (code >= 0xd800 && code < 0xe000) { fail Bad { what: "an escape for no character", at } }
+    push_scalar(mut r.out, code.to_u32())
+    at + 2 + digits
+}
+
+/// Writes a character inside of a JSON text. Each has only one way to be written, so that keys can be compared.
+pub fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
+    match c {
+        8 => out.push_str("\\b"), 9 => out.push_str("\\t"), 10 => out.push_str("\\n"), 12 => out.push_str("\\f"), 13 => out.push_str("\\r")
+        34 => out.push_str("\\\""), 92 => out.push_str("\\\\")
+        _ => if c < 32 {
+            out.push_str("\\u00")
+            out.push_byte('0' + (c / 16).to_u8())
+            let low = (c % 16).to_u8()
+            out.push_byte(if low < 10 { '0' + low } else { 'a' + (low - 10) })
+        } else { let _ = out.push_scalar(c) }
+    }
+}
+
+// Numbers and dates
+
+@inline
+priv fn ends_value(c: u8) -> bool { c == '\n' || c == ',' || c == ' ' || c == ']' || c == '\r' || c == '\t' || c == '}' || c == '#' }
+
+@inline
+priv fn Reader.number(mut r: Reader, d: [u8], from: u64) -> u64 fails { Bad } {
+    let at = from
+    while at < d.len() && is_digit(d[at]) { at += 1 }
+    let n = at - from
+    if n > 0 && n < 19 && (at == d.len() || ends_value(d[at])) && (d[from] != '0' || n == 1) {
+        r.out.push_bytes(d[from..at])
+        return at
+    }
+    while at < d.len() && !ends_value(d[at]) { at += 1 }
+    if at == from { fail Bad { what: "expected a value", at } }
+    r.odd_number(d, from, at)?
+}
+
+/// Reads `d[from..end]`, which no longer number, date or word goes beyond, except for a time behind a date.
+priv fn Reader.odd_number(mut r: Reader, d: [u8], from: u64, end: u64) -> u64 fails { Bad } {
+    let w = d[from..end]
+    if (w.len() > 4 && w[4] == '-') || (w.len() > 2 && w[2] == ':') {
+        let to = end
+        if w.len() == 10 && byte_at(d, end) == ' ' && is_digit(byte_at(d, end + 1)) {
+            to += 1
+            while to < d.len() && !ends_value(d[to]) { to += 1 }
+        }
+        if !is_date(d[from..to], r.rules.new) { fail Bad { what: "not a date or time", at: from } }
+        r.out.push_byte('"')
+        r.out.push_bytes(d[from..to])
+        r.out.push_byte('"')
+        return to
+    }
+    let minus = w[0] == '-'
+    let signed = minus || w[0] == '+'
+    let i: u64 = if signed { 1 } else { 0 }
+    let word = w[i..]
+    if std.bytes.eq(word, "inf") || std.bytes.eq(word, "nan") {
+        r.out.push_byte('"')
+        if minus && word[0] == 'i' { r.out.push_byte('-') }
+        r.out.push_bytes(word)
+        r.out.push_byte('"')
+        return end
+    }
+    if word.len() == 0 || !is_digit(word[0]) { fail Bad { what: "not a value", at: from } }
+    if word.len() > 1 && word[0] == '0' && (word[1] == 'x' || word[1] == 'o' || word[1] == 'b') {
+        let x = if signed { Option<u64>.None } else { with_base(word) }
+        let .Some(n) = x else { fail Bad { what: "not a whole number of 64 bits", at: from } }
+        r.out.push_u64(n)
+        return end
+    }
+    // Digits, a decimal part and an exponent. A _ must stand between two digits.
+    i = digits_end(w, i)
+    let whole = i == w.len()
+    let fine = i > 0 && (word[0] != '0' || !(word.len() > 1 && (is_digit(word[1]) || word[1] == '_')))
+    if fine && byte_at(w, i) == '.' {
+        let next = digits_end(w, i + 1)
+        fine = next > i + 1
+        i = next
+    }
+    if fine && (byte_at(w, i) == 'e' || byte_at(w, i) == 'E') {
+        i += 1
+        if byte_at(w, i) == '+' || byte_at(w, i) == '-' { i += 1 }
+        let next = digits_end(w, i)
+        fine = next > i
+        i = next
+    }
+    if !fine || i != w.len() { fail Bad { what: "not a number", at: from } }
+    if whole {
+        let n: u64 = 0
+        let most: u64 = if minus { 1u64 << 63 } else { (1u64 << 63) - 1 }
+        for c in word {
+            if c == '_' { continue }
+            let x = (c - '0').to_u64()
+            if n > (most - x) / 10 { fail Bad { what: "a whole number beyond 64 bits", at: from } }
+            n = n * 10 + x
+        }
+        if minus && n > 0 { r.out.push_byte('-') }
+        r.out.push_u64(n)
+        return end
+    }
+    if minus { r.out.push_byte('-') }
+    for c in word { if c != '_' { r.out.push_byte(c) } }
+    end
+}
+
+/// Behind the digits from `from` on, among which a _ may stand between two others. The same place if there are none.
+priv fn digits_end(w: [u8], from: u64) -> u64 {
+    let i = from
+    while i < w.len() && (is_digit(w[i]) || (w[i] == '_' && i > from && w[i - 1] != '_' && i + 1 < w.len() && is_digit(w[i + 1]))) { i += 1 }
+    i
+}
+
+/// The value of `0xff`, `0o17` or `0b11`.
+priv fn with_base(w: [u8]) -> Option<u64> {
+    let base: u64 = if w[1] == 'x' { 16 } else if w[1] == 'o' { 8 } else { 2 }
+    let n: u64 = 0
+    if w.len() < 3 { return .None }
+    for i in 2..w.len() {
+        let c = w[i]
+        if c == '_' {
+            if i == 2 || i + 1 == w.len() || w[i - 1] == '_' { return .None }
+            continue
+        }
+        let x: u64 = if is_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 99 }
+        if x >= base || n >= (1u64 << 63) / base { return .None }
+        n = n * base + x
+    }
+    .Some(n)
+}
+
+/// The number that two digits are, or 99.
+@inline
+priv fn two(w: [u8], i: u64) -> u64 { if is_digit(byte_at(w, i)) && is_digit(byte_at(w, i + 1)) { (w[i] - '0').to_u64() * 10 + (w[i + 1] - '0').to_u64() } else { 99 } }
+
+/// Whether this is a date, a time or both, as RFC 3339 has them. The offset may be missing.
+pub fn is_date(w: [u8], new: bool) -> bool {
+    let at: u64 = 0
+    let dated = byte_at(w, 2) != ':'
+    if dated {
+        let (century, year, month, day) = (two(w, 0), two(w, 2), two(w, 5), two(w, 8))
+        if century == 99 && !(byte_at(w, 0) == '9' && byte_at(w, 1) == '9') || year == 99 && !(byte_at(w, 2) == '9' && byte_at(w, 3) == '9') { return false }
+        if byte_at(w, 4) != '-' || byte_at(w, 7) != '-' || month < 1 || month > 12 || day < 1 { return false }
+        let leap = year % 4 == 0 && (year != 0 || century % 4 == 0)
+        let days: u64 = if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+        if day > days { return false }
+        if w.len() == 10 { return true }
+        if w[10] != 'T' && w[10] != 't' && w[10] != ' ' { return false }
+        at = 11
+    }
+    if two(w, at) > 23 || byte_at(w, at + 2) != ':' || two(w, at + 3) > 59 { return false }
+    at += 5
+    if byte_at(w, at) == ':' {
+        if two(w, at + 1) > 60 { return false }
+        at += 3
+        if byte_at(w, at) == '.' {
+            let first = at + 1
+            at = first
+            while at < w.len() && is_digit(w[at]) { at += 1 }
+            if at == first { return false }
+        }
+    } else if !new { return false }
+    if at == w.len() { return true }
+    if !dated { return false }
+    if w[at] == 'Z' || w[at] == 'z' { return at + 1 == w.len() }
+    (w[at] == '+' || w[at] == '-') && at + 6 == w.len() && two(w, at + 1) < 24 && w[at + 3] == ':' && two(w, at + 4) < 60
+}
+
+// Statements
+
+/// Reads the statement at `at`, which is neither blank nor a comment. Gives the start of the next line.
+pub fn Reader.statement(mut r: Reader, d: [u8], from: u64, lead: u64) -> u64 fails { Bad } {
+    if d[from] == '[' { return r.header(d, from, lead)? }
+    let last = r.items.len()
+    // The members before, if this one can go on behind them.
+    let on = last > 0 && r.items[last - 1].kind is .Plain
+    if on && r.items[last - 1].to > r.items[last - 1].from { r.out.push_byte(',') }
+    let start = r.out.len()
+    let key = Key { hash: 0, from: 0, size: 0, at: 0 }
+    let at = skip_blank(d, r.part(d, from, mut key)?)
+    if byte_at(d, at) == '.' {
+        let first = r.names.len()
+        r.names.push(key)
+        at = r.rest(d, at)?
+        if byte_at(d, at) != '=' { fail Bad { what: "expected = behind the key", at } }
+        let value = r.out.len()
+        at = r.value(d, skip_blank(d, at + 1))?
+        if r.rules.forget { r.out.truncate(value) }
+        r.items.push(Item { kind: .Dotted, from: first.to_u32(), to: r.names.len().to_u32(), closed: 0, start: value.to_u32(), end: r.out.len().to_u32(), at: from.to_u32(), lead: lead.to_u32() })
+        return finish_line(d, at)?
+    }
+    if byte_at(d, at) != '=' { fail Bad { what: "expected = behind the key", at } }
+    if !on { r.items.push(Item { kind: .Plain, from: r.keys.len().to_u32(), to: r.keys.len().to_u32(), closed: 0, start: start.to_u32(), end: start.to_u32(), at: from.to_u32(), lead: lead.to_u32() }) }
+    let me = r.items.len() - 1
+    let first = r.items[me].from.to_u64()
+    if r.items[me].to.to_u64() == first { r.seen.clear() }
+    r.keys.push(key)
+    if r.seen.twice(r.out, r.keys, first) { fail Bad { what: "a key for the second time", at: from } }
+    r.out.push_byte(':')
+    let value = r.out.len()
+    at = r.value(d, skip_blank(d, at + 1))?
+    if r.rules.forget { r.out.truncate(value) }
+    r.items[me].to = r.keys.len().to_u32()
+    r.items[me].end = r.out.len().to_u32()
+    finish_line(d, at)?
+}
+
+priv fn Reader.header(mut r: Reader, d: [u8], from: u64, lead: u64) -> u64 fails { Bad } {
+    let list = byte_at(d, from + 1) == '['
+    if list && !r.rules.keep && r.again(d, from) is .Some(at) { return finish_line(d, at)? }
+    let first = r.names.len()
+    let key = Key { hash: 0, from: 0, size: 0, at: 0 }
+    let at = skip_blank(d, r.part(d, skip_blank(d, from + (if list { 2 } else { 1 })), mut key)?)
+    r.names.push(key)
+    at = r.rest(d, at)?
+    if byte_at(d, at) != ']' || (list && byte_at(d, at + 1) != ']') { fail Bad { what: if list { "expected ]]" } else { "expected ]" }, at } }
+    at += if list { 2 } else { 1 }
+    let end = r.out.len()
+    r.heads[share_of(r.names[first])].push(r.items.len().to_u32())
+    r.items.push(Item { kind: if list { .List } else { .Table }, from: first.to_u32(), to: r.names.len().to_u32(), closed: 0, start: end.to_u32(), end: at.to_u32(), at: from.to_u32(), lead: lead.to_u32() })
+    finish_line(d, at)?
+}
+
+/// If the header at `from` is the same `[[a]]` as the last one, and nothing but simple keys came between, starts the
+/// next element right behind and gives the end of the header.
+@inline
+priv fn Reader.again(mut r: Reader, d: [u8], from: u64) -> Option<u64> {
+    let n = r.items.len()
+    if n == 0 { return .None }
+    let plain = r.items[n - 1].kind is .Plain
+    if plain && n == 1 { return .None }
+    let h = r.items[if plain { n - 2 } else { n - 1 }]
+    if !(h.kind is .List) { return .None }
+    let (old, size) = (h.at.to_u64(), (h.end - h.at).to_u64())
+    if from + size > d.len() || !std.bytes.eq(d[from..from + size], d[old..old + size]) { return .None }
+    if !plain {
+        let (at, end) = (r.keys.len().to_u32(), r.out.len().to_u32())
+        r.items.push(Item { kind: .Plain, from: at, to: at, closed: 0, start: end, end, at: from.to_u32(), lead: from.to_u32() })
+    }
+    let me = r.items.len() - 1
+    r.keys.truncate(r.items[me].from.to_u64())
+    r.items[me].to = r.items[me].from
+    r.items[me].closed += 1
+    r.out.push_str("},{")
+    r.items[me].end = r.out.len().to_u32()
+    .Some(from + size)
+}
+
+/// Reads all statements that start in `d[from..to]`. The last one may go beyond `to`.
+pub fn read_piece(d: [u8], from: u64, to: u64, rules: Rules) -> Piece {
+    let r = Reader.new(rules, from, to - from)
+    let (at, after) = (from, from)
+    let bad: Option<Bad> = .None
+    let read = try {
+        if !std.bytes.is_valid_utf8_range(d, from, to) { fail Bad { what: "not UTF-8", at: first_wrong(d, from, to) } }
+        loop {
+            at = skip_all(d, at)?
+            if at >= to { break }
+            at = r.statement(d, at, after)?
+            after = at
+        }
+        // The next piece starts at `at` and checks only what follows.
+        if at > to && !std.bytes.is_valid_utf8_range(d, to, at) { fail Bad { what: "not UTF-8", at: first_wrong(d, to, at) } }
+        if r.out.len() > 0xffff_ffff { fail Bad { what: "too much text to read at once", at: from } }
+    }
+    if read is .Err(e) { bad = .Some(Bad { what: e.what.clone(), at: e.at }) }
+    Piece { from, stop: at, after, out: move r.out, keys: move r.keys, names: move r.names, items: move r.items, heads: move r.heads, bad }
+}
+
+priv fn first_wrong(d: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to {
+        let next: Option<u64> = try std.bytes.utf8_step(d[..to], at)
+        let .Some(n) = next else { return at }
+        at = if n > at { n } else { at + n }
+    }
+    at
+}
+
+/// Reads a text on all processors. Every piece starts at a line that looks like a header, or else like a statement. It
+/// counts only if the piece before ends right there. Else that line was inside of a value, and it is read again.
+pub fn read(d: [u8], rules: Rules) -> Vec<Piece> needs { std.tasks.Tasks } {
+    let start: u64 = if std.bytes.starts_with(d, "\u{feff}") { 3 } else { 0 }
+    let cuts = cut(d, start)
+    if cuts.len() < 2 { return [read_piece(d, start, d.len(), rules)] }
+    let pieces = std.tasks.par_map_dynamic(cuts, 1) { c => read_piece(d, c.0, c.1, rules) }
+    let out: Vec<Piece> = []
+    let at = start
+    let i: u64 = 0
+    for p in move pieces {
+        let to = cuts[i].1
+        i += 1
+        if to <= at && at < d.len() { continue }
+        let right = if p.from == at { p } else { read_piece(d, at, to, rules) }
+        at = right.stop
+        let stop = right.bad is .Some(_)
+        out.push(right)
+        if stop || at >= d.len() { break }
+    }
+    out
+}
+
+/// Where to cut a text into pieces.
+priv fn cut(d: [u8], start: u64) -> Vec<(u64, u64)> needs { std.tasks.Tasks } {
+    let out: Vec<(u64, u64)> = []
+    let size = d.len() / lines.share(d.len()) + 1
+    let from = start
+    while from < d.len() {
+        let to = if d.len() - from <= size { d.len() } else { start_near(d, from + size, std.num.min<u64>(from + size * 2, d.len())) }
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// A line start in `d[from..to]` where a statement seems to be: a header if there is one. Else the end of the text.
+priv fn start_near(d: [u8], from: u64, to: u64) -> u64 {
+    let c = lines.Cursor.new(std.num.min<u64>(std.bytes.find_byte(d, from, d.len(), '\n') + 1, d.len()), to)
+    let other = d.len()
+    while c.at < to {
+        let at = c.at
+        let end = c.line_end(d)
+        if end > at && d[at] == '[' {
+            let last = std.bytes.trim_ascii_end(d[at..end])
+            if last[last.len() - 1] == ']' { return at }
+        } else if other == d.len() && end > at && is_bare(d[at]) && std.bytes.find_byte(d, at, end, '=') < end { other = at }
+    }
+    other
+}

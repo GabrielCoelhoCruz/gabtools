@@ -1,0 +1,224 @@
+/// `gabtoml`: TOML to JSON, one value of it, or a change that leaves everything else as it is.
+namespace gabtoml
+
+const HELP: str = "Usage: gabtoml [OPTIONS] [FILE]
+
+Prints a TOML file as JSON on one line. Without a file, or with -, it reads standard input.
+
+  --check            print nothing. Exit 0 if the file is valid, else say where it isn't
+  --get PATH         print only this value: pkg.\"a.b\".0
+  --set PATH=VALUE   print the file with a value changed or added. VALUE is TOML
+  --set-str PATH=TEXT  the same with a text, without quotes
+  --del PATH         print the file without a value or table
+  -i                 with the three above and fmt: change the file itself
+  fmt                print the file with even spaces, indents and empty lines, and \\n at line ends
+  fmt --check        exit 1 if fmt would change the file
+  --toml 1.0|1.1     the version to read. 1.0 is the usual one
+  -h, --help         this text
+  --version          the version
+
+Changes can be given several times and are made in order. They keep comments, order and
+every line they don't concern. A table that exists only through what is deleted goes with it.
+
+JSON has no dates and no inf or nan: they become text, dates as they are written. Other numbers keep
+all digits. A line end in text is \\n.
+Numbers beyond 64 bits, more than 500 levels and files from 4 GB on are refused.
+
+Exit status: 0 fine, 1 nothing at that path or fmt --check found something, 2 not valid or not possible."
+
+pub struct Complaint { what: str }
+
+@derive(Copy, Eq)
+pub enum How { Set, Text, Delete }
+
+/// One change: where, and what comes there.
+pub struct Change { how: How, path: Vec<Part>, text: str, name: str }
+
+pub struct Args { check: bool, format: bool, in_place: bool, rules: Rules, get: Option<str>, changes: Vec<Change>, file: Option<str> }
+
+/// What stands behind an option: `--get PATH` or `--get=PATH`.
+priv fn value_of(all: Vec<str>, mut i: u64, name: str) -> str fails { Complaint } {
+    let a = all[i]
+    if a.len() > name.len() { return a[name.len() + 1..].clone() }
+    i += 1
+    if i >= all.len() { fail Complaint { what: "${name} needs a value" } }
+    all[i].clone()
+}
+
+pub fn args_of(all: Vec<str>) -> Args fails { Complaint } {
+    let a = Args { check: false, format: false, in_place: false, rules: Rules {}, get: .None, changes: [], file: .None }
+    let asked: Vec<(How, str)> = []
+    let i: u64 = 0
+    let plain = false
+    while i < all.len() {
+        let w = all[i].clone()
+        let cut = w.find("=") ?? w.len()
+        let name = if w.starts_with("--") { w[..cut].clone() } else { w.clone() }
+        if plain || w == "-" || !w.starts_with("-") {
+            if w == "fmt" && !plain && !a.format && a.file is .None { a.format = true } else if a.file is .Some(_) { fail Complaint { what: "one file at a time" } } else { a.file = .Some(w) }
+        } else { match name {
+            "--" => plain = true
+            "--check" => a.check = true
+            "-i" | "--in-place" => a.in_place = true
+            "--toml" => {
+                let version = value_of(all, mut i, name)?
+                if version != "1.0" && version != "1.1" { fail Complaint { what: "--toml takes 1.0 or 1.1" } }
+                a.rules.new = version == "1.1"
+            }
+            "--get" => {
+                if a.get is .Some(_) { fail Complaint { what: "one --get at a time" } }
+                a.get = .Some(value_of(all, mut i, name)?)
+            }
+            "--set" => asked.push((.Set, value_of(all, mut i, name)?))
+            "--set-str" => asked.push((.Text, value_of(all, mut i, name)?))
+            "--del" => asked.push((.Delete, value_of(all, mut i, name)?))
+            _ => fail Complaint { what: "there is no option ${w}. See gabtoml --help" }
+        } }
+        i += 1
+    }
+    for (how, text) in asked {
+        let path: Vec<Part> = []
+        let end = read_path(text, !(how is .Delete), a.rules, mut path)?
+        let value = if how is .Delete { "" } else { text[end + 1..].clone() }
+        if how is .Text { value = quoted(value) }
+        a.changes.push(Change { how, path, text: value, name: text[..end].trim() })
+    }
+    let kinds: u64 = 0
+    for on in [a.check && !a.format, a.format, a.get is .Some(_), !a.changes.is_empty()] { if on { kinds += 1 } }
+    if kinds > 1 { fail Complaint { what: "--check, --get, fmt and changes don't go together" } }
+    if a.in_place && (!(a.format || !a.changes.is_empty()) || a.check) { fail Complaint { what: "-i goes with --set, --set-str, --del or fmt" } }
+    if a.in_place && (a.file is .None || a.file is .Some("-")) { fail Complaint { what: "-i needs a file" } }
+    a
+}
+
+priv fn read_path(text: str, set: bool, rules: Rules, mut path: Vec<Part>) -> u64 fails { Complaint } { path_of(text, set, rules, mut path) catch { Bad { what, at } => { fail Complaint { what: "in the path ${text}: ${what}, at byte ${at + 1}" } } } }
+
+/// A text as TOML writes it between quotes.
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for c in text.chars() { if c == 127 { out.push_str("\\u007f") } else { push_scalar(mut out, c) } }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The line and column of a place, both from 1. Columns are characters.
+pub fn place_of(d: [u8], at: u64) -> (u64, u64) {
+    let to = std.num.min<u64>(at, d.len())
+    let start = (std.bytes.rfind_byte(d[..to], '\n') ?? std.u64.MAX).wrapping_add(1)
+    let column: u64 = 1
+    for c in d[start..to] { if c & 0xc0 != 0x80 { column += 1 } }
+    (std.bytes.count_byte(d[..to], '\n') + 1, column)
+}
+
+/// Puts `text` in place of a file in one step and keeps who may read it. A link stays, and what it leads to changes.
+priv fn save(name: str, text: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let path = std.path.resolve(name)?
+    let mode = (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode & 511).to_u32()
+    let folder = std.path.parent(path) catch { NotFound { .. } => "." }
+    let last = path[(std.bytes.rfind_byte(path, '/') ?? std.u64.MAX).wrapping_add(1)..].clone()
+    let (pid, seed) = std.sys.Fs.temp_seed(last)
+    let temp = std.path.join(folder, ".${last}.${pid}.${seed}")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
+    let wrote = try {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), mode) catch { std.os.Errno { code } => { fail std.sys.io_of(code, temp) } }
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.rename(temp, path)?
+    }
+    if wrote is .Err(e) {
+        // If this fails too, the first failure is the one to tell.
+        std.sys.Fs.remove(temp) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("gabtoml: ${temp} is left over") }
+        fail std.sys.IoError { kind: e.kind, path: name.clone() }
+    }
+}
+
+priv fn put_out(a: Args, name: str, old: [u8], new: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    if !a.in_place { let _ = std.sys.Stdio.write_out_or_broken_pipe(new.view_of())? } else if !std.bytes.eq(old, new) { save(name, new)? }
+}
+
+priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Complaint } {
+    let name = a.file ?? "-"
+    let map = if name != "-" { lines.open(name)? } else {
+        let all = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut all)? > 0 {}
+        std.ReadMap.from_bytes(move all)
+    }
+    defer lines.close(move map)
+    let d = map.view_of()
+    if d.len() > 0xffff_ffff { fail Complaint { what: "${name} is too large: 4 GB or more" } }
+    try { work(a, name, d)? } catch {
+        Bad { what, at } => {
+            let (line, column) = place_of(d, at)
+            complain("${if name == "-" { "standard input" } else { name }}:${line}:${column}: ${what}")
+        }
+        _ => ?
+    }
+}
+
+priv fn work(a: Args, name: str, d: [u8]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Bad, Complaint } {
+    if a.format {
+        let pieces = read(d, a.rules)
+        let _trees = trees_of(pieces)?
+        let new = formatted(d, pieces, a.rules)?
+        if a.check { return if std.bytes.eq(d, new) { 0 } else { 1 } }
+        put_out(a, name, d, new)?
+        return 0
+    }
+    if !a.changes.is_empty() {
+        let text = std.bytes.Bytes.new()
+        let sure = true
+        for i in 0..a.changes.len() {
+            let c = a.changes[i]
+            let next = if i == 0 { changed(d, c, a.rules)? } else { changed(text, c, a.rules)? }
+            let .Some(new) = next else {
+                std.sys.Stdio.eprintln("gabtoml: there is no ${c.name}")
+                return 1
+            }
+            text = new.text
+            sure = sure && new.sure
+        }
+        // Nothing goes out that can't be read again.
+        if !sure { let _ = trees_of(read(text, Rules { forget: true, ..a.rules })) catch { Bad { what, .. } => { fail Complaint { what: "the change would leave a file that isn't valid: ${what}" } } } }
+        put_out(a, name, d, text)?
+        return 0
+    }
+    let pieces = read(d, Rules { forget: a.check, ..a.rules })
+    let trees = trees_of(pieces)?
+    if a.check { return 0 }
+    if a.get is .Some(path) {
+        let parts: Vec<Part> = []
+        let _ = read_path(path, false, a.rules, mut parts)?
+        let o = Out.new(true)
+        if !trees[tree_for(trees.len(), parts[0].name())].get(pieces, parts, mut o)? {
+            std.sys.Stdio.eprintln("gabtoml: there is no ${path}")
+            return 1
+        }
+        o.push("\n")?
+        o.flush()?
+        return 0
+    }
+    print_all(trees, pieces)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let all = std.os.args()
+        for w in all {
+            if w == "--" { break }
+            if w == "-h" || w == "--help" { std.sys.Stdio.write_out(HELP)?; std.sys.Stdio.write_out("\n")?; return 0 }
+            if w == "--version" { std.sys.Stdio.write_out("gabtoml 0.1.0\n")?; return 0 }
+        }
+        let a = args_of(all)?
+        provide { std.os.Libc, std.tasks.PoolTasks } { run(a)? }
+    } catch {
+        std.sys.IoError { path, .. } => complain("cannot read or write ${path}")
+        Complaint { what } => complain(what)
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gabtoml: ${what}")
+    2
+}
