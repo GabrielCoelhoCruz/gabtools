@@ -119,8 +119,12 @@ pub struct Shell {
     peek: std.sys.PipePair
     /// Whether `ahead` is the text of a pipe.
     piped: bool
-    /// Whether this is a command behind the shell, which may read from the same pipe at the same time.
-    shared: bool
+    /// The pipe that this shell made and that nobody else can read from, or -1. Only there it may look ahead: two that do
+    /// so in one pipe would both get the same text. Once a copy of the shell or a program had it, it stays shared, for
+    /// that may have left somebody behind who still reads.
+    own: i32
+    /// How many copies of itself the shell has made.
+    forks: u64
     ahead: Ahead
     here: Ahead
     /// The numbers of the expansions in the sums that are being worked out.

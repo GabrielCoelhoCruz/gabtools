@@ -665,10 +665,12 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
         if !last && !open_pipe(mut ends) { return no_pipe(mut sh, fds) }
         let write = if last { fds.write } else { ends.write }
         if stage is .Copy {
-            let pid = Os.fork()
+            let pid = fork_shell(mut sh)
             if pid == 0 {
                 let _ = Os.close(ends.read)
                 become_child(mut sh)
+                // The shell it comes from closes this pipe without reading from it.
+                if input != fds.read { sh.own = input }
                 let done = try run_command(mut sh, code, stages[i], Fds { read: input, write, errors: fds.errors }, tested, false)
                 end_child(mut sh, code, done, Fds { read: input, write, errors: fds.errors })
             }
@@ -676,7 +678,11 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
             codes.push(if pid < 0 { 1 } else { 0 })
         } else {
             sh.started = 0
+            let own = sh.own
+            let forks = sh.forks
+            if last { sh.own = input }
             codes.push(run_stage(mut sh, code, stages[i], Fds { read: input, write, errors: fds.errors }, tested))
+            if last { sh.own = if sh.forks == forks { own } else { -1 } }
             pids.push(sh.started)
             sh.started = 0
         }
@@ -719,11 +725,10 @@ priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds) 
     // A `$( )` ends when nobody can write to it any more.
     let holds = captured && !(stages.len() == 1 && writes_elsewhere(stages[0].redirects))
     if holds && sh.alive.read < 0 { let _ = open_pipe(mut sh.alive) }
-    let pid = Os.fork()
+    let pid = fork_shell(mut sh)
     if pid == 0 {
         if !holds && sh.alive.write >= 0 { let _ = Os.close(sh.alive.write) }
         become_child(mut sh)
-        sh.shared = true
         for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
         if fds.read == 0 { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
         let done: Result<(), Stop> = if stages.len() == 1 { try run_command(mut sh, code, stages[0], fds, false, false) } else { try run_pipe(mut sh, code, stages, fds, false) }
@@ -772,7 +777,7 @@ priv fn start_behind(mut sh: Shell, code: Code, c: Command, outer: Fds) needs { 
     if pid < 0 {
         // `wait $!` asks for its status, so there has to be a process that has it.
         let status = 0 - pid
-        pid = Os.fork()
+        pid = fork_shell(mut sh)
         if pid == 0 { std.sys.ProcSys._exit(status) }
     }
     add_job(mut sh, pid, outer)

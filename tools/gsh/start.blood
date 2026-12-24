@@ -15,6 +15,7 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         return -126
     } }
     fresh_env(mut sh)
+    if fds.read == sh.own { sh.own = -1 }
     let pid = std.sys.SpawnPid { value: 0 }
     let acts = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
@@ -119,6 +120,13 @@ priv fn reap(pid: i32) -> u8 needs { World } {
 priv fn status_of(value: i32) -> u8 {
     let signal = value & 127
     if signal == 0 { ((value >> 8) & 255).to_u8() } else { (128 + signal).to_u8() }
+}
+
+/// Makes a copy of the shell, which could read from the same pipe.
+priv fn fork_shell(mut sh: Shell) -> i32 needs { Os } {
+    sh.own = -1
+    sh.forks += 1
+    Os.fork()
 }
 
 /// A copy of the shell starts here.

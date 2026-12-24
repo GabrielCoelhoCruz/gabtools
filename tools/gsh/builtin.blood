@@ -592,11 +592,11 @@ priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs
 @derive(Copy, Eq)
 enum More { Some, End, Bytes }
 
-/// Fills `sh.ahead` from a pipe with a copy of what waits in it.
+/// Fills `sh.ahead` with a copy of what waits in a pipe, if nobody else reads from it.
 @inline(never)
 priv fn look_ahead(mut sh: Shell, fd: i32) -> More needs { Os, std.sys.ProcSys } {
     settle(mut sh)
-    if !std.os.linux() || sh.shared || sh.jobs.len() > 0 { return .Bytes }
+    if !std.os.linux() || fd != sh.own { return .Bytes }
     if sh.peek.read < 0 && !open_pipe(mut sh.peek) { return .Bytes }
     let n = Os.tee(fd, sh.peek.write, 65_536, 0)
     if n <= 0 { return if n == 0 { .End } else { .Bytes } }
