@@ -1,0 +1,42 @@
+namespace agentstat
+
+test "quoted text, comments, substitutions and heredocs never name a command" {
+    assert command_name("export NOTE='aaa; PRIVATE_MARKER here'; git status") == "git status"
+    assert command_name("export NOTE=\"a \\\" ; PRIVATE_MARKER here\"; git status") == "git status"
+    assert command_name("export NOTE=\"$$(echo \"a\"; PRIVATE_MARKER)\"; git status") == "git status"
+    assert command_name("export NOTE=$$(cat <<'E'\nPRIVATE_MARKER ) here\nE\n); git status") == "git status"
+    assert command_name("NOTE=`echo a; PRIVATE_MARKER` git status") == "git status"
+    assert command_name("# it's; PRIVATE_MARKER here\ngit status") == "git status"
+    assert command_name("mkdir -p x <<-\"E\"\nPRIVATE_MARKER here\n\tE\ngit status") == "git status"
+    assert command_name("LIST=(a PRIVATE_MARKER) git status") == "git status"
+    assert command_name("'PRIVATE_MARKER' here") == "(other)"
+    assert command_name("git 'PRIVATE_MARKER' here") == "git"
+    assert command_name("export NOTE='aaa; PRIVATE_MARKER here") == "(other)"
+}
+
+test "a pause counts only where a command can stand" {
+    assert command_name("echo sleep 123") == "echo"
+    assert command_name("echo 'a; sleep 123'") == "echo"
+    assert command_name("cat <<E\nsleep 5\nE") == "cat"
+    assert command_name("grep x log # sleep 5") == "grep"
+    assert command_name("make && sleep 5 && tail log") == "(a pause with sleep)"
+    assert command_name("(sleep 5; tail log)") == "(a pause with sleep)"
+    assert command_name("cat log\nsleep $$N") == "(a pause with sleep)"
+    assert command_name("while true; do /bin/sleep 5; done") == "(a pause with sleep)"
+    assert command_name("cd /p && git log 2>&1 | head") == "git log"
+}
+
+test "an answer read before its call still ends the wait" {
+    let answer = r#"{"type":"user","timestamp":"2026-12-22T10:00:02.500Z","message":{"content":[{"type":"tool_result","tool_use_id":"a"}]}}"#
+    let r = read([answer.replace("10:00:02", "10:09:00"), answer, CALL])
+    let rows = rows_of(r.waits.tools)
+    assert rows.len() == 1 && rows[0].calls == 1 && rows[0].total == 2_500
+}
+
+test "times of other zones" {
+    let noon = millis_of("2026-12-24T12:00:00Z")
+    assert millis_of("2026-12-24T13:00:00+01:00") == noon
+    assert millis_of("2026-12-24T08:30:00.000-0330") == noon
+    assert millis_of("2026-12-24T12:00:00.25+00:00") == noon + 250
+    assert millis_of("1970-01-01T00:00:00+01:00") == 0
+}

@@ -168,6 +168,7 @@ pub fn Report.add(mut r: Report, log: Log) {
     for e in log.events {
         match e {
             .Called { id, tool, project, day, skill, at, command } => {
+                if at > 0 { r.waits.call(id, at, tool, command) }
                 if r.seen.contains_str(id) { continue }
                 let place = Place {
                     tool: add_call(mut r.tools, tool),
@@ -177,7 +178,6 @@ pub fn Report.add(mut r: Report, log: Log) {
                     failed: false,
                 }
                 r.seen.insert(id.clone(), place)
-                if at > 0 { r.waits.call(id, at, tool, command) }
             }
             .Failed { id } => r.add_failure(id)
             .Answered { id, at } => r.waits.answer(id, at)
@@ -220,6 +220,7 @@ pub fn count_files(files: Vec<str>, waits: bool) -> Report needs { std.sys.Fs, s
         if logs[i].unreadable { r.unreadable.push(files[i].clone()) }
         r.add(logs[i])
     }
+    r.waits.finish()
     r
 }
 

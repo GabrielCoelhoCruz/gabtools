@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 A = os.environ.get('AGENTSTAT') or str(Path(__file__).resolve().parent.parent/'bin/agentstat')
 def ms(s): return round(datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp() * 1000)
-asked, done, waits = {}, set(), defaultdict(list)
+asked, answered, waits = {}, {}, defaultdict(list)
 for f in sorted(Path(sys.argv[1]).rglob('*.jsonl'), key=lambda p: [x.encode() for x in p.parts]):
     for l in open(f, errors='replace'):
         if '"tool_' not in l: continue
@@ -15,9 +15,11 @@ for f in sorted(Path(sys.argv[1]).rglob('*.jsonl'), key=lambda p: [x.encode() fo
         c = d['message'].get('content') if isinstance(d.get('message'), dict) else None
         for b in c if isinstance(c, list) else []:
             if not isinstance(b, dict): continue
-            if d['type'] == 'assistant' and b.get('type') == 'tool_use': asked.setdefault(b['id'], (ms(d['timestamp']), b['name']))
-            i = b.get('tool_use_id')
-            if d['type'] == 'user' and b.get('type') == 'tool_result' and i in asked and i not in done and ms(d['timestamp']) >= asked[i][0]: done.add(i); waits[asked[i][1]].append(ms(d['timestamp']) - asked[i][0])
+            if d['type'] == 'assistant' and b.get('type') == 'tool_use': t = (ms(d['timestamp']), b['name']); asked[b['id']] = min(t, asked.get(b['id'], t))
+            if d['type'] == 'user' and b.get('type') == 'tool_result': t = ms(d['timestamp']); i = b['tool_use_id']; answered[i] = min(t, answered.get(i, t))
+# Whichever was read first, the earliest answer ends the wait.
+for i, (at, name) in asked.items():
+    if answered.get(i, 0) >= at: waits[name].append(answered[i] - at)
 def tenths(n, unit): return f'{n // unit}.{n % unit * 10 // unit}'
 want = {}
 for k, v in waits.items(): v.sort(); want[k] = (tenths(sum(v), 3_600_000), str(len(v)), tenths(v[len(v) // 2], 1000), tenths(v[len(v) * 9 // 10], 1000))
