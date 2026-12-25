@@ -92,6 +92,13 @@ test "only sums and what a record sets itself go in pieces" {
     assert !plan_of("{print > $1}")?.apart
     assert !plan_of("NR == 3{exit}")?.apart
     assert !plan_of("{getline; print}")?.apart
+    // Asking for an element makes it, and a later record can tell.
+    assert !plan_of("FNR == NR{a[$1]; next} ($1 in a)")?.apart
+    assert !plan_of("{a[$1]; if (length(a) == 5) print NR}")?.apart
+    assert !plan_of("function f(k) {return k in a} {a[$1]} f($2)")?.apart
+    assert !plan_of("function f() {return 1 in a} {a[$1]} END{exit f()}")?.apart
+    assert !plan_of("{a[$1]} END{print > length(a)}")?.apart
+    assert plan_of("BEGIN{a[1] = 2} {print a[$1]}")?.apart
 }
 
 test "wrong programs and what only gawk knows are refused" {

@@ -107,6 +107,8 @@ pub struct Settings {
     extended: bool = false
     /// Each file has its own line numbers and last line.
     separate: bool = false
+    /// What the script prints goes into the file itself, and only `w /dev/stdout` to standard output.
+    in_place: bool = false
     zero: bool = false
     wide: bool = false
     unbuffered: bool = false
@@ -659,9 +661,9 @@ priv fn Script.study(mut s: Script) {
             .Number => s.counts = true,
             .Replace { with } => {
                 let x = s.replaces[with.to_u64()]
-                if x.re == LAST_USED || (x.file ?? STDOUT) != STDOUT { alone = false }
+                if x.re == LAST_USED || (x.file is .Some(f) && (f != STDOUT || s.settings.in_place)) { alone = false }
             }
-            .WriteFile { file } => if file != STDOUT { alone = false }
+            .WriteFile { file } => if file != STDOUT || s.settings.in_place { alone = false }
             .ReadFile { .. } | .Next | .NextAppend | .DeleteFirst | .Hold | .HoldAppend | .Get | .GetAppend | .Swap | .Quit { .. } | .QuitQuietly { .. } | .FileName => alone = false,
             _ => {}
         }
