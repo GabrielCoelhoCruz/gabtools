@@ -56,7 +56,7 @@ Each tool has `--help`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs. gabtools is fastest at searching a 36 MB file, 1.7 ms beside 6.3 ms for ripgrep, at finding files by name, replacing with a pattern, counting by a field, taking one field of each JSON record, joining two SQLite tables, turning Markdown into HTML and counting to 300,000 in a shell. Sorting words is level with the Blood repository\'s tool, and Maria\'s grep is a little faster in 40 small files.">
+  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs. gabtools is fastest at searching a 36 MB file, 1.7 ms beside 6.3 ms for ripgrep, at finding files by name, replacing with a pattern, counting by a field, taking one field of each JSON record, joining two SQLite tables, turning Markdown into HTML and counting to 300,000 in a shell. Sorting words is level with the Blood repository's tool, and Maria's grep is a little faster in 40 small files.">
 </picture>
 
 Fastest in 62 of 78 jobs, level in 12, behind in 4. [All numbers](docs/numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
@@ -77,13 +77,13 @@ Linux on an Intel i5-13600K, 24 December 2026. "Blood repo" is the tools in Bloo
 - `core rm` never removes `/`, `.`, `..`, the home folder or one above it.
 - `fetch` uses Blood's own TLS, which nobody has audited, and the certificate list in `/etc/ssl/cert.pem`. Don't send secrets with it.
 - `onbox` keeps files with names like `.env` or `*.pem` here. It goes by the name only. A file deleted here stays on the other machine.
-- `procs` can't see processes of other users.
+- On macOS, `procs` can't see the processes of other users.
 - `waitfor` finds a line that was there before it started, as `grep` does. It notices a file that was written again, except one that also grew, kept its first and last 64 KB and changed only between them. `-p NAME` compares plain text, not a pattern, and leaves out command lines with `waitfor` in them. It gives up after 540 seconds with status 124, because many agents end a command after 600.
 - `shrink` writes files over 1 MB as several gzip members, which every gunzip joins.
 
 ## Work on it
 
-`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), the other `bench/*_check.py` (`tree_check.py` needs a folder). `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` walks folders, with every worker working as it goes. `linux/memory.c` is the memory for the static build. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.
+`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), the other `bench/*_check.py` (`tree_check.py` needs a folder, and `agentstat_check.py` only prints the reference that `bench/bench.py` compares with). `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` walks folders, with every worker working as it goes. `linux/memory.c` is the memory for the static build. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.
 
 ## Licence
 

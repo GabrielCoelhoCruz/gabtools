@@ -135,7 +135,6 @@ def told(node, out):
         if node.get("_number"): out.append(node.get("_number"))
     if tag == "list" and node.get("type") == "ordered":
         for i, item in enumerate(node): item.set("_number", str(int(node.get("start", "1")) + i))
-    if tag == "code_block" and node.get("info"): pass
     if tag in ("text", "code", "code_block", "html_block", "html_inline"): out.append(node.text or "")
     inside = []
     for child in node: told(child, inside)

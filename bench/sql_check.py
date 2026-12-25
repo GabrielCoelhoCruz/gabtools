@@ -12,7 +12,7 @@ Rows count in their order only where ORDER BY settles it. A sum of floats may di
 joins tables or an index offers several ways to go, because SQL fixes no order there. So may a text that NOCASE takes for
 equal. Those are counted apart.
 """
-import hashlib, json, math, os, random, re, shutil, sqlite3, struct, subprocess, sys, tempfile, time
+import json, math, os, random, re, shutil, sqlite3, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
@@ -529,6 +529,12 @@ def large():
         ]: compare(con, file, sql, bool(ordered), loose=indexes or " join " in sql)
     con.close()
 
+def float_text(x):
+    """A float as SQLite writes it."""
+    text = "%.*g" % (int(DIGITS), x)
+    return text if any(c in text for c in ".en") else text + ".0"
+
+
 def schemas():
     """Tables whose definition says something about how their rows are stored, and queries that depend on it."""
     many = "with recursive c(i) as (select 1 union all select i + 1 from c where i < 2000) "
@@ -548,7 +554,7 @@ def schemas():
         file = path("schema%d.db" % k)
         con = connect(file)
         con.executescript(made + ";")
-        for sql in queries: check("%s; %s" % (made, sql), run(file, sql)[:2], ("".join("|".join("" if v is None else v.decode() if isinstance(v, bytes) else repr(float("%.15g" % v)) if isinstance(v, float) else str(v) for v in row) + "\n" for row in con.execute(sql)).encode(), 0))
+        for sql in queries: check("%s; %s" % (made, sql), run(file, sql)[:2], ("".join("|".join("" if v is None else v.decode() if isinstance(v, bytes) else float_text(v) if isinstance(v, float) else str(v) for v in row) + "\n" for row in con.execute(sql)).encode(), 0))
         con.close()
     file = path("schema0.db")
     for sql, said in [("with x as (select 1 as v), a as (with b as (select v from x) select v from b) select v from (with x as (select 2 as v) select v from a)", b"1\n"),

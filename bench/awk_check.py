@@ -11,14 +11,14 @@ whether a child's output comes before or after what print wrote, -Ft, and index 
 the others count bytes, and mawk has no large É, so they get plain letters. gawk's sub sets its field even when nothing
 matched. mawk goes on after 1/0 and has no ** or paragraphs with a set FS.
 """
-import os, random, re, subprocess, sys, tempfile
+import atexit, os, random, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 TOOL = os.environ.get('GABAWK', str(Path(__file__).resolve().parent.parent/'bin/gabawk')); AWK = os.environ.get('AWK', 'awk')
 says = subprocess.run([AWK, '--version'], capture_output=True, stdin=subprocess.DEVNULL); says = (says.stdout+says.stderr).lower()
 KIND = 'gawk' if b'gnu awk' in says else 'mawk' if b'mawk' in says else 'macOS'
-T = Path(tempfile.mkdtemp()); r = random.Random(seed)
+T = Path(tempfile.mkdtemp()); atexit.register(shutil.rmtree, T, True); r = random.Random(seed)
 def pick(*x): return r.choice(x)
 WORDS = ['a', 'b', 'ab', 'foo', 'bar', 'foobar', '10', '7', '3.5', '-2', '0', '007', '1e3', 'x=1', 'a,b', 'Foo', 'BAR', 'end', 'a.b', '100', '12345678', '0.1', '.5', '-0.25', '5.', '1e-3', '+4', '3x', 'zz top', '99.99', 'é' if KIND == 'macOS' else 'e']
 def text(lines=None, sep=None):

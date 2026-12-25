@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds webcount.wasm and runs it in Node beside `core wc`. Needs Node, and wasm-ld (or $BLOOD_WASM_LD).
+# Builds webcount.wasm and runs it in Node beside the system's `wc`. Needs Node, and wasm-ld (or $BLOOD_WASM_LD).
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p bin

@@ -5,11 +5,11 @@ Runs on Linux, where all of them build: three.py [--runs N] [--only WORD,WORD] [
 Output goes to a file in memory: through a pipe, the reader would be the slowest part. The answers of the first round are
 compared, and that round isn't counted. In every other one, status and size must stay the same. Sides take turns.
 """
-import argparse, collections, sqlite3, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
+import argparse, collections, sqlite3, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, time
 from pathlib import Path
 a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); A = a.parse_args()
 M, S, R = (os.environ.get(k, d) for k, d in (('MINE', '/w/mine'), ('SITE', '/w/site'), ('MARIA', '/w/maria')))
-D = os.environ.get('DATA', '/w/data'); os.makedirs(D, exist_ok=True); os.chdir(D); os.environ.update(LC_ALL='C', GIT_PAGER='cat', PATH=os.environ['PATH'])
+D = os.environ.get('DATA', '/w/data'); os.makedirs(D, exist_ok=True); os.chdir(D); os.environ.update(LC_ALL='C', GIT_PAGER='cat')
 r = random.Random(1)
 if not os.path.exists('done'):
     with open('log', 'w') as f: f.writelines(f"2026-12-{r.randint(1, 28):02} {r.choice(['GET', 'POST'])} /api/item/{r.randint(1, 10**6)} status={r.choice([200, 404, 500])} ms={r.randint(1, 9000)}\n" for _ in range(700_000))
@@ -59,7 +59,6 @@ subprocess.run([M+'/shrink', Z+'/log'], stdout=subprocess.DEVNULL); shutil.move(
 def made(name, look): return look(open(f'{Z}/{name}', 'rb').read())
 squash = lambda o: re.sub(rb'[ \t]+', b' ', re.sub(rb'^ +', b'', o, flags=re.M))
 bag = lambda o: b'\n'.join(sorted(squash(o).split(b'\n')))
-def first_numbers(n): return lambda o: re.findall(rb'\d+', o)[:n]
 def patch_size(o): return (len(re.findall(rb'^\+(?!\+\+ )', o, re.M)), len(re.findall(rb'^-(?!-- )', o, re.M)))
 def found(o): m = re.search(rb'^(\d+) matching lines', o, re.M); return int(m[1]) if m else o.count(b'\n')
 def stats(o):

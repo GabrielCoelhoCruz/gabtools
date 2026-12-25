@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Wall and processor time (the steadier one on a busy machine) of core, gsh and procs beside the macOS tools. core_check.py and gsh_check.py compare the answers."""
-import os, random, resource, statistics as st, subprocess, tempfile, time
+import atexit, os, random, resource, shutil, statistics as st, subprocess, tempfile, time
 from pathlib import Path
-B = str(Path(__file__).resolve().parent.parent/'bin')+'/'; T = Path(tempfile.mkdtemp()); r = random.Random(1); RUNS = 5; E = {**os.environ, 'LC_ALL': 'C'}
+B = str(Path(__file__).resolve().parent.parent/'bin')+'/'; T = Path(tempfile.mkdtemp()); atexit.register(shutil.rmtree, T, True); r = random.Random(1); RUNS = 5; E = {**os.environ, 'LC_ALL': 'C'}
 def race(name, usual, ours, same=True):
     X = [], []
     for i in range(RUNS):

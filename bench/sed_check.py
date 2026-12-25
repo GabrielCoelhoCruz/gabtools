@@ -8,7 +8,7 @@
 gabsed does as GNU sed has it. With the sed of macOS as reference, cases where the two are known to differ are left out:
 an N on the last line, a last line without its end, and what POSIX leaves open or macOS lacks.
 """
-import base64, json, os, random, re, subprocess, sys, tempfile
+import atexit, base64, json, os, random, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 args = sys.argv[1:]; mode = file = None
@@ -16,7 +16,7 @@ if args and args[0] in ('--record', '--expect'): mode, file = args[0], args[1]; 
 N = int(args[0]) if args else 1500; seed = int(args[1]) if len(args) > 1 else 1
 TOOL = os.environ.get('GABSED', str(Path(__file__).resolve().parent.parent/'bin/gabsed')); SED = os.environ.get('SED', 'sed')
 GNU = mode == '--expect' or b'GNU' in subprocess.run([SED, '--version'], capture_output=True, stdin=subprocess.DEVNULL).stdout
-T = Path(tempfile.mkdtemp()); r = random.Random(seed)
+T = Path(tempfile.mkdtemp()); atexit.register(shutil.rmtree, T, True); r = random.Random(seed)
 def pick(*x): return r.choice(x)
 WORDS = ['a', 'b', 'ab', 'abc', 'foo', 'bar', 'foobar', 'x=1', 'y=22', '10', '7', 'a,b,c', 'x y', '', ' ', 'aab', 'b/c', 'Foo', 'BAR', 'end', 'start', '-', 'a.b', '\\', 'é', 'ñandú', '\t']
 def text(lines=None):

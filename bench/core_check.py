@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Random calls of `core` beside the macOS tools: output and success have to be equal."""
-import os, random, subprocess, sys, tempfile
+import atexit, os, random, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 CORE = os.environ.get('CORE', str(Path(__file__).resolve().parent.parent/'bin/core')); N = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 BIG = int(os.environ.get('BIG', 0))  # lines in every file: from about 60,000, core works in parallel
-T = Path(tempfile.mkdtemp()); r = random.Random(seed); ENV = {**os.environ, 'LC_ALL': 'C'}
+T = Path(tempfile.mkdtemp()); atexit.register(shutil.rmtree, T, True); r = random.Random(seed); ENV = {**os.environ, 'LC_ALL': 'C'}
 def text():
     kind = 1 if BIG else r.randrange(5)
     if kind == 0: return r.choice(['', '\n', 'a', 'a\n', '\n\n', ' \n', 'a\n\nb'])

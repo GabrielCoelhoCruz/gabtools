@@ -14,7 +14,7 @@ The last column compares with the fastest of the others. Within 3 in 100 counts 
 
 Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.
 
-To repeat it: `bench/three.py --json FILE`, then `bench/chart.py FILE`.
+To repeat it: `bench/three.py --runs 11 --json FILE`, then `bench/chart.py FILE`.
 
 ## Grep
 
