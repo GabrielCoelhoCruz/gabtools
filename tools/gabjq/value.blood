@@ -158,6 +158,13 @@ pub fn parse_number(d: [u8]) -> f64 {
         at += 1
     }
     if at == d.len() && at - first <= 15 { return if negative { -x.to_f64() } else { x.to_f64() } }
+    // Most have no more digits than count.
+    let count: u64 = 0
+    for i in first..d.len() {
+        if d[i] == 'e' || d[i] == 'E' { break }
+        if d[i] != '.' && (count > 0 || d[i] != '0') { count += 1 }
+    }
+    if count > 0 && count <= 17 { return std.num.parse_f64_bytes(d) ?? 0.0 }
     let (digits, exponent) = decimal(d)
     if digits.is_empty() { return if negative { -0.0 } else { 0.0 } }
     if digits.len() <= 17 { return std.num.parse_f64_bytes(d) ?? 0.0 }
@@ -204,7 +211,7 @@ priv fn exponent_at(d: [u8], from: u64) -> i64 {
     if negative { -x } else { x }
 }
 
-priv fn compare_numbers(h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
+pub fn compare_numbers(h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
     let (x, y) = (to_f64(h, doc, a), to_f64(h, doc, b))
     if x != x { return .Less }
     if y != y { return .Greater }
@@ -504,7 +511,7 @@ pub fn children(mut h: Heap, doc: Doc, v: Value) -> Vec<Value> {
 
 // Order
 
-priv fn rank(v: Value) -> u8 {
+pub fn rank(v: Value) -> u8 {
     match v.kind { .Null => 0, .False => 1, .True => 2, .Num | .Digits | .DocDigits => 3, .Str | .DocStr | .DocEscaped => 4, .List | .DocList => 5, .Object | .DocObject => 6 }
 }
 

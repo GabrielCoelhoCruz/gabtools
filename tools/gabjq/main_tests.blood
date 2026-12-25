@@ -84,3 +84,19 @@ test "a list is cut into pieces only where an element starts" {
         }
     }
 }
+
+test "sorting reads each number once and still goes by digits that a double doesn't hold" {
+    provide { Maths } {
+        assert ran("sort", "[0.50000000000000002,3,0.50000000000000001,-0.12345678901234567]")? == "[-0.12345678901234567,0.50000000000000001,0.50000000000000002,3]\n"
+        assert ran("sort_by(.a, .b) | map(.i)", "[{\"a\":2,\"b\":0.1234567890123456,\"i\":0},{\"a\":1,\"b\":\"x\",\"i\":1},{\"a\":1,\"b\":0.9876543210987654,\"i\":2},{\"a\":1,\"i\":3},{\"a\":1,\"b\":\"x\",\"i\":4}]")? == "[3,2,1,4,0]\n"
+        assert ran("sort", "[[1,2],[1],[],[0.99999999999999999],[\"a\"],[1,null]]")? == "[[],[0.99999999999999999],[1],[1,null],[1,2],[\"a\"]]\n"
+    }
+}
+
+test "numbers with more digits than a double holds are read as jq reads them" {
+    assert parse_number("0.12345678901234567") == 0.12345678901234567
+    assert parse_number("-0.00000000000000000000") == 0.0
+    assert parse_number("0.000012345678901234567") == 0.000012345678901234567
+    assert parse_number("123456789012345678") == 123456789012345680.0
+    assert parse_number("-12345678901234567e-3") == -12345678901234.567
+}

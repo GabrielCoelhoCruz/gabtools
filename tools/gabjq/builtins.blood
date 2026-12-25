@@ -472,6 +472,7 @@ priv fn sorted_pairs(mut r: Run, doc: Doc, items: Vec<Value>, keys: Vec<Value>) 
         all.sort_by { x, y => std.bytes.cmp(bytes(h, doc, x.0), bytes(h, doc, y.0)) }
         return all
     }
+    if read_keys(mut r, doc, all) is .Some(once) { return [all[k.i.to_u64()] for k in in_order(r.h, doc, once)] }
     // Comparing lists and objects may have to decode keys, for which it needs the heap.
     let spare = all.clone()
     let width: u64 = 1
@@ -722,6 +723,93 @@ priv fn need_number(mut r: Run, doc: Doc, v: Value) -> f64 fails { Fault } {
 // Functions with one value
 
 /// Those that run a filter themselves, and the like of them without one.
+/// A part of a key: a value without others in it, and what it is as a double if it is a number.
+@derive(Copy)
+struct Part { v: Value, x: f64 }
+
+/// Where the parts of key `i` are. `x` is the first of them if it is a number, which settles most comparisons.
+@derive(Copy)
+struct Key { x: f64, from: u32, to: u32, i: u32 }
+
+struct Keys { parts: Vec<Part>, keys: Vec<Key> }
+
+/// Reads all keys once, because reading numbers and taking lists apart is slower than comparing. None if some key
+/// holds more than plain values, only some are lists, or they are long: many keys can be the same long list,
+/// or hold the same long text with escapes, which would be written out for each.
+priv fn read_keys(mut r: Run, doc: Doc, all: Vec<(Value, Value)>) -> Option<Keys> {
+    if all.is_empty() || all.len() > 0xffff_ffff { return .None }
+    let out = Keys { parts: Vec.with_capacity<Part>(all.len()), keys: Vec.with_capacity<Key>(all.len()) }
+    let lists = is_list(all[0].0)
+    let most = r.h.text.len() + doc.text.len()
+    for i in 0..all.len() {
+        let k = all[i].0
+        if is_list(k) != lists { return .None }
+        let from = out.parts.len()
+        if lists && from + size(k) > all.len() * 8 { return .None }
+        if lists { for x in children(mut r.h, doc, k) { if !push_part(mut r, doc, x, mut out.parts) { return .None } } } else if !push_part(mut r, doc, k, mut out.parts) { return .None }
+        if out.parts.len() > 0xffff_ffff || r.h.text.len() > most { return .None }
+        let x = if from < out.parts.len() { if is_number(out.parts[from].v) { out.parts[from].x } else { std.f64.NAN } } else { std.f64.NAN }
+        out.keys.push(Key { x, from: from.to_u32(), to: out.parts.len().to_u32(), i: i.to_u32() })
+    }
+    .Some(out)
+}
+
+@inline
+priv fn push_part(mut r: Run, doc: Doc, v: Value, mut out: Vec<Part>) -> bool {
+    if is_list(v) || is_object(v) { return false }
+    let x = plain(mut r.h, doc, v)
+    out.push(Part { v: x, x: if is_number(x) { to_f64(r.h, doc, x) } else { 0.0 } })
+    true
+}
+
+/// The keys in jq's order. Equal ones stay as they are.
+priv fn in_order(h: Heap, doc: Doc, k: Keys) -> Vec<Key> {
+    let all = k.keys.clone()
+    let spare = k.keys.clone()
+    let width: u64 = 1
+    while width < all.len() {
+        let from: u64 = 0
+        while from < all.len() {
+            let middle = std.num.min<u64>(from + width, all.len())
+            let end = std.num.min<u64>(from + width * 2, all.len())
+            let (i, j) = (from, middle)
+            for at in from..end {
+                if j >= end || (i < middle && !(compare_keys(h, doc, k.parts, all[j], all[i]) is .Less)) {
+                    spare[at] = all[i]
+                    i += 1
+                } else {
+                    spare[at] = all[j]
+                    j += 1
+                }
+            }
+            from = end
+        }
+        std.mem.swap(mut all, mut spare)
+        width *= 2
+    }
+    all
+}
+
+/// As `compare` would.
+priv fn compare_keys(h: Heap, doc: Doc, parts: Vec<Part>, a: Key, b: Key) -> Ordering {
+    if a.x < b.x { return .Less }
+    if a.x > b.x { return .Greater }
+    let (n, m) = (a.to - a.from, b.to - b.from)
+    for i in 0..std.num.min<u32>(n, m) {
+        let p = parts[(a.from + i).to_u64()]
+        let q = parts[(b.from + i).to_u64()]
+        let k: Ordering = .Equal
+        if is_number(p.v) && is_number(q.v) {
+            if p.x < q.x { return .Less }
+            if p.x > q.x { return .Greater }
+            // Not a number, or two whose digits may differ in what a double doesn't hold.
+            k = compare_numbers(h, doc, p.v, q.v)
+        } else if is_text(p.v) && is_text(q.v) { k = std.bytes.cmp(bytes(h, doc, p.v), bytes(h, doc, q.v)) } else { k = rank(p.v).cmp(rank(q.v)) }
+        if !(k is .Equal) { return k }
+    }
+    n.cmp(m)
+}
+
 @inline(never)
 priv fn with_filter(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, count: u32, home: u32, v: Value) -> Value needs { Maths } fails { Fault } {
     let f = if count > 0 { p.parts[first] } else { NONE }

@@ -280,6 +280,9 @@ INDEX({"id":1},{"id":2}; .id)
 {"a":1,"b":null} | has("a"), has("c"), has("b"), (.b | values), keys, length, map(1), map_values(. // 0), add
 {"a":{"b":1}} * {"a":{"c":2}}, {"a":1} * {"a":{"b":2}}, {"a":1} + {"a":2,"b":3}
 [1,2,1] - [1], [3,1] + [2], null + 1, {} + null
+[0.50000000000000002, 0.50000000000000001, 0.5000000000000000200, -0.12345678901234567, 1e-7, 100000000000000000001, 100000000000000000000, 1e400] | sort, sort_by(.), unique, group_by(.), sort_by(-.)
+[[1,0.50000000000000002],[1,0.50000000000000001],[0.25,"x"],[1],[],[1,null],["a",1],["a"],["\u0061",0],[1,[2]]] | sort, .[:9] | sort, unique, group_by(.[0]), sort_by(.[0], .[1]), sort_by(.[1])
+[1,"b",null,"a",0.12345678901234567,true,false,"\u0062",nan,-1] | sort, unique, (map([.]) | sort)
 [3,1,2] | sort, sort_by(-.), min, max, add, add / length, index(1), (. - [1] | length)
 [{"a":1,"b":2},{"a":2,"b":1},{"a":1,"b":3}] | group_by(.a), unique_by(.a), sort_by(.b), sort_by(.a, .b), min_by(.b), max_by(.a), map(.a) 
 [{"key":"a","value":1},{"k":"b","v":2},{"name":"c","value":3}] | from_entries
