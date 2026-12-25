@@ -70,9 +70,18 @@ fn date(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails 
         let m = local(at.sec)
         let end = Sys.sys_strptime(text.view_of(), c_text(shape.view_of()).view_of(), mut m)
         if end == 0 || end != Sys.sys_address(text.view_of(), 0, 0) + text.len() - 1 { fail Refused { why: "${show(words_left[0].view_of())} doesn't look like ${show(shape.view_of())}" } }
-        // `%s` and `%z` give an offset that the local time doesn't have to share.
-        if std.bytes.find(shape.view_of(), 0, shape.len(), "%z") < shape.len() || std.bytes.find(shape.view_of(), 0, shape.len(), "%Z") < shape.len() { fail Refused { why: "reading a zone isn't supported" } }
-        m.f[8] = -1
+        // Only `%s` knows by itself whether it's summer time. It matters in the hour that comes twice.
+        let knows = false
+        let k: u64 = 0
+        while k + 1 < shape.len() {
+            if shape.byte(k) != '%' { k += 1; continue }
+            let sort = shape.byte(k + 1)
+            // `%z` gives an offset that the local time doesn't have to share.
+            if sort == 'z' || sort == 'Z' { fail Refused { why: "reading a zone isn't supported" } }
+            if sort == 's' { knows = true }
+            k += 2
+        }
+        if !knows { m.f[8] = -1 }
         at = std.os.Timespec { sec: Sys.sys_mktime(mut m), nsec: 0 }
         let left: Vec<std.bytes.Bytes> = []
         for k in 1..words_left.len() { left.push(words_left[k].clone()) }
@@ -337,6 +346,8 @@ fn timeout(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.
     let to = if own_group { -pid } else { pid }
     if limit > 0 { set_alarm(limit) }
     let late = false
+    // Whether the time ran out, and not a signal from outside.
+    let ran_out = false
     let status: i32 = 0
     loop {
         let got: i32 = 0
@@ -348,16 +359,21 @@ fn timeout(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.
         }
         // The second alarm is the one of `-k`.
         let send = if got != SIG_ALARM { got } else if late { SIG_KILL } else { sig }
-        if got == SIG_ALARM { late = true }
+        if got == SIG_ALARM {
+            if !late { ran_out = true }
+            late = true
+        }
         let _ = Sys.sys_kill(to, send)
         if send != SIG_KILL { let _ = Sys.sys_kill(to, std.os.SIGCONT) }
         if send != SIG_KILL && kill_after > 0 {
             late = true
             set_alarm(kill_after)
+            // Another signal doesn't put it off.
+            kill_after = 0
         }
     }
     let died = status & 0x7f
-    let timed_out = late && !has(g, 'p') && died != SIG_KILL
+    let timed_out = ran_out && !has(g, 'p') && died != SIG_KILL
     if died != 0 && !timed_out {
         // Ends the same way as the command, so that whoever waits sees the signal.
         let _ = Sys.sys_signal(died, 0)

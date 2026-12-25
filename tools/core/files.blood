@@ -73,19 +73,28 @@ fn mkdir(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails
     let mode: u32 = 0x1ff
     let exact = false
     if value(g, 'm') is .Some(text) {
-        mode = read_mode(text.view_of(), 0x1ff, true, 0)?
+        let mask = Sys.sys_umask(0)
+        let _ = Sys.sys_umask(mask)
+        mode = read_mode(text.view_of(), 0x1ff, true, mask)?
         exact = true
     }
     for name in g.rest {
         let path = name.view_of()
         let code = make_folder(path, mode)
         let made: Vec<u64> = []
+        // Where the last name ends, without slashes behind it.
+        let end = path.len()
+        while end > 1 && path[end - 1] == '/' { end -= 1 }
         if code == 0 { made.push(path.len()) }
         if has(g, 'p') && code != 0 {
-            // From the top down. What exists already is fine, as long as it is a folder in the end.
+            // From the top down. What exists already is fine, as long as it is a folder in the end. In those on the way
+            // there the next one has to be made, whatever the mask of the shell says.
+            let mask = Sys.sys_umask(0)
+            let _ = Sys.sys_umask(mask & ~0xc0)
             for k in 1..path.len() + 1 {
                 if k < path.len() && (path[k] != '/' || path[k - 1] == '/') { continue }
-                code = make_folder(path[0..k], if k == path.len() { mode } else { 0x1ff })
+                if k >= end { let _ = Sys.sys_umask(mask) }
+                code = make_folder(path[0..k], if k >= end { mode } else { 0x1ff })
                 if code == 0 { made.push(k) }
             }
             if code != 0 && look(HERE, path, 0).kind == .Folder { code = 0 }
@@ -95,7 +104,7 @@ fn mkdir(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails
             continue
         }
         // The mask of the shell doesn't hold for a mode that was asked for.
-        if exact && made.len() > 0 { try { let _ = Sys.sys_chmod(HERE, c_text(path).view_of(), mode, 0)? } catch { std.os.Errno { code } => complain(mut c, path, reason(code)) } }
+        if exact && made.any({ k => k >= end }) { try { let _ = Sys.sys_chmod(HERE, c_text(path).view_of(), mode, 0)? } catch { std.os.Errno { code } => complain(mut c, path, reason(code)) } }
         if has(g, 'v') { for k in made {
             c.out.push_bytes(path[0..k])
             c.out.push_byte('\n')
@@ -180,11 +189,15 @@ priv fn link_one(from: [u8], name: [u8], soft: bool, over: bool) needs { Sys, st
     let old = look(HERE, name, NO_FOLLOW)
     let first = own(name)
     // A file linked to its own name would be lost.
-    if over && old.kind != .Missing && same_name(if soft { within(folder_part(name), from) } else { own(from) }, name) { fail std.os.Errno { code: std.os.EEXIST } }
+    if over && old.kind != .Missing {
+        let at = if soft && !(from.len() > 0 && from[0] == '/') { within(folder_part(name), from) } else { own(from) }
+        // With one link there is one name, however it was spelled.
+        if same_name(at, name) || (old.links == 1 && old.kind != .Folder && same(old, look(HERE, at.view_of(), NO_FOLLOW))) { fail std.os.Errno { code: std.os.EEXIST } }
+    }
     if over && old.kind == .Folder { fail std.os.Errno { code: std.os.EISDIR } }
     if over && old.kind != .Missing {
-        // Two names of one file: the system would leave both as they are.
-        if !soft && same(old, look(HERE, from, NO_FOLLOW)) { return }
+        // Two names of one file: the system would leave both as they are. A link stands for the file behind it.
+        if !soft && same(old, look(HERE, from, 0)) { return }
         first = beside(name)?
     }
     let to = c_text(first.view_of())

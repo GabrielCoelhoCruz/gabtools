@@ -99,7 +99,7 @@ static __attribute__((noinline)) void *cut(word k, word size, int *fresh) {
     }
     word need = size + sizeof(struct head);
     if ((word)(end - next) < need) {
-        if (!room_taken && !__atomic_exchange_n(&room_taken, 1, __ATOMIC_ACQ_REL) && need <= sizeof room) {
+        if (need <= sizeof room && !room_taken && !__atomic_exchange_n(&room_taken, 1, __ATOMIC_ACQ_REL)) {
             next = room_next;
             end = room + sizeof room;
         } else {
