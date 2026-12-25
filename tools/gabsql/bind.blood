@@ -11,14 +11,13 @@ pub struct Binder {
     /// Selects in the order in which they can run.
     ready: Vec<u32>
     views: u64
-    now: bool
 }
 
 
 /// What a comparison turns its sides into.
 priv fn turn_of(a: Aff, b: Aff) -> Aff fails { Stop } {
     if a is .Mixed || b is .Mixed { fail stop("a column of a UNION whose parts have different types can't be compared") }
-    if a.is_numeric() || b.is_numeric() { return if !(a is .None) && !(b is .None) || a.is_numeric() || b.is_numeric() { .Numeric } else { .None } }
+    if a.is_numeric() || b.is_numeric() { return .Numeric }
     if a is .None && b is .Text { return .Text }
     if b is .None && a is .Text { return .Text }
     .None
@@ -367,7 +366,7 @@ priv fn Binder.expression(mut b: Binder, n: u32, totals: bool) fails { Stop } {
         .Column => { b.column(n, x, totals)?; return }
         .Total => { b.total(n, x, totals)?; return }
         .Select | .Exists => {
-            b.inner(x.a)?
+            b.select(x.a)?
             if x.op is .Select {
                 if b.q.selects[x.a].outs.len() != 1 { fail stop("a select in the place of a value has more than one column") }
                 b.q.nodes[n].aff = b.q.selects[x.a].outs[0].aff
@@ -390,7 +389,7 @@ priv fn Binder.expression(mut b: Binder, n: u32, totals: bool) fails { Stop } {
     for k in [x.a, x.b, x.c] { if k != NONE { b.expression(k, totals)? } }
     for i in x.first..x.first + x.count { b.expression(b.q.kids[i], totals)? }
     if x.op is .InSelect {
-        b.inner(x.first)?
+        b.select(x.first)?
         if b.q.selects[x.first].outs.len() != 1 { fail stop("the select behind IN has more than one column") }
     }
     // A COLLATE inside shows through whatever is around it.
@@ -400,8 +399,7 @@ priv fn Binder.expression(mut b: Binder, n: u32, totals: bool) fails { Stop } {
     }
     match x.op {
         .Collate => b.q.nodes[n].aff = b.q.nodes[x.a].aff
-        .Plus => { if b.q.nodes[n].force == 0 { b.q.nodes[n].coll = b.q.nodes[x.a].coll; b.q.nodes[n].force = b.q.nodes[x.a].force } }
-        .Cast => { if b.q.nodes[n].force == 0 { b.q.nodes[n].coll = b.q.nodes[x.a].coll; b.q.nodes[n].force = b.q.nodes[x.a].force } }
+        .Plus | .Cast => { if b.q.nodes[n].force == 0 { b.q.nodes[n].coll = b.q.nodes[x.a].coll; b.q.nodes[n].force = b.q.nodes[x.a].force } }
         .Less | .AtMost | .More | .AtLeast | .Same | .Differs | .Is | .IsNot => b.comparison(n, x.a, x.b)?
         .In => {
             let l = b.q.nodes[x.a]
@@ -455,7 +453,6 @@ priv fn Binder.call(mut b: Binder, n: u32, x: Node) fails { Stop } {
             words.push(std.text.from_utf8_lossy(b.q.text.view_range(y.val.bits, y.val.bits + y.val.len.to_u64())))
         }
         check_calendar(x.fun, words)?
-        b.now = true
     }
 }
 
@@ -467,9 +464,6 @@ priv fn Binder.has_total(b: Binder, n: u32) -> bool {
     for i in x.first..x.first + x.count { if b.has_total(b.q.kids[i]) { return true } }
     false
 }
-
-/// A select inside of an expression.
-priv fn Binder.inner(mut b: Binder, s: u32) fails { Stop } { b.select(s)? }
 
 priv fn Binder.is_column(b: Binder, name: u32) -> bool fails { Stop } {
     for s in b.around { if b.lookup(s, NONE, name)?.0 != NONE { return true } }

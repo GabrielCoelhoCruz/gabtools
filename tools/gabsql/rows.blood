@@ -87,7 +87,7 @@ fn Store.find(s: Store, c: Ctx, w: Worker, v: Val, by: Coll) -> bool {
 }
 
 /// Rows of a result, in blocks as they were made. Each has `shown` values and then those it is sorted by.
-pub struct Rows { wide: u64, shown: u64, blocks: Vec<Vec<Val>>, picked: Vec<u64>, count: u64 }
+pub struct Rows { wide: u64, shown: u64, blocks: Vec<Vec<Val>>, picked: Vec<u64> }
 
 /// Where a row stands: its block and its place there. In this order the rows were read.
 @inline
@@ -96,7 +96,7 @@ fn Rows.value(r: Rows, id: u64, k: u64) -> Val { r.blocks[id >> 32][(id & 0xffff
 fn Rows.new(wide: u64, shown: u64, move blocks: Vec<Vec<Val>>, counts: Vec<u64>) -> Rows {
     let picked: Vec<u64> = []
     for b in 0..counts.len() { for i in 0..counts[b] { picked.push(b << 32 | i) } }
-    Rows { wide, shown, blocks, count: picked.len(), picked }
+    Rows { wide, shown, blocks, picked }
 }
 
 /// Which of two values comes first, as a term of ORDER BY wants it.
@@ -202,7 +202,7 @@ fn Rows.same(r: Rows, c: Ctx, w: Worker, a: u64, b: u64, by: Vec<Coll>) -> bool 
     true
 }
 
-/// Leaves out rows. With `least` and `most` it goes by how many of the rows from `from` on are like one before it:
+/// Leaves out rows, by whether those from `from` on are like one before them:
 /// UNION and DISTINCT keep the first of its kind, INTERSECT those that the other part has too, EXCEPT those that it lacks.
 fn Rows.only(mut r: Rows, c: Ctx, w: Worker, by: Vec<Coll>, how: How, from: u64) {
     let there = Finder.new()
@@ -232,12 +232,10 @@ fn Rows.only(mut r: Rows, c: Ctx, w: Worker, by: Vec<Coll>, how: How, from: u64)
     }
     r.picked.clear()
     for i in 0..ids.len() { if how is .Union || marks[i] == (how is .Intersect) { r.picked.push(ids[i]) } }
-    r.count = r.picked.len()
 }
 
 /// LIMIT and OFFSET.
 fn Rows.cut(mut r: Rows, skip: u64, most: u64) {
     if skip > 0 { r.picked.drop_front(std.num.min<u64>(skip, r.picked.len())) }
     r.picked.truncate(most)
-    r.count = r.picked.len()
 }

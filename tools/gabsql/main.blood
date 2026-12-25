@@ -52,7 +52,7 @@ priv fn answer(fd: std.os.Fd, log: std.bytes.Bytes, args: Args) needs { std.sys.
     let query = query_of(args)?
     let file = File.open(map.view_of(), log)?
     let schema = read_schema(file)?
-    let b = Binder { file, schema, q: Query.new(), tables: [], around: [], ready: [], views: 0, now: false }
+    let b = Binder { file, schema, q: Query.new(), tables: [], around: [], ready: [], views: 0 }
     let top = parse(mut b.q, query)?
     b.select(top)?
     let c = Ctx { file: File.open(map.view_of(), log)?, q: std.mem.replace(mut b.q, Query.new()), tables: std.mem.take(mut b.tables), plans: [], texts: [], stores: [], digits: if args.digits == "15" { 15 } else { 17 }, now: std.sys.Clock.wall().ns / 1_000_000 + EPOCH, format: if args.json { .Json } else if args.csv { .Csv } else { .List }, keys: [] }

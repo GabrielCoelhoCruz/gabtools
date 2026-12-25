@@ -255,7 +255,7 @@ priv fn run_all(c: Call, s: Script) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             }
             if m.quit || m.closed { break }
         }
-    } else if s.alone && !(s.asks_last && c.files.len() > 1) && !(s.asks_last && !one) {
+    } else if s.alone && !s.asks_last {
         let o = Out { open: false, closed: false, line: 0 }
         let none = Kept { on: false, text: std.bytes.Bytes.new() }
         if c.files.is_empty() { run_input(s, mut o)? }

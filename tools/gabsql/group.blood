@@ -90,7 +90,7 @@ pub struct Groups {
     had: Vec<Late>
     texts: Vec<std.bytes.Bytes>
     pace: Pace
-    /// Integers went before real numbers, or beyond 64 bits. It has to be done again with `all_late`.
+    /// Integers went before real numbers, or beyond 64 bits. It has to be done again with `Pace.AllLater`.
     again: bool
 }
 

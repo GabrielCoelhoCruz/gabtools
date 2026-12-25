@@ -1,6 +1,6 @@
 Package {
     name: "tally"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "tally.main"
     ffi: Ffi { symbols: [] }
     deps: [Dep { name: "lines", caps: [.Fs] }]

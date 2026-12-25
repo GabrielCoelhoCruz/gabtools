@@ -1128,12 +1128,7 @@ priv fn literal(w: Word) -> Option<str> {
 }
 
 priv fn read_declared(mut p: Parser, name: str, items: Vec<Named>, line: u64) -> Body fails { Syntax } {
-    let how: Builtin = match name {
-        "export" => .Export
-        "local" => .Local
-        "readonly" => .Readonly
-        _ => .Declare
-    }
+    let how = builtin_named(name) ?? .Declare
     if how == .Local && p.within == 0 && !p.late { fail Syntax { line, why: "`local` only works in a function" } }
     let flags = ""
     let rest: Vec<Named> = []
@@ -1164,13 +1159,10 @@ priv fn quick_of(words: Vec<Word>) -> Option<Quick> {
         "=" => .Same
         "==" => .Same
         "!=" => .Other
-        "-eq" => .Equal
-        "-ne" => .NotEqual
-        "-lt" => .Less
-        "-le" => .LessEqual
-        "-gt" => .Greater
-        "-ge" => .GreaterEqual
-        _ => return .None
+        op => {
+            let .Some(way) = number_test(op) else { return .None }
+            way
+        }
     }
     let .Some(left) = side_of(words[1]) else { return .None }
     let .Some(right) = side_of(words[3]) else { return .None }
@@ -1555,7 +1547,7 @@ priv fn sign_of(name: str) -> Of {
 priv fn read_param(mut p: Parser, quoted: bool) -> Part fails { Syntax } {
     let line = p.line
     let c = peek(p, 0)
-    let count = c == '#' && peek(p, 1) != '}' && !(ends_name(peek(p, 1)) && peek(p, 1) != '@' && peek(p, 1) != '*' && peek(p, 1) != '?')
+    let count = c == '#' && peek(p, 1) != '}' && (is_name(peek(p, 1), false) || peek(p, 1) == '@' || peek(p, 1) == '*' || peek(p, 1) == '?')
     let through = c == '!' && is_name(peek(p, 1), true)
     if count || through { p.at += 1 }
     let name = read_name(mut p)
@@ -1660,8 +1652,6 @@ priv fn fixed_pattern(w: Word) -> Option<str> {
     }
     .Some(out)
 }
-
-priv fn ends_name(c: u8) -> bool { !is_name(c, false) }
 
 /// A name, one digit or one of `? # @ * $ !`.
 priv fn read_name(mut p: Parser) -> str {

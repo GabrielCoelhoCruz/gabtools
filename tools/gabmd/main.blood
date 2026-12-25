@@ -212,11 +212,7 @@ priv fn run(args: Args) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.L
     if args.unsafe_html && !args.html { fail Complaint { what: "--unsafe-html goes with --html" } }
     if args.width is .Some(_) && args.html { fail Complaint { what: "HTML has no --width" } }
     if args.width is .Some(n) && (n < 20 || n > 1000) { fail Complaint { what: "--width is a number from 20 to 1000" } }
-    let map = if args.file is .Some(path) && path != "-" { lines.open(path)? } else {
-        let all = std.bytes.Bytes.new()
-        while std.sys.Stdio.read_in(mut all)? > 0 {}
-        std.ReadMap.from_bytes(move all)
-    }
+    let map = if args.file is .Some(path) && path != "-" { lines.open(path)? } else { lines.input()? }
     defer lines.close(move map)
     let (changed, text) = cleaned(map.view_of())
     let d: [u8] = if changed { text.view_of() } else { map.view_of() }

@@ -40,8 +40,8 @@ priv struct Batch { names: std.bytes.Bytes, items: Vec<Item>, made_up: bool }
 @derive(Copy)
 priv struct Entry { item: Item, folder: bool, hidden: bool }
 
-/// The ignore rules that hold in a folder, and whether it is in a git checkout.
-priv struct Rules { all: walk.RootIgnore, repo: bool }
+/// The ignore rules that hold in a folder. They know whether it is in a git checkout.
+priv struct Rules { all: walk.RootIgnore }
 
 /// What the workers share.
 pub linear struct Walk {
@@ -56,6 +56,7 @@ pub linear struct Walk {
     priv options: Options
 }
 
+/// One that goes through the folders, beside others.
 ///
 /// `take` gives the files one by one and lets others have the rest. Who needs them all at once goes through `files`.
 pub struct Worker {
@@ -92,7 +93,7 @@ priv fn Worker.new() -> Worker { Worker { path: "", below: 0, number: 0, up: 0, 
 pub fn Worker.name(w: Worker, f: Item) -> [u8] from { w } { w.names.view_range(f.off.to_u64(), f.off.to_u64() + f.len.to_u64()) }
 
 /// The path of a file, and from which byte on it lies below the root.
-pub fn Worker.path_of(w: Worker, f: Item) -> str { join(w.path, std.text.from_utf8_lossy(w.name(f))) }
+pub fn Worker.path_of(w: Worker, f: Item) -> str { std.path.join(w.path, std.text.from_utf8_lossy(w.name(f))) }
 
 /// How much of a file is read at first. Most end before that.
 priv const FIRST: u64 = 65_536
@@ -313,7 +314,7 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
             if folder && std.bytes.eq(name, ".git") { continue }
             let verdict: Option<bool> = if me.rules[own] is .Some(r) {
                 scratch.reset()
-                r.all.entry_verdict(walk.DirIgnore.root(r.repo), rel, name, if folder { walk.EntryKind.Dir } else { walk.EntryKind.File }, mut scratch)
+                r.all.entry_verdict(walk.DirIgnore.root(r.all.in_repo), rel, name, if folder { walk.EntryKind.Dir } else { walk.EntryKind.File }, mut scratch)
             } else { .None }
             if verdict is .Some(true) || ((x.hidden || name[0] == '.') && !(verdict is .Some(false))) { continue }
         }
@@ -324,7 +325,7 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
     for f in mut me.folders {
         f.number = number
         number += 1
-        me.mine.push(Job { path: join(me.path, std.text.from_utf8_lossy(me.names.view_range(f.off.to_u64(), f.off.to_u64() + f.len.to_u64()))), below: me.below, depth: depth + 1, number: f.number, up: me.number, rules: own, files: .None })
+        me.mine.push(Job { path: std.path.join(me.path, std.text.from_utf8_lossy(me.names.view_range(f.off.to_u64(), f.off.to_u64() + f.len.to_u64()))), below: me.below, depth: depth + 1, number: f.number, up: me.number, rules: own, files: .None })
     }
     let batch = w.options.batch
     while batch > 0 && me.files.len() > batch * 2 { give_files(mut me, batch) }
@@ -377,7 +378,7 @@ priv fn rules_in(w: Walk, mut me: Worker, found: walk.DirMeta, above: u64) -> u6
     if !(found.local_git is .Some(_) || found.has_gitignore || found.has_ignore || found.has_rgignore) { return above }
     have(w, mut me, above)
     let .Some(old) = me.rules[above] else { return above }
-    let repo = found.local_git is .Some(_) || old.repo
+    let repo = found.local_git is .Some(_) || old.all.in_repo
     if !(found.local_git is .Some(_) || found.has_ignore || found.has_rgignore || repo) { return above }
     let r = rules_of(old.all.root.clone(), repo)
     let rel = me.path[me.below..me.path.len()].clone()
@@ -402,43 +403,19 @@ priv fn add_rules(w: Walk, r: Rules) -> u64 {
 priv fn have(w: Walk, mut me: Worker, number: u64) {
     while me.rules.len() <= number { me.rules.push(.None) }
     if me.rules[number] is .Some(_) { return }
-    let copy = w.rules.with { mut list => rules_of(list[number].all.root.clone(), list[number].repo) }
+    let copy = w.rules.with { mut list => rules_of(list[number].all.root.clone(), list[number].all.in_repo) }
     me.rules[number] = .Some(copy)
 }
 
-priv fn rules_of(move ignore: walk.Ignore, repo: bool) -> Rules { Rules { all: walk.RootIgnore { root: ignore, global: walk.Ignore.empty(), custom: walk.Ignore.empty(), in_repo: repo }, repo } }
+priv fn rules_of(move ignore: walk.Ignore, repo: bool) -> Rules { Rules { all: walk.RootIgnore { root: ignore, global: walk.Ignore.empty(), custom: walk.Ignore.empty(), in_repo: repo } } }
 
 /// The rules above and in the folder a search starts in, as the library's own walk collects them.
 priv fn root_rules(path: str, dir: std.os.DirFd, found: walk.DirMeta) -> Rules needs { std.sys.Fs, std.os.Libc } {
     let errors: Vec<str> = []
     let r = walk.build_root_ignore_options(if path == "" { "." } else { path }, dir, found, .RepoOnly, .None, walk.IgnoreOptions {}, mut errors)
-    let repo = r.in_repo
-    rules_of(r.root.clone(), repo)
+    rules_of(r.root.clone(), r.in_repo)
 }
 
 priv fn load(mut r: Rules, folder: str, rel: str, name: str, tier: walk.Tier) needs { std.sys.Fs } {
-    if walk.read_ignore_file_fs(join(folder, name)) is .Ok { data } { r.all.root.add_bytes_tiered_raw(rel, walk.BaseKind.UnderRoot, data.view_of(), tier) }
-}
-
-pub fn join(folder: str, name: str) -> str { if folder == "" { name.clone() } else if folder.ends_with("/") { "${folder}${name}" } else { "${folder}/${name}" } }
-
-/// A file: where it is, and from which byte its path is the one below the folder the search started in.
-pub struct File { path: str, below: u64 }
-
-pub fn File.rel(f: File) -> str { f.path[f.below..f.path.len()].clone() }
-
-/// The files below `roots`, in no order. A root that is a file is one of them.
-pub fn files(roots: Vec<str>, all: bool) -> Vec<File> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
-    let out: Vec<File> = []
-    for root in roots { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(root))) is .Ok(s) { if s.kind is .File { out.push(File { path: root.clone(), below: 0 }) } } }
-    let w = Walk.new(roots, Options { all })
-    let parts = w.run() { _i =>
-        let me = w.worker()
-        let mine: Vec<File> = []
-        while w.next(mut me) { while w.take(mut me) is .Some(f) { mine.push(File { path: me.path_of(f), below: me.below }) } }
-        mine
-    }
-    w.close()
-    for p in move parts { out.append_move(move p) }
-    out
+    if walk.read_ignore_file_fs(std.path.join(folder, name)) is .Ok { data } { r.all.root.add_bytes_tiered_raw(rel, walk.BaseKind.UnderRoot, data.view_of(), tier) }
 }

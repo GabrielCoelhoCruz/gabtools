@@ -523,7 +523,6 @@ pub fn rank(v: Value) -> u8 {
     match v.kind { .Null => 0, .False => 1, .True => 2, .Num | .Digits | .DocDigits => 3, .Str | .DocStr | .DocEscaped => 4, .List | .DocList => 5, .Object | .DocObject => 6 }
 }
 
-/// jq's order: null, false, true, numbers, texts, lists, objects.
 /// Goes one level down into a value. After a yes, `deep` has to be counted down again.
 pub fn Heap.down(mut h: Heap) -> bool {
     if h.deep >= DEEPEST { h.too_deep = true }
@@ -532,6 +531,7 @@ pub fn Heap.down(mut h: Heap) -> bool {
     true
 }
 
+/// jq's order: null, false, true, numbers, texts, lists, objects.
 pub fn compare(mut h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
     let (x, y) = (rank(a), rank(b))
     if x != y { return x.cmp(y) }

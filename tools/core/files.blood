@@ -207,10 +207,7 @@ priv fn link_one(from: [u8], name: [u8], soft: bool, over: bool) needs { Sys, st
         let _ = Sys.sys_link(HERE, c_text(from).view_of(), HERE, to.view_of(), if std.os.linux() { 0x400 } else { 0x40 })?
     }
     if first.len() == name.len() && std.bytes.eq(first.view_of(), name) { return }
-    try { let _ = Sys.sys_rename(HERE, to.view_of(), HERE, c_text(name).view_of())? } catch { std.os.Errno { code } => {
-        let _ = try Sys.sys_unlink(HERE, to.view_of(), 0)
-        fail std.os.Errno { code }
-    } }
+    into_place(first.view_of(), name)?
 }
 
 /// Whether two paths are one name in one folder.

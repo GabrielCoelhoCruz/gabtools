@@ -23,21 +23,9 @@ pub fn in_branches(d: [u8], height: u64) -> [u8; 32] needs { std.tasks.Tasks } {
 pub fn sum_of(d: [u8], kind: Sum) -> str needs { std.tasks.Tasks } {
     match kind {
         .Md5 => std.enc.hex_str(std.crypto.md5(d))
-        .Sha1 => {
-            let h = std.crypto.Sha1.new()
-            h.update(d)
-            std.enc.hex_str(h.finish())
-        }
-        .Sha384 => {
-            let h = std.crypto.Sha384.new()
-            h.update(d)
-            std.enc.hex_str(h.finish())
-        }
-        .Sha512 => {
-            let h = std.crypto.Sha512.new()
-            h.update(d)
-            std.enc.hex_str(h.finish())
-        }
+        .Sha1 => std.enc.hex_str(std.crypto.sha1(d))
+        .Sha384 => std.enc.hex_str(std.crypto.sha384(d))
+        .Sha512 => std.enc.hex_str(std.crypto.sha512(d))
         .Blake3 => std.enc.hex_str(blake3(d))
     }
 }

@@ -69,8 +69,6 @@ pub struct Plan {
     /// Goes through the first source from its end.
     back: bool = false
     store: u32 = NONE
-    /// Sums whose result depends on the order of the rows.
-    strict: bool = false
 }
 
 /// A condition, and which sources it needs, a bit for each.
@@ -222,7 +220,7 @@ priv fn way_to(c: Ctx, s: u32, i: u32, placed: u64, rules: Vec<Rule>, ons: Vec<R
         while k > 0 {
             k -= 1
             let size = log_est(t.indexes[k].wide * 4)
-            if size < best && covers(t, t.indexes[k].parts, x) {
+            if size < best && covers(t.indexes[k].parts, x) {
                 best = size
                 way.kind = .Cover
                 way.root = t.indexes[k].root
@@ -237,23 +235,22 @@ priv fn way_to(c: Ctx, s: u32, i: u32, placed: u64, rules: Vec<Rule>, ons: Vec<R
         let columns: Vec<u32> = [column_of(x, c.q.nodes[g].a) for g in groups if c.q.nodes[g].op is .Reg]
         for k in 0..t.indexes.len() {
             let parts: [Part] = t.indexes[k].parts
-            if columns.len() < groups.len() || parts.len() < columns.len() || !covers(t, parts, x) { continue }
+            if columns.len() < groups.len() || parts.len() < columns.len() || !covers(parts, x) { continue }
             let ok = true
             for j in 0..columns.len() { if !columns.contains(parts[j].column) || parts[j].coll != t.columns[parts[j].column].coll { ok = false } }
             if ok { way = Way { kind: .Cover, left: x.left, root: t.indexes[k].root, regs: way.regs.clone(), row: x.row, parts: parts.to_vec(), covers: true, guess: all } }
         }
     }
-    if way.kind is .Index && t.rowid { way.covers = covers(t, way.parts, x) }
+    if way.kind is .Index && t.rowid { way.covers = covers(way.parts, x) }
     way
 }
 
-priv fn covers(t: Table, parts: [Part], x: Source) -> bool {
+priv fn covers(parts: [Part], x: Source) -> bool {
     for k in 0..x.regs.len() { if x.regs[k] != NONE {
         let there = false
         for p in parts { if p.column.to_u64() == k { there = true } }
         if !there { return false }
     } }
-    let _ = t
     true
 }
 
@@ -397,18 +394,6 @@ fn is_outer(q: Query, s: u32, n: u32) -> bool {
     regs.any { r => q.owners[r].0 != s }
 }
 
-/// Whether the result depends on the order in which rows are read.
-priv fn is_strict(q: Query, s: u32) -> bool {
-    let x = q.selects[s]
-    if x.limit != NONE && x.order.is_empty() { return true }
-    for t in x.totals {
-        if t.fun is .Group { return true }
-        if t.fun is .Sum | .SumReal | .Avg && !(q.nodes[t.arg].aff is .Integer) { return true }
-    }
-    let keys: Vec<u32> = [q.nodes[g].a for g in x.groups if q.nodes[g].op is .Reg]
-    x.bare.any { r => !keys.contains(r) }
-}
-
 /// Makes the plan of a select. `extra` gets the hash tables that have to be made first.
 fn make_plan(mut c: Ctx, s: u32, mut extra: Vec<(u64, u32, Aff, Coll)>) -> Plan fails { Stop } {
     let p = Plan { select: s }
@@ -426,7 +411,6 @@ fn make_plan(mut c: Ctx, s: u32, mut extra: Vec<(u64, u32, Aff, Coll)>) -> Plan 
     p.order = order_of(c, s, rules)
     p.outs = [o.node for o in c.q.selects[s].outs]
     p.terms = c.q.selects[s].order.clone()
-    p.strict = is_strict(c.q, s)
     p.natural = p.terms.is_empty()
     let placed: u64 = 0
     let rows: f64 = 1.0
@@ -524,7 +508,7 @@ priv fn find_order(c: Ctx, s: u32, mut p: Plan, mut w: Way) {
         for i in 0..x.order.len() {
             let node = c.q.nodes[x.order[i].node]
             let column = column_of(source, node.a)
-            if at + i == parts.len() && t.rowid { if column != ROW || flip { ok = false }; if i + 1 < x.order.len() { ok = ok && column == ROW }; break }
+            if at + i == parts.len() && t.rowid { if column != ROW || flip { ok = false }; break }
             if at + i >= parts.len() || parts[at + i].column != column || parts[at + i].coll != node.coll { ok = false; break }
             if i == 0 { flip = parts[at].down }
             if parts[at + i].down != flip { ok = false; break }
@@ -532,7 +516,7 @@ priv fn find_order(c: Ctx, s: u32, mut p: Plan, mut w: Way) {
         if !ok { continue }
         if w.kind is .Table {
             let way = Way { kind: .Cover, root: t.indexes[k].root, parts: parts.to_vec(), regs: w.regs.clone(), row: w.row, guess: w.guess }
-            way.covers = covers(t, parts, source)
+            way.covers = covers(parts, source)
             if !way.covers { way.kind = .Index }
             w = way
         }

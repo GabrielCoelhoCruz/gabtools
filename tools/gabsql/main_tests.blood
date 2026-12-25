@@ -18,10 +18,8 @@ priv fn small() -> Vec<u8> {
     put(mut d, 92, [0, 0, 0, 1])
     let sql: str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c REAL)"
     // The record of the schema: its length, rowid 1, five kinds and their values.
-    let record: Vec<u8> = [6, 23, 15, 15, 1, 13 + sql.len().to_u8() * 2, 'a']
-    record[0] = 6
     let body = std.bytes.Bytes.new()
-    body.push_bytes(record[0..6])
+    body.push_bytes([6, 23, 15, 15, 1, 13 + sql.len().to_u8() * 2])
     body.push_str("tablett")
     body.push_byte(2)
     body.push_str(sql)
@@ -39,7 +37,7 @@ priv fn small() -> Vec<u8> {
 }
 
 priv fn asked(d: [u8], sql: str) -> str needs { std.tasks.Tasks } fails { Stop } {
-    let b = Binder { file: File.open(d, "")?, schema: read_schema(File.open(d, "")?)?, q: Query.new(), tables: [], around: [], ready: [], views: 0, now: false }
+    let b = Binder { file: File.open(d, "")?, schema: read_schema(File.open(d, "")?)?, q: Query.new(), tables: [], around: [], ready: [], views: 0 }
     let top = parse(mut b.q, sql)?
     b.select(top)?
     let c = Ctx { file: File.open(d, "")?, q: std.mem.replace(mut b.q, Query.new()), tables: std.mem.take(mut b.tables), plans: [], texts: [], stores: [], digits: 17, now: EPOCH, format: .List, keys: [] }

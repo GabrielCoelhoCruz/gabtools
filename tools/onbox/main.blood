@@ -25,9 +25,6 @@ pub fn is_secret(path: str) -> bool {
     name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") || name.starts_with("id_dsa") || name.starts_with("credentials") || name.starts_with("secrets.")
 }
 
-/// One word for a POSIX shell.
-pub fn quote(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
-
 /// A host as ssh takes it. One that starts with `-` would be an option.
 pub fn is_host(word: str) -> bool {
     if word == "" || word.starts_with("-") { return false }
@@ -94,11 +91,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         let folder = "onbox/${folder_name(root)}"
         // One login serves every step. ssh closes it by itself five seconds after the last.
         let shared = "-oControlMaster=auto -oControlPersist=5 -oControlPath=${note}.s"
-        let sent = run(["rsync", "-a", "-e", "ssh ${shared}", "--rsync-path=mkdir -p ${quote(folder)} && rsync", "--from0", "--files-from=${note}", "${root}/", "${host}:${folder}/"], true)?
+        let sent = run(["rsync", "-a", "-e", "ssh ${shared}", "--rsync-path=mkdir -p ${std.os.shell_quote(folder)} && rsync", "--from0", "--files-from=${note}", "${root}/", "${host}:${folder}/"], true)?
         std.sys.Fs.remove(note) ?? ()
         if code_of(sent) != 0 { return code_of(sent) }
-        let command: Vec<str> = [quote(w) for w in args.words[1..]]
-        let done = run(["ssh", "-oControlMaster=auto", "-oControlPersist=5", "-oControlPath=${note}.s", host.clone(), "cd ${quote(folder)} && ${std.text.join(command, " ")}"], true)?
+        let command: Vec<str> = [std.os.shell_quote(w) for w in args.words[1..]]
+        let done = run(["ssh", "-oControlMaster=auto", "-oControlPersist=5", "-oControlPath=${note}.s", host.clone(), "cd ${std.os.shell_quote(folder)} && ${std.text.join(command, " ")}"], true)?
         if args.back != "" {
             let got = run(["rsync", "-a", "-e", "ssh ${shared}", "--relative", "${host}:${folder}/./${args.back}", "${root}/"], true)?
             if code_of(got) != 0 && code_of(done) == 0 { return code_of(got) }

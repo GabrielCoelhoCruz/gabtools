@@ -136,9 +136,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         let sep: Option<u8> = if args.separator.is_empty() { .None } else { .Some(args.separator.byte(0)) }
         provide { std.os.Libc, std.tasks.PoolTasks } {
-            let text = if args.paths.len() == 1 { lines.open(args.paths[0])? } else {
+            let text = if args.paths.len() == 1 { lines.open(args.paths[0])? } else if args.paths.is_empty() { lines.input()? } else {
                 let all = std.bytes.Bytes.new()
-                if args.paths.is_empty() { while std.sys.Stdio.read_in(mut all)? > 0 {} }
                 for p in args.paths {
                     std.sys.Fs.read_into(p, mut all)?
                     all.push_byte('\n')

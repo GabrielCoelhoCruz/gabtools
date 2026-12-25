@@ -48,8 +48,6 @@ priv fn push_escaped(mut out: std.bytes.Bytes, d: [u8], low: [u8; 16], high: [u8
 
 /// Writes all of a page behind what `out` holds.
 pub fn Html.page(mut h: Html, d: [u8], page: Page, targets: Targets) {
-    h.tight.clear()
-    h.holders.clear()
     let i: u64 = 0
     while i < page.nodes.len() {
         let n = page.nodes[i]

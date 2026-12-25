@@ -551,15 +551,9 @@ priv fn Reader.bits(mut r: Reader, mark: u8, mut x: Replace) -> u64 fails { Bad 
                 r.at = next
             } else { text.push_byte(e) }
         }
-        if bit is .None { continue }
+        let .Some(b) = bit else { continue }
         if text.len() > 0 { x.bits.push(.Text { text: std.mem.take(mut text) }) }
-        if bit is .Some(.Group { n }) { x.bits.push(.Group { n }) } else if bit is .Some(b) {
-            match b {
-                .All { case } => x.bits.push(.All { case }),
-                .Next { case } => x.bits.push(.Next { case }),
-                _ => {}
-            }
-        }
+        x.bits.push(move b)
     }
 }
 

@@ -34,8 +34,8 @@ const UNITS: [Stretch; 6] = [
     Stretch { word: "minute", unit: .Minute, limit: 7.7379e12, seconds: 60.0 }
     Stretch { word: "hour", unit: .Hour, limit: 1.2897e11, seconds: 3600.0 }
     Stretch { word: "day", unit: .Day, limit: 5_373_485.0, seconds: 86_400.0 }
-    Stretch { word: "month", unit: .Month, limit: 176_546.0, seconds: 0.0 }
-    Stretch { word: "year", unit: .Year, limit: 14_713.0, seconds: 0.0 }
+    Stretch { word: "month", unit: .Month, limit: 176_546.0, seconds: 2_592_000.0 }
+    Stretch { word: "year", unit: .Year, limit: 14_713.0, seconds: 31_536_000.0 }
 ]
 
 /// A number of exactly `n` digits up to `most`.
@@ -246,7 +246,6 @@ priv fn Moment.change(mut m: Moment, text: str, first: bool) -> bool {
     if !m.reckon() || r <= -u.limit || r >= u.limit { return false }
     m.has_raw = false
     let half = if r < 0.0 { -0.5 } else { 0.5 }
-    let days = u.seconds
     if u.unit is .Month | .Year {
         if !m.split() { return false }
         let whole = r.to_i64()
@@ -255,16 +254,12 @@ priv fn Moment.change(mut m: Moment, text: str, first: bool) -> bool {
             let x = if m.month > 0 { (m.month - 1) / 12 } else { (m.month - 12) / 12 }
             m.year += x
             m.month -= x * 12
-            days = 2_592_000.0
-        } else {
-            m.year += whole
-            days = 31_536_000.0
-        }
+        } else { m.year += whole }
         m.has_ms = false
         r -= whole.to_f64()
     }
     if !m.reckon() { return false }
-    m.ms += (r * 1000.0 * days + half).to_i64()
+    m.ms += (r * 1000.0 * u.seconds + half).to_i64()
     m.moved()
     true
 }

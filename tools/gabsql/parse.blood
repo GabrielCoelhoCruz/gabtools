@@ -87,7 +87,6 @@ pub struct Select {
     grouped: bool = false
     /// It uses columns of a query around it.
     outer: bool = false
-    from: u64 = 0
     /// Registers that hold the row that stands for a group.
     bare: Vec<u32> = []
     /// The result columns are being bound, which can't see each other's names.
@@ -413,7 +412,7 @@ fn Parser.name_list(mut p: Parser, mut q: Query) -> Vec<u32> fails { Stop } {
 priv fn Parser.core(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
     if p.sees(q, "values") { fail stop("VALUES isn't supported") }
     p.need(q, "select")?
-    let s = Select { from: p.peek().from }
+    let s = Select {}
     if p.takes(q, "distinct") { s.distinct = true } else { let _ = p.takes(q, "all") }
     loop {
         s.items.push(p.item(mut q)?)
@@ -702,7 +701,6 @@ fn blob_literal(mut q: Query, d: [u8]) -> Val fails { Stop } {
         all.push(hex_digit(d[at]) << 4 | hex_digit(d[at + 1]))
         at += 2
     }
-    if d.len() % 2 == 0 { fail stop("a blob is wrong: ${std.text.from_utf8_lossy(d)}") }
     q.keep(all, .Blob)
 }
 

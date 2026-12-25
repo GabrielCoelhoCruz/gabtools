@@ -196,10 +196,7 @@ priv fn Machine.refill(mut m: Machine, s: Script) -> bool needs { std.sys.Fs, st
     loop {
         if m.feed.input {
             // Whoever waits for output gets it before this waits for input.
-            if !m.keep && !m.out.is_empty() {
-                if !m.closed { m.closed = !std.sys.Stdio.write_out_or_broken_pipe(m.out.view_of())? }
-                m.out.clear()
-            }
+            m.flush()?
             m.feed.text.reserve(FULL)
             if std.sys.Stdio.read_in(mut m.feed.text)? > 0 { return true }
             m.feed.input = false

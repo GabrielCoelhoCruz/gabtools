@@ -18,9 +18,7 @@ struct Value { kind: Kind, num: f64, text: std.bytes.Bytes }
 fn Value.new() -> Value { Value { kind: .Unset, num: 0.0, text: std.bytes.Bytes.new() } }
 
 fn Value.twin(v: Value) -> Value {
-    let text = std.bytes.Bytes.new()
-    text.push_bytes(v.text.view_of())
-    Value { kind: v.kind, num: v.num, text }
+    Value { kind: v.kind, num: v.num, text: bytes(v.text.view_of()) }
 }
 
 fn Value.set(mut v: Value, other: Value) {
@@ -86,15 +84,9 @@ fn Array.clear(mut a: Array) {
 }
 
 fn Array.twin(a: Array) -> Array {
-    let keys = std.bytes.Bytes.new()
-    keys.push_bytes(a.keys.view_of())
     let texts: Vec<std.bytes.Bytes> = []
-    for t in a.texts {
-        let b = std.bytes.Bytes.new()
-        b.push_bytes(t.view_of())
-        texts.push(move b)
-    }
-    Array { slots: a.slots.clone(), entries: a.entries.clone(), keys, texts, live: a.live, places: a.places, grown: a.grown.clone(), removed: 0, hint: std.u64.MAX }
+    for t in a.texts { texts.push(bytes(t.view_of())) }
+    Array { slots: a.slots.clone(), entries: a.entries.clone(), keys: bytes(a.keys.view_of()), texts, live: a.live, places: a.places, grown: a.grown.clone(), removed: 0, hint: std.u64.MAX }
 }
 
 @inline

@@ -433,11 +433,7 @@ priv fn take(path: str, args: Args, plan: Plan, mut k: Sink) -> bool needs { std
     let given = path == "-"
     if given && args.diff { fail Complaint { what: "git doesn't know standard input, so -d needs a file" } }
     if given && plan.ranges is .None && k.pager is .None && (plan.pager is .None || (!plan.look.colour && !plan.look.changes())) && (plan.terminal || (!plan.look.colour && !plan.look.changes())) { stream(plan)?; return true }
-    let map = if given {
-        let all = std.bytes.Bytes.new()
-        while std.sys.Stdio.read_in(mut all)? > 0 {}
-        std.ReadMap.from_bytes(move all)
-    } else { lines.open(path)? }
+    let map = if given { lines.input()? } else { lines.open(path)? }
     defer lines.close(move map)
     let d = map.view_of()
     if plan.terminal && !args.show_all && std.bytes.find_byte(d, 0, std.num.min<u64>(d.len(), 8_192), 0) < std.num.min<u64>(d.len(), 8_192) {
