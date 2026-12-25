@@ -8,7 +8,7 @@ compared: everything printed, in its order, and the status. Not compared: the te
 A filter that gabjq refuses (jq accepts it, gabjq exits before any output and says that it isn't supported) is counted
 by itself. Every other difference is printed and makes the check fail.
 """
-import json, os, random, subprocess, sys, tempfile, time
+import json, os, random, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -359,6 +359,23 @@ if 1 then 2
 reduce . as $x
 @foo
 {a:1,}
+1..2
+1.2.3
+[.1.]
+1e99999999999999999999
+[-1e99999999999999999999, 1.5e3, 1.e2]
+try path(error("a","b")) catch .
+[path(error(empty))]
+[match("a*"; "gn").string]
+test("x*|b"; "n")
+[1e-400 < 2e-400, 1e400 < 2e400, 4.94e-324 < 4.95e-324, 0 == 0.0, 0 == 0e10, 1e2 == 100]
+[.. | numbers] | [min, max, (sort | length)]
+"[0, 1e-400, -0, -1e-400]" | fromjson | [.[0] < .[1], .[1] < .[0], .[2] > .[3], .[0] == .[2]]
+"[0, 1e-400, -1e-400, 0e-500, 2e-400, -3, 1e400, -1e400]" | fromjson | sort | map(. < 0, . > 0)
+"[0.50000000000000001, 0.5, 5e-1, 0.49999999999999999]" | fromjson | sort, unique, min, max
+[1e1000, 1e999999999, 1e1000000000, 1e0000000001, 1e-1000]
+[-1.5e-0000000003, 0e99999999999999999999, 1e-99999999999999999999]
+gsub("a*"; "-"; "n")
 """.strip("\n").split("\n")
 # These are jq's own error texts.
 MESSAGES = r"""
@@ -464,7 +481,7 @@ def value(depth, names=()):
     if k == 34: return "(label $l | %s, break $l, 1)" % f()
     return "(def f(g): [g, .]; f(%s))" % f()
 
-FLAGS = [["-c"], ["-c"], ["-c"], [], ["-r"], ["-cS"], ["-S"], ["-j"], ["-ce"], ["--tab"], ["--indent", "1"], ["-ca"], ["-s", "-c"], ["-c", "-n"]]
+FLAGS = [["-c"], ["-c"], ["-c"], [], ["-r"], ["-cS"], ["-S"], ["-j"], ["-ce"], ["--tab"], ["--indent", "1"], ["-ca"], ["-ra"], ["-ja"], ["-s", "-c"], ["-c", "-n"]]
 
 def run(tool, flags, filter, data):
     try:
@@ -480,7 +497,8 @@ def compare(case):
     if theirs[1] == "timeout" or theirs[1] < 0: return "skipped", case, theirs, ours
     if theirs[:2] == ours[:2]: return "same", case, theirs, ours
     if theirs[1] == 3 and "syntax error" in theirs[2] and ours[1] != 3: return "looser", case, theirs, ours
-    if "supported" in ours[2] or (ours[1] == 3 and "not defined" in ours[2]): return "refused", case, theirs, ours
+    # A refusal comes before any output.
+    if "supported" in ours[2] and not ours[0] or (ours[1] == 3 and "not defined" in ours[2]): return "refused", case, theirs, ours
     return "different", case, theirs, ours
 
 def smaller(case):

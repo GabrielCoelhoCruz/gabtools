@@ -152,7 +152,11 @@ priv fn field_end(d: [u8], from: u64) -> u64 {
 
 priv fn literal_end(d: [u8], from: u64) -> u64 {
     let at = from
-    while at < d.len() && (is_digit(d[at]) || d[at] == '.') { at += 1 }
+    while at < d.len() && is_digit(d[at]) { at += 1 }
+    if at < d.len() && d[at] == '.' {
+        at += 1
+        while at < d.len() && is_digit(d[at]) { at += 1 }
+    }
     if at < d.len() && (d[at] == 'e' || d[at] == 'E') {
         let e = at + 1
         if e < d.len() && (d[e] == '+' || d[e] == '-') { e += 1 }

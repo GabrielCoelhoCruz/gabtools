@@ -168,6 +168,14 @@ pub fn push_digits(mut out: std.bytes.Bytes, d: [u8]) {
     if start == 1 { out.push_byte('-') }
     let n = digits.len().to_i64()
     let first = e + n - 1
+    // Exponents that jq has no room for: the largest double, and nothing.
+    if digits[0] == '0' { e = std.num.clamp<i64>(e, -1_147_483_646, 999_999_999); first = e } else if first > 999_999_999 {
+        out.push_str("1.7976931348623157e+308")
+        return
+    } else if first < -1_147_483_646 {
+        out.push_str("0E-1147483646")
+        return
+    }
     if e > 0 || first < -6 {
         out.push_byte(digits[0])
         if n > 1 {
