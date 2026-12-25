@@ -113,7 +113,8 @@ pub struct Total {
     picks: bool = false
 }
 
-struct Common { name: u32, names: Vec<u32>, from: u64, to: u64, known: u64 }
+/// A name of a WITH. The names of the same WITH start at `first`, and `outer` is how many were known around it.
+struct Common { name: u32, names: Vec<u32>, from: u64, known: u64, first: u64, outer: u64 }
 
 pub struct Query {
     src: std.bytes.Bytes
@@ -328,8 +329,22 @@ fn Parser.select(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
     let had = (p.common.len(), p.known)
     if p.takes(q, "with") {
         let _ = p.takes(q, "recursive")
+        // All of its names count from the start. One that isn't read yet has no place to read it from.
+        let first = p.common.len()
+        let k = first
+        let start = p.at
         loop {
-            let c = Common { name: p.name(mut q)?, names: [], from: 0, to: 0, known: p.common.len() }
+            p.common.push(Common { name: p.name(mut q)?, names: [], from: 0, known: 0, first, outer: had.1 })
+            if p.sign() == '(' { p.skip_group(q)? }
+            p.need(q, "as")?
+            if p.takes(q, "not") { p.need(q, "materialized")? } else { let _ = p.takes(q, "materialized") }
+            p.skip_group(q)?
+            if !p.takes_sign(',') { break }
+        }
+        p.at = start
+        p.known = p.common.len()
+        loop {
+            let c = Common { name: p.name(mut q)?, names: [], from: 0, known: p.known, first, outer: had.1 }
             if p.takes_sign('(') { c.names = p.name_list(mut q)? }
             p.need(q, "as")?
             if p.takes(q, "not") { p.need(q, "materialized")? } else { let _ = p.takes(q, "materialized") }
@@ -337,10 +352,9 @@ fn Parser.select(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
             c.from = p.at
             // Read it now to find its end and what is wrong with it.
             let _ = p.select(mut q)?
-            c.to = p.at
             p.need_sign(q, ')')?
-            p.common.push(c)
-            p.known = p.common.len()
+            p.common[k] = c
+            k += 1
             if !p.takes_sign(',') { break }
         }
         if !p.sees(q, "select") { fail stop("only SELECT is supported") }
@@ -487,7 +501,11 @@ priv fn Parser.source(mut p: Parser, mut q: Query) -> Source fails { Stop } {
         let k = p.known
         while k > 0 {
             k -= 1
-            if !same_word(q.names[p.common[k].name], q.names[name]) { continue }
+            if !same_word(q.names[p.common[k].name], q.names[name]) {
+                if k == p.common[k].first { k = p.common[k].outer }
+                continue
+            }
+            if p.common[k].from == 0 { fail stop("${q.names[name]} in WITH is used by itself or by one before it, which isn't supported") }
             // Reads it again, so that each use has columns of its own.
             let back = (p.at, p.known)
             p.at = p.common[k].from
@@ -724,6 +742,7 @@ priv fn Parser.primary(mut p: Parser, mut q: Query) -> u32 fails { Stop } {
         let x = q.two(.Exists, s, NONE)
         return if not { q.two(.Not, x, NONE) } else { x }
     }
+    if not { fail p.odd(q) }
     let next = p.tokens[p.at + 1]
     if t.sort is .Word && next.sort is .Sign && next.sign == '(' { return p.call(mut q)? }
     let name = p.name(mut q)?
@@ -761,7 +780,7 @@ fn Parser.kind(mut p: Parser, q: Query) -> str {
     while p.peek().sort is .Word | .Quoted | .Text {
         for w in ["constraint", "primary", "not", "null", "unique", "check", "default", "collate", "references", "generated", "as"] { if p.sees(q, w) { return out } }
         if out != "" { out.push(" ") }
-        out.push(p.text(q))
+        out.push(if p.peek().sort is .Word { p.text(q) } else { std.text.from_utf8_lossy(unquoted(q.src.view_range(p.peek().from, p.peek().to))) })
         p.at += 1
     }
     if out != "" && p.sign() == '(' {

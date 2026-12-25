@@ -113,6 +113,8 @@ pub struct Want {
     real: bool
     /// What it holds where the record is older than the column.
     other: Val
+    /// The default is more than a constant.
+    odd: bool = false
 }
 
 const SIZES: [u8; 10] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0]
@@ -173,6 +175,7 @@ pub fn read_fields(d: [u8], x: Cell, wants: [Want], mut regs: Vec<Val>) -> bool 
         field += 1
     }
     while k < wants.len() {
+        if wants[k].odd { fail stop("a row lacks a column whose default is an expression, which isn't supported") }
         regs[wants[k].reg] = wants[k].other
         k += 1
     }

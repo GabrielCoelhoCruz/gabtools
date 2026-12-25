@@ -1,7 +1,8 @@
 /// Tables, their columns and indexes, as the `CREATE` statements in the file describe them.
 namespace gabsql
 
-pub struct Column { name: str, aff: Aff, coll: Coll, wide: u64, other: Val, made: bool }
+/// `plain` says that the type is INTEGER and nothing else, `odd` that the default is more than a constant.
+pub struct Column { name: str, aff: Aff, coll: Coll, wide: u64, other: Val, made: bool, plain: bool, odd: bool }
 
 @derive(Copy)
 pub struct Part { column: u32, down: bool, coll: Coll }
@@ -17,6 +18,8 @@ pub struct Table {
     /// The columns of the primary key of a table without rowids.
     key: Vec<Part>
     rowid: bool
+    /// Whether `id` was declared to go down. It matters only without rowids.
+    down: bool
     indexes: Vec<Index>
 }
 
@@ -69,10 +72,10 @@ fn Table.find(t: Table, name: str) -> u32 {
 
 /// Reads a table's definition and those of its indexes.
 pub fn read_table(f: File, mut q: Query, schema: Vec<Entry>, e: Entry) -> Table fails { Stop } {
-    let t = Table { name: e.name.clone(), root: e.root, columns: [], id: NONE, key: [], rowid: true, indexes: [] }
+    let t = Table { name: e.name.clone(), root: e.root, columns: [], id: NONE, key: [], rowid: true, down: false, indexes: [] }
     let uniques: Vec<Unique> = []
     if e.name == "sqlite_schema" {
-        for name in ["type", "name", "tbl_name", "rootpage", "sql"] { t.columns.push(Column { name: name.clone(), aff: if name == "rootpage" { .Integer } else { .Text }, coll: .Binary, wide: 5, other: NULL, made: false }) }
+        for name in ["type", "name", "tbl_name", "rootpage", "sql"] { t.columns.push(Column { name: name.clone(), aff: if name == "rootpage" { .Integer } else { .Text }, coll: .Binary, wide: 5, other: NULL, made: false, plain: false, odd: false }) }
         return t
     }
     let from = q.src.len()
@@ -91,7 +94,7 @@ pub fn read_table(f: File, mut q: Query, schema: Vec<Entry>, e: Entry) -> Table 
         if p.takes(q, "without") { p.need(q, "rowid")?; t.rowid = false } else { p.at += 1 }
     }
     if t.root == 0 { fail broken("table ${t.name} has no root page") }
-    add_indexes(f, mut q, schema, mut t, uniques)?
+    add_indexes(f, mut q, schema, mut t, move uniques)?
     t
 }
 
@@ -103,7 +106,7 @@ priv fn Parser.any_name(mut p: Parser, q: Query) -> str fails { Stop } {
     p.name_text(q)?
 }
 
-priv fn Parser.skip_group(mut p: Parser, q: Query) fails { Stop } {
+fn Parser.skip_group(mut p: Parser, q: Query) fails { Stop } {
     p.need_sign(q, '(')?
     let deep: u64 = 1
     while deep > 0 {
@@ -141,11 +144,10 @@ priv fn width_of_kind(kind: str, aff: Aff) -> u64 {
 priv fn Parser.column(mut p: Parser, mut q: Query, mut t: Table, mut uniques: Vec<Unique>) fails { Stop } {
     let name = p.any_name(q)?
     let kind = p.kind(q)
-    let c = Column { name, aff: aff_of(kind), coll: .Binary, wide: 1, other: NULL, made: false }
+    let c = Column { name, aff: aff_of(kind), coll: .Binary, wide: 1, other: NULL, made: false, plain: same_word(kind, "integer"), odd: false }
     c.wide = width_of_kind(kind, c.aff)
     let me = t.columns.len().to_u32()
-    let plain = same_word(kind, "integer")
-    let mine: Vec<bool> = []
+    let mine: Vec<(bool, bool)> = []
     loop {
         if p.takes(q, "constraint") { let _ = p.any_name(q)? } else if p.takes(q, "primary") {
             p.need(q, "key")?
@@ -153,12 +155,20 @@ priv fn Parser.column(mut p: Parser, mut q: Query, mut t: Table, mut uniques: Ve
             let _ = p.takes(q, "asc")
             p.conflict(q)
             let _ = p.takes(q, "autoincrement")
-            if plain && !down { t.id = me } else { mine.push(true) }
-        } else if p.takes(q, "unique") { p.conflict(q); mine.push(false) } else if p.takes(q, "not") { p.need(q, "null")?; p.conflict(q) } else if p.takes(q, "null") { p.conflict(q) } else if p.takes(q, "check") { p.skip_group(q)? } else if p.takes(q, "collate") {
+            if c.plain && !down { t.id = me } else { mine.push((true, down)) }
+        } else if p.takes(q, "unique") { p.conflict(q); mine.push((false, false)) } else if p.takes(q, "not") { p.need(q, "null")?; p.conflict(q) } else if p.takes(q, "null") { p.conflict(q) } else if p.takes(q, "check") { p.skip_group(q)? } else if p.takes(q, "collate") {
             let word = p.any_name(q)?
             let .Some(coll) = coll_of(word) else { fail stop("${t.name} uses the collation ${word}, which isn't supported") }
             c.coll = coll
-        } else if p.takes(q, "default") { c.other = p.default_value(mut q, c.aff)? } else if p.takes(q, "references") {
+        } else if p.takes(q, "default") {
+            let from = p.at
+            if p.default_value(mut q, c.aff)? is .Some(v) { c.other = v } else {
+                // Only a record that lacks the column needs it, and that may never come.
+                c.odd = true
+                p.at = from
+                p.skip_group(q)?
+            }
+        } else if p.takes(q, "references") {
             let _ = p.any_name(q)?
             if p.sign() == '(' { p.skip_group(q)? }
             p.skip_actions(q)
@@ -169,7 +179,7 @@ priv fn Parser.column(mut p: Parser, mut q: Query, mut t: Table, mut uniques: Ve
             p.skip_group(q)?
         } else if p.takes(q, "as") { c.made = true; p.skip_group(q)? } else if p.takes(q, "stored") || p.takes(q, "virtual") {} else { break }
     }
-    for primary in mine { uniques.push(Unique { parts: [Part { column: me, down: false, coll: c.coll }], primary }) }
+    for (primary, down) in mine { uniques.push(Unique { parts: [Part { column: me, down, coll: c.coll }], primary }) }
     t.columns.push(move c)
 }
 
@@ -183,40 +193,53 @@ priv fn Parser.skip_actions(mut p: Parser, q: Query) {
     }
 }
 
-/// A plain value. SQLite lets no other default get into records that lack the column.
-priv fn Parser.default_value(mut p: Parser, mut q: Query, aff: Aff) -> Val fails { Stop } {
-    if p.sign() == '(' {
-        let from = p.at + 1
-        p.skip_group(q)?
-        let to = p.at - 1
-        if to != from + 1 { return NULL }
-        p.at = from
-        let v = p.default_value(mut q, aff)?
-        p.at = to + 1
-        return v
-    }
-    let minus = p.takes_sign('-')
-    if !minus { let _ = p.takes_sign('+') }
-    let t = p.peek()
-    p.at += 1
-    let d = q.src.view_range(t.from, t.to).to_vec()
-    let v = match t.sort {
-        .Number => number_literal(d)?
-        .Text | .Quoted => q.keep(unquoted(d), .Text)
-        .Blob => blob_literal(mut q, d)?
-        _ => if std.bytes.eq(d, "null") || std.bytes.eq(d, "NULL") { NULL } else if same_word(std.text.from_utf8_lossy(d), "true") { int(1) } else if same_word(std.text.from_utf8_lossy(d), "false") { int(0) } else if t.sort is .Word { q.keep(d, .Text) } else { NULL }
-    }
-    if minus && v.kind is .Int { v = int(0i64.wrapping_sub(v.i())) } else if minus && v.kind is .Real { v = real(-v.f()) }
+/// The value of a column that a record lacks. SQLite lets no default get there but a constant. `None` stands for one in
+/// parentheses that is more than a number, a text or a word with a sign.
+priv fn Parser.default_value(mut p: Parser, mut q: Query, aff: Aff) -> Option<Val> fails { Stop } {
+    let .Some(v) = p.constant(mut q, false)? else { return .None }
     if aff is .Text && v.is_number() {
         let s = std.bytes.Bytes.new()
         push_number(mut s, v, 17)
-        return q.keep(s, .Text)
+        return .Some(q.keep(s, .Text))
     }
     if aff.is_numeric() && v.kind is .Text {
         let n = to_number(v, q.text.view_range(v.bits, v.bits + v.len.to_u64()))
-        return if n.kind is .Real { whole_real(n.f()) } else { n }
+        return .Some(if n.kind is .Real { whole_real(n.f()) } else { n })
     }
-    v
+    .Some(v)
+}
+
+priv fn Parser.constant(mut p: Parser, mut q: Query, inside: bool) -> Option<Val> fails { Stop } {
+    if p.takes_sign('(') {
+        let v = p.constant(mut q, true)?
+        return if p.takes_sign(')') { v } else { .None }
+    }
+    if p.takes_sign('+') { return p.constant(mut q, inside)? }
+    let minus = p.takes_sign('-')
+    if minus && (p.sign() == '(' || p.sign() == '-' || p.sign() == '+') {
+        let .Some(v) = p.constant(mut q, inside)? else { return .None }
+        return .Some(minus_of(q, v))
+    }
+    let t = p.peek()
+    let d = q.src.view_range(t.from, t.to).to_vec()
+    let v = match t.sort {
+        // The smallest number has no positive one beside it.
+        .Number => if minus && std.bytes.eq(d, "9223372036854775808") { p.at += 1; return .Some(int(std.i64.MIN)) } else { number_literal(d)? }
+        .Text | .Quoted => q.keep(unquoted(d), .Text)
+        .Blob => blob_literal(mut q, d)?
+        .Word => {
+            let word = std.text.from_utf8_lossy(d)
+            if same_word(word, "null") { NULL } else if same_word(word, "true") { int(1) } else if same_word(word, "false") { int(0) } else if inside { return .None } else { q.keep(d, .Text) }
+        }
+        _ => return .None
+    }
+    p.at += 1
+    .Some(if minus { minus_of(q, v) } else { v })
+}
+
+priv fn minus_of(q: Query, v: Val) -> Val {
+    let n = if v.kind is .Text | .Blob { number_in(v, q.text.view_range(v.bits, v.bits + v.len.to_u64())) } else { v }
+    if n.kind is .Int { if n.i() == std.i64.MIN { real(9_223_372_036_854_775_808.0) } else { int(-n.i()) } } else if n.kind is .Real { real(-n.f()) } else { n }
 }
 
 /// A rule about the whole table.
@@ -236,38 +259,11 @@ priv fn Parser.rule(mut p: Parser, mut q: Query, mut t: Table, mut uniques: Vec<
     if primary { p.need(q, "key")? } else { p.need(q, "unique")? }
     p.need_sign(q, '(')?
     let .Some(parts) = p.parts(q, t)? else { fail stop("can't read the definition of ${t.name}") }
-    let _ = p.takes(q, "autoincrement")
     p.conflict(q)
-    if primary && parts.len() == 1 && t.columns[parts[0].column].aff is .Integer && t.columns[parts[0].column].wide == 1 && p.is_integer(q, t, parts[0].column) { t.id = parts[0].column } else { uniques.push(Unique { parts, primary }) }
-}
-
-/// Whether a column was declared as INTEGER and nothing else. Its tokens are still there.
-priv fn Parser.is_integer(p: Parser, q: Query, t: Table, column: u32) -> bool {
-    let deep: u64 = 0
-    let n: u32 = 0
-    let first = true
-    for i in 0..p.at {
-        let x = p.tokens[i]
-        if x.sign == '(' {
-            deep += 1
-            if deep == 1 { continue }
-        }
-        if x.sign == ')' { deep -= 1 }
-        if deep == 1 && x.sign == ',' { n += 1; first = true; continue }
-        if deep == 1 && first {
-            first = false
-            if n == column {
-                let y = p.tokens[i + 1]
-                let z = p.tokens[i + 2]
-                if !same_word(std.text.from_utf8_lossy(q.src.view_range(y.from, y.to)), "integer") { return false }
-                if z.sort is .Sign { return z.sign != '(' }
-                let word = std.text.from_utf8_lossy(q.src.view_range(z.from, z.to))
-                for w in ["constraint", "primary", "not", "null", "unique", "check", "default", "collate", "references", "generated", "as"] { if same_word(word, w) { return true } }
-                return false
-            }
-        }
-    }
-    false
+    if primary && parts.len() == 1 && t.columns[parts[0].column].plain {
+        t.id = parts[0].column
+        t.down = parts[0].down
+    } else { uniques.push(Unique { parts, primary }) }
 }
 
 /// The columns of an index, up to the closing parenthesis. None if one is an expression.
@@ -276,8 +272,9 @@ priv fn Parser.parts(mut p: Parser, q: Query, t: Table) -> Option<Vec<Part>> fai
     let plain = true
     loop {
         let t0 = p.peek()
+        if t0.sort is .End { fail p.odd(q) }
         let next = p.tokens[p.at + 1]
-        let ends = next.sort is .Word || next.sign == ',' || next.sign == ')'
+        let ends = p.sees_at(q, 1, "collate") || p.sees_at(q, 1, "asc") || p.sees_at(q, 1, "desc") || p.sees_at(q, 1, "autoincrement") || next.sign == ',' || next.sign == ')'
         let column = if t0.sort is .Word | .Quoted | .Text && ends { t.find(p.any_name(q)?) } else { NONE }
         if column == NONE {
             plain = false
@@ -292,6 +289,7 @@ priv fn Parser.parts(mut p: Parser, q: Query, t: Table) -> Option<Vec<Part>> fai
             }
             x.down = p.takes(q, "desc")
             let _ = p.takes(q, "asc")
+            let _ = p.takes(q, "autoincrement")
             out.push(x)
         }
         if !p.takes_sign(',') { break }
@@ -307,9 +305,10 @@ priv fn same_parts(a: Vec<Part>, b: Vec<Part>) -> bool {
 }
 
 /// Which indexes there are. Only those that are sure to hold every row and nothing but columns count.
-priv fn add_indexes(f: File, mut q: Query, schema: Vec<Entry>, mut t: Table, uniques: Vec<Unique>) fails { Stop } {
+priv fn add_indexes(f: File, mut q: Query, schema: Vec<Entry>, mut t: Table, move uniques: Vec<Unique>) fails { Stop } {
     let made: Vec<Unique> = []
-    for u in uniques {
+    for u in mut uniques {
+        if f.ascending { for k in 0..u.parts.len() { u.parts[k].down = false } }
         if u.primary && !t.rowid {
             for x in u.parts { if t.key.find_index({ y => y.column == x.column && y.coll == x.coll }) is .None { t.key.push(x) } }
         }
@@ -317,11 +316,12 @@ priv fn add_indexes(f: File, mut q: Query, schema: Vec<Entry>, mut t: Table, uni
     }
     if !t.rowid && t.id != NONE {
         // INTEGER PRIMARY KEY is nothing special there.
-        t.key = [Part { column: t.id, down: false, coll: t.columns[t.id].coll }]
+        t.key = [Part { column: t.id, down: t.down && !f.ascending, coll: t.columns[t.id].coll }]
         t.id = NONE
-        made = []
     }
     if !t.rowid && t.key.is_empty() { fail broken("table ${t.name} has no primary key") }
+    // Without rowids, an entry ends with the key instead. Those indexes aren't used to look up rows.
+    if !t.rowid { return }
     for e in schema {
         if e.kind != "index" || !same_word(e.table, t.name) || e.root == 0 { continue }
         let x = Index { name: e.name.clone(), root: e.root, parts: [], unique: true, wide: 0 }
@@ -345,9 +345,8 @@ priv fn add_indexes(f: File, mut q: Query, schema: Vec<Entry>, mut t: Table, uni
             let .Some(parts) = p.parts(q, t)? else { continue }
             if p.sees(q, "where") { continue }
             x.parts = parts
+            if f.ascending { for k in 0..x.parts.len() { x.parts[k].down = false } }
         }
-        // Without rowids, an entry ends with the key instead. Those indexes aren't used to look up rows.
-        if !t.rowid { continue }
         x.wide = 1
         for c in x.parts { x.wide += t.columns[c.column].wide }
         if fits(f, x)? { t.indexes.push(move x) }

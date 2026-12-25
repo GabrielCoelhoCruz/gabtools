@@ -71,7 +71,7 @@ fn emit(c: Ctx, mut w: Worker, mut s: Sink, id: u32, keys: [Val]) fails { Stop }
             let k = s.seen.next(h, mut at)
             if k == 0 { break }
             let same = true
-            let there = (k - 1).to_u64() * (s.vals.len() / (s.count + 1))
+            let there = (k - 1).to_u64() * (mark / s.count)
             for j in 0..wide { if !(compare(c, w, s.vals[mark + j], s.vals[there + j], s.by[j]) is .Equal) { same = false; break } }
             if same { s.vals.truncate(mark); return }
         }
@@ -371,6 +371,12 @@ fn gather(mut c: Ctx, s: u32, need: u64) -> Rows needs { std.tasks.Tasks } fails
             for p in run_pieces(mut c, s, cuts, at, to, .RealLater, end)? { counts.push(p.count); had += p.count; blocks.push(p.vals.clone()) }
             at = to
             some *= 4
+            // Several pieces may have found the same row.
+            if had >= end && at < cuts.count && c.q.selects[s].distinct {
+                let r = Rows.new(wide, shown, blocks.clone(), counts.clone())
+                r.only(c, w, colls_of(c.q, c.plans[s].outs), .Union, 0)
+                had = r.picked.len()
+            }
         }
     }
     let r = Rows.new(wide, shown, move blocks, counts)

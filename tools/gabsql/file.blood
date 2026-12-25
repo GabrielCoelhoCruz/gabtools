@@ -21,6 +21,8 @@ pub struct File {
     size: u64
     usable: u64
     pages: u64
+    /// Older formats take no notice of DESC in an index.
+    ascending: bool
 }
 
 /// What changes when somebody writes to the file.
@@ -73,9 +75,12 @@ priv fn would_wait(e: std.sys.IoError) -> bool { e.kind is std.sys.IoKind.WouldB
 pub fn check_journal(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { Stop } {
     let name = "${path}-journal"
     let first = std.bytes.Bytes.new()
-    let journal = std.sys.Fs.open(name, .Read) catch { std.sys.IoError { .. } => return }
+    let journal = std.sys.Fs.open(name, .Read) catch { std.sys.IoError { kind, .. } => {
+        if kind is std.sys.IoKind.NotFound { return }
+        fail stop("cannot read ${name}")
+    } }
     defer std.sys.Fs.close_quiet(move journal)
-    let _ = std.sys.Fs.read_at(journal, 0, 1, mut first) catch { std.sys.IoError { .. } => 0 }
+    let _ = std.sys.Fs.read_at(journal, 0, 1, mut first) catch { std.sys.IoError { .. } => { fail stop("cannot read ${name}") } }
     if first.len() == 0 || first.byte(0) == 0 { return }
     let held = try std.sys.Fs.lock(fd, .RangeTestExclusive { start: PENDING + 1, len: 1 })
     if held is .Err(e) { if would_wait(e) { return } }
@@ -158,7 +163,7 @@ priv fn frames(d: [u8], main: u64) -> Log fails { Stop } {
 
 pub fn File.open(main: [u8], log: [u8]) -> File fails { Stop } {
     let l = frames(log, main.len())?
-    let f = File { main, log, logged: move l.places, size: 0, usable: 0, pages: l.pages }
+    let f = File { main, log, logged: move l.places, size: 0, usable: 0, pages: l.pages, ascending: false }
     if f.pages == 0 { f.logged = [] }
     if main.len() == 0 && f.pages == 0 { return f }
     let at = if f.logged.len() > 1 && f.logged[1] > 0 { f.logged[1] - 1 } else { std.u64.MAX }
@@ -171,6 +176,7 @@ pub fn File.open(main: [u8], log: [u8]) -> File fails { Stop } {
     if head[21] != 64 || head[22] != 32 || head[23] != 32 { fail broken("its header is wrong") }
     f.usable = f.size - head[20].to_u64()
     if std.bytes.load_u32_be(head, 44) > 4 { fail stop("the database has a newer schema format") }
+    f.ascending = std.bytes.load_u32_be(head, 44) < 4
     let letters = std.bytes.load_u32_be(head, 56)
     if letters == 2 || letters == 3 { fail stop("the database holds text in UTF-16, which isn't supported") }
     if letters > 3 { fail broken("its text encoding is unknown") }
