@@ -1296,10 +1296,28 @@ priv fn Machine.substitute(mut m: Machine, p: Program, d: [u8], from: u32, count
     let list = from.to_u64()
     let to = if count == 3 { p.lists[list + 2] } else { NOTHING }
     let t = m.borrow()
-    if to == NOTHING {
+    // Working out where the text is may change something, so it is done once.
+    let place = if to == NOTHING { Expr.Field { n: 0 } } else { p.exprs[to.to_u64()] }
+    let key = m.borrow()
+    let field = NONE
+    match place {
+        .Element { array, key: at } => {
+            m.text(p, d, at, mut key)?
+            let a = m.array(array)
+            let k = m.arrays[a].ensure(key.view_of(), hash_of(key.view_of()))
+            if m.arrays[a].entries[k].kind is .Number { push_number(mut t, m.arrays[a].entries[k].num, m.convfmt) } else { t.push_bytes(m.arrays[a].text(k)) }
+        }
+        .Field { n } => field = n.to_u64(),
+        .FieldOf { e } => field = m.field_number(p, d, e)?,
+        _ => m.text(p, d, to, mut t)?,
+    }
+    if field == 0 {
         m.join(d)
         t.push_bytes(m.rec.whole(d))
-    } else { m.text(p, d, to, mut t)? }
+    } else if field != NONE {
+        m.need(d)
+        t.push_bytes(m.rec.field(d, field))
+    }
     let with = m.borrow()
     m.text(p, d, p.lists[list + 1], mut with)?
     let known: Option<u64> = if p.exprs[p.lists[list].to_u64()] is .Pattern { re } { .Some(re.to_u64()) } else { .None }
@@ -1331,17 +1349,19 @@ priv fn Machine.substitute(mut m: Machine, p: Program, d: [u8], from: u32, count
     m.give_back(move with)
     if done > 0 {
         out.push_bytes(t.view_range(copied, t.len()))
-        if to == NOTHING {
-            m.set_record(move out)
-            m.give_back(move t)
-            return done.to_f64()
+        if place is .Element { array, .. } {
+            let a = m.array(array)
+            let k = m.arrays[a].ensure(key.view_of(), hash_of(key.view_of()))
+            m.arrays[a].set_text(k, out.view_of(), .Text)
+        } else {
+            let v = m.borrow_value()
+            v.kind = .Text
+            std.mem.swap(mut v.text, mut out)
+            if field == NONE { m.store(p, d, to, v)? } else { m.set_field(d, field, v)? }
+            m.values.push(move v)
         }
-        let v = m.borrow_value()
-        v.kind = .Text
-        std.mem.swap(mut v.text, mut out)
-        m.store(p, d, to, v)?
-        m.values.push(move v)
     }
+    m.give_back(move key)
     m.give_back(move out)
     m.give_back(move t)
     done.to_f64()
@@ -1707,13 +1727,17 @@ fn Machine.act(mut m: Machine, p: Program, d: [u8], s: u32) -> Flow needs { Worl
         }
         .Print { from, count, to, name, calm } => {
             let out = if calm { std.mem.take(mut m.out) } else { m.borrow() }
+            let had = out.len()
             if count == 0 {
                 m.join(d)
                 out.push_bytes(m.rec.whole(d))
             }
             for k in 0..count {
                 if k > 0 { out.push_bytes(m.ofs.view_of()) }
-                m.shown(p, d, p.lists[(from + k).to_u64()], mut out)?
+                m.shown(p, d, p.lists[(from + k).to_u64()], mut out) catch { Stop { why } => {
+                    if calm { m.put_back(move out, had) }
+                    fail Stop { why }
+                } }
             }
             out.push_bytes(m.ors.view_of())
             m.written(p, d, to, name, calm, move out)?
@@ -1721,7 +1745,11 @@ fn Machine.act(mut m: Machine, p: Program, d: [u8], s: u32) -> Flow needs { Worl
         }
         .Printf { shape, from, count, to, name, calm } => {
             let out = if calm { std.mem.take(mut m.out) } else { m.borrow() }
-            m.format(p, d, shape, from, count, mut out)?
+            let had = out.len()
+            m.format(p, d, shape, from, count, mut out) catch { Stop { why } => {
+                if calm { m.put_back(move out, had) }
+                fail Stop { why }
+            } }
             m.written(p, d, to, name, calm, move out)?
             .On
         }
@@ -1792,6 +1820,12 @@ fn Machine.act(mut m: Machine, p: Program, d: [u8], s: u32) -> Flow needs { Worl
     }
 }
 
+/// Keeps the output of earlier statements when a `print` fails halfway.
+priv fn Machine.put_back(mut m: Machine, move out: std.bytes.Bytes, had: u64) {
+    m.out = move out
+    m.out.truncate(had)
+}
+
 /// Sends off what a `print` has made.
 @inline
 priv fn Machine.written(mut m: Machine, p: Program, d: [u8], to: Target, name: u32, calm: bool, move out: std.bytes.Bytes) needs { World } fails { Stop } {
@@ -1812,7 +1846,7 @@ priv fn Machine.run_only(mut m: Machine, p: Program, d: [u8], e: u32) needs { Wo
                 return
             }
             // x = x "more" only adds to what is there.
-            if p.exprs[to.to_u64()] is .Var { name } { if p.exprs[from.to_u64()] is .Join { .. } { if m.grow(p, d, name, from)? { return } } }
+            if p.grows[e.to_u64()] { if p.exprs[to.to_u64()] is .Var { name } { if m.grow(p, d, name, from)? { return } } }
             let v = m.borrow_value()
             m.value(p, d, from, mut v)?
             m.store(p, d, to, v)?
@@ -1829,18 +1863,15 @@ priv fn Machine.run_only(mut m: Machine, p: Program, d: [u8], e: u32) needs { Wo
     }
 }
 
-/// `x = x a b`: adds the texts of `a` and `b` to `x`. Says whether the assignment was of that kind.
+/// `x = x a b`: adds the texts of `a` and `b` to `x`, if that is a text.
 priv fn Machine.grow(mut m: Machine, p: Program, d: [u8], name: u32, from: u32) -> bool needs { World } fails { Stop } {
-    if name & OWN != 0 || name <= NF { return false }
+    if !(m.vars[name.to_u64()].kind is .Text) { return false }
     let most_left = from
     let rest: Vec<u32> = []
     while p.exprs[most_left.to_u64()] is .Join { a, b } {
         rest.push(b)
         most_left = a
     }
-    let .Var { name: other } = p.exprs[most_left.to_u64()] else { return false }
-    if other != name { return false }
-    if !(m.vars[name.to_u64()].kind is .Text) { return false }
     let t = m.borrow()
     for i in 0..rest.len() { m.text(p, d, rest[rest.len() - 1 - i], mut t)? }
     m.vars[name.to_u64()].text.push_bytes(t.view_of())

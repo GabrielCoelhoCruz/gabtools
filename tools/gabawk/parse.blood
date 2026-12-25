@@ -126,6 +126,8 @@ pub struct Program {
     arrays: Vec<bool>
     functions: Vec<Function>
     weights: Vec<u64>
+    /// Which nodes are an assignment `x = x a b` where neither a nor b changes x.
+    grows: Vec<bool>
     begin: Vec<u32>
     end: Vec<u32>
     rules: Vec<Rule>
@@ -142,8 +144,10 @@ struct Parser {
     inside: Option<u64>
     /// Inside `print` a `>` is for the output.
     printing: bool
-    /// Inside the head of `for (`, `in` belongs to the loop.
+    /// How many loops lie around the statement.
     loops: u64
+    /// In the block of BEGIN or END.
+    apart: bool
 }
 
 priv fn Parser.word(s: Parser) -> view Word { s.words[s.at] }
@@ -244,8 +248,8 @@ priv fn Parser.mark(mut s: Parser, name: u32, array: bool) fails { Stop } {
 
 fn parse(text: [u8], wide: bool) -> Program fails { Stop } {
     let words = cut(text)?
-    let p = Program { exprs: [], gives: [], dos: [], lists: [], texts: [], values: [], regexes: [], shapes: [], names: [], arrays: [], functions: [], weights: [], begin: [], end: [], rules: [], ranges: 0, wide }
-    let s = Parser { words, at: 0, p, scalars: [], inside: .None, printing: false, loops: 0 }
+    let p = Program { exprs: [], gives: [], dos: [], lists: [], texts: [], values: [], regexes: [], shapes: [], names: [], arrays: [], functions: [], weights: [], grows: [], begin: [], end: [], rules: [], ranges: 0, wide }
+    let s = Parser { words, at: 0, p, scalars: [], inside: .None, printing: false, loops: 0, apart: false }
     for i in 0..NAMES.len() {
         let array = i == ENVIRON.to_u64() || i == ARGV.to_u64()
         s.p.names.push(NAMES[i].clone())
@@ -260,7 +264,46 @@ fn parse(text: [u8], wide: bool) -> Program fails { Stop } {
     }
     s.settle()?
     s.p.weights = weights(s.p)
+    for i in 0..s.p.exprs.len() { s.p.grows.push(s.p.is_growing(s.p.exprs[i])) }
     move s.p
+}
+
+priv fn Program.is_growing(p: Program, e: Expr) -> bool {
+    let .Assign { to, e: from } = e else { return false }
+    let .Var { name } = p.exprs[to.to_u64()] else { return false }
+    let most_left = from
+    while p.exprs[most_left.to_u64()] is .Join { a, .. } { most_left = a }
+    if most_left == from || name & OWN != 0 || name <= NF { return false }
+    if !(p.exprs[most_left.to_u64()] is .Var { name: other } && other == name) { return false }
+    let all: Vec<u32> = []
+    p.visit(from, mut all)
+    // The functions it calls, and those that they call.
+    let called = Vec.filled<bool>(p.functions.len(), false)
+    let next: u64 = 0
+    while next < all.len() {
+        let e = p.exprs[all[next].to_u64()]
+        next += 1
+        // The next line may stand behind a name=value among the files.
+        if p.sets(e, name) || e is .Read { from: .Main, .. } { return false }
+        if e is .Call { f, .. } && !called[f.to_u64()] {
+            called[f.to_u64()] = true
+            p.visit_do(p.functions[f.to_u64()].body, mut all)
+        }
+    }
+    if called.contains(true) { for d in p.dos { if d is .ForIn { name: other, .. } { if other == name { return false } } } }
+    true
+}
+
+/// Whether a node by itself gives the variable `name` a value.
+fn Program.sets(p: Program, e: Expr, name: u32) -> bool {
+    let to = match e {
+        .Assign { to, .. } | .Update { to, .. } | .Step { to, .. } => to,
+        .Read { into, .. } => into,
+        .Known { which: .Sub | .Gsub, from, count: 3 } => p.lists[(from + 2).to_u64()],
+        _ => NOTHING,
+    }
+    if to == NOTHING { return false }
+    p.exprs[to.to_u64()] is .Var { name: other } && other == name
 }
 
 /// Finds all functions and their parameters first, because one may be called before it is defined.
@@ -312,7 +355,9 @@ priv fn Parser.item(mut s: Parser) fails { Stop } {
         let begin = s.is_key("BEGIN")
         s.at += 1
         s.lines()
+        s.apart = true
         let body = s.block()?
+        s.apart = false
         if begin { s.p.begin.push(body) } else { s.p.end.push(body) }
         return
     }
@@ -358,6 +403,13 @@ priv fn Parser.body(mut s: Parser) -> u32 fails { Stop } {
     s.statement()?
 }
 
+priv fn Parser.loop_body(mut s: Parser) -> u32 fails { Stop } {
+    s.loops += 1
+    let body = s.body()?
+    s.loops -= 1
+    body
+}
+
 priv fn Parser.statement(mut s: Parser) -> u32 fails { Stop } {
     if s.is("{") { return s.block()? }
     if s.word().sort is .Keyword {
@@ -383,11 +435,11 @@ priv fn Parser.statement(mut s: Parser) -> u32 fails { Stop } {
                 s.want("(")?
                 let cond = s.expr()?
                 s.want(")")?
-                let body = s.body()?
+                let body = s.loop_body()?
                 return s.act(.While { cond, body })
             }
             "do" => {
-                let body = s.body()?
+                let body = s.loop_body()?
                 s.ends()
                 if !s.is_key("while") { fail s.wrong() }
                 s.at += 1
@@ -399,7 +451,8 @@ priv fn Parser.statement(mut s: Parser) -> u32 fails { Stop } {
             }
             "for" => return s.loop_over()?,
             "break" | "continue" | "next" | "nextfile" => {
-                if (key == "next" || key == "nextfile") && s.p.begin.len() + s.p.end.len() > 0 && s.in_begin() { fail Stop { why: "line ${s.word().line}: ${key} can't be used in BEGIN or END" } }
+                if (key == "break" || key == "continue") && s.loops == 0 { fail Stop { why: "line ${s.word().line}: ${key} is only for loops" } }
+                if (key == "next" || key == "nextfile") && s.apart { fail Stop { why: "line ${s.word().line}: ${key} can't be used in BEGIN or END" } }
                 s.finish()?
                 return s.act(match key {
                     "break" => .Break,
@@ -445,22 +498,6 @@ priv fn Parser.statement(mut s: Parser) -> u32 fails { Stop } {
     s.act(.Expr { e })
 }
 
-/// Whether the block that is being read belongs to BEGIN or END. That is so if no rule or function was started.
-priv fn Parser.in_begin(s: Parser) -> bool {
-    if s.inside is .Some(_) { return false }
-    let depth: u64 = 0
-    let k = s.at
-    while k > 0 {
-        k -= 1
-        if s.words[k].sort is .Sign {
-            if s.words[k].text == "}" { depth += 1 } else if s.words[k].text == "{" {
-                if depth == 0 { if k > 0 && s.words[k - 1].sort is .Keyword { if s.words[k - 1].text == "BEGIN" || s.words[k - 1].text == "END" { return true } } } else { depth -= 1 }
-            }
-        }
-    }
-    false
-}
-
 priv fn Parser.loop_over(mut s: Parser) -> u32 fails { Stop } {
     s.want("(")?
     if s.word().sort is .Name && s.words[s.at + 1].sort is .Keyword && s.words[s.at + 1].text == "in" && s.words[s.at + 2].sort is .Name && s.words[s.at + 3].sort is .Sign && s.words[s.at + 3].text == ")" {
@@ -470,7 +507,7 @@ priv fn Parser.loop_over(mut s: Parser) -> u32 fails { Stop } {
         let array = s.name(all)?
         s.mark(array, true)?
         s.at += 4
-        let body = s.body()?
+        let body = s.loop_body()?
         return s.act(.ForIn { name, array, body })
     }
     let first = if s.is(";") { NOTHING } else {
@@ -487,7 +524,7 @@ priv fn Parser.loop_over(mut s: Parser) -> u32 fails { Stop } {
         s.act(.Expr { e })
     }
     s.want(")")?
-    let body = s.body()?
+    let body = s.loop_body()?
     s.act(.For { first, cond, step, body })
 }
 
@@ -646,7 +683,7 @@ priv fn Parser.assign_inside(mut s: Parser, left: u32) -> u32 fails { Stop } {
     let last = match s.p.exprs[k] {
         .And { b, .. } | .Or { b, .. } | .Compare { b, .. } => b,
         .Not { e } | .Minus { e } => e,
-        .Choice { b, .. } => b,
+        .MatchesText { pattern, .. } => pattern,
         _ => fail s.wrong(),
     }
     if !s.is_place(last) {
@@ -671,7 +708,7 @@ priv fn Parser.replace_last(mut s: Parser, k: u64, e: u32) {
         .Compare { cond, a, .. } => .Compare { cond, a, b: e },
         .Not { .. } => .Not { e },
         .Minus { .. } => .Minus { e },
-        .Choice { cond, a, .. } => .Choice { cond, a, b: e },
+        .MatchesText { e: text, not, .. } => .MatchesText { e: text, pattern: e, not },
         other => other,
     }
 }

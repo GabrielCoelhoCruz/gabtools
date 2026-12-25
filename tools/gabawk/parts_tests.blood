@@ -108,5 +108,22 @@ test "wrong programs and what only gawk knows are refused" {
     assert refused("BEGIN{print gensub(/a/, \"b\", 1)}")
     assert refused("BEGIN{print strftime()}")
     assert refused("BEGIN{return 1}")
+    assert refused("BEGIN{if (1) next}")
+    assert refused("END{nextfile}")
+    assert refused("{break}")
+    assert refused("{while (1) {} continue}")
+    assert !refused("function f() {next} {for (;;) {if (1) break; else continue}}")
     assert refused("/(/")
+}
+
+test "a text only grows in place if nothing else changes it" {
+    assert parse("{x = x \"a\" $1}", true)?.grows.contains(true)
+    assert parse("function f() {return y} {x = x f()}", true)?.grows.contains(true)
+    assert !parse("function f() {x = 1; return y} {x = x f()}", true)?.grows.contains(true)
+    assert !parse("{x = x (x = 1)}", true)?.grows.contains(true)
+    // The next line may stand behind an x=1 among the files. A function that isn't called changes nothing.
+    assert !parse("{x = x (getline y)}", true)?.grows.contains(true)
+    assert parse("function f() {return y} function g() {x = 1} {x = x f()}", true)?.grows.contains(true)
+    assert !parse("function f() {return g()} function g() {x = 1} {x = x f()}", true)?.grows.contains(true)
+    assert !parse("{x = y x}", true)?.grows.contains(true)
 }
