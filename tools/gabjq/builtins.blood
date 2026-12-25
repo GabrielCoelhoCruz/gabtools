@@ -722,7 +722,6 @@ priv fn need_number(mut r: Run, doc: Doc, v: Value) -> f64 fails { Fault } {
 
 // Functions with one value
 
-/// Those that run a filter themselves, and the like of them without one.
 /// A part of a key: a value without others in it, and what it is as a double if it is a number.
 @derive(Copy)
 struct Part { v: Value, x: f64 }
@@ -746,17 +745,18 @@ priv fn read_keys(mut r: Run, doc: Doc, all: Vec<(Value, Value)>) -> Option<Keys
         if is_list(k) != lists { return .None }
         let from = out.parts.len()
         if lists && from + size(k) > all.len() * 8 { return .None }
-        if lists { for x in children(mut r.h, doc, k) { if !push_part(mut r, doc, x, mut out.parts) { return .None } } } else if !push_part(mut r, doc, k, mut out.parts) { return .None }
-        if out.parts.len() > 0xffff_ffff || r.h.text.len() > most { return .None }
+        if lists { for x in children(mut r.h, doc, k) { if !push_part(mut r, doc, x, most, mut out.parts) { return .None } } } else if !push_part(mut r, doc, k, most, mut out.parts) { return .None }
+        if out.parts.len() > 0xffff_ffff { return .None }
         let x = if from < out.parts.len() { if is_number(out.parts[from].v) { out.parts[from].x } else { std.f64.NAN } } else { std.f64.NAN }
         out.keys.push(Key { x, from: from.to_u32(), to: out.parts.len().to_u32(), i: i.to_u32() })
     }
     .Some(out)
 }
 
+/// False if it is no plain value, or if the heap's text could grow beyond `most`. Without escapes a text is never longer.
 @inline
-priv fn push_part(mut r: Run, doc: Doc, v: Value, mut out: Vec<Part>) -> bool {
-    if is_list(v) || is_object(v) { return false }
+priv fn push_part(mut r: Run, doc: Doc, v: Value, most: u64, mut out: Vec<Part>) -> bool {
+    if is_list(v) || is_object(v) || (v.kind is .DocEscaped && r.h.text.len() + v.a.to_u64() > most) { return false }
     let x = plain(mut r.h, doc, v)
     out.push(Part { v: x, x: if is_number(x) { to_f64(r.h, doc, x) } else { 0.0 } })
     true
@@ -810,6 +810,7 @@ priv fn compare_keys(h: Heap, doc: Doc, parts: Vec<Part>, a: Key, b: Key) -> Ord
     n.cmp(m)
 }
 
+/// Those that run a filter themselves, and the like of them without one.
 @inline(never)
 priv fn with_filter(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, count: u32, home: u32, v: Value) -> Value needs { Maths } fails { Fault } {
     let f = if count > 0 { p.parts[first] } else { NONE }
