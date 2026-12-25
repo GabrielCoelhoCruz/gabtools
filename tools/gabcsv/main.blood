@@ -1,7 +1,7 @@
 /// `gabcsv`: counts, picks, filters, sorts and sums up CSV files, and converts them to and from JSON and TSV.
 ///
 /// It reads what RFC 4180 describes. A file with a quote in the wrong place, or rows of different lengths, is refused
-/// before anything is printed. Fields go out as they are written.
+/// before anything is printed. Only `count` doesn't look at the lengths. Fields go out as they are written.
 namespace gabcsv
 
 const COMMANDS: str = "Commands:
@@ -41,7 +41,7 @@ pub struct Table {
     sep: u8
     /// Where the rows behind the header start.
     rows: u64
-    /// The end of the header, without its line end. 0 if there is none.
+    /// Where the fields of the header are. Empty without one.
     head: Vec<Span>
     names: Vec<str>
     wide: u64
@@ -417,11 +417,7 @@ priv fn run(args: Args) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.task
     if !args.tabs && args.delimiter.len() != 1 { fail Complaint { what: "a delimiter is one byte" } }
     let sep = if args.tabs || w[0] == "from-tsv" { '\t' } else { args.delimiter.byte(0) }
     if sep == '"' || sep == '\n' || sep == '\r' { fail Complaint { what: "a quote or line end can't separate fields" } }
-    let map = if w.len() > need && w[need] != "-" { lines.open(w[need])? } else {
-        let all = std.bytes.Bytes.new()
-        while std.sys.Stdio.read_in(mut all)? > 0 {}
-        std.ReadMap.from_bytes(move all)
-    }
+    let map = if w.len() > need && w[need] != "-" { lines.open(w[need])? } else { lines.input()? }
     defer lines.close(move map)
     let d = map.view_of()
     if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { d = d[3..] }

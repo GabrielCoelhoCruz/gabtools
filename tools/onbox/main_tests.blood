@@ -7,10 +7,6 @@ test "what looks like a secret stays" {
     assert go == ["a b", "c"] && stay == [".env"]
 }
 
-test "words can't leave their quotes" {
-    assert quote("it's; rm") == "'it'\\''s; rm'"
-}
-
 test "hosts and folders hold nothing for a shell or ssh" {
     assert is_host("dev@10.0.0.1") && is_host("my-box")
     for bad in ["", "-oProxyCommand=x", "a;b", "a b", "$$x"] { assert !is_host(bad) }

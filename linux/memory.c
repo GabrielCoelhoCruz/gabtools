@@ -32,7 +32,6 @@ struct idle { struct idle *next; struct idle *chain; };
 struct list { struct idle *first; word bytes; };
 
 static byte room[256 << 10] __attribute__((aligned(4096)));
-static byte *room_next = room;
 static int room_taken;
 
 static __thread byte *next, *end;
@@ -100,7 +99,7 @@ static __attribute__((noinline)) void *cut(word k, word size, int *fresh) {
     word need = size + sizeof(struct head);
     if ((word)(end - next) < need) {
         if (need <= sizeof room && !room_taken && !__atomic_exchange_n(&room_taken, 1, __ATOMIC_ACQ_REL)) {
-            next = room_next;
+            next = room;
             end = room + sizeof room;
         } else {
             /* Too large to share a chunk: what is left of the present one stays in use. */

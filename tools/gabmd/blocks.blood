@@ -149,7 +149,7 @@ priv fn blank_at(d: [u8], i: u64, end: u64) -> bool { i >= end || d[i] == ' ' ||
 @inline
 pub fn trimmed(d: [u8], from: u64, to: u64) -> u64 {
     let k = to
-    while k > from && (d[k - 1] == ' ' || (d[k - 1] >= 9 && d[k - 1] <= 13)) { k -= 1 }
+    while k > from && is_space(d[k - 1]) { k -= 1 }
     k
 }
 
@@ -336,7 +336,7 @@ priv fn Parser.blocks(mut p: Parser, d: [u8], mut l: Line, open: u64) {
             }
             no_rule = k
         }
-        if (b == '-' || b == '*' || b == '+' || (b >= '0' && b <= '9')) && p.item(d, mut l, c, text) {
+        if (b == '-' || b == '*' || b == '+' || is_digit(b)) && p.item(d, mut l, c, text) {
             c += 1
             lazy = false
             text = false
@@ -365,8 +365,8 @@ priv fn Parser.item(mut p: Parser, d: [u8], mut l: Line, c: u64, in_text: bool) 
     let k = l.ink
     let mark = d[k]
     let number: u64 = 0
-    if mark >= '0' && mark <= '9' {
-        while k < end && k - l.ink < 9 && d[k] >= '0' && d[k] <= '9' {
+    if is_digit(mark) {
+        while k < end && k - l.ink < 9 && is_digit(d[k]) {
             number = number * 10 + (d[k] - '0').to_u64()
             k += 1
         }

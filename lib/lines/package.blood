@@ -1,4 +1,4 @@
-/// Lines of a large text on all processors: reading, splitting and sorting. `core`, `tally` and `nums` use it.
+/// Lines of a large text on all processors: reading, splitting and sorting.
 Package {
     name: "lines"
     version: "0.1.0"

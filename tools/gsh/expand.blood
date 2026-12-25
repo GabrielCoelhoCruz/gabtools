@@ -19,7 +19,6 @@ priv fn close_field(mut sh: Shell, mut f: Fields) needs { std.sys.Fs } {
     f.open = false
 }
 
-priv fn is_special(c: u8) -> bool { c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' }
 
 priv fn add(mut f: Fields, text: str, quoted: bool) {
     if quoted { f.open = true }

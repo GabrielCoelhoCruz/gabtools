@@ -559,13 +559,7 @@ priv fn step_to(mut r: Run, path: u32, key: Value) -> u32 {
 
 /// A path as jq shows it, a list of keys.
 priv fn path_list(mut r: Run, path: u32) -> Value {
-    let keys: Vec<Value> = []
-    let at = path
-    while at > ROOT {
-        keys.push(r.places[at].key)
-        at = r.places[at].before
-    }
-    keys.reverse()
+    let keys = keys_of(r, path)
     r.h.list(keys)
 }
 
@@ -895,7 +889,7 @@ priv fn native(mut r: Run, p: Program, doc: Doc, step: u32, name: Native, first:
         .Below => below(mut r, p, doc, v, path, then)?
         .Recurse | .Repeat => repeat(mut r, p, doc, a, home, v, path, name is .Repeat, then)?
         .While | .Until => loop_on(mut r, p, doc, step, a, p.parts[first + 1], home, v, path, then)?
-        .Input if r.waiting is .Some(_) => {
+        .Input | .Inputs if r.waiting is .Some(_) => {
             let x = r.waiting ?? NOTHING
             r.waiting = .None
             give(mut r, p, doc, then, x, after(path))?
@@ -905,11 +899,6 @@ priv fn native(mut r: Run, p: Program, doc: Doc, step: u32, name: Native, first:
             let at = r.inputs[r.inputs.len() - 1]
             r.inputs.truncate(r.inputs.len() - 1)
             give(mut r, p, doc, then, at_node(doc, at), after(path))?
-        }
-        .Inputs if r.waiting is .Some(_) => {
-            let x = r.waiting ?? NOTHING
-            r.waiting = .None
-            give(mut r, p, doc, then, x, after(path))?
         }
         .Inputs => {
             while !r.inputs.is_empty() {

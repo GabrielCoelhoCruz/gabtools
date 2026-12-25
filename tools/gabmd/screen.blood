@@ -27,7 +27,6 @@ pub struct Screen {
 pub fn Screen.new(style: Style, due: bool) -> Screen {
     let cell = Flow.new(style.width, style.colour)
     cell.cuts = true
-    cell.listed = true
     Screen { flow: Flow.new(style.width, style.colour), reader: Reader.new(style.gfm), colour: style.colour, befores: [], close: [], numbers: [], due, text: std.bytes.Bytes.new(), scratch: std.bytes.Bytes.new(), said: std.bytes.Bytes.new(), starts: [], cell }
 }
 

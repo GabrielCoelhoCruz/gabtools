@@ -132,21 +132,10 @@ pub fn expand_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
             continue
         }
         let next: Vec<str> = []
-        let d: [u8] = piece
-        let special = false
-        let plain = ""
-        let k: u64 = 0
-        while k < d.len() {
-            if d[k] == '*' || d[k] == '?' || d[k] == '[' { special = true }
-            if d[k] == '\\' && k + 1 < d.len() { k += 1 }
-            let from = k
-            k += 1
-            while k < d.len() && d[k] >= 128 { k += 1 }
-            plain.push(piece[from..k])
-        }
+        let plain = unpatterned(piece)
         for base in found {
-            if !special {
-                let path = "${base}${plain}"
+            if plain is .Some(name) {
+                let path = "${base}${name}"
                 if std.sys.Fs.exists(path) ?? false { next.push(if last { path } else { "${path}/" }) }
                 continue
             }

@@ -143,7 +143,7 @@ priv fn skipped(mut c: Call) -> bool {
 }
 
 /// Gives a finished file its name, or takes it away again.
-priv fn into_place(fresh: [u8], to: [u8]) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+fn into_place(fresh: [u8], to: [u8]) needs { Sys, std.os.Libc } fails { std.os.Errno } {
     let name = c_text(fresh)
     try { let _ = Sys.sys_rename(HERE, name.view_of(), HERE, c_text(to).view_of())? } catch { std.os.Errno { code } => {
         let _ = try Sys.sys_unlink(HERE, name.view_of(), 0)

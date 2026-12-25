@@ -1,6 +1,6 @@
 Package {
     name: "look"
-    version: "0.1.0"
+    version: "0.3.0"
     entry: "look.main"
     ffi: Ffi { symbols: [] }
     deps: [

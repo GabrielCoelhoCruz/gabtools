@@ -29,7 +29,6 @@ pub struct Flow {
     special: bool
     /// Where lines end, if somebody wants to know.
     endings: Vec<Ending>
-    listed: bool
     priv colour: bool
     /// How far the line at hand is, and how far it may go, both without what stands in front.
     priv col: u64
@@ -46,7 +45,7 @@ pub struct Flow {
 }
 
 pub fn Flow.new(width: u64, colour: bool) -> Flow {
-    Flow { out: std.bytes.Bytes.new(), width, cuts: false, front: std.bytes.Bytes.new(), front_wide: 0, first: std.bytes.Bytes.new(), first_wide: 0, special: false, endings: [], listed: false, colour, col: 0, room: 0, open: false, gap: 0, word: std.bytes.Bytes.new(), word_wide: 0, style: 0, shown: 0 }
+    Flow { out: std.bytes.Bytes.new(), width, cuts: false, front: std.bytes.Bytes.new(), front_wide: 0, first: std.bytes.Bytes.new(), first_wide: 0, special: false, endings: [], colour, col: 0, room: 0, open: false, gap: 0, word: std.bytes.Bytes.new(), word_wide: 0, style: 0, shown: 0 }
 }
 
 pub fn push_style(mut out: std.bytes.Bytes, style: u8) {
@@ -83,7 +82,7 @@ pub fn Flow.begin(mut f: Flow) {
 /// Ends the line at hand.
 pub fn Flow.finish(mut f: Flow) {
     if f.shown != 0 { f.out.push_str("\u{1b}[0m") }
-    if f.listed { f.endings.push(Ending { to: f.out.len(), wide: f.col }) }
+    if f.cuts { f.endings.push(Ending { to: f.out.len(), wide: f.col }) }
     f.out.push_byte('\n')
     f.open = false
 }

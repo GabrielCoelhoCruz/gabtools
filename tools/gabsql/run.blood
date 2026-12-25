@@ -95,11 +95,11 @@ fn Sink.prune(mut s: Sink, c: Ctx, w: Worker) {
     let r = Rows.new(wide, 0, move blocks, [s.count])
     r.sort(c, w, s.sorting)
     r.cut(0, s.best)
-    s.bound = r.entry(c, w, s.sorting, r.picked[r.count - 1]).head
+    s.bound = r.entry(c, w, s.sorting, r.picked[r.picked.len() - 1]).head
     // The order in which they were read has to stay.
     std.slice.sort_u64(mut r.picked)
     for i in r.picked { for k in 0..wide { s.vals.push(r.value(i, k)) } }
-    s.count = r.count
+    s.count = r.picked.len()
 }
 
 fn colls_of(q: Query, nodes: [u32]) -> Vec<Coll> { [q.nodes[n].coll for n in nodes] }
@@ -194,7 +194,6 @@ fn Rows.and(mut r: Rows, c: Ctx, w: Worker, move o: Rows, how: How, by: Vec<Coll
     let second = if o.wide != wide { with_keys(o, Sorting { from: 0, terms: [], by: [] }) } else { o }
     for id in second.picked { r.picked.push(id + (shift << 32)) }
     r.blocks.append_move(move second.blocks)
-    r.count = r.picked.len()
     if !(how is .All) { r.only(c, w, by, how, from) }
 }
 
@@ -236,10 +235,6 @@ fn run_inside(c: Ctx, mut w: Worker, s: u32, need: u64) -> Rows fails { Stop } {
     r
 }
 
-/// The value at a place in the order of the rows.
-@inline
-fn Rows.at(r: Rows, i: u64) -> u64 { r.picked[i] }
-
 // From here on, all processors work side by side.
 
 /// What a worker made of some of the rows.
@@ -273,10 +268,9 @@ pub struct Cuts { steps: Vec<Step>, rows: u64, count: u64, ranged: bool }
 
 /// Finds out what there is to read. Few pages, or a single row, make one piece.
 fn cuts_of(mut c: Ctx, mut w: Worker, id: u32, workers: u64, fine: bool) -> Cuts fails { Stop } {
-    let one = Cuts { steps: [], rows: 0, count: 1, ranged: false }
-    if c.plans[id].order.is_empty() { return one }
-    let units: u64 = 0
     let cuts = Cuts { steps: [], rows: 0, count: 1, ranged: false }
+    if c.plans[id].order.is_empty() { return cuts }
+    let units: u64 = 0
     let kind = c.plans[id].ways[0].kind
     if kind is .Rows {
         cuts.rows = c.stores[c.plans[id].ways[0].store].count
@@ -284,7 +278,7 @@ fn cuts_of(mut c: Ctx, mut w: Worker, id: u32, workers: u64, fine: bool) -> Cuts
     } else {
         if kind is .Row | .Index {
             let r = range_of(c, mut w, c.plans[id].ways[0])?
-            if r.empty || (kind is .Row && r.lo == r.hi) { w.probe.clear(); return one }
+            if r.empty || (kind is .Row && r.lo == r.hi) { w.probe.clear(); return cuts }
             add_steps(c, mut w, c.plans[id].ways[0], r)?
             cuts.steps = std.mem.take(mut w.steps)
             cuts.ranged = true

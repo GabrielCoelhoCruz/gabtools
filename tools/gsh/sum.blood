@@ -17,12 +17,12 @@ pub enum Do { Number, Name, Item, Atom, Minus, Not, Flip, Add, Take, Times, Divi
 @derive(Copy)
 pub struct Node { what: Do, how: Do, a: u64, b: u64, n: i64 }
 
-struct Reader { d: Vec<u8>, at: u64, atom: u64, sum: Sum, atoms: Vec<Word>, depth: u64 }
+struct Reader { d: Vec<u8>, at: u64, atom: u64, sum: Sum, depth: u64 }
 
 const LONGEST: u64 = 100
 
 priv fn compile(g: Gathered, mut names: Map<str, bool>) -> Sum fails { BadMath } {
-    let r = Reader { d: g.text.view_of().to_vec(), at: 0, atom: 0, sum: Sum { nodes: [], root: 0, atoms: [], subs: [], text: std.text.from_utf8_lossy(g.text), pasted: false }, atoms: g.atoms.clone(), depth: 0 }
+    let r = Reader { d: g.text.view_of().to_vec(), at: 0, atom: 0, sum: Sum { nodes: [], root: 0, atoms: [], subs: [], text: std.text.from_utf8_lossy(g.text), pasted: false }, depth: 0 }
     for w in g.atoms { r.sum.atoms.push(Atom { word: w.clone(), inside: false }) }
     for i in 0..r.d.len() {
         if r.d[i] == 1 && ((i > 0 && (is_name(r.d[i - 1], false) || r.d[i - 1] == '#' || r.d[i - 1] == 1)) || (i + 1 < r.d.len() && (is_name(r.d[i + 1], false) || r.d[i + 1] == '#' || r.d[i + 1] == '['))) { r.sum.pasted = true }
@@ -235,7 +235,7 @@ priv fn primary(mut r: Reader, mut names: Map<str, bool>) -> u64 fails { BadMath
             depth -= 1
             if depth == 0 { break }
         } else if c == 1 {
-            inner.atoms.push(r.atoms[r.atom].clone())
+            inner.atoms.push(r.sum.atoms[r.atom].word.clone())
             r.sum.atoms[r.atom].inside = true
             r.atom += 1
         }

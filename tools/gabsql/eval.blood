@@ -139,8 +139,6 @@ fn eval(c: Ctx, mut w: Worker, n: u32) -> Val fails { Stop } {
 /// The expressions that most queries are made of.
 priv fn common(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
     match x.op {
-        .Const => x.val
-        .Reg | .Total => w.regs[x.a]
         .Null | .Column => NULL
         .Less | .AtMost | .More | .AtLeast | .Same | .Differs => {
             let a = eval(c, mut w, x.a)?
@@ -276,7 +274,7 @@ priv fn rare(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
             if s != NONE { return if x.op is .Exists { truth(c.stores[s].count > 0) } else if c.stores[s].count > 0 { c.stores[s].vals[0] } else { NULL } }
             let kept = w.kept.len()
             let rows = run_inside(c, mut w, x.a, 1)?
-            let v = if x.op is .Exists { truth(rows.count > 0) } else if rows.count > 0 { rows.value(rows.at(0), 0) } else { NULL }
+            let v = if x.op is .Exists { truth(rows.picked.len() > 0) } else if rows.picked.len() > 0 { rows.value(rows.picked[0], 0) } else { NULL }
             v = w.lower(v)
             w.kept.truncate(kept)
             v
@@ -305,12 +303,12 @@ priv fn in_select(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
     let kept = w.kept.len()
     let rows = run_inside(c, mut w, x.first, std.u64.MAX)?
     let (found, null) = (false, false)
-    for i in 0..rows.count {
-        let b = turned(c, mut w, rows.value(rows.at(i), 0), x.turn)
+    for i in 0..rows.picked.len() {
+        let b = turned(c, mut w, rows.value(rows.picked[i], 0), x.turn)
         if b.is_null() { null = true } else if !a.is_null() && compare(c, w, a, b, x.by()) is .Equal { found = true; break }
     }
     w.kept.truncate(kept)
-    if found { int(1) } else if rows.count > 0 && (null || a.is_null()) { NULL } else { int(0) }
+    if found { int(1) } else if rows.picked.len() > 0 && (null || a.is_null()) { NULL } else { int(0) }
 }
 
 @overflow(wrap)
@@ -554,8 +552,8 @@ priv fn call(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
             let d = text(c, w, t)
             let s: [u8] = if x.count == 2 { text(c, w, set) } else { SPACE }
             let (from, to) = (0u64, d.len())
-            if !(x.fun is .RTrim) { while from < to { let n = starts_with_one(d[from..to], s); if n == 0 { break }; from += n } }
-            if !(x.fun is .LTrim) { while from < to { let n = ends_with_one(d[from..to], s); if n == 0 { break }; to -= n } }
+            if !(x.fun is .RTrim) { while from < to { let n = one_of_set(d[from..to], s, true); if n == 0 { break }; from += n } }
+            if !(x.fun is .LTrim) { while from < to { let n = one_of_set(d[from..to], s, false); if n == 0 { break }; to -= n } }
             t.bits += from
             t.len = (to - from).to_u32()
             t
@@ -636,21 +634,13 @@ priv fn call(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
 }
 
 /// How long the character of `set` is that a text starts with.
-priv fn starts_with_one(d: [u8], set: [u8]) -> u64 {
+/// How long the letter of `set` is that `d` starts or ends with. 0 if none does.
+priv fn one_of_set(d: [u8], set: [u8], front: bool) -> u64 {
     let k: u64 = 0
     while k < set.len() {
         let next = next_letter(set, k)
-        if d.len() >= next - k && std.bytes.eq(d[..next - k], set[k..next]) { return next - k }
-        k = next
-    }
-    0
-}
-
-priv fn ends_with_one(d: [u8], set: [u8]) -> u64 {
-    let k: u64 = 0
-    while k < set.len() {
-        let next = next_letter(set, k)
-        if d.len() >= next - k && std.bytes.eq(d[d.len() - (next - k)..], set[k..next]) { return next - k }
+        let n = next - k
+        if d.len() >= n && std.bytes.eq(if front { d[..n] } else { d[d.len() - n..] }, set[k..next]) { return n }
         k = next
     }
     0
@@ -730,13 +720,12 @@ priv fn joined(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
 
 priv fn calendar(c: Ctx, mut w: Worker, x: Node) -> Val fails { Stop } {
     let first: u32 = if x.fun is .StrfTime { 1 } else { 0 }
-    let value = if x.count > first { eval(c, mut w, c.q.kids[x.first + first])? } else { Val { kind: .Int, place: .Main, part: 0, len: 1, bits: 0 } }
+    let value = if x.count > first { eval(c, mut w, c.q.kids[x.first + first])? } else { Val { kind: .Text, place: .Main, part: 0, len: 1, bits: 0 } }
     let changes: Vec<str> = []
     for i in first + 1..std.num.max<u32>(x.count, first + 1) { changes.push(std.text.from_utf8_lossy(text(c, w, c.q.nodes[c.q.kids[x.first + i]].val))) }
     let out = w.buffer()
     let format: [u8] = if first == 1 { text(c, w, c.q.nodes[c.q.kids[x.first]].val) } else { "" }
     let d: [u8] = if x.count <= first { "now" } else if value.kind is .Text | .Blob { to_zero(text(c, w, value)) } else { "" }
-    if x.count <= first { value.kind = .Text }
     let v = tell_time(x.fun, value, d, changes, format, c.now, mut out)
     if !(v.kind is .Text) { w.spare = out; return v }
     w.put(move out, .Text)

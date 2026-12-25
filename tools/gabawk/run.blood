@@ -243,8 +243,8 @@ priv fn Machine.set_field(mut m: Machine, d: [u8], n: u64, v: Value) fails { Sto
 priv fn Machine.widen_record(mut m: Machine, d: [u8], n: u64) fails { Stop } {
     m.need(d)
     if n > 50_000_000 { fail stop("there can't be a field ${n}") }
-    // Fields found in a joined record lie in that text, which is about to be made anew.
-    if m.rec.is_joined && !m.rec.stale { m.settle_joined(d) }
+    // The record is about to be made anew from its fields, whose texts are still where they were.
+    if !m.rec.stale { m.rec.is_joined = false }
     while m.rec.parts.len() < n { m.rec.parts.push(Part { from: 0, to: 0, place: .Text }) }
 }
 
@@ -1048,7 +1048,7 @@ priv fn Machine.call(mut m: Machine, p: Program, d: [u8], e: u32) needs { World 
             let arg = p.lists[from.to_u64() + k]
             if it.arrays[k] {
                 if p.exprs[arg.to_u64()] is .Var { name } { v.set_number(m.array(name).to_f64()) } else { fail stop("${it.name} needs an array for ${it.params[k]}") }
-            } else if p.exprs[arg.to_u64()] is .Var { name } && p.is_array_somewhere(name) {} else { m.value(p, d, arg, mut v)? }
+            } else { m.value(p, d, arg, mut v)? }
         } else if it.arrays[k] {
             let a = m.free_arrays.pop() ?? NOTHING
             if a == NOTHING {
@@ -1089,9 +1089,6 @@ priv fn Machine.call(mut m: Machine, p: Program, d: [u8], e: u32) needs { World 
 const LEAVE: str = "\x01exit"
 const SKIP: str = "\x01next"
 const SKIP_FILE: str = "\x01nextfile"
-
-/// Whether a plain name is an array. Passed to a function that never uses it, it is no value.
-priv fn Program.is_array_somewhere(p: Program, name: u32) -> bool { name & OWN == 0 && p.arrays[name.to_u64()] }
 
 priv fn Machine.known_number(mut m: Machine, p: Program, d: [u8], which: Known, from: u32, count: u32) -> f64 needs { World } fails { Stop } {
     let first = if count > 0 { p.lists[from.to_u64()] } else { NOTHING }

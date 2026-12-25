@@ -18,7 +18,6 @@ pub struct Alarm { again: [i64; 2], first: [i64; 2] }
 @target(os: "linux", os: "macos")
 shareable extern service Sys {
     fn sys_write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
-    fn sys_read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn sys_seek(fd: i32, to: i64, how: i32) -> i64 fails { std.os.Errno } = "lseek";
     fn sys_open(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
     fn sys_close(fd: i32) -> i32 fails { std.os.Errno } = "close";
@@ -57,7 +56,6 @@ shareable extern service Sys {
     fn sys_spawnp(mut pid: i32, @ptr file: [u8], actions: u64, @ptr attr: [u8], @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawnp";
     fn sys_attr_new(@ptr mut attr: [u8]) -> i32 = "posix_spawnattr_init";
     fn sys_attr_flags(@ptr mut attr: [u8], flags: i16) -> i32 = "posix_spawnattr_setflags";
-    fn sys_attr_defaults(@ptr mut attr: [u8], set: Signals) -> i32 = "posix_spawnattr_setsigdefault";
     fn sys_attr_mask(@ptr mut attr: [u8], set: Signals) -> i32 = "posix_spawnattr_setsigmask";
     fn sys_signal(sig: i32, handler: u64) -> u64 = "signal";
     /// Where our own handler is, see `on_child`.
@@ -66,15 +64,11 @@ shareable extern service Sys {
     fn sys_sigwait(set: Signals, mut sig: i32) -> i32 = "sigwait";
     fn sys_alarm(which: i32, new: Alarm, old: u64) -> i32 = "setitimer";
     fn sys_waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
-    fn sys_setpgid(pid: i32, group: i32) -> i32 = "setpgid";
     fn sys_pid() -> i32 = "getpid";
     fn sys_kill(pid: i32, sig: i32) -> i32 = "kill";
 
-    // `memmove` answers where it wrote, which is how the address of a text for `argv` is had, and it reads from an
-    // address that C gave.
+    // `memmove` answers where it wrote, which is how the address of a text for `argv` is had.
     fn sys_address(@ptr d: [u8], from: u64, n: u64) -> u64 = "memmove";
-    fn sys_fetch(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove";
-    fn sys_strlen(at: u64) -> u64 = "strlen";
 }
 
 const HERE: i32 = std.os.AT_FDCWD
@@ -236,8 +230,6 @@ pub enum Kind { File, Folder, Link, Other, Missing }
 pub struct Seen { code: i32, kind: Kind, mode: u32, size: u64, dev: u64, ino: u64, links: u64, user: u32, group: u32, read: std.os.Timespec, changed: std.os.Timespec }
 
 fn seen_of(st: std.sys.CStat, code: i32) -> Seen {
-    // The library's readers ask the system for the processor first, one call more. On Linux only the two known
-    // layouts differ in where the mode is, and x86-64 never has a mode in the place of its number of links.
     let mode = std.sys.stat_mode(st).to_u32()
     let kind: Kind = if code != 0 { .Missing } else {
         match mode & 0xf000 {

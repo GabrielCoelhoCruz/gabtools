@@ -69,7 +69,7 @@ pub struct Refused { what: str, at: u64 }
 priv enum Token { End, Name, Field, Var, Number, Quote, Format, Sign }
 
 @derive(Copy)
-priv enum Known { Var, Param, Label, Def { body: u32, count: u64 } }
+priv enum Known { Var, Param, Label, Def { body: u32 } }
 priv struct Name { text: str, known: Known, depth: u64 }
 
 priv struct Parser {
@@ -288,7 +288,7 @@ priv fn define(mut p: Parser, mut h: Heap) fails { Refused } {
     let place = add(mut p, .Here)
     p.program.single[place] = false
     let own = "${name}/${params.len()}"
-    bind_name(mut p, own, .Def { body: place, count: params.len() })
+    bind_name(mut p, own, .Def { body: place })
     let (names, depth) = (p.names.len(), p.depth)
     for x in params { bind_name(mut p, if x.starts_with("$$") { "${x[1..x.len()]}/0" } else { "${x}/0" }, .Param) }
     // `$$a` is the value of filter `a`.
@@ -307,7 +307,7 @@ priv fn define(mut p: Parser, mut h: Heap) fails { Refused } {
     if !take(mut p, ";")? { fail Refused { what: "a definition needs a semicolon at its end", at } }
 }
 
-/// The weight of an operator, whether it groups to the right, and whether it stands alone.
+/// The weight of an operator. 0 if it is none.
 priv fn weight(p: Parser) -> u64 {
     if p.token is .Name { return if is_name(p, "or") { 3 } else if is_name(p, "and") { 4 } else { 0 } }
     if !(p.token is .Sign) { return 0 }
@@ -646,7 +646,7 @@ priv fn word_or_call(mut p: Parser, mut h: Heap) -> u32 fails { Refused } {
         "false" => return constant(mut p, yes(false))
         "if" => return if_part(mut p, mut h)?
         "try" => {
-            let body = if p.token is .Sign && is_sign(p, "-") { fail unexpected(p) } else { postfix(mut p, mut h)? }
+            let body = postfix(mut p, mut h)?
             let handler = if take(mut p, "catch")? { postfix(mut p, mut h)? } else { NONE }
             return add(mut p, .Try { body, handler })
         }

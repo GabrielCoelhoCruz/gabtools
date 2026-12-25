@@ -139,11 +139,7 @@ priv fn put_out(a: Args, name: str, old: [u8], new: std.bytes.Bytes) needs { std
 
 priv fn run(a: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, Complaint } {
     let name = a.file ?? "-"
-    let map = if name != "-" { lines.open(name)? } else {
-        let all = std.bytes.Bytes.new()
-        while std.sys.Stdio.read_in(mut all)? > 0 {}
-        std.ReadMap.from_bytes(move all)
-    }
+    let map = if name != "-" { lines.open(name)? } else { lines.input()? }
     defer lines.close(move map)
     let d = map.view_of()
     if d.len() > 0xffff_ffff { fail Complaint { what: "${name} is too large: 4 GB or more" } }

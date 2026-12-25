@@ -8,7 +8,7 @@ pub enum Native {
     Sort, SortBy, GroupBy, UniqueBy, Unique, Min, Max, MinBy, MaxBy, Flatten, FlattenTo, Reverse, ToEntries, FromEntries, Explode, Implode, Lower, Upper,
     ToJson, FromJson, CutStart, CutEnd, StartsWith, EndsWith, Split, Join, Contains, Has, Indices, First, Last, Limit, Until, While, Repeat, Recurse, Below,
     Range, IsEmpty, Path, GetPath, SetPath, DelPaths, Infinite, Nan, IsInfinite, IsNan, IsNormal, Now, Input, Inputs, Halt, HaltError, Debug, Stderr,
-    Match, Test, Replace, Tojson, Yes,
+    Match, Test, Replace,
 }
 
 pub fn native_of(name: str) -> Option<Native> {

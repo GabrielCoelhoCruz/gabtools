@@ -12,7 +12,7 @@ pub enum Kind {
     Str,
     /// `a` values from `b` on in the heap's cells.
     List,
-    /// Object `a` of the heap. `b` says how much of it this value sees.
+    /// `a` members of an object of the heap. The upper half of `b` says which object, the lower which state of it.
     Object,
     /// The same as they lie in the input. A list or object is its place among the nodes, in `b`.
     DocDigits, DocStr, DocList, DocObject,

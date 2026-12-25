@@ -197,9 +197,7 @@ priv fn Parser.act(mut s: Parser, move d: Do) -> u32 {
 }
 
 priv fn Parser.text(mut s: Parser, d: [u8]) -> u32 {
-    let b = std.bytes.Bytes.new()
-    b.push_bytes(d)
-    s.p.texts.push(move b)
+    s.p.texts.push(bytes(d))
     s.p.values.push(number_of(d))
     s.add(.Text { at: (s.p.texts.len() - 1).to_u32() }, .Text)
 }

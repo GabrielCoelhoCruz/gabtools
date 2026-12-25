@@ -21,7 +21,6 @@ enum Origin {
     File { path: str, at: u64 },
     /// A command. `child` says which.
     Command,
-    Over,
 }
 
 /// Something that is read record by record. `text` from `at` on is still to come.
@@ -29,24 +28,13 @@ struct Reader { name: std.bytes.Bytes, from: Origin, child: u64, is_command: boo
 
 fn Reader.new(name: [u8], move from: Origin) -> Reader {
     let is_command = from is .Command
-    let own = std.bytes.Bytes.new()
-    own.push_bytes(name)
-    Reader { name: own, from: move from, child: NONE, is_command, text: std.bytes.Bytes.new(), at: 0 }
+    Reader { name: bytes(name), from: move from, child: NONE, is_command, text: std.bytes.Bytes.new(), at: 0 }
 }
 
 fn failed(why: str, name: [u8]) -> Stop { Stop { why: "${why} ${std.text.from_utf8_lossy(name)}" } }
 
 priv fn shell(command: [u8]) -> std.sys.RawCommand {
-    let argv: Vec<std.bytes.Bytes> = []
-    for a in ["/bin/sh", "-c"] {
-        let b = std.bytes.Bytes.new()
-        b.push_str(a)
-        argv.push(move b)
-    }
-    let last = std.bytes.Bytes.new()
-    last.push_bytes(command)
-    argv.push(move last)
-    std.sys.RawCommand.new(move argv)
+    std.sys.RawCommand.new([bytes("/bin/sh"), bytes("-c"), bytes(command)])
 }
 
 priv fn like_ours(stdin: std.sys.StdinMode) -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true } }
@@ -84,11 +72,7 @@ fn open_file(name: [u8], mut c: Children) -> Option<Reader> needs { World } {
         std.sys.Fs.close_quiet(move fd)
         return .Some(Reader.new(name, .File { path, at: 0 }))
     }
-    let quoted = std.bytes.Bytes.new()
-    quoted.push_str("cat -- '")
-    quoted.push_str(path.replace("'", "'\\''"))
-    quoted.push_byte('\'')
-    let .Some(r) = open_command(quoted.view_of(), mut c) else { return .None }
+    let .Some(r) = open_command("cat -- ${std.os.shell_quote(path)}", mut c) else { return .None }
     r.is_command = false
     r.name.clear()
     r.name.push_bytes(name)
@@ -113,7 +97,6 @@ fn Reader.refill(mut r: Reader, mut c: Children) -> bool needs { World } fails {
             r.from = .File { path: name, at: from + got }
         }
         .Command => got = c.ins[r.child].read_some(mut r.text) catch { std.sys.IoError { .. } => 0 },
-        .Over => {}
     }
     got > 0
 }
@@ -169,9 +152,7 @@ fn Children.close(move c: Children) needs { World } {
 }
 
 fn open_sink(name: [u8], to: Target, mut c: Children) -> Sink needs { World } fails { Stop } {
-    let own = std.bytes.Bytes.new()
-    own.push_bytes(name)
-    let s = Sink { name: own, to, text: std.bytes.Bytes.new(), child: NONE, broken: false }
+    let s = Sink { name: bytes(name), to, text: std.bytes.Bytes.new(), child: NONE, broken: false }
     if to is .Command {
         std.sys.Process.ignore_sigpipe()
         let child = std.sys.spawn_stdin_raw(shell(name), like_ours(.Pipe)) catch { std.sys.IoError { .. } => { fail failed("cannot run", name) } }

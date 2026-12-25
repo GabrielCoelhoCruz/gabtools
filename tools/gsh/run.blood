@@ -543,15 +543,10 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: Vec<Set>, words: Vec<Word>, 
     }
     let done = try run_words(mut sh, code, sets, move argv, builtin, function, o.fds, tested, staged)
     if o.files.len() > 0 {
-        if known_file(o.files, sh.ahead.fd) { settle(mut sh) }
+        if o.files.contains(sh.ahead.fd) { settle(mut sh) }
         close_all(o.files)
     }
     done?
-}
-
-priv fn known_file(files: Vec<i32>, fd: i32) -> bool {
-    for f in files { if f == fd { return true } }
-    false
 }
 
 priv fn run_words(mut sh: Shell, code: Code, sets: Vec<Set>, move argv: Vec<str>, builtin: Option<Builtin>, function: u64, fds: Fds, tested: bool, staged: bool) needs { World } fails { Stop } {

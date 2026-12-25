@@ -3,7 +3,15 @@ namespace files
 
 priv fn listed(root: str, all: bool) -> str needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
     let out: Vec<str> = []
-    for f in tree.files([root.clone()], all) { out.push(f.rel()) }
+    let w = tree.Walk.new([root.clone()], tree.Options { all })
+    let parts = w.run() { _i =>
+        let me = w.worker()
+        let mine: Vec<str> = []
+        while w.next(mut me) { while w.take(mut me) is .Some(f) { mine.push(me.path_of(f)[me.below..].clone()) } }
+        mine
+    }
+    w.close()
+    for p in move parts { out.append_move(move p) }
     out.sort()
     std.text.join(out, " ")
 }

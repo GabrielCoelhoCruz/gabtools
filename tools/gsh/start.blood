@@ -131,7 +131,6 @@ priv fn fork_shell(mut sh: Shell) -> i32 needs { Os } {
 
 /// A copy of the shell starts here.
 priv fn become_child(mut sh: Shell) needs { World } {
-    sh.child = true
     sh.level += 1
     sh.base = sh.level
     sh.loops = 0
