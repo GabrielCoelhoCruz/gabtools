@@ -54,6 +54,8 @@ struct Machine {
     feed: Feed
     /// What `w` has yet to write, by file.
     waiting: Vec<std.bytes.Bytes>
+    /// Whether the last line that `w` wrote has no line end, by file. If more follows, it gets one.
+    lacks: Vec<bool>
     /// The pattern of the first command is known to match.
     known: bool
     code: u8
@@ -82,7 +84,7 @@ fn Machine.new(s: Script) -> Machine {
     Machine {
         own: std.bytes.Bytes.new(), cut: 0, owned: false, from: 0, to: 0, ended: true, hold: std.bytes.Bytes.new(), hold_cut: 0, hold_ended: true, spare: std.bytes.Bytes.new(), line: 0,
         out: std.bytes.Bytes.new(), open: false, keep: false, queue: [], spans, replaced: false, used: LAST_USED, work: Work.new(), at: 0, end: 0,
-        fed: false, feed: Feed { paths: [], next: 0, text: std.bytes.Bytes.new(), at: 0, input: false, lacking: NONE, missing: false }, waiting, known: false, code: 0, quit: false, name: "-", closed: false,
+        fed: false, feed: Feed { paths: [], next: 0, text: std.bytes.Bytes.new(), at: 0, input: false, lacking: NONE, missing: false }, waiting, lacks: Vec.filled<bool>(s.files.len(), false), known: false, code: 0, quit: false, name: "-", closed: false,
     }
 }
 
@@ -526,8 +528,10 @@ priv fn Machine.write_to(mut m: Machine, s: Script, d: [u8], file: u32) needs { 
         return
     }
     let k = file.to_u64()
+    if m.lacks[k] { m.waiting[k].push_byte(line_end(s)) }
     if m.owned { m.waiting[k].push_bytes(m.own.view_range(m.cut, m.own.len())) } else { m.waiting[k].push_bytes(d[m.from..m.to]) }
-    m.waiting[k].push_byte(line_end(s))
+    if m.ended { m.waiting[k].push_byte(line_end(s)) }
+    m.lacks[k] = !m.ended
     if file == STDOUT {
         std.sys.Stdio.write_out(m.waiting[k].view_of())?
         m.waiting[k].clear()

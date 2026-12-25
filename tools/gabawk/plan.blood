@@ -233,7 +233,10 @@ priv fn Study.look(mut s: Study, p: Program, e: u32, mut set: Vec<bool>) {
             }
         }
         .Known { which, from, count } => match which {
-            .System | .Close | .Flush | .Rand | .Srand => s.ok = false,
+            .System | .Close | .Flush | .Rand | .Srand => {
+                s.ok = false
+                s.list(p, from, count, mut set)
+            }
             .Split => {
                 s.expr(p, p.lists[from.to_u64()], mut set)
                 if count == 3 { s.expr(p, p.lists[(from + 2).to_u64()], mut set) }
@@ -255,7 +258,14 @@ priv fn Study.look(mut s: Study, p: Program, e: u32, mut set: Vec<bool>) {
             }
             _ => s.list(p, from, count, mut set),
         },
-        .Read { .. } => s.ok = false,
+        .Read { name, into, .. } => {
+            s.ok = false
+            s.expr(p, name, mut set)
+            if into != NOTHING {
+                s.find(p, into, mut set)
+                s.write(p, into, mut set)
+            }
+        }
         _ => {}
     }
 }
@@ -290,8 +300,11 @@ priv fn Study.act(mut s: Study, p: Program, d: u32, mut set: Vec<bool>) {
 priv fn Study.go(mut s: Study, p: Program, d: u32, mut set: Vec<bool>) {
     match p.dos[d.to_u64()] {
         .Expr { e } => if !s.adds(p, e, mut set) { s.expr(p, e, mut set) }
-        .Print { from, count, to, .. } | .Printf { from, count, to, .. } => {
-            if !(to is .Out) { s.ok = false }
+        .Print { from, count, to, name, .. } | .Printf { from, count, to, name, .. } => {
+            if !(to is .Out) {
+                s.ok = false
+                s.expr(p, name, mut set)
+            }
             s.list(p, from, count, mut set)
         }
         .If { cond, yes, no } => {
@@ -332,7 +345,11 @@ priv fn Study.go(mut s: Study, p: Program, d: u32, mut set: Vec<bool>) {
             s.act(p, body, mut maybe)
         }
         .Block { of } => for x in of { s.act(p, x, mut set) }
-        .Exit { .. } | .NextFile => s.ok = false,
+        .Exit { e } => {
+            s.ok = false
+            s.expr(p, e, mut set)
+        }
+        .NextFile => s.ok = false,
         .Return { e } => s.expr(p, e, mut set),
         .Delete { array, key } => {
             s.expr(p, key, mut set)

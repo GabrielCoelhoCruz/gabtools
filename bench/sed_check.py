@@ -122,8 +122,8 @@ usual = [(base64.b64decode(o), c, b'') for o, c in json.loads(Path(file).read_te
 mine = ask(TOOL); bad = [i for i in range(len(CASES)) if usual[i][0] != b'timeout' and (short(mine[i][0]), mine[i][1]) != usual[i][:2]]
 # -i: the lines go into the file, and what w /dev/stdout prints doesn't.
 place = []
-for script, kept, said in (('1w /dev/stdout', 'a\nc\n', 'a\n'), ('s/a/b/w /dev/stdout', 'b\nc\n', 'b\n'), ('w /dev/stdout', 'a\nc\n', 'a\nc\n')):
-    (T/'place').write_text('a\nc\n'); p = subprocess.run([TOOL, '-i', script, 'place'], capture_output=True, text=True, env=ENV, cwd=T)
+for script, text, kept, said in (('w /dev/stdout', 'a\nc', 'a\nc', 'a\nc'), *((s, 'a\nc\n', k, o) for s, k, o in (('1w /dev/stdout', 'a\nc\n', 'a\n'), ('s/a/b/w /dev/stdout', 'b\nc\n', 'b\n'), ('w /dev/stdout', 'a\nc\n', 'a\nc\n')))):
+    (T/'place').write_text(text); p = subprocess.run([TOOL, '-i', script, 'place'], capture_output=True, text=True, env=ENV, cwd=T)
     if ((T/'place').read_text(), p.stdout, p.returncode) != (kept, said, 0): place.append(script); print('-i', script, repr((T/'place').read_text()), repr(p.stdout), p.returncode)
 print(f'{len(CASES)} calls ({sum(len(c[1][0]) > 262_144 for c in CASES)} on large input), {sum(u[0] == b"timeout" for u in usual)} without an end, {len(bad)} different, reference {"GNU" if GNU else "macOS"} sed')
 for i in bad[:int(os.environ.get('SHOW', 8))]: print(CASES[i][0], [d[:120] for d in CASES[i][1]], '\n  gabsed', mine[i][0][:200], mine[i][1:], '\n  usual ', usual[i][0][:200], usual[i][1:])

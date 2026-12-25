@@ -121,6 +121,7 @@ FIXED += [(['-F' + f, '{print $1; print $2; print NF}'], ['a:b|c t.d  e,f\n:x\n:
 # Files large enough to be worked on in pieces.
 KEYS = [''.join(f'k{i*m} x\n' for i in range(60_000)) for m in (1, 2)]
 FIXED += [([a], KEYS, False) for a in ('FNR==NR{a[$1];next}($1 in a)', '!($1 in a){c++} {a[$1]} END{print c}', '$1 in s{print;next}{s[$1]}', 'function f(k){return k in a} FNR==NR{a[$1];next} f($1)')]
+FIXED += [(['function f(){return "k1" in a} {a[$1]} END{exit f() + 2}'], KEYS[:1], False)]
 APART = {'macOS': [], 'gawk': ['{print|"sort"}END{print "end"}', '-Ft'], 'mawk': ['{print|"sort"}END{print "end"}', '-Ft', 'BEGIN{print 1/0}', 'BEGIN{print 1%0}', '1e20', '2**3', 'd\\/e']}[KIND]
 FIXED = [c for c in FIXED if not any(x in a for x in APART for a in c[0])]
 CASES = FIXED + [random_case(i) for i in range(N)]
