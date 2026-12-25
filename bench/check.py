@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compares the tools with the usual ones on real files: do the answers agree, and how long does each take?"""
-import gzip, json, os, random, re, statistics as st, subprocess, sys, tempfile, time
+import atexit, gzip, json, os, random, re, shutil, statistics as st, subprocess, sys, tempfile, time
 from pathlib import Path
-R = Path(__file__).resolve().parent.parent; B = str(R/'bin')+'/'; H = str(Path.home()); T = Path(tempfile.mkdtemp()); r = random.Random(1)
+R = Path(__file__).resolve().parent.parent; B = str(R/'bin')+'/'; H = str(Path.home()); T = Path(tempfile.mkdtemp()); atexit.register(shutil.rmtree, T, True); r = random.Random(1)
 code = sys.argv[1] if len(sys.argv) > 1 else H+'/code'; repo = sys.argv[2] if len(sys.argv) > 2 else code+'/t3code'; RUNS = 5
 def run(c, cwd=None):
     t = time.perf_counter(); p = subprocess.run(c, shell=isinstance(c, str), capture_output=True, cwd=cwd, env={**os.environ, 'LC_ALL': 'C'}); return (time.perf_counter()-t)*1e3, p

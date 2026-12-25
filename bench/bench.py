@@ -3,11 +3,11 @@
 
 bench.py [CODE_FOLDER] [TRANSCRIPT_FOLDER]    AGENTSTAT_OLD names an earlier build to compare with.
 """
-import os, random, re, statistics as st, subprocess, sys, tempfile, time
+import atexit, os, random, re, shutil, statistics as st, subprocess, sys, tempfile, time
 from pathlib import Path
 R = Path(__file__).resolve().parent.parent; B = R/'bin'; H = Path.home()
 code = sys.argv[1] if len(sys.argv) > 1 else str(H/'code'); logs = sys.argv[2] if len(sys.argv) > 2 else str(H/'.claude/projects')
-T = Path(tempfile.mkdtemp()); r = random.Random(1); RUNS = 7; E = {**os.environ, 'LC_ALL': 'C'}
+T = Path(tempfile.mkdtemp()); atexit.register(shutil.rmtree, T, True); r = random.Random(1); RUNS = 7; E = {**os.environ, 'LC_ALL': 'C'}
 (T/'words').write_text(''.join(f'{r.getrandbits(64):x}\n' for _ in range(500_000)))
 (T/'status').write_text(''.join(f'GET /api/{r.randint(1, 500)} {r.choice([200, 200, 404, 500])}\n' for _ in range(1_000_000)))
 def run(c):

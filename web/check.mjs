@@ -1,4 +1,4 @@
-// Counts a file with webcount.wasm and with `core wc`, and says how large the module is.
+// Counts a file with webcount.wasm and with the system's `wc`, and says how large the module is.
 import { readFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 import { execFileSync } from 'node:child_process'

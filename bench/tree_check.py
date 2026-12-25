@@ -3,7 +3,7 @@
 
 On the real folders named, and on folders made up here. $BIN is where the tools are, if not in bin.
 """
-import math, os, random, re, shutil, statistics, subprocess, sys, tempfile
+import atexit, math, os, random, re, shutil, statistics, subprocess, sys, tempfile
 from pathlib import Path
 B = os.environ.get('BIN', str(Path(__file__).resolve().parent.parent/'bin'))+'/'; FD = shutil.which('fd') or 'fdfind'; SEED = int(sys.argv.pop(sys.argv.index('--seed')+1)) if '--seed' in sys.argv else 4; bad = n = 0; E = {**os.environ, 'LC_ALL': 'C'}
 def out(*c): return subprocess.run(c, capture_output=True, env=E).stdout
@@ -74,7 +74,7 @@ if fs: say(one(a, fs[0].decode()) == sorted(fs+fs[:1]), 'files, a folder and a f
 say(one(a+'/') == fs, 'files, with a slash behind'); say(subprocess.run([B+'files', '-a', '-n', '0', '*'], capture_output=True, cwd=a).stdout.splitlines() == [q[len(a)+1:] for q in fs], 'files, here')
 if fs: open(os.path.join(a, 'two\nlines'), 'w').close(); say(out(B+'files', '-a', '-n', '0', '*', a) == b''.join(q+b'\n' for q in sorted(fs+[os.path.join(a, 'two\nlines').encode()])), 'files, a line break in a name')
 shutil.rmtree(W)
-r = random.Random(SEED); T = Path(tempfile.mkdtemp())
+r = random.Random(SEED); T = Path(tempfile.mkdtemp()); atexit.register(shutil.rmtree, T, True)
 for k, kinds in enumerate((3, 5_000, 10**9)):
     f = T/str(k); f.write_text(''.join(f'{r.choice(["", "same start "])}{r.randrange(kinds)} {r.random()*r.choice([1, 1e6, -5]):.{r.randrange(9)}f}\n' if kinds > 9999 else f'line {r.randrange(kinds)}\n' for _ in range(150_000)))
     want = out('sh', '-c', f"sort {f} | uniq -c | sort -rn"); say(out(B+'tally', str(f)).split() == want.split(), 'tally', kinds); say(out(B+'tally', '-n', '7', str(f)).split() == b'\n'.join(want.split(b'\n')[:7]).split(), 'tally -n', kinds)

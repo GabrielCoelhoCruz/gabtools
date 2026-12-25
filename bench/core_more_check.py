@@ -4,7 +4,7 @@
 core_more_check.py [CALLS] [SEED]. Everything happens in a temporary folder. Where core refuses on purpose, it has to
 fail and leave every file as it was; the system's tool isn't run then. On Linux only what both systems share is compared.
 """
-import hashlib, os, random, re, shutil, stat, subprocess, sys, tempfile, time
+import os, random, shutil, stat, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 

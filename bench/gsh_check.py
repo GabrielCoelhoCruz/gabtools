@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Scripts in `gsh` beside bash: output, status and files have to be equal, or gsh has to refuse before it runs anything."""
-import os, random, re, subprocess, sys, tempfile, shutil
+import atexit, os, random, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 GSH = str(Path(__file__).resolve().parent.parent/'bin/gsh'); BASH = shutil.which('bash')
@@ -396,8 +396,6 @@ x=$(set -u; ((nope+1)); echo after); echo "$?[$x]"; ((1/0)); echo $?; ( ((1/0));
 
 (trap 'echo cleanup' EXIT; echo body) > out & wait $!; cat out; (trap 'echo no' EXIT; echo x) > /no/such/out & wait $!; echo $?; (( $(set -u; echo 1; echo "$missing") / 0 )); echo survived
 
-echo f{_.._}.t f{_..c} x{1..2..3} {a..a} {4..4}y a{b}c {1..1}{2..2}; mkdir -p target; cd nonexistent/../target; echo $?; cd target/../target/..; echo $?; pwd | sed 's/.*\///' | wc -l | tr -d ' '; a[9]=first; a[10]=last; echo "${a[-1]} ${a[-2]}"
-
 mkfifo ff; for t in ff /dev/null .; do [[ -p $t ]] && echo p $t; [[ -c $t ]] && echo c $t; [[ -b $t ]] && echo b $t; [[ -S $t ]] && echo S $t; [ -p $t ] && echo pipe; done; rm ff
 
 [ +-5 -eq -5 ]; echo $?; [ +5 -eq 5 ]; echo $?; x=; kill -9 $x || echo failed; sh -c 'exit 127' & wait $!; echo $?; x=$(< /no/such/file) || echo failed
@@ -406,6 +404,8 @@ re='[[:alpha:](]'; [[ a =~ $re ]]; echo ${#BASH_REMATCH[@]}; re='([[:digit:]]+)[
 '''
 # The same for bash 5 only: what 3.2 doesn't have, and scripts in which it has a bug.
 FIVE = r'''
+echo f{_.._}.t f{_..c} x{1..2..3} {a..a} {4..4}y a{b}c {1..1}{2..2}; mkdir -p target; cd nonexistent/../target; echo $?; cd target/../target/..; echo $?; pwd | sed 's/.*\///' | wc -l | tr -d ' '; a[9]=first; a[10]=last; echo "${a[-1]} ${a[-2]}"
+
 seq 20000 | { while read -r a || [ -n "$a" ]; do echo "$a"; done > o1 & while read -r a || [ -n "$a" ]; do echo "$a"; done > o2; wait; }; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
 
 printf '%s\n' 'while read -r a || [ -n "$a" ]; do echo "$a"; done' > w; seq 20000 | { n=0; while read -r a || [ -n "$a" ]; do echo "$a"; n=$((n+1)); [ $n = 50 ] && { "$SELF" w > o2 & }; [ $n = 90 ] && { cat > o3 & }; done > o1; wait; }; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
@@ -531,7 +531,7 @@ def go(shell, script, home):
     p = subprocess.run([shell, *start], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30, env={**os.environ, 'SELF': shell})
     files = {str(f.relative_to(cwd)): f.read_bytes() if f.is_file() else None for f in sorted(Path(cwd).rglob('*'))}
     return p.returncode, p.stdout.replace(cwd.encode(), b'CWD'), files, p.stderr
-home = os.path.realpath(tempfile.mkdtemp())
+home = os.path.realpath(tempfile.mkdtemp()); atexit.register(shutil.rmtree, home, True)
 if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'
 version = subprocess.run([BASH, '--version'], capture_output=True, text=True).stdout.split('\n')[0]; five = 'version 3' not in version
 paragraphs = lambda block: [p.replace('\n~~\n', '\n\n')+'\n' for p in block.strip('\n').split('\n\n')]
