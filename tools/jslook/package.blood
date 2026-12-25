@@ -2,4 +2,6 @@ Package {
     name: "jslook"
     version: "0.1.0"
     entry: "jslook.main"
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "lines", caps: [.Fs] }]
 }

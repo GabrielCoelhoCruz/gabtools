@@ -12,16 +12,95 @@ pub struct Args {
     paths: Vec<str>,
 }
 
-pub struct Shape {
+/// A path: what was found there, and which paths go on from it.
+pub struct Place {
+    path: str
+    /// The path before it and which of the keys there it is, or `NONE` in a list.
+    before: u32
+    key: u32
     kinds: str
+    /// The same, a bit for each.
+    bits: u32
     count: u64
     example: str
+    /// The keys inside, in the order they came in, and where they lead. Many are also in a map, number `many`.
+    keys: Vec<str>
+    next: Vec<u32>
+    many: u32
+    items: u32
 }
 
+/// All paths in the order they were first seen. The first stands for the records.
 pub struct Seen {
-    shapes: Map<str, Shape>
+    places: Vec<Place>
+    maps: Vec<Map<str, u32>>
     records: u64
 }
+
+priv const NONE: u32 = 0xffff_ffff
+
+/// From so many keys on, they are looked up by their hash.
+const MANY: u64 = 16
+
+pub fn Seen.new() -> Seen { Seen { places: [], maps: [], records: 0 } }
+
+priv fn Seen.add(mut s: Seen, move path: str, before: u32, key: u32) -> u32 {
+    s.places.push(Place { path, before, key, kinds: "", bits: 0, count: 0, example: "", keys: [], next: [], many: NONE, items: NONE })
+    (s.places.len() - 1).to_u32()
+}
+
+/// Where the elements of the lists at `at` are counted.
+@inline
+priv fn Seen.items(mut s: Seen, at: u32) -> u32 {
+    if s.places[at].items == NONE { s.places[at].items = s.add("${s.places[at].path}[]", at, NONE) }
+    s.places[at].items
+}
+
+/// Where a key inside of `at` leads. In most objects it is the one at the same place as last time, so look there first.
+/// `raw` may have escapes, which have to be read before it is compared.
+@inline
+priv fn Seen.member(mut s: Seen, at: u32, raw: [u8], guess: u64) -> u32 fails { std.json.Bad } {
+    if guess < s.places[at].keys.len() { if std.bytes.eq(raw, s.places[at].keys[guess]) && std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() { return s.places[at].next[guess] } }
+    s.member_named(at, std.json.key_str(raw)?)
+}
+
+priv fn Seen.member_named(mut s: Seen, at: u32, key: str) -> u32 {
+    let n = s.places[at].keys.len()
+    let many = s.places[at].many
+    if many != NONE { if s.maps[many].lookup_str(key) is .Some(to) { return to } } else { for i in 0..n { if s.places[at].keys[i] == key { return s.places[at].next[i] } } }
+    let to = s.add("${s.places[at].path}${step(key)}", at, n.to_u32())
+    s.places[at].keys.push(key.clone())
+    s.places[at].next.push(to)
+    if many != NONE { s.maps[many].insert(key.clone(), to) } else if n + 1 == MANY {
+        let map: Map<str, u32> = Map.new()
+        for i in 0..MANY { map.insert(s.places[at].keys[i].clone(), s.places[at].next[i]) }
+        s.places[at].many = s.maps.len().to_u32()
+        s.maps.push(move map)
+    }
+    to
+}
+
+priv fn Place.add_kind(mut p: Place, kind: std.json.Kind) {
+    if p.bits & bit_of(kind) != 0 { return }
+    p.bits |= bit_of(kind)
+    if p.kinds != "" { p.kinds.push("|") }
+    p.kinds.push(kind_name(kind))
+}
+
+/// Adds what was found in the text behind the one of `s`.
+priv fn Seen.append(mut s: Seen, o: Seen) {
+    s.records += o.records
+    let to: Vec<u32> = []
+    for p in o.places {
+        let at = if p.before == NONE { s.root() } else if p.key == NONE { s.items(to[p.before]) } else { s.member_named(to[p.before], o.places[p.before].keys[p.key]) }
+        to.push(at)
+        s.places[at].count += p.count
+        for name in p.kinds.split("|") { for k in KINDS { if kind_name(k) == name { s.places[at].add_kind(k) } } }
+        if s.places[at].example.is_empty() { s.places[at].example = p.example.clone() }
+    }
+}
+
+priv fn Seen.root(mut s: Seen) -> u32 { if s.places.is_empty() { s.add("", NONE, NONE) } else { 0 } }
 
 /// Deeper values are counted with their parents but not opened.
 const DEEPEST: u64 = 64
@@ -30,6 +109,11 @@ const EXAMPLE: u64 = 60
 priv fn kind_name(k: std.json.Kind) -> str {
     match k { .Null => "null", .Bool => "bool", .Number => "number", .Str => "string", .Array => "array", .Object => "object" }
 }
+
+const KINDS: [std.json.Kind; 6] = [.Null, .Bool, .Number, .Str, .Array, .Object]
+
+@inline
+priv fn bit_of(k: std.json.Kind) -> u32 { match k { .Null => 1, .Bool => 2, .Number => 4, .Str => 8, .Array => 16, .Object => 32 } }
 
 /// The start of a value as it is written.
 priv fn example_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
@@ -47,26 +131,26 @@ priv fn step(key: str) -> str {
     if plain { ".${key}" } else { ".${std.json.encode<str>(key)}" }
 }
 
-pub fn visit(mut s: Seen, path: str, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+priv fn visit(mut s: Seen, at: u32, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
     let kind = c.kind()?
-    let name = kind_name(kind)
-    let i = s.shapes.ensure_str(path, Shape { kinds: "", count: 0, example: "" })
-    let example = if kind is .Object || kind is .Array || !s.shapes.values_view()[i].example.is_empty() || kind is .Null { "" } else { example_of(c)? }
-    s.shapes.with_value_mut(i) { mut x =>
-        x.count += 1
-        if !x.kinds.contains(name) {
-            if x.kinds != "" { x.kinds.push("|") }
-            x.kinds.push(name)
-        }
-        if example != "" { x.example = example.clone() }
-    }
-    if depth >= DEEPEST { return }
+    s.places[at].count += 1
+    if s.places[at].bits & bit_of(kind) == 0 { s.places[at].add_kind(kind) }
     let inside = c
-    if kind is .Object {
-        while inside.next_field()? is .Some(f) { visit(mut s, "${path}${step(f.key_str()?)}", f.value, depth + 1)? }
-    }
-    if kind is .Array {
-        while inside.next_elem()? is .Some(e) { visit(mut s, "${path}[]", e, depth + 1)? }
+    match kind {
+        .Object => {
+            if depth >= DEEPEST { return }
+            let i: u64 = 0
+            while inside.next_field()? is .Some(f) {
+                visit(mut s, s.member(at, f.key_raw, i)?, f.value, depth + 1)?
+                i += 1
+            }
+        }
+        .Array => {
+            if depth >= DEEPEST { return }
+            while inside.next_elem()? is .Some(e) { visit(mut s, s.items(at), e, depth + 1)? }
+        }
+        .Null => {}
+        _ => if s.places[at].example.is_empty() { s.places[at].example = example_of(c)? }
     }
 }
 
@@ -75,19 +159,40 @@ pub fn read(mut s: Seen, text: [u8]) fails { std.json.Bad } {
     let docs = std.json.Cursor.new(text)
     while docs.next_doc()? is .Some(d) {
         s.records += 1
-        visit(mut s, "", d, 0)?
+        visit(mut s, s.root(), d, 0)?
     }
 }
 
+/// The same in `count` pieces on all processors. A line end lies between two values or inside of one, but never in a text. So if each piece
+/// between two line ends can be read by itself, together they are the whole. If not, the text is read in one go, which
+/// also finds the place of an error.
+pub fn read_wide(mut s: Seen, text: [u8], count: u64) needs { std.tasks.Tasks } fails { std.json.Bad } {
+    let pieces = lines.pieces(text, count)
+    // Where a line starts with a blank or a closing bracket, a value goes over several lines.
+    let apart = pieces.len() > 1 && pieces.all({ p => text[p.0] == '{' || text[p.0] == '[' || text[p.0] == '"' || text[p.0] == '-' || (text[p.0] >= '0' && text[p.0] <= '9') })
+    if apart {
+        let parts = std.tasks.par_map_dynamic(pieces, 1) { p =>
+            let one = Seen.new()
+            let done = try read(mut one, text[p.0..p.1])
+            if done is .Ok(_) { Option<Seen>.Some(one) } else { Option<Seen>.None }
+        }
+        if parts.all({ p => p is .Some(_) }) {
+            for p in parts { if p is .Some(one) { s.append(one) } }
+            return
+        }
+    }
+    read(mut s, text)?
+}
+
 pub fn render(s: Seen, under: str, lines: u64) -> str {
-    let out = "${s.records} records, ${s.shapes.len()} paths\n"
+    let out = "${s.records} records, ${s.places.len()} paths\n"
     let left: u64 = 0
     let shown: u64 = 0
-    s.shapes.for_each { path, x =>
-        if path.starts_with(under) {
+    for x in s.places {
+        if x.path.starts_with(under) {
             if lines > 0 && shown >= lines { left += 1 } else {
                 shown += 1
-                let name = if path == "" { "." } else { path.clone() }
+                let name = if x.path == "" { "." } else { x.path.clone() }
                 let example = if x.example == "" { "" } else { "  ${x.example}" }
                 out.push("${name}  ${x.kinds} x${x.count}${example}\n")
             }
@@ -100,13 +205,19 @@ pub fn render(s: Seen, under: str, lines: u64) -> str {
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
         let args = cli.parse_versioned<Args>("jslook", "jslook 0.1.0", std.os.args())?
-        let s = Seen { shapes: Map.new(), records: 0 }
-        if args.paths.is_empty() {
-            let text = std.bytes.Bytes.new()
-            while std.sys.Stdio.read_in(mut text)? > 0 {}
-            read(mut s, text.view_of())?
+        let s = Seen.new()
+        provide { std.os.Libc, std.tasks.PoolTasks } {
+            if args.paths.is_empty() {
+                let text = lines.input()?
+                defer lines.close(move text)
+                read_wide(mut s, text.view_of(), lines.share(text.len()))?
+            }
+            for p in args.paths {
+                let text = lines.open(p) catch { std.sys.IoError { .. } => { return complain("cannot read ${p}") } }
+                defer lines.close(move text)
+                read_wide(mut s, text.view_of(), lines.share(text.len()))?
+            }
         }
-        for p in args.paths { read(mut s, std.sys.Fs.read(p)?)? }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(render(s, args.under, args.lines))?
         0
     } catch {
