@@ -37,22 +37,24 @@ test "the last lines" {
     assert last_lines("a\n", 0) == ""
 }
 
-const LIST: str = "    1     0 Ss 11-03:00:00 /sbin/launchd\n  10     1 S+ 05:00 zsh -c vitest run > log & waitfor -p vitest\n  11    10 S+ 05:00 waitfor -p vitest\n  12    10 R+ 05:00 node vitest run\n  13    12 Z 05:00 node vitest worker\n  20     1 S 05:00 zsh -c waitfor -p vitest\n  30     1 S 05:00 tail vitest.log\n"
+const LIST: str = "    1     0 Ss Thu Dec 24 23:10:11 2026 /sbin/launchd\n  10     1 S+ Thu Dec 24 23:10:11 2026 zsh -c vitest run > log & waitfor -p vitest\n  11    10 S+ Thu Dec 24 23:10:11 2026 waitfor -p vitest\n  12    10 R+ Thu Dec 24 23:10:11 2026 node vitest run\n  13    12 Z Thu Dec 24 23:10:11 2026 node vitest worker\n  20     1 S Thu Dec 24 23:10:11 2026 zsh -c waitfor -p vitest\n  30     1 S Thu Dec 24 23:10:11 2026 tail vitest.log\n"
+
+priv fn pids(list: str, word: str, me: u64) -> Vec<u64> { [f.pid for f in matching(list, word, me, "")] }
 
 test "the shells above, others that wait and ended processes don't count" {
-    assert matching(LIST, "vitest", 11, 0) == [12u64, 30u64]
-    assert matching(LIST, "node vitest", 11, 0) == [12u64]
-    assert matching(LIST, "jest", 11, 0).is_empty()
+    assert pids(LIST, "vitest", 11) == [12u64, 30u64]
+    assert pids(LIST, "node vitest", 11) == [12u64]
+    assert pids(LIST, "jest", 11).is_empty()
 }
 
 test "a shell above doesn't count even without the word waitfor" {
-    assert matching(" 5 1 S 00:01 sh run-vitest.sh\n 6 5 S 00:01 w\n 7 5 S 00:01 vitest\n", "vitest", 6, 0) == [7u64]
+    assert pids(" 5 1 S Thu Dec 24 23:10:11 2026 sh run-vitest.sh\n 6 5 S Thu Dec 24 23:10:11 2026 w\n 7 5 S Thu Dec 24 23:10:11 2026 vitest\n", "vitest", 6) == [7u64]
 }
 
 test "a number is a PID" {
-    assert matching(LIST, "12", 11, 0) == [12u64]
-    assert matching(LIST, "13", 11, 0).is_empty()
-    assert matching(LIST, "99", 11, 0).is_empty()
+    assert pids(LIST, "12", 11) == [12u64]
+    assert pids(LIST, "13", 11).is_empty()
+    assert pids(LIST, "99", 11).is_empty()
 }
 
 test "what the words ask for" {
@@ -107,15 +109,13 @@ test "another file under the same name is read from its start" {
     }
 }
 
-test "ages as ps writes them" {
-    assert age_of("00:07") == 7
-    assert age_of("02:03:04") == 7_384
-    assert age_of("1-00:00:01") == 86_401
-}
-
-test "a process that got the number of an ended one isn't it" {
-    let list = "  12     1 S 00:05 other\n"
-    assert matching(list, "12", 99, 7) == [12u64]
-    assert matching(list, "12", 99, 60).is_empty()
-    assert matching(list, "other", 99, 60) == [12u64]
+test "a process that got the number of an ended one isn't it, however soon it came" {
+    let old = "  12     1 S Thu Dec 24 23:10:11 2026     make\n"
+    let new = "  12     1 S Thu Dec 24 23:10:12 2026     make\n"
+    let first = matching(old, "12", 99, "")
+    assert first.len() == 1 && first[0].born == "Thu Dec 24 23:10:11 2026"
+    assert matching(old, "12", 99, first[0].born).len() == 1
+    assert matching(new, "12", 99, first[0].born).is_empty()
+    // By name, a new one with that name is waited for too.
+    assert matching(new, "make", 99, first[0].born).len() == 1
 }

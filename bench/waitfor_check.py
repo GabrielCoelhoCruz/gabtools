@@ -11,9 +11,9 @@ T = Path(tempfile.mkdtemp(prefix='wf-')); atexit.register(shutil.rmtree, T, True
 
 
 def case(f): CASES.append(f); return f
-def run(*a, most=60):
+def run(*a, most=60, env=None):
     t = time.monotonic()
-    try: p = subprocess.run([W, *map(str, a)], capture_output=True, text=True, timeout=most)
+    try: p = subprocess.run([W, *map(str, a)], capture_output=True, text=True, timeout=most, env=env)
     except subprocess.TimeoutExpired: return None, 'hangs', most
     return p.returncode, p.stdout + p.stderr, time.monotonic() - t
 def later(s, f): t = threading.Timer(s, f); t.daemon = True; t.start()
@@ -127,6 +127,30 @@ def what_a_program_leaves_at_its_end_counts():
 @case
 def a_command_that_never_succeeds_ends_with_the_program():
     p = subprocess.Popen(['sleep', '1']); threading.Thread(target=p.wait).start(); c, o, t = run('-c', 'false', '-p', p.pid, '-t', 20); return c == 1 and t < 6, c, o, t
+
+@case
+def a_file_replaced_by_its_twin():
+    # Same size, same time, same first and last 64 KB. Only the middle and the file itself are others.
+    f = T/'u.log'; g = T/'u.new'; d = bytearray(b'nothing\n' * 50_000); f.write_bytes(d); d[200_000:200_008] = b'DONE   \n'; g.write_bytes(d); at = f.stat().st_mtime_ns; os.utime(g, ns=(at, at))
+    later(.7, lambda: os.replace(g, f)); c, o, t = run('DONE', f, '-t', 4, '-n', 0); return c == 0 and near(t, .7) and ':25001: DONE' in o, c, o, t
+@case
+def a_file_rewritten_with_its_old_time():
+    f = T/'v.log'; f.write_bytes(b'nothing\n' * 50_000); at = f.stat().st_mtime_ns
+    def change():
+        with open(f, 'r+b') as h: h.seek(200_000); h.write(b'DONE   \n')
+        os.utime(f, ns=(at, at))
+    later(.7, change); c, o, t = run('DONE', f, '-t', 4, '-n', 0); return c == 0 and near(t, .7), c, o, t
+
+@case
+def a_new_process_with_the_old_number():
+    # A real process that stays, and a `ps` that says from its second answer on that it was born a second later.
+    p = subprocess.Popen(['sleep', '20']); b = T/'ps-bin'; b.mkdir(); n = T/'ps-asked'
+    (b/'ps').write_text(f"""#!/bin/sh
+echo x >> {n}
+if [ $(wc -l < {n}) -gt 1 ]; then s=2 a=00:00; else s=1 a=00:00; fi
+case "$*" in *lstart*) echo "{p.pid} 1 S Thu Dec 24 23:10:1$s 2026 sleep 20";; *) echo "{p.pid} 1 S $a sleep 20";; esac
+"""); (b/'ps').chmod(0o755)
+    c, o, t = run('-p', p.pid, '-t', 3, env={**os.environ, 'PATH': f'{b}:{os.environ["PATH"]}'}); p.kill(); p.wait(); return c == 0 and 'has ended' in o and t < 3, c, o, t
 
 
 def compare():
