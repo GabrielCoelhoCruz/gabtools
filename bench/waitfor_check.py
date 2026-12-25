@@ -11,8 +11,11 @@ T = Path(tempfile.mkdtemp(prefix='wf-')); atexit.register(shutil.rmtree, T, True
 
 
 def case(f): CASES.append(f); return f
-def run(*a, **k):
-    t = time.monotonic(); p = subprocess.run([W, *map(str, a)], capture_output=True, text=True, timeout=60, **k); return p.returncode, p.stdout + p.stderr, time.monotonic() - t
+def run(*a, most=60):
+    t = time.monotonic()
+    try: p = subprocess.run([W, *map(str, a)], capture_output=True, text=True, timeout=most)
+    except subprocess.TimeoutExpired: return None, 'hangs', most
+    return p.returncode, p.stdout + p.stderr, time.monotonic() - t
 def later(s, f): t = threading.Timer(s, f); t.daemon = True; t.start()
 def add(p, text):
     with open(p, 'a') as f: f.write(text)
@@ -95,6 +98,35 @@ def a_folder():
 @case
 def words_that_dont_fit():
     r = [run(), run(':0'), run('a', 'b', 'c'), run('(', T/'b.log')]; return all(c == 2 for c, _, _ in r), r
+
+@case
+def a_file_rewritten_with_the_same_size():
+    f = T/'m.log'; f.write_text('WAIT\n'); later(.7, lambda: f.write_text('DONE\n')); c, o, t = run('DONE', f, '-t', 4); return c == 0 and near(t, .7) and ':1: DONE' in o, c, o, t
+@case
+def a_large_file_changed_in_its_middle():
+    f = T/'n.log'; f.write_bytes(b'nothing\n' * 50_000)
+    def change():
+        with open(f, 'r+b') as h: h.seek(200_000); h.write(b'DONE   \n')
+    later(.7, change); c, o, t = run('DONE', f, '-t', 5, '-n', 0); return c == 0 and near(t, .7) and ':25001: DONE' in o, c, o, t
+@case
+def a_file_rewritten_doesnt_join_its_old_text():
+    f = T/'o.log'; f.write_text('DO'); later(.7, lambda: f.write_text('xxNE\n')); c, o, t = run('DONE', f, '-t', 2); return c == 124, c, o, t
+@case
+def a_line_that_goes_on_in_the_next_piece():
+    f = T/'p.log'; f.write_bytes(b'x\n' * (2 ** 19 - 2) + b'DONEmore\n'); c, o, t = run('^DONE$', f, '-t', 1, '-n', 0); return c == 124, c, o, t
+@case
+def a_pipe_is_refused():
+    f = T/'q'; os.mkfifo(f); a = run('DONE', f, '-t', 1, most=5); b = run(T, T, '-t', 1); return a[0] == 2 and b[0] == 2 and 'cannot use' in a[1], a, b
+@case
+def a_pipe_is_there():
+    f = T/'r'; later(.7, lambda: os.mkfifo(f)); c, o, t = run(f, '-t', 3, most=6); return c == 0 and near(t, .7), c, o, t
+@case
+def what_a_program_leaves_at_its_end_counts():
+    # The try that runs while it ends fails. One more is made after that.
+    f = T/'s'; p = subprocess.Popen(['sh', '-c', f'sleep 1; echo x > {f}']); threading.Thread(target=p.wait).start(); c, o, t = run('-c', f'test -e {f} || {{ sleep 3; false; }}', '-p', p.pid, '-t', 20); return c == 0 and t < 8, c, o, t
+@case
+def a_command_that_never_succeeds_ends_with_the_program():
+    p = subprocess.Popen(['sleep', '1']); threading.Thread(target=p.wait).start(); c, o, t = run('-c', 'false', '-p', p.pid, '-t', 20); return c == 1 and t < 6, c, o, t
 
 
 def compare():

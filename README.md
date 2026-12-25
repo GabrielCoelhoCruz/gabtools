@@ -78,7 +78,7 @@ Linux on an Intel i5-13600K, 24 December 2026. "Blood repo" is the tools in Bloo
 - `fetch` uses Blood's own TLS, which nobody has audited, and the certificate list in `/etc/ssl/cert.pem`. Don't send secrets with it.
 - `onbox` keeps files with names like `.env` or `*.pem` here. It goes by the name only. A file deleted here stays on the other machine.
 - `procs` can't see processes of other users.
-- `waitfor` finds a line that was there before it started, as `grep` does. `-p NAME` compares plain text, not a pattern, and leaves out command lines with `waitfor` in them. It gives up after 540 seconds with status 124, because many agents end a command after 600.
+- `waitfor` finds a line that was there before it started, as `grep` does. It notices a file that was written again, except one that also grew, kept its first and last 64 KB and changed only between them. `-p NAME` compares plain text, not a pattern, and leaves out command lines with `waitfor` in them. It gives up after 540 seconds with status 124, because many agents end a command after 600.
 - `shrink` writes files over 1 MB as several gzip members, which every gunzip joins.
 
 ## Work on it
