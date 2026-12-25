@@ -24,6 +24,7 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `gitlook` | Branch, changes and last commits in one answer | `git status`, `git diff --stat`, `git log` |
 | `ghlook` | A pull request in one answer: failed checks, reviews, open threads, comments | `gh pr view`, `gh pr checks` |
 | `procs` | Programs by memory or processor time, and who listens on which port | `ps`, `lsof` |
+| `waitfor` | Waits for a line in a file, a file, a port, a command or the end of a program, and ends right then | `sleep 30; tail`, `until ...; do sleep 5; done` |
 | `weigh` | The largest folders and files | `du` |
 | `onbox` | Runs a command for this git checkout on another machine | `rsync` and `ssh` |
 | `shrink` | Packs and unpacks gzip files, keeps the original | `gzip` |
@@ -41,6 +42,7 @@ look -l useState src            # only the names of all files with a match
 look -g '*.ts' -C2 useState src # only in these files, with two lines around
 ghlook 42                       # or a link; -R owner/repo
 procs :3000                     # who listens there
+waitfor 'passed|FAIL' test.log -p vitest  # or until vitest ends without saying either
 onbox myserver -b dist -- make release
 ```
 
@@ -76,6 +78,7 @@ Linux on an Intel i5-13600K, 24 December 2026. "Blood repo" is the tools in Bloo
 - `fetch` uses Blood's own TLS, which nobody has audited, and the certificate list in `/etc/ssl/cert.pem`. Don't send secrets with it.
 - `onbox` keeps files with names like `.env` or `*.pem` here. It goes by the name only. A file deleted here stays on the other machine.
 - `procs` can't see processes of other users.
+- `waitfor` finds a line that was there before it started, as `grep` does. It notices a file that was written again, except one that also grew, kept its first and last 64 KB and changed only between them. `-p NAME` compares plain text, not a pattern, and leaves out command lines with `waitfor` in them. It gives up after 540 seconds with status 124, because many agents end a command after 600.
 - `shrink` writes files over 1 MB as several gzip members, which every gunzip joins.
 
 ## Work on it

@@ -1,0 +1,398 @@
+/// `waitfor`: waits until something happens and ends right then, instead of a guess with `sleep`.
+///
+/// `waitfor PATTERN FILE` waits for a line of a file, `waitfor FILE` for the file, `waitfor :PORT` for a server,
+/// `waitfor -c COMMAND` for a command to succeed and `waitfor -p NAME` for a program to end. With `-p` beside one
+/// of the others it also stops when the program ends without it, so nobody waits for a line that can't come. It
+/// looks once more after the end, because what a program did last still counts.
+namespace waitfor
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "p", help: "Until no process with this PID, or this text in its command line, is left. Beside something else: when it has ended, look once more and give up", default: "")
+    process: str,
+    @cli.Command(short: "c", help: "Until this shell command succeeds", default: "")
+    command: str,
+    @cli.Command(short: "i", help: "Ignore case")
+    ignore_case: bool,
+    @cli.Command(short: "t", help: "Give up after this many seconds, with status 124", default: "540")
+    time: u64,
+    @cli.Command(short: "n", help: "Last lines shown of FILE or of the command's output", default: "10")
+    lines: u64,
+    @cli.Command(positional: true, help: "PATTERN FILE, FILE or :PORT")
+    words: Vec<str>,
+}
+
+pub enum Goal {
+    Text { path: str }
+    File { path: str }
+    Port { port: u16 }
+    Command { line: str }
+    /// Only the end of the process.
+    End
+}
+
+/// What the words ask for. `None` if they don't fit together.
+pub fn read_goal(words: Vec<str>, command: str, process: str) -> Option<Goal> {
+    if command != "" { return if words.is_empty() { .Some(.Command { line: command.clone() }) } else { .None } }
+    if words.is_empty() { return if process == "" { .None } else { .Some(.End) } }
+    if words.len() == 2 { return if words[0] == "" || words[1] == "" { .None } else { .Some(.Text { path: words[1].clone() }) } }
+    if words.len() > 2 || words[0] == "" { return .None }
+    if !words[0].starts_with(":") { return .Some(.File { path: words[0].clone() }) }
+    let port = std.num.parse_u64(words[0][1..words[0].len()]) ?? 0
+    if port == 0 || port > 65_535 { .None } else { .Some(.Port { port: port.to_u16() }) }
+}
+
+/// A file that grows, read from where the last look ended.
+pub struct Reader {
+    from: u64
+    /// The file as of the last look: which one it is, its size and its times.
+    file: Option<std.sys.Stat>
+    /// Whole lines read so far.
+    line: u64
+    /// The start of a line whose end isn't written yet.
+    rest: std.bytes.Bytes
+    /// The first and the last bytes read. While the file still has them there, it is the same text and only grew.
+    head: std.bytes.Bytes
+    tail: std.bytes.Bytes
+}
+
+/// Bytes kept of each end.
+const EDGE: u64 = 65_536
+
+pub fn Reader.new() -> Reader {
+    Reader { from: 0, file: .None, line: 0, rest: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new() }
+}
+
+/// Takes in more of the file. Answers the first line that matches, with its number. A line without an end counts
+/// only if the file ends there too (`last`): otherwise the rest of it is still to be read.
+pub fn Reader.feed(mut r: Reader, more: [u8], m: regex.Matcher, last: bool) -> Option<(u64, str)> {
+    let before = r.rest.len()
+    r.rest.push_bytes(more)
+    // Where the last whole line ends.
+    let whole: Option<u64> = if std.bytes.rfind_byte(more, '\n') is .Some(i) { .Some(before + i + 1) } else { .None }
+    if whole is .None && !last { return .None }
+    let found: Option<(u64, str)> = .None
+    {
+        let d = r.rest.view_range(0, if last { r.rest.len() } else { whole ?? 0 })
+        let at: u64 = 0
+        while at < d.len() {
+            let .Some(span) = regex.find_bytes(m, d[at..]) else { break }
+            let lo = at + span.lo
+            if lo >= d.len() { break }
+            let start = if std.bytes.rfind_byte(d[at..lo], '\n') is .Some(i) { at + i + 1 } else { at }
+            let end = std.bytes.find_byte(d, lo, d.len(), '\n')
+            // A match may run over a line's end. Then the line has to match by itself.
+            if at + span.hi <= end || regex.find_bytes(m, d[start..end]) is .Some(_) {
+                found = .Some((r.line + std.bytes.count_byte(d[0..start], '\n') + 1, shown(d[start..end])))
+                break
+            }
+            at = end + 1
+        }
+    }
+    if whole is .Some(end) {
+        r.line += std.bytes.count_byte(r.rest.view_range(0, end), '\n')
+        let keep = std.bytes.Bytes.new()
+        keep.push_bytes(r.rest.view_range(end, r.rest.len()))
+        r.rest = move keep
+    }
+    found
+}
+
+/// Remembers the ends of what was read.
+priv fn Reader.note(mut r: Reader, piece: [u8]) {
+    if r.head.len() < EDGE { r.head.push_bytes(piece[0..std.num.min(EDGE - r.head.len(), piece.len())]) }
+    let tail = std.bytes.Bytes.new()
+    if piece.len() < EDGE { tail.push_bytes(r.tail.view_range(r.tail.len() - std.num.min(r.tail.len(), EDGE - piece.len()), r.tail.len())) }
+    tail.push_bytes(piece[piece.len() - std.num.min(piece.len(), EDGE)..])
+    r.tail = move tail
+}
+
+/// Most bytes shown of a line.
+const WIDTH: u64 = 300
+
+/// A line as a terminal leaves it: a progress bar writes over itself with `\r`, and only its last state counts.
+pub fn shown(line: [u8]) -> str {
+    let end = line.len()
+    while end > 0 && line[end - 1] == '\r' { end -= 1 }
+    let from = if std.bytes.rfind_byte(line[0..end], '\r') is .Some(i) { i + 1 } else { 0 }
+    if end - from <= WIDTH { return std.text.from_utf8_lossy(line[from..end]) }
+    "${std.text.from_utf8_lossy(line[from..from + WIDTH])}... [${end - from} bytes]"
+}
+
+/// The last `n` lines of a text.
+pub fn last_lines(text: [u8], n: u64) -> str {
+    let end = if text.len() > 0 && text[text.len() - 1] == '\n' { text.len() - 1 } else { text.len() }
+    if n == 0 || end == 0 { return "" }
+    let from = end
+    let left = n
+    while from > 0 {
+        if text[from - 1] == '\n' {
+            left -= 1
+            if left == 0 { break }
+        }
+        from -= 1
+    }
+    let out = ""
+    let at = from
+    while at <= end {
+        let stop = std.bytes.find_byte(text, at, end, '\n')
+        out.push("${shown(text[at..stop])}\n")
+        at = stop + 1
+    }
+    out
+}
+
+/// A process, and the second it started in as `ps` writes it.
+pub struct Found { pid: u64, born: str }
+
+/// The processes with `word` in their command line, from `ps -axww -o pid=,ppid=,stat=,lstart=,command=`.
+///
+/// Left out are this program and the shells above it, whose command lines hold the word too, others that wait
+/// with `waitfor`, and processes that have ended but that nobody has asked about yet. A number is a PID. The system
+/// gives the number of an ended process to a new one some day, so once `born` is known, one born later isn't meant.
+pub fn matching(list: str, word: str, me: u64, born: str) -> Vec<Found> {
+    let wanted = std.num.parse_u64(word) ?? 0
+    let parents: Map<u64, u64> = Map.new()
+    let found: Vec<Found> = []
+    for l in list.split("\n") {
+        let rest = l.trim()
+        // The time is five words, as `Thu Dec 24 23:10:11 2026`.
+        let head: Vec<str> = []
+        while head.len() < 8 && rest != "" {
+            let end = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+            head.push(rest[0..end].clone())
+            rest = rest[end..rest.len()].trim()
+        }
+        if head.len() < 8 { continue }
+        let pid = std.num.parse_u64(head[0]) ?? 0
+        parents.insert(pid, std.num.parse_u64(head[1]) ?? 0)
+        if pid == 0 || head[2].starts_with("Z") { continue }
+        let start = std.text.join(head[3..].to_vec(), " ")
+        if if wanted > 0 { pid == wanted && (born == "" || born == start) } else { rest.contains(word) && !rest.contains("waitfor") } { found.push(Found { pid, born: move start }) }
+    }
+    if wanted > 0 { return found }
+    let above: Vec<u64> = []
+    let p = me
+    while p > 1 && !(above.any { x => x == p }) {
+        above.push(p)
+        p = parents.lookup(p) ?? 0
+    }
+    found.retain { f => !(above.any { x => x == f.pid }) }
+    found
+}
+
+pub fn seconds_text(ns: u64) -> str { "${ns / 1_000_000_000}.${ns / 100_000_000 % 10} s" }
+
+/// How long to rest before the next try of a command, which costs more than a look at a file: a tenth of the time
+/// waited so far, between 0.2 and 5 seconds.
+pub fn pause_after(waited: u64) -> u64 { std.num.clamp<u64>(waited / 10, 200_000_000, 5_000_000_000) }
+
+const LOOK_EVERY: u64 = 50_000_000
+const PS_EVERY: u64 = 1_000_000_000
+/// A program that was only just started may not have its name yet.
+const GRACE: u64 = 500_000_000
+const PIECE: u64 = 1_048_576
+
+/// The file's state, or nothing if it isn't there yet.
+priv fn state_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind is .NotFound || kind is .NotDir { return .None }
+            fail std.sys.IoError { path: p, kind }
+        }
+    }
+}
+
+/// Opens a file to read, or nothing if it isn't there yet. The state is that of the opened file, whatever takes its
+/// name meanwhile. Only a real file can be read again and again: a pipe gives its text away once, and may never end.
+priv fn open_file(path: str) -> Option<(std.os.Fd, std.sys.Stat)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state_of(path)? is .None { return .None }
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch {
+        std.sys.IoError { path: p, kind } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.IoError { path: p, kind }
+        }
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let s = std.sys.Fs.stat_fd(fd)?
+    if !(s.kind is .File) { fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    .Some((move fd, s))
+}
+
+/// Whether a file is another one than before, or was written again without growing. The time of the last change of any
+/// kind can't be set back, as that of the text can.
+priv fn is_other(old: std.sys.Stat, s: std.sys.Stat) -> bool {
+    if s.dev != old.dev || s.inode != old.inode || s.inode_hi != old.inode_hi { return true }
+    s.len == old.len && (s.modified != old.modified || s.changed != old.changed)
+}
+
+/// Whether the file still has what was read, where it was read.
+priv fn Reader.fits(r: Reader, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    has(fd, 0, r.head.view_of())? && has(fd, r.from - r.tail.len(), r.tail.view_of())?
+}
+
+priv fn has(fd: std.os.Fd, at: u64, want: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if want.len() == 0 { return true }
+    let d = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, want.len(), mut d)?
+    std.bytes.cmp(d.view_of(), want) is .Equal
+}
+
+/// Reads what is new in the file.
+pub fn Reader.look(mut r: Reader, path: str, m: regex.Matcher) -> Option<(u64, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((fd, s)) = open_file(path)? else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    // Another file under this name, or another text in it, is read from its start.
+    let other = if r.file is .Some(old) { is_other(old, s) } else { false }
+    if other || s.len < r.from || !r.fits(fd)? { r = Reader.new() }
+    r.file = .Some(s)
+    r.read_to(fd, s.len, m)?
+}
+
+/// Reads up to `end`, the file's size when it was opened. What is written meanwhile waits for the next look, so one
+/// look at a file that never stops growing ends too.
+pub fn Reader.read_to(mut r: Reader, fd: std.os.Fd, end: u64, m: regex.Matcher) -> Option<(u64, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    while r.from < end {
+        let piece = std.bytes.Bytes.new()
+        let got = std.sys.Fs.read_at(fd, r.from, std.num.min(PIECE, end - r.from), mut piece)?
+        if got == 0 { break }
+        r.from += got
+        r.note(piece.view_of())
+        if r.feed(piece.view_of(), m, r.from == end) is .Some(hit) {
+            // Written over while it was read, it may be half old and half new.
+            if r.fits(fd)? { return .Some(hit) }
+            r = Reader.new()
+            break
+        }
+    }
+    .None
+}
+
+/// The end of the file, or nothing if it never came.
+priv fn end_of(path: str, lines: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((fd, s)) = open_file(path)? else { return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let d = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, if s.len > PIECE { s.len - PIECE } else { 0 }, PIECE, mut d)?
+    last_lines(d.view_of(), lines)
+}
+
+priv fn answers(port: u16) -> bool needs { std.sys.Net } {
+    for a in [std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port }, std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr { hi: 0, lo: 1 }, port }] {
+        let ok = try {
+            let fd = std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+            std.sys.Net.close(move fd)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if ok { return true }
+    }
+    false
+}
+
+/// The processes waited for, asked of `ps` once a second and of the kernel in between.
+pub struct Watch { word: str, found: Vec<Found>, asked: Option<u64>, seen: bool, born: str }
+
+/// Whether they have all ended.
+priv fn Watch.ended(mut w: Watch, now: u64, waited: u64) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let alive = false
+    for f in w.found {
+        match try std.sys.Process.kill(f.pid, 0) {
+            .Ok(_) => alive = true
+            // Somebody else's process can't be signalled, but it is there.
+            .Err(e) => if e.code != 3 { alive = true }
+        }
+    }
+    let due = if w.asked is .Some(t) { now - t >= PS_EVERY || (!alive && w.seen) || (!w.seen && now - t >= GRACE / 5) } else { true }
+    if !due { return false }
+    // In plain English, whatever the language here.
+    let cmd = std.sys.command("env")
+    for a in ["LC_ALL=C", "ps", "-axww", "-o", "pid=,ppid=,stat=,lstart=,command="] { std.sys.arg(mut cmd, a) }
+    let r = std.sys.Process.run_status(cmd)?
+    if !(r.status is .Code(0)) { fail std.sys.IoError { path: "ps", kind: .Other { code: 1 } } }
+    w.found = matching(r.stdout, w.word, std.sys.Process.pid().to_u64(), w.born)
+    w.asked = .Some(now)
+    if !w.seen && !w.found.is_empty() {
+        w.seen = true
+        w.born = w.found[0].born.clone()
+    }
+    w.found.is_empty() && (w.seen || waited >= GRACE)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net } {
+    try {
+        let args = cli.parse_versioned<Args>("waitfor", "waitfor 0.1.0", std.os.args())?
+        let .Some(goal) = read_goal(args.words, args.command, args.process) else {
+            std.sys.Stdio.eprintln("waitfor: name one thing: PATTERN FILE, FILE, :PORT, -c COMMAND or -p PROCESS. See waitfor --help")
+            return 2
+        }
+        let pattern: str = if goal is .Text { .. } { args.words[0].clone() } else { "" }
+        let m = regex.Matcher.compile("${if args.ignore_case { "(?mi)" } else { "(?m)" }}(?:${pattern})", regex.CompileOptions { budget: .Runtime })?
+        let limit = std.num.min(args.time, 1_000_000_000) * 1_000_000_000
+        let reader = Reader.new()
+        let watch = Watch { word: args.process.clone(), found: [], asked: .None, seen: false, born: "" }
+        let start = std.sys.Clock.now()
+        let next_try: u64 = 0
+        let output = ""
+        let status: u8 = 124
+        let said = ""
+        loop {
+            let now = std.sys.Clock.now()
+            let waited = now - start
+            // First the process, then the goal: what it did just before it ended still counts.
+            let ended = args.process != "" && watch.ended(now, waited)?
+            let hit: Option<str> = match goal {
+                .Text { path } => if reader.look(path, m)? is .Some((line, text)) { .Some("${path}:${line}: ${text}") } else { .None }
+                .File { path } => if state_of(path)? is .Some(s) { if !(s.kind is .File) || s.len > 0 { .Some("${path} is there") } else { .None } } else { .None }
+                .Port { port } => if answers(port) { .Some("port ${port} answers") } else { .None }
+                .End => if ended { .Some(if watch.seen { "${args.process} has ended" } else { "no process ${args.process} runs" }) } else { .None }
+                .Command { line } => if waited >= next_try || ended {
+                    let cmd = std.sys.command("/bin/sh")
+                    std.sys.arg(mut cmd, "-c")
+                    std.sys.arg(mut cmd, line)
+                    // A command that hangs must not outlast the wait.
+                    cmd.timeout_ns = std.num.max(if limit > waited { limit - waited } else { 0 }, 1_000_000)
+                    let r: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { std.sys.IoError { kind: .TimedOut, .. } => .None, e => fail e }
+                    let after = std.sys.Clock.now() - start
+                    next_try = after + pause_after(after)
+                    if r is .Some(o) {
+                        output = "${o.stdout}${o.stderr}"
+                        if o.status is .Code(0) { .Some("the command succeeded") } else { .None }
+                    } else { .None }
+                } else { .None }
+            }
+            if hit is .Some(what) {
+                status = 0
+                said = "after ${seconds_text(std.sys.Clock.now() - start)}: ${what}"
+                break
+            }
+            if ended {
+                status = 1
+                said = "gave up after ${seconds_text(waited)}: ${if watch.seen { "${args.process} has ended without it" } else { "no process ${args.process} runs, and it hasn't happened" }}"
+                break
+            }
+            if waited >= limit {
+                said = "not yet after ${seconds_text(waited)}"
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(LOOK_EVERY, limit - waited).to_i64() })
+        }
+        let tail: str = match goal {
+            .Text { path } => end_of(path, args.lines)?
+            .File { path } => if (if state_of(path)? is .Some(s) { s.kind is .File } else { false }) { end_of(path, args.lines)? } else { "" }
+            .Command { .. } => last_lines(output, args.lines)
+            _ => ""
+        }
+        let _ = std.sys.Stdio.write_out_or_broken_pipe("${said}\n${if tail == "" { "" } else { "last lines:\n${tail}" }}")?
+        status
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("waitfor: cannot use ${path}")
+            2
+        }
+        regex.Refused { why, .. } => {
+            std.sys.Stdio.eprintln("waitfor: bad pattern: ${why}")
+            2
+        }
+        u => cli.report(u),
+    }
+}
