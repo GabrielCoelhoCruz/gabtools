@@ -59,7 +59,7 @@ fn make_plan(p: Program) -> Plan {
     let ends = false
     for e in p.exprs {
         if e is .Read { from: .Main, .. } { fed = true }
-        if e is .Assign { to, .. } { if p.exprs[to.to_u64()] is .Var { name: RS } { ends = true } }
+        if p.sets(e, RS) { ends = true }
     }
     for r in p.rules {
         let set = none.clone()
@@ -428,11 +428,11 @@ fn Machine.run_lines(mut m: Machine, p: Program, plan: Plan, d: [u8], from: u64,
             m.take(at, end)
             m.sure = plan.trigger_re
             let flow = m.turn(p, d)?
+            m.sure = NOTHING
             if flow is .Exit || flow is .NextFile { return flow }
             if m.out.len() >= FULL && !m.keep { m.flush()? }
             at = end + 1
         }
-        m.sure = NOTHING
     }
     let c = lines.Cursor.new(at, std.num.max<u64>(at, to))
     while c.at < to {

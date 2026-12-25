@@ -118,6 +118,12 @@ FIXED = [([*a[:-1], a[-1]] if isinstance(a, list) else [a], [DATA], False) for a
     'BEGIN{print 1/0}', 'BEGIN{print 1%0}', '{print $(-1)}', 'BEGIN{printf "%d %d\\n", 1}', 'BEGIN{print substr("a"}', 'BEGIN{x[1]=1; x=2}', 'BEGIN{f(1)}', '{print', 'BEGIN{print "abc}', 'BEGIN{if}', '/(/', 'BEGIN{getline x < "/nonexistent/f"; print (getline x < "/nonexistent/f")}', 'BEGIN{print > "/nonexistent/f"}', 'BEGIN{return 1}', 'function f(a){a=1}BEGIN{f[1]=2}')]
 FIXED += [(a, [DATA, 'x y\nz\n'], False) for a in (['{print (FILENAME != ""), FNR, NR}'], ['FNR==NR{a[$1];next}{print ($1 in a)}'], ['END{print NR, FNR, $0}'], ['{nextfile}END{print NR}'], ['FNR==1{print "new"}'])]
 FIXED += [(['-F' + f, '{print $1; print $2; print NF}'], ['a:b|c t.d  e,f\n:x\n::\n\n|\n'], False) for f in (':', '|', 't', '.', ' ', ',', '[:|]', '\\|', '::', '\\t')] + [(['-v', 'x=a\\nb', 'BEGIN{print x}'], [''], False), (['BEGIN{print ARGC, ARGV[1]}', 'q=1'], [], True), (['{print q}'], ['a\n'], False)]
+FIXED += [([a], [DATA], False) for a in (
+    'BEGIN{if(1)next}', 'END{next; print "x"}', '{break}', '{continue}', 'BEGIN{$0="abc"; if ($0 ~ x = "b") print "m", x}',
+    'BEGIN{i=1;a[1]="aa";a[2]="aa"; gsub(/a/,"b",a[i++]); print i,a[1],a[2]}', 'BEGIN{$0="aa aa aa"; i=1; n=gsub(/a/,"b",$(i++)); print i,n; print}',
+    'function f(){x="longer";return "r"} BEGIN{x="a"; x = x f(); print x; x = x "b" (x=1); print x}', 'function f(){for(x in q);return "r"} BEGIN{q["zz"]; x="a"; x = x f(); print x}', 'BEGIN{x="aaa"; x = x sub(/a/,"b",x); print x}',
+    'function f(){sub(/\\n/,"b",RS)} NR==1{f()} {print}', 'function f(){return g()} function g(){x="longer";return "r"} function u(){x=""} BEGIN{x="a"; x = x f(); print x}')]
+FIXED += [(['/a/{print;nextfile}'], ['a\nq\n', 'x\nb\n'], False)]
 # Files large enough to be worked on in pieces.
 KEYS = [''.join(f'k{i*m} x\n' for i in range(60_000)) for m in (1, 2)]
 FIXED += [([a], KEYS, False) for a in ('FNR==NR{a[$1];next}($1 in a)', '!($1 in a){c++} {a[$1]} END{print c}', '$1 in s{print;next}{s[$1]}', 'function f(k){return k in a} FNR==NR{a[$1];next} f($1)')]
