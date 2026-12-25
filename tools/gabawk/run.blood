@@ -719,15 +719,9 @@ fn Machine.truth(mut m: Machine, p: Program, d: [u8], e: u32) -> bool needs { Wo
 /// Whether a node's text matches.
 @inline
 priv fn Machine.matches(mut m: Machine, p: Program, d: [u8], e: u32, re: gabsed.Regex) -> bool needs { World } fails { Stop } {
+    let s = m.spot(p, d, e)?
     m.work.ready = false
-    if p.exprs[e.to_u64()] is .Field { n } {
-        if n == 0 {
-            m.join(d)
-            return re.find(m.rec.whole(d), 0, mut m.work) is .Some(_)
-        }
-        m.need(d)
-        return re.find(m.rec.field(d, n.to_u64()), 0, mut m.work) is .Some(_)
-    }
+    if s != .Nowhere { return re.find(lying(s, d, m.vars, m.stack, m.rec, m.arrays), 0, mut m.work) is .Some(_) }
     let t = m.borrow()
     m.text(p, d, e, mut t)?
     let yes = re.find(t.view_of(), 0, mut m.work) is .Some(_)
@@ -799,6 +793,10 @@ priv fn Machine.compare(mut m: Machine, p: Program, d: [u8], cond: Test, a: u32,
                 }
             } }
         }
+    } }
+    if p.exprs[a.to_u64()] is .Var { .. } { if p.exprs[b.to_u64()] is .Text { at } {
+        let s = m.spot(p, d, a)?
+        if s != .Nowhere { return holds_text(cond, lying(s, d, m.vars, m.stack, m.rec, m.arrays), p.texts[at.to_u64()].view_of()) }
     } }
     let v = m.borrow_value()
     m.value(p, d, a, mut v)?
@@ -965,6 +963,77 @@ priv fn Machine.shown(mut m: Machine, p: Program, d: [u8], e: u32, mut out: std.
     m.values.push(move v)
 }
 
+// Texts that are read where they lie. A program that goes through a long text letter by letter would otherwise copy all of
+// it for every letter.
+
+/// Where a text lies.
+@derive(Copy, Eq)
+enum Spot { Nowhere, Var { k: u64 }, Own { k: u64 }, Whole, Field { n: u64 }, Element { a: u64, k: u64 } }
+
+/// Where a node's text lies. `Nowhere` if it has to be made, and then nothing was worked out yet.
+priv fn Machine.spot(mut m: Machine, p: Program, d: [u8], e: u32) -> Spot needs { World } fails { Stop } {
+    match p.exprs[e.to_u64()] {
+        .Var { name } => {
+            if name & OWN != 0 {
+                let k = m.own(name)
+                return if m.stack[k].kind is .Text | .Input { .Own { k } } else { .Nowhere }
+            }
+            if name >= NR && name <= NF || !(m.vars[name.to_u64()].kind is .Text | .Input) { .Nowhere } else { .Var { k: name.to_u64() } }
+        }
+        .Field { n } => {
+            if n == 0 {
+                m.join(d)
+                return .Whole
+            }
+            m.need(d)
+            .Field { n: n.to_u64() }
+        }
+        .Element { array, key } => {
+            // If its element turns out to hold no text, the key is worked out again. By then there is one element more.
+            if !p.is_calm(key) || p.asks_length(key) { return .Nowhere }
+            let k = m.element(p, d, array, key)?
+            let a = m.array(array)
+            if m.arrays[a].entries[k].kind is .Text | .Input { .Element { a, k } } else { .Nowhere }
+        }
+        .Group { e } => m.spot(p, d, e)?,
+        _ => .Nowhere,
+    }
+}
+
+/// The text there. It takes the parts of a machine one by one, so that the others stay free.
+@inline
+priv fn lying(s: Spot, d: [u8], vars: Vec<Value>, stack: Vec<Value>, rec: Record, arrays: Vec<Array>) -> [u8] from { d, vars, stack, rec, arrays } {
+    match s {
+        .Nowhere => "",
+        .Var { k } => vars[k].text.view_of(),
+        .Own { k } => stack[k].text.view_of(),
+        .Whole => rec.whole(d),
+        .Field { n } => rec.field(d, n),
+        .Element { a, k } => arrays[a].text(k),
+    }
+}
+
+/// Whether working a node out changes nothing, so that it may as well come first, or twice.
+priv fn Program.is_calm(p: Program, e: u32) -> bool {
+    match p.exprs[e.to_u64()] {
+        .Number { .. } | .Text { .. } | .Var { .. } | .Field { .. } => true,
+        .Math { a, b, .. } => p.is_calm(a) && p.is_calm(b),
+        .Minus { e } | .Plus { e } | .Group { e } => p.is_calm(e),
+        .Known { which, from, count } => which is .Length && (count == 0 || p.is_calm(p.lists[from.to_u64()])),
+        _ => false,
+    }
+}
+
+/// Whether `length` is in a calm node.
+priv fn Program.asks_length(p: Program, e: u32) -> bool {
+    match p.exprs[e.to_u64()] {
+        .Known { .. } => true,
+        .Math { a, b, .. } => p.asks_length(a) || p.asks_length(b),
+        .Minus { e } | .Plus { e } | .Group { e } => p.asks_length(e),
+        _ => false,
+    }
+}
+
 // Functions.
 
 priv fn Machine.call(mut m: Machine, p: Program, d: [u8], e: u32) needs { World } fails { Stop } {
@@ -1041,6 +1110,8 @@ priv fn Machine.known_number(mut m: Machine, p: Program, d: [u8], which: Known, 
                 }
                 _ => {}
             }
+            let s = m.spot(p, d, first)?
+            if s != .Nowhere { return lying(s, d, m.vars, m.stack, m.rec, m.arrays).len().to_f64() }
             let t = m.borrow()
             m.text(p, d, first, mut t)?
             let n = t.len()
@@ -1048,12 +1119,15 @@ priv fn Machine.known_number(mut m: Machine, p: Program, d: [u8], which: Known, 
             n.to_f64()
         }
         .Index => {
+            let what = p.lists[(from + 1).to_u64()]
+            let spot: Spot = if p.is_calm(what) { m.spot(p, d, first)? } else { .Nowhere }
             let t = m.borrow()
-            m.text(p, d, first, mut t)?
+            if spot == .Nowhere { m.text(p, d, first, mut t)? }
             let s = m.borrow()
-            m.text(p, d, p.lists[(from + 1).to_u64()], mut s)?
-            let at = if s.is_empty() { 0 } else { std.bytes.find(t.view_of(), 0, t.len(), s.view_of()) }
-            let x = if at < t.len() { (at + 1).to_f64() } else { 0.0 }
+            m.text(p, d, what, mut s)?
+            let all = if spot == .Nowhere { t.view_of() } else { lying(spot, d, m.vars, m.stack, m.rec, m.arrays) }
+            let at = if s.is_empty() { 0 } else { std.bytes.find(all, 0, all.len(), s.view_of()) }
+            let x = if at < all.len() { (at + 1).to_f64() } else { 0.0 }
             m.give_back(move t)
             m.give_back(move s)
             x
@@ -1061,10 +1135,18 @@ priv fn Machine.known_number(mut m: Machine, p: Program, d: [u8], which: Known, 
         .Split => m.split_into(p, d, from, count)?,
         .Sub | .Gsub => m.substitute(p, d, from, count, which is .Gsub)?,
         .Match => {
-            let t = m.borrow()
-            m.text(p, d, first, mut t)?
-            let hit = m.find(p, d, p.lists[(from + 1).to_u64()], t.view_of(), 0)?
-            m.give_back(move t)
+            let what = p.lists[(from + 1).to_u64()]
+            let hit: Option<regex.Span> = .None
+            let spot: Spot = if p.exprs[what.to_u64()] is .Pattern { .. } { m.spot(p, d, first)? } else { .Nowhere }
+            if spot != .Nowhere && p.exprs[what.to_u64()] is .Pattern { re } {
+                m.work.ready = false
+                hit = p.regexes[re.to_u64()].find(lying(spot, d, m.vars, m.stack, m.rec, m.arrays), 0, mut m.work)
+            } else {
+                let t = m.borrow()
+                m.text(p, d, first, mut t)?
+                hit = m.find(p, d, what, t.view_of(), 0)?
+                m.give_back(move t)
+            }
             let (at, len): (f64, f64) = if hit is .Some(h) { ((h.lo + 1).to_f64(), (h.hi - h.lo).to_f64()) } else { (0.0, -1.0) }
             m.vars[RSTART.to_u64()].set_number(at)
             m.vars[RLENGTH.to_u64()].set_number(len)
@@ -1152,16 +1234,35 @@ priv fn Machine.next_random(mut m: Machine) -> u32 {
     x >> 1
 }
 
+/// Which bytes of `len` the numbers behind the text of `substr` mean. The first is behind the last if there are none.
+@inline
+priv fn Machine.stretch(mut m: Machine, p: Program, d: [u8], from: u32, count: u32) -> (f64, f64) needs { World } fails { Stop } {
+    let start = m.quick(p, d, p.lists[(from + 1).to_u64()])?.round_ties_even()
+    let end = if count == 3 { start + m.quick(p, d, p.lists[(from + 2).to_u64()])?.round_ties_even() } else { std.f64.INFINITY }
+    (if start > 1.0 { start - 1.0 } else { 0.0 }, end - 1.0)
+}
+
+@inline
+priv fn push_stretch(mut out: std.bytes.Bytes, t: [u8], a: f64, end: f64) {
+    let b = if end < t.len().to_f64() { end } else { t.len().to_f64() }
+    if a < b { out.push_bytes(t[a.to_u64()..b.to_u64()]) }
+}
+
 priv fn Machine.known_text(mut m: Machine, p: Program, d: [u8], which: Known, from: u32, count: u32, mut out: std.bytes.Bytes) needs { World } fails { Stop } {
+    if which is .Substr && p.is_calm(p.lists[(from + 1).to_u64()]) && (count < 3 || p.is_calm(p.lists[(from + 2).to_u64()])) {
+        let s = m.spot(p, d, p.lists[from.to_u64()])?
+        if s != .Nowhere {
+            let (a, end) = m.stretch(p, d, from, count)?
+            push_stretch(mut out, lying(s, d, m.vars, m.stack, m.rec, m.arrays), a, end)
+            return
+        }
+    }
     let t = m.borrow()
     m.text(p, d, p.lists[from.to_u64()], mut t)?
     match which {
         .Substr => {
-            let start = m.number(p, d, p.lists[(from + 1).to_u64()])?.round_ties_even()
-            let end = if count == 3 { start + m.number(p, d, p.lists[(from + 2).to_u64()])?.round_ties_even() } else { std.f64.INFINITY }
-            let a = if start > 1.0 { start - 1.0 } else { 0.0 }
-            let b = if end - 1.0 < t.len().to_f64() { end - 1.0 } else { t.len().to_f64() }
-            if a < b { out.push_bytes(t.view_range(a.to_u64(), b.to_u64())) }
+            let (a, end) = m.stretch(p, d, from, count)?
+            push_stretch(mut out, t.view_of(), a, end)
         }
         _ => change_case(t.view_of(), which is .Upper, p.wide, mut out),
     }
