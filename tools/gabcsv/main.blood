@@ -203,7 +203,8 @@ pub fn stats(t: Table, column: u64) -> str needs { std.tasks.Tasks } fails { Bad
     for p in parts {
         if p.bad is .Some(b) { fail Bad { what: b.what.clone(), at: b.at } }
         sum.add(p.sum.all)
-        sum.add(p.sum.lost)
+        // Behind an infinite sum there is nothing to add, only inf - inf.
+        if p.sum.all.is_finite() { sum.add(p.sum.lost) }
         count += p.keys.len()
         empty += p.empty
         other += p.other
@@ -328,9 +329,9 @@ priv fn print_plan(p: Plan, t: Table) needs { std.sys.Stdio, std.tasks.Tasks } f
         if p.count == 1 {
             let out = std.bytes.Bytes.new()
             p.piece(t, 0, mut out)
-            let _ = print_piece(out, listed, mut first)?
+            if !print_piece(out, listed, mut first)? { return }
         }
-        if listed { std.sys.Stdio.write_out(if first { "]\n" } else { "\n]\n" })? }
+        if listed { let _ = std.sys.Stdio.write_out_or_broken_pipe(if first { "]\n" } else { "\n]\n" })? }
         return
     }
     let done: std.sync.Channel<(u64, std.bytes.Bytes)> = std.sync.Channel.unbounded()
@@ -390,7 +391,7 @@ priv fn print_in_order(texts: std.sync.Channel<(u64, std.bytes.Bytes)>, room: st
             next += 1
         }
     }
-    if open && listed { if (try std.sys.Stdio.write_out(if first { "]\n" } else { "\n]\n" })) is .Err(e) { failed = .Some(e) } }
+    if open && listed { if (try std.sys.Stdio.write_out_or_broken_pipe(if first { "]\n" } else { "\n]\n" })) is .Err(e) { failed = .Some(e) } }
     failed
 }
 

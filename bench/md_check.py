@@ -148,6 +148,7 @@ def letters(text): return re.sub(r"[\W_]+", "", text)
 PLAIN = re.compile(r"\x1b\[[0-9;]*m")
 
 def terminal(texts):
+    check("terminal", "a table without a word", run([OURS, "--gfm", "--no-color"], "| |\n|-|\n").startswith("status"), False)
     def work(pair):
         text, wide = pair
         return wide, run([OURS, "--width", str(wide)], text), run([OURS, "--no-color", "--width", str(wide)], text), run([CMARK, "--unsafe", "-t", "xml"], text), run([CMARK, "--unsafe"], text), run([OURS, "--html", "--unsafe-html"], text)

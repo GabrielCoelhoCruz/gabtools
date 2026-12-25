@@ -12,13 +12,13 @@ pub struct Command { line: str, words: Vec<str> }
 pub fn needs_shell(line: str) -> bool {
     for i in 0..line.len() { if "|&;<>()$$`\\\"'*?[]{}#~=%!\n".contains(line[i..i + 1]) { return true } }
     // Words that only a shell knows.
-    let first = line.trim().split(" ")
+    let first = line.trim().replace("\t", " ").split(" ")
     first[0] is "" | "exit" | "cd" | "." | "source" | "eval" | "exec" | "export" | "ulimit" | "umask" | "set" | "alias" | "command" | "type" | "wait"
 }
 
 pub fn command_of(line: str, shell: bool) -> Command {
     if shell { return Command { line: line.clone(), words: ["/bin/sh", "-c", line.clone()] } }
-    Command { line: line.clone(), words: [w.clone() for w in line.split(" ") if w != ""] }
+    Command { line: line.clone(), words: [w.clone() for w in line.replace("\t", " ").split(" ") if w != ""] }
 }
 
 /// Runs a command to its end, without input, and throws away what it prints. `None` says that it can't be started.

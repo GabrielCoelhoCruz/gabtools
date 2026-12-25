@@ -171,7 +171,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
             std.sys.Stdio.eprintln("race: ${what}")
             status
         }
-        std.sys.IoError { .. } => 2
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("race: cannot write ${path}")
+            2
+        }
         u => cli.report(u),
     }
 }
