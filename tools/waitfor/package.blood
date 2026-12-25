@@ -1,0 +1,7 @@
+Package {
+    name: "waitfor"
+    version: "0.1.0"
+    entry: "waitfor.main"
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
+}

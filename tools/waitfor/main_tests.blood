@@ -1,0 +1,75 @@
+namespace waitfor
+
+priv fn matcher(pattern: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile("(?m)(?:${pattern})", regex.CompileOptions { budget: .Runtime })? }
+
+/// The line found once all pieces are in, or 0.
+priv fn line_in(pieces: Vec<str>, pattern: str) -> u64 fails { regex.Refused } {
+    let m = matcher(pattern)?
+    let r = Reader.new()
+    for p in pieces { if r.feed(p, m) is .Some(hit) { return hit.0 } }
+    0
+}
+
+test "a line is found with its number, also when it is written in parts" {
+    assert line_in(["one\ntwo\n", "three\nDONE\n"], "DONE")? == 4
+    assert line_in(["one\nDO", "NE\n"], "DONE")? == 2
+    assert line_in(["one\nDO", "NE"], "^DONE$")? == 2
+    assert line_in(["one\n", "two\n"], "DONE")? == 0
+}
+
+test "a match doesn't run over a line's end" {
+    assert line_in(["a\n", "b\na b\n"], "a\\s+b")? == 3
+    assert line_in(["a\nb\na b\n"], "a\\s+b")? == 3
+}
+
+test "of a progress bar only the last state is shown" {
+    assert shown("10%\r50%\r100%") == "100%"
+    assert shown("done\r") == "done"
+    assert shown("") == ""
+}
+
+test "the last lines" {
+    assert last_lines("a\nb\nc\n", 2) == "b\nc\n"
+    assert last_lines("a\nb\nc", 2) == "b\nc\n"
+    assert last_lines("a\n", 5) == "a\n"
+    assert last_lines("a\n\nb\n", 2) == "\nb\n"
+    assert last_lines("", 5) == ""
+    assert last_lines("a\n", 0) == ""
+}
+
+const LIST: str = "    1     0 Ss   /sbin/launchd\n  10     1 S+   zsh -c vitest run > log & waitfor -p vitest\n  11    10 S+   waitfor -p vitest\n  12    10 R+   node vitest run\n  13    12 Z    node vitest worker\n  20     1 S    zsh -c waitfor -p vitest\n  30     1 S    tail vitest.log\n"
+
+test "the shells above, others that wait and ended processes don't count" {
+    assert matching(LIST, "vitest", 11) == [12u64, 30u64]
+    assert matching(LIST, "node vitest", 11) == [12u64]
+    assert matching(LIST, "jest", 11).is_empty()
+}
+
+test "a shell above doesn't count even without the word waitfor" {
+    assert matching(" 5 1 S sh run-vitest.sh\n 6 5 S w\n 7 5 S vitest\n", "vitest", 6) == [7u64]
+}
+
+test "a number is a PID" {
+    assert matching(LIST, "12", 11) == [12u64]
+    assert matching(LIST, "13", 11).is_empty()
+    assert matching(LIST, "99", 11).is_empty()
+}
+
+test "what the words ask for" {
+    assert read_goal(["DONE", "log"], "", "") is .Some(.Text { .. })
+    assert read_goal(["log"], "", "vitest") is .Some(.File { .. })
+    assert read_goal([":3000"], "", "") is .Some(.Port { port: 3000 })
+    assert read_goal([], "true", "") is .Some(.Command { .. })
+    assert read_goal([], "", "vitest") is .Some(.End)
+    assert read_goal([], "", "") is .None
+    assert read_goal([":0"], "", "") is .None
+    assert read_goal([":70000"], "", "") is .None
+    assert read_goal(["a", "b", "c"], "", "") is .None
+    assert read_goal(["log"], "true", "") is .None
+}
+
+test "commands are tried less often the longer it takes" {
+    assert pause_after(0) == 200_000_000
+    assert pause_after(20_000_000_000) == 2_000_000_000
+    assert pause_after(500_000_000_000) == 5_000_000_000
+}
