@@ -22,7 +22,7 @@ pub fn is_secret(path: str) -> bool {
     if name.ends_with(".example") || name.ends_with(".sample") || name.ends_with(".pub") { return false }
     if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") || name == ".npmrc" || name == ".netrc" { return true }
     for end in [".pem", ".key", ".p8", ".p12", ".pfx", ".keystore", ".jks"] { if name.ends_with(end) { return true } }
-    name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("credentials") || name.starts_with("secrets.")
+    name.starts_with("id_rsa") || name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") || name.starts_with("id_dsa") || name.starts_with("credentials") || name.starts_with("secrets.")
 }
 
 /// One word for a POSIX shell.
