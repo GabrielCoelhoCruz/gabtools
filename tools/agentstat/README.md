@@ -5,8 +5,11 @@ Counts tool calls, tool errors and skills in Claude Code transcripts, by tool, p
 ```sh
 agentstat                 # your Claude Code history
 agentstat --top 0 DIR     # every row, for one folder or file
+agentstat -w              # how long the agents waited, by tool and by shell command
 ```
 
 A call copied into a resumed session counts once.
+
+A wait runs from the call to its answer, so it includes a permission prompt and calls that ran before it in the same step. Of a shell command only the program and its subcommand are shown.
 
 Part of [gabtools](../../README.md).
