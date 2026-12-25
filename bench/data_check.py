@@ -99,7 +99,7 @@ def one_table(rows, how):
     tabs = run("gabcsv", *flags, "to-tsv", data=data)[0]
     check("gabcsv", "to-tsv, " + name, read(tabs, "\t"), rows)
     check("gabcsv", "from-tsv, " + name, read(run("gabcsv", "from-tsv", data=tabs)[0]), rows)
-    check("gabcsv", "headers, " + name, len(run("gabcsv", *flags, "headers", data=data)[0]) > 0, True)
+    check("gabcsv", "headers, " + name, run("gabcsv", *flags, "headers", data=data)[0].decode(), "".join("%d\t%s\n" % (i + 1, h) for i, h in enumerate(head)))
     check("gabcsv", "-H count, " + name, run("gabcsv", *flags, "-H", "count", data=data)[0], b"%d\n" % len(rows))
     check("gabcsv", "-H select, " + name, table("-H", "select", str(c + 1)), [[r[c]] for r in rows])
 
@@ -124,6 +124,8 @@ def check_gabcsv():
                 check("gabcsv", "%s is refused by %s" % (why, words[0]), (out, status, "at byte" in err), (b"", 2, True))
     for text in [b'[{"a":[1]}]', b'[1]', b'[{"a":1}', b'{"a":1}x']: check("gabcsv", "from-json of %r is refused" % text, run("gabcsv", "from-json", data=text)[:2], (b"", 2))
     check("gabcsv", "from-json with other keys", run("gabcsv", "from-json", data=b'{"a":1,"b":null}\n{"c":true,"a":"x,y"}')[0], b'a,b,c\n1,,\n"x,y",,true\n')
+    for data, rows in [(b"a\n1\n\r", 1), (b"a\n1\n2\r", 2), (b"a\n1\n\r\n", 1)]: check("gabcsv", "count of %r" % data, run("gabcsv", "count", data=data)[0], b"%d\n" % rows)
+    check("gabcsv", "a sum beyond all numbers", b"sum     inf\n" in run("gabcsv", "stats", "a", data=b"a\n1e308\n1e308\n")[0], True)
     check("gabcsv", "two columns with one name", run("gabcsv", "select", "a", data=b"a,a\n1,2\n")[1], 2)
 
 # loc

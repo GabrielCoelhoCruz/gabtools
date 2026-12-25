@@ -336,7 +336,7 @@ priv fn Screen.row(mut s: Screen, firsts: Vec<u64>, lines: u64, wides: Vec<u64>,
             s.flow.out.push_bytes(s.cell.out.view_range(from, e.to))
             if k < columns - 1 { for _i in left..spare { s.flow.out.push_byte(' ') } }
         }
-        while s.flow.out.byte(s.flow.out.len() - 1) == ' ' { s.flow.out.truncate(s.flow.out.len() - 1) }
+        while s.flow.out.len() > 0 && s.flow.out.byte(s.flow.out.len() - 1) == ' ' { s.flow.out.truncate(s.flow.out.len() - 1) }
         s.flow.finish()
         line += 1
     }

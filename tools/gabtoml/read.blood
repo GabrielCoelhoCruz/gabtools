@@ -515,7 +515,7 @@ priv fn Reader.number(mut r: Reader, d: [u8], from: u64) -> u64 fails { Bad } {
 /// Reads `d[from..end]`, which no longer number, date or word goes beyond, except for a time behind a date.
 priv fn Reader.odd_number(mut r: Reader, d: [u8], from: u64, end: u64) -> u64 fails { Bad } {
     let w = d[from..end]
-    if (w.len() > 4 && w[4] == '-') || (w.len() > 2 && w[2] == ':') {
+    if (w.len() > 4 && w[4] == '-' && is_digit(w[3])) || (w.len() > 2 && w[2] == ':') {
         let to = end
         if w.len() == 10 && byte_at(d, end) == ' ' && is_digit(byte_at(d, end + 1)) {
             to += 1
@@ -748,7 +748,7 @@ priv fn first_wrong(d: [u8], from: u64, to: u64) -> u64 {
     while at < to {
         let next: Option<u64> = try std.bytes.utf8_step(d[..to], at)
         let .Some(n) = next else { return at }
-        at = if n > at { n } else { at + n }
+        at += n
     }
     at
 }

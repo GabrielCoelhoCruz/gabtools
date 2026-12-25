@@ -5,6 +5,11 @@ pub const LARGE: u64 = 262_144
 
 /// The whole of a file. A large one is mapped, so that workers read it side by side and nothing is copied.
 pub fn open(path: str) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    // Behind the opening the library no longer knows the name.
+    try { open_whole(path)? } catch { e => fail e.with_path(path) }
+}
+
+priv fn open_whole(path: str) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.stat_fd(fd)?

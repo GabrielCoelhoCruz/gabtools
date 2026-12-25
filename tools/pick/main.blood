@@ -145,7 +145,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("pick"), "pick 0.1.0"), WORDS)
         let args = cli.Command.decode<Args>(cli.matches(move spec, std.os.args())?, cli.ROOT_CMD)?
         if args.words.is_empty() || args.words.len() > 2 || (args.case && args.ignore_case) {
-            std.sys.Stdio.eprintln(if args.case { "pick: -i and -c exclude each other" } else { "pick: name a query and at most one file. See pick --help" })
+            std.sys.Stdio.eprintln(if args.case && args.ignore_case { "pick: -i and -c exclude each other" } else { "pick: name a query and at most one file. See pick --help" })
             return 2
         }
         let query = parse(args.words[0], args.exact, if args.case { .Respect } else if args.ignore_case { .Ignore } else { .Smart })

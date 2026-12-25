@@ -413,7 +413,7 @@ pub fn print_all(trees: Vec<Tree>, pieces: Vec<Piece>) needs { std.sys.Stdio, st
         o.flush()?
         return
     }
-    std.sys.Stdio.write_out("{")?
+    if !std.sys.Stdio.write_out_or_broken_pipe("{")? { return }
     let done: std.sync.Channel<(u64, Out)> = std.sync.Channel.unbounded()
     // Room for a few texts goes round, so that nobody runs far ahead.
     let room: std.sync.Channel<Out> = std.sync.Channel.unbounded()

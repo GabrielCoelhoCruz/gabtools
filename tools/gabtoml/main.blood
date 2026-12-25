@@ -207,8 +207,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let all = std.os.args()
         for w in all {
             if w == "--" { break }
-            if w == "-h" || w == "--help" { std.sys.Stdio.write_out(HELP)?; std.sys.Stdio.write_out("\n")?; return 0 }
-            if w == "--version" { std.sys.Stdio.write_out("gabtoml 0.1.0\n")?; return 0 }
+            if w == "-h" || w == "--help" { let _ = std.sys.Stdio.write_out_or_broken_pipe("${HELP}\n")?; return 0 }
+            if w == "--version" { let _ = std.sys.Stdio.write_out_or_broken_pipe("gabtoml 0.1.0\n")?; return 0 }
         }
         let a = args_of(all)?
         provide { std.os.Libc, std.tasks.PoolTasks } { run(a)? }

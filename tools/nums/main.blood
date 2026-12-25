@@ -111,7 +111,8 @@ pub fn report(move r: Read) -> str {
         lost += if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum }
         sum = t
     }
-    sum += lost
+    // Behind an infinite sum there is nothing to add, only inf - inf.
+    if sum.is_finite() { sum += lost }
     let mean = sum / n
     let spread: f64 = 0.0
     for x in v { spread += (x - mean) * (x - mean) }
