@@ -6,6 +6,9 @@ from pathlib import Path
 GSH = str(Path(__file__).resolve().parent.parent/'bin/gsh'); BASH = shutil.which('bash')
 SAME = r'''
 echo hi; echo "a  b"   c 'd "e"' f\ g
+x='a1b22c333 [d] e-f'; for p in '[0-9]' '[!0-9]' '[[:digit:]]*' '?[0-9]' '*[0-9]' '[]]' '[a-c]*[1-3]' '[0-9][0-9]*[0-9]' '?*' '*?' '[a-c' 'b*3*[' '\[*\]'; do echo "[${x/$p/<>}] [${x//$p/_}] [${x/#$p/_}] [${x/%$p/_}] [${x#$p}] [${x##$p}] [${x%$p}] [${x%%$p}]"; done
+x='aé1€b2'; for p in '[0-9]' '[!0-9]' '?[0-9]' '*[0-9]' '[é]*' '?*[0-9]'; do echo "[${x//$p/_}] [${x#$p}] [${x##$p}] [${x%$p}] [${x%%$p}]"; done; echo ${#x} ${x:1:2} ${x:3} ${x: -2:1}
+x=abcdef; echo "[${x:0:2}] [${x:6}] [${x:7}] [${x:2:0}] [${x: -3:2}] [${x: -9}]"; set -- a 'b c' d e; shift; echo $# "$1"; shift 2; echo $# "$1"; shift 3; echo $? $#; shift; echo $? $#
 x=1; y="$x 2"; echo $y "$y" ${y} ${#y} ${z:-none} ${z-none} "${z:-a b}" '$x'
 e=; echo "[${e:-x}]" "[${e-x}]" [$e] ["$e"]
 a='1  2   3'; for i in $a; do echo "<$i>"; done; for i in "$a"; do echo "<$i>"; done

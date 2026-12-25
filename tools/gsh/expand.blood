@@ -290,7 +290,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
     match op {
         .Plain => ()
         .Count => {
-            let n = if many { list.len() } else { list[0].char_count() }
+            let n = if many { list.len() } else { letters(list[0]) }
             return add_value(mut sh, mut f, "${n}", quoted)
         }
         .Then => {
@@ -374,8 +374,8 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
     let from = work_out(mut sh, code, sums[0], fds)?
     let count: Option<i64> = if sums.len() > 1 { .Some(work_out(mut sh, code, sums[1], fds)?) } else { .None }
     if !many {
-        let text = list[0].clone()
-        let total = text.char_count().to_i64()
+        let text = std.mem.take(mut list[0])
+        let total = letters(text).to_i64()
         if from < 0 { from += total }
         if from < 0 || from > total {
             list[0] = ""
@@ -383,8 +383,10 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
         }
         let to = if count is .Some(n) { if n < 0 { total + n } else if n > total - from { total } else { from + n } } else { total }
         if to < from { wrong(mut sh, fds, "`${count ?? 0}`: the end is before the start")? }
-        let a = byte_at(text, from.to_u64())
-        let b = byte_at(text, to.to_u64())
+        // Where each character is one byte, places need no counting.
+        let single = total.to_u64() == text.len()
+        let a = if single { from.to_u64() } else { byte_at(text, from.to_u64()) }
+        let b = if single { to.to_u64() } else { byte_at(text, to.to_u64()) }
         list[0] = text[a..b].clone()
         return ()
     }
@@ -422,6 +424,9 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
     }
     list = out
 }
+
+/// How many characters a text has.
+priv fn letters(text: str) -> u64 { if std.bytes.is_ascii(text) { text.len() } else { text.char_count() } }
 
 /// Where a character starts.
 priv fn byte_at(text: str, n: u64) -> u64 {

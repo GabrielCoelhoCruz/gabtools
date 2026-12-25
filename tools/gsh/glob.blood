@@ -64,6 +64,32 @@ priv fn one_matches(pattern: [u8], p: u64, name: [u8], n: u64) -> Option<(u64, u
     if pattern[at] == name[n] { .Some((at + 1, n + 1)) } else { .None }
 }
 
+/// Where the pattern goes on behind its piece at `p`, which is no star. As in `one_matches`.
+priv fn piece_end(pattern: [u8], p: u64) -> u64 {
+    if pattern[p] == '[' {
+        let i = p + 1
+        if i < pattern.len() && (pattern[i] == '!' || pattern[i] == '^') { i += 1 }
+        let first = i
+        while i < pattern.len() && (pattern[i] != ']' || i == first) {
+            if pattern[i] == '[' && i + 1 < pattern.len() && pattern[i + 1] == ':' {
+                let end = std.bytes.find(pattern, i + 2, pattern.len(), ":]")
+                if end < pattern.len() {
+                    i = end + 2
+                    continue
+                }
+            }
+            if pattern[i] == '\\' && i + 1 < pattern.len() { i += 1 }
+            i += char_len(pattern[i])
+            if i + 1 < pattern.len() && pattern[i] == '-' && pattern[i + 1] != ']' {
+                i += if pattern[i + 1] == '\\' && i + 2 < pattern.len() { 2 } else { 1 }
+                i += char_len(pattern[i])
+            }
+        }
+        if i < pattern.len() { return i + 1 }
+    }
+    if pattern[p] == '\\' && p + 1 < pattern.len() { p + 2 } else { p + 1 }
+}
+
 /// The character at a place, as a number.
 priv fn char_at(d: [u8], i: u64) -> u64 {
     let x: u64 = 0
@@ -177,6 +203,80 @@ priv fn find_last(d: [u8], needle: [u8]) -> Option<u64> {
     .None
 }
 
+/// A pattern taken apart at its stars. In a text of ASCII each piece between them takes one byte, so where a run of
+/// pieces can stand is settled without trying every end of the text.
+priv struct Runs { runs: Vec<Vec<u64>> }
+
+/// Whether `Runs` can do it. A long pattern full of [ without an end would be searched for one again and again.
+priv fn can_part(pattern: [u8], text: [u8]) -> bool { pattern.len() <= 256 && std.bytes.is_ascii(text) }
+
+priv fn Runs.of(pattern: [u8]) -> Runs {
+    let runs: Vec<Vec<u64>> = [[]]
+    let p: u64 = 0
+    while p < pattern.len() {
+        if pattern[p] == '*' {
+            runs.push([])
+            p += 1
+            continue
+        }
+        runs[runs.len() - 1].push(p)
+        p = piece_end(pattern, p)
+    }
+    Runs { runs }
+}
+
+/// Whether run `k` stands at `at`, which leaves room for it.
+priv fn Runs.fit(r: Runs, k: u64, pattern: [u8], text: [u8], at: u64) -> bool {
+    for i in 0..r.runs[k].len() { if one_matches(pattern, r.runs[k][i], text, at + i) is .None { return false } }
+    true
+}
+
+/// The first or last place in `text[from..to]` where run `k` stands, or none.
+priv fn Runs.find(r: Runs, k: u64, pattern: [u8], text: [u8], from: u64, to: u64, last: bool) -> Option<u64> {
+    let n = r.runs[k].len()
+    if from + n > to { return .None }
+    for i in 0..to - n - from + 1 {
+        let at = if last { to - n - i } else { from + i }
+        if r.fit(k, pattern, text, at) { return .Some(at) }
+    }
+    .None
+}
+
+/// What `head_end` looks for from `from` on, and whether nothing can fit further back either.
+priv fn Runs.head(r: Runs, pattern: [u8], text: [u8], from: u64, long: bool) -> (Option<u64>, bool) {
+    let n = r.runs[0].len()
+    if from + n > text.len() { return (.None, true) }
+    if !r.fit(0, pattern, text, from) { return (.None, false) }
+    let at = from + n
+    let last = r.runs.len() - 1
+    if last == 0 { return (.Some(at), false) }
+    for k in 1..last {
+        let .Some(there) = r.find(k, pattern, text, at, text.len(), false) else { return (.None, true) }
+        at = there + r.runs[k].len()
+    }
+    if r.runs[last].is_empty() { return (.Some(if long { text.len() } else { at }), false) }
+    let .Some(there) = r.find(last, pattern, text, at, text.len(), long) else { return (.None, true) }
+    (.Some(there + r.runs[last].len()), false)
+}
+
+/// What `tail_start` looks for.
+priv fn Runs.tail(r: Runs, pattern: [u8], text: [u8], long: bool) -> Option<u64> {
+    let last = r.runs.len() - 1
+    let n = r.runs[last].len()
+    if n > text.len() { return .None }
+    let to = text.len() - n
+    if !r.fit(last, pattern, text, to) { return .None }
+    if last == 0 { return .Some(to) }
+    let k = last - 1
+    while k > 0 {
+        let .Some(there) = r.find(k, pattern, text, 0, to, true) else { return .None }
+        to = there
+        k -= 1
+    }
+    if r.runs[0].is_empty() { return .Some(if long { 0 } else { to }) }
+    r.find(0, pattern, text, 0, to, !long)
+}
+
 /// Where the shortest or longest piece at the start ends that fits, or none.
 priv fn head_end(text: [u8], pattern: [u8], long: bool) -> Option<u64> {
     // The commonest: ${x#*/} and ${x##*/}.
@@ -197,6 +297,7 @@ priv fn head_end(text: [u8], pattern: [u8], long: bool) -> Option<u64> {
         }
         return last
     }
+    if can_part(pattern, text) { return Runs.of(pattern).head(pattern, text, 0, long).0 }
     for k in 0..text.len() + 1 {
         let end = if long { text.len() - k } else { k }
         if starts_char(text, end) && matches(pattern, text[0..end]) { return .Some(end) }
@@ -225,6 +326,7 @@ priv fn tail_start(text: [u8], pattern: [u8], long: bool) -> Option<u64> {
         }
         return last
     }
+    if can_part(pattern, text) { return Runs.of(pattern).tail(pattern, text, long) }
     for k in 0..text.len() + 1 {
         let from = if long { k } else { text.len() - k }
         if starts_char(text, from) && matches(pattern, text[from..text.len()]) { return .Some(from) }
@@ -262,6 +364,7 @@ priv fn replace_in(op: Op, text: [u8], pattern: [u8], new: [u8]) -> str {
         return std.text.from_utf8_lossy(out)
     }
     let plain = unpatterned(pattern)
+    let runs: Option<Runs> = if plain is .None && can_part(pattern, text) { .Some(Runs.of(pattern)) } else { .None }
     let at: u64 = 0
     while at < text.len() {
         let from = at
@@ -269,6 +372,15 @@ priv fn replace_in(op: Op, text: [u8], pattern: [u8], new: [u8]) -> str {
         if plain is .Some(p) {
             from = std.bytes.find(text, at, text.len(), p)
             if from < text.len() { found = .Some(p.len()) }
+        } else if runs is .Some(r) {
+            while from < text.len() {
+                let (end, over) = r.head(pattern, text, from, true)
+                if end is .Some(e) && e > from {
+                    found = .Some(e - from)
+                    break
+                }
+                from = if over { text.len() } else { from + 1 }
+            }
         } else { while from < text.len() {
             if starts_char(text, from) && head_end(text[from..text.len()], pattern, true) is .Some(n) && n > 0 {
                 found = .Some(n)
