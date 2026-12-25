@@ -38,6 +38,11 @@ test "only lines that don't depend on each other are worked on in pieces" {
     assert !read("/a/,/b/d")?.alone
     assert !read("x; G")?.alone
     assert !read("5q")?.alone
+    assert read("w /dev/stdout")?.alone
+    // With -i, what w prints doesn't go where the lines go.
+    assert !read_script("w /dev/stdout", Settings { in_place: true })?.alone
+    assert !read_script("s/a/b/w /dev/stdout", Settings { in_place: true })?.alone
+    assert read_script("s/a/b/", Settings { in_place: true })?.alone
 }
 
 test "commands" {

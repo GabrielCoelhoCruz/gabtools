@@ -114,7 +114,10 @@ priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Env, std.s
         let _ = c.files.remove(0) ?? ""
         c.add(script)
     }
-    if c.in_place { c.settings.separate = true }
+    if c.in_place {
+        c.settings.separate = true
+        c.settings.in_place = true
+    }
     c
 }
 

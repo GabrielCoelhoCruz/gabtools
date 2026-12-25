@@ -118,6 +118,9 @@ FIXED = [([*a[:-1], a[-1]] if isinstance(a, list) else [a], [DATA], False) for a
     'BEGIN{print 1/0}', 'BEGIN{print 1%0}', '{print $(-1)}', 'BEGIN{printf "%d %d\\n", 1}', 'BEGIN{print substr("a"}', 'BEGIN{x[1]=1; x=2}', 'BEGIN{f(1)}', '{print', 'BEGIN{print "abc}', 'BEGIN{if}', '/(/', 'BEGIN{getline x < "/nonexistent/f"; print (getline x < "/nonexistent/f")}', 'BEGIN{print > "/nonexistent/f"}', 'BEGIN{return 1}', 'function f(a){a=1}BEGIN{f[1]=2}')]
 FIXED += [(a, [DATA, 'x y\nz\n'], False) for a in (['{print (FILENAME != ""), FNR, NR}'], ['FNR==NR{a[$1];next}{print ($1 in a)}'], ['END{print NR, FNR, $0}'], ['{nextfile}END{print NR}'], ['FNR==1{print "new"}'])]
 FIXED += [(['-F' + f, '{print $1; print $2; print NF}'], ['a:b|c t.d  e,f\n:x\n::\n\n|\n'], False) for f in (':', '|', 't', '.', ' ', ',', '[:|]', '\\|', '::', '\\t')] + [(['-v', 'x=a\\nb', 'BEGIN{print x}'], [''], False), (['BEGIN{print ARGC, ARGV[1]}', 'q=1'], [], True), (['{print q}'], ['a\n'], False)]
+# Files large enough to be worked on in pieces.
+KEYS = [''.join(f'k{i*m} x\n' for i in range(60_000)) for m in (1, 2)]
+FIXED += [([a], KEYS, False) for a in ('FNR==NR{a[$1];next}($1 in a)', '!($1 in a){c++} {a[$1]} END{print c}', '$1 in s{print;next}{s[$1]}', 'function f(k){return k in a} FNR==NR{a[$1];next} f($1)')]
 APART = {'macOS': [], 'gawk': ['{print|"sort"}END{print "end"}', '-Ft'], 'mawk': ['{print|"sort"}END{print "end"}', '-Ft', 'BEGIN{print 1/0}', 'BEGIN{print 1%0}', '1e20', '2**3', 'd\\/e']}[KIND]
 FIXED = [c for c in FIXED if not any(x in a for x in APART for a in c[0])]
 CASES = FIXED + [random_case(i) for i in range(N)]
