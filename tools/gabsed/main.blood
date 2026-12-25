@@ -153,6 +153,8 @@ pub fn is_wide() -> bool needs { std.sys.Env } {
 
 /// One file with its own line numbers. What comes out goes to standard output, or into the file.
 priv fn run_file(s: Script, mut m: Machine, path: str, c: Call) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    // With -i a - can only be a file of that name.
+    if path == "-" && !c.in_place { return run_piped(s, mut m)? }
     let text = lines.open(path)?
     defer lines.close(move text)
     let d = text.view_of()
@@ -164,12 +166,10 @@ priv fn run_file(s: Script, mut m: Machine, path: str, c: Call) needs { std.sys.
         m.open = o.open
         m.closed = o.closed
     } else {
-        for k in 0..m.spans.len() { m.spans[k] = Span { on: false, until: 0 } }
+        m.renew(path)
         m.keep = c.in_place
-        m.line = 0
         m.at = 0
         m.end = d.len()
-        m.name = path.clone()
         if !m.run_range(s, d)? { let _ = m.run(s, d)? }
         if c.in_place {
             m.open = false
@@ -177,6 +177,23 @@ priv fn run_file(s: Script, mut m: Machine, path: str, c: Call) needs { std.sys.
         }
     }
     if kept.on { save(path, c.suffix, kept.text.view_of())? }
+}
+
+/// Standard input with its own line numbers, as it comes.
+priv fn run_piped(s: Script, mut m: Machine) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if s.alone && !s.asks_last {
+        m.flush()?
+        let o = Out { open: m.open, closed: m.closed, line: 0 }
+        run_input(s, mut o)?
+        m.open = o.open
+        m.closed = o.closed
+        return
+    }
+    m.renew("-")
+    m.fed = true
+    m.feed.input = true
+    let _ = m.run(s, "")?
+    m.fed = false
 }
 
 /// Puts `text` in place of a file in one step and keeps who may read it.
@@ -274,11 +291,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let args = std.os.args()
         for a in args {
             if a == "--help" {
-                std.sys.Stdio.write_out(HELP)?
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(HELP)?
                 return 0
             }
             if a == "--version" {
-                std.sys.Stdio.write_out("gabsed 0.1.0\n")?
+                let _ = std.sys.Stdio.write_out_or_broken_pipe("gabsed 0.1.0\n")?
                 return 0
             }
         }

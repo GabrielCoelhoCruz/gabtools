@@ -254,6 +254,22 @@ priv fn Machine.close_line(mut m: Machine, mark: u8) {
     }
 }
 
+/// Writes the text of `i` or `c`, which ends as a line does.
+priv fn Machine.put_text(mut m: Machine, text: [u8], mark: u8) {
+    m.out.push_bytes(text[..text.len() - 1])
+    m.out.push_byte(mark)
+}
+
+/// Starts over for a file with line numbers of its own.
+fn Machine.renew(mut m: Machine, name: str) {
+    for k in 0..m.spans.len() { m.spans[k] = Span { on: false, until: 0 } }
+    m.hold.clear()
+    m.hold_cut = 0
+    m.hold_ended = true
+    m.line = 0
+    m.name = name.clone()
+}
+
 /// Writes the line at hand.
 @inline
 priv fn Machine.print(mut m: Machine, d: [u8], mark: u8) {
@@ -399,12 +415,12 @@ priv fn Machine.turn(mut m: Machine, s: Script, d: [u8]) -> Then needs { std.sys
             .Append { .. } | .ReadFile { .. } => m.queue.push(c.act),
             .Insert { text } => {
                 m.close_line(mark)
-                m.out.push_bytes(s.texts[text.to_u64()].view_of())
+                m.put_text(s.texts[text.to_u64()].view_of(), mark)
             }
             .Change { text } => {
                 if c.to is .Always || c.not || !m.goes_on(s, c) {
                     m.close_line(mark)
-                    m.out.push_bytes(s.texts[text.to_u64()].view_of())
+                    m.put_text(s.texts[text.to_u64()].view_of(), mark)
                 }
                 print = false
                 break
@@ -493,16 +509,16 @@ priv fn Machine.turn(mut m: Machine, s: Script, d: [u8]) -> Then needs { std.sys
             .Number => {
                 m.close_line(mark)
                 m.out.push_u64(m.line)
-                m.out.push_byte('\n')
+                m.out.push_byte(mark)
             }
             .Visible { width } => {
                 m.close_line(mark)
-                if m.owned { show(m.own.view_range(m.cut, m.own.len()), width, mut m.out) } else { show(d[m.from..m.to], width, mut m.out) }
+                if m.owned { show(m.own.view_range(m.cut, m.own.len()), width, mark, mut m.out) } else { show(d[m.from..m.to], width, mark, mut m.out) }
             }
             .FileName => {
                 m.close_line(mark)
                 m.out.push_str(m.name)
-                m.out.push_byte('\n')
+                m.out.push_byte(mark)
             }
             .Empty => {
                 m.clear_own()
@@ -542,7 +558,7 @@ priv fn Machine.write_to(mut m: Machine, s: Script, d: [u8], file: u32) needs { 
 }
 
 /// `l`: a line with everything unusual spelled out, `width` columns wide.
-priv fn show(t: [u8], width: u64, mut out: std.bytes.Bytes) {
+priv fn show(t: [u8], width: u64, mark: u8, mut out: std.bytes.Bytes) {
     let column: u64 = 0
     for b in t {
         let name: u8 = match b {
@@ -558,7 +574,8 @@ priv fn show(t: [u8], width: u64, mut out: std.bytes.Bytes) {
         }
         let need: u64 = if name != 0 { 2 } else if b >= 32 && b < 127 { 1 } else { 4 }
         if width > 1 && column + need > width - 1 {
-            out.push_str("\\\n")
+            out.push_byte('\\')
+            out.push_byte(mark)
             column = 0
         }
         column += need
@@ -571,7 +588,8 @@ priv fn show(t: [u8], width: u64, mut out: std.bytes.Bytes) {
             }
         }
     }
-    out.push_str("$$\n")
+    out.push_byte('$')
+    out.push_byte(mark)
 }
 
 /// `y`.
@@ -742,7 +760,7 @@ fn Machine.run_piece(mut m: Machine, s: Script, d: [u8], from: u64, to: u64) nee
     if s.commands.len() == 1 { if s.commands[0].act is .Replace { with } {
         let x = s.replaces[with.to_u64()]
         if s.commands[0].from is .Always && x.nth == 1 && !x.print && x.file is .None && s.rest is .Keep {
-            m.replace_piece(s, d, x, trigger)
+            m.replace_piece(s, d, x, trigger)?
             return
         }
     } }
@@ -780,7 +798,7 @@ fn Machine.run_piece(mut m: Machine, s: Script, d: [u8], from: u64, to: u64) nee
 }
 
 /// A lone `s` over many lines at once.
-priv fn Machine.replace_piece(mut m: Machine, s: Script, d: [u8], x: Replace, trigger: regex.Matcher) {
+priv fn Machine.replace_piece(mut m: Machine, s: Script, d: [u8], x: Replace, trigger: regex.Matcher) fails { std.sys.IoError } {
     let r = s.regexes[x.re.to_u64()]
     let to = m.end
     let whole = d[..to]
@@ -823,6 +841,7 @@ priv fn Machine.replace_piece(mut m: Machine, s: Script, d: [u8], x: Replace, tr
         }
     }
     m.work.lines = false
+    if m.work.lost { fail failed("a pattern has too many ways to match a line") }
     m.out.push_bytes(d[copied..to])
 }
 
@@ -903,9 +922,9 @@ priv fn end_of_line(d: [u8], n: u64) -> u64 {
 @derive(Copy)
 struct Out { open: bool, closed: bool, line: u64 }
 
-priv fn Out.write(mut o: Out, text: std.bytes.Bytes, open: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn Out.write(mut o: Out, text: std.bytes.Bytes, open: bool, mark: u8) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if o.closed || (text.is_empty() && !open) { return }
-    if o.open { o.closed = !std.sys.Stdio.write_out_or_broken_pipe("\n")? }
+    if o.open { o.closed = !std.sys.Stdio.write_out_or_broken_pipe([mark])? }
     if !o.closed { o.closed = !std.sys.Stdio.write_out_or_broken_pipe(text.view_of())? }
     o.open = open
 }
@@ -920,7 +939,17 @@ struct Made { k: u64, text: std.bytes.Bytes, open: bool, failed: Option<std.sys.
 /// output goes there.
 fn run_alone(s: Script, all_of_it: [u8], mut o: Out, mut kept: Kept) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let d = if s.last_line is .Some(n) { all_of_it[..end_of_line(all_of_it, if n > o.line { n - o.line } else { 0 })] } else { all_of_it }
-    let pieces = lines.pieces(d, if s.settings.zero { 1 } else { lines.share(d.len()) })
+    if s.settings.zero {
+        let m = Machine.new(s)
+        m.keep = true
+        m.line = o.line
+        m.end = d.len()
+        let _ = m.run(s, d)?
+        o.line = m.line
+        o.take(s, Made { k: 0, text: std.mem.take(mut m.out), open: m.open, failed: .None }, mut kept)?
+        return
+    }
+    let pieces = lines.pieces(d, lines.share(d.len()))
     let before: Vec<u64> = Vec.filled<u64>(pieces.len(), 0)
     if s.counts {
         let counts = std.tasks.par_map_dynamic(pieces, 1) { p => std.bytes.count_byte(d[p.0..p.1], '\n') }
@@ -930,18 +959,8 @@ fn run_alone(s: Script, all_of_it: [u8], mut o: Out, mut kept: Kept) needs { std
         }
         if d.len() > 0 && d[d.len() - 1] != '\n' { o.line += 1 }
     }
-    if s.settings.zero {
-        let m = Machine.new(s)
-        m.keep = true
-        m.line = o.line
-        m.end = d.len()
-        let _ = m.run(s, d)?
-        o.line = m.line
-        o.take(Made { k: 0, text: std.mem.take(mut m.out), open: false, failed: .None }, mut kept)?
-        return
-    }
     if pieces.len() < 2 {
-        for (from, to) in pieces { o.take(work_on(s, d, from, to, before[0], 0, mut Machine.new(s)), mut kept)? }
+        for (from, to) in pieces { o.take(s, work_on(s, d, from, to, before[0], 0, mut Machine.new(s)), mut kept)? }
         return
     }
     let done: std.sync.Channel<Made> = std.sync.Channel.unbounded()
@@ -961,7 +980,7 @@ fn run_alone(s: Script, all_of_it: [u8], mut o: Out, mut kept: Kept) needs { std
             waiting[k] = .Some(made)
             while next < all && waiting[next] is .Some(_) {
                 let ready = std.mem.take(mut waiting[next])
-                if ready is .Some(x) { if failed is .None { if (try o.take(x, mut kept)) is .Err(e) { failed = .Some(e) } } }
+                if ready is .Some(x) { if failed is .None { if (try o.take(s, x, mut kept)) is .Err(e) { failed = .Some(e) } } }
                 if o.closed { stop.store(true, .Relaxed) }
                 next += 1
             }
@@ -995,11 +1014,11 @@ priv fn work_on(s: Script, d: [u8], from: u64, to: u64, line: u64, k: u64, mut m
     Made { k, text: std.mem.take(mut m.out), open: m.open, failed }
 }
 
-priv fn Out.take(mut o: Out, made: Made, mut kept: Kept) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn Out.take(mut o: Out, s: Script, made: Made, mut kept: Kept) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if made.failed is .Some(e) { fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
     if kept.on {
         kept.text.push_bytes(made.text.view_of())
         return
     }
-    o.write(made.text, made.open)?
+    o.write(made.text, made.open, line_end(s))?
 }
