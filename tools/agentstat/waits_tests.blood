@@ -1,28 +1,56 @@
 namespace agentstat
 
-test "quoted text, comments, substitutions and heredocs never name a command" {
-    assert command_name("export NOTE='aaa; PRIVATE_MARKER here'; git status") == "git status"
-    assert command_name("export NOTE=\"a \\\" ; PRIVATE_MARKER here\"; git status") == "git status"
-    assert command_name("export NOTE=\"$$(echo \"a\"; PRIVATE_MARKER)\"; git status") == "git status"
-    assert command_name("export NOTE=$$(cat <<'E'\nPRIVATE_MARKER ) here\nE\n); git status") == "git status"
-    assert command_name("NOTE=`echo a; PRIVATE_MARKER` git status") == "git status"
-    assert command_name("# it's; PRIVATE_MARKER here\ngit status") == "git status"
-    assert command_name("mkdir -p x <<-\"E\"\nPRIVATE_MARKER here\n\tE\ngit status") == "git status"
-    assert command_name("LIST=(a PRIVATE_MARKER) git status") == "git status"
-    assert command_name("'PRIVATE_MARKER' here") == "(other)"
-    assert command_name("git 'PRIVATE_MARKER' here") == "git"
-    assert command_name("export NOTE='aaa; PRIVATE_MARKER here") == "(other)"
+test "quotes, comments and heredocs don't hide the program after them" {
+    assert command_name("export NOTE='aaa; PRIVATE here'; git status") == "git status"
+    assert command_name("export NOTE=\"a \\\" ; PRIVATE here\"; git status") == "git status"
+    assert command_name("export NOTE=$$'can\\'t; PRIVATE here'; git status") == "git status"
+    assert command_name("# it's; PRIVATE here\ngit status") == "git status"
+    assert command_name("cd . <<123\nPRIVATE here\n123\ngit status") == "git status"
+    assert command_name("cd . <<'EOF'\n\tEOF\nPRIVATE here\nEOF\ngit status") == "git status"
+    assert command_name("mkdir -p x <<-\"E\"\nPRIVATE here\n\tE\ngit status") == "git status"
+    // A shift isn't a heredoc, so it hides nothing.
+    assert command_name("echo $$((1 << 3))\nsleep 5") == "(a pause with sleep)"
+}
+
+test "a program that isn't on the list has no name" {
+    assert command_name("PRIVATE here") == "(other)"
+    assert command_name("./PRIVATE.sh") == "(other)"
+    assert command_name("git PRIVATE") == "git"
+    assert command_name("git 'PRIVATE' here") == "git"
+    assert command_name("") == "(other)"
+}
+
+/// Ways to put text into a command. `@` stands for the text.
+const WAYS: Vec<str> = [
+    "'@'", "$$'can\\'t; @'", "\"@\"", "\"a \\\" @\"", "\"$${x:-\"@\"}\"", "$${x:-@}", "$$(@)", "\"$$(echo \"@\")\"", "`@`", "\\@",
+    "$$(cat <<'E'\n@\nE\n)", "<<123\n@\n123\n", "<<'EOF'\n\tEOF\n@\nEOF\n", "<<-E\n@\n\tE\n", "(@)", "a; @ here", "git @", "\n@ here\n", "# @\n", "'", "\"", "$$'", "<<E\n@",
+]
+
+test "whatever is read wrong, only names from the list are shown" {
+    for first in ["export N=", "", "git ", "echo ", "cd . ", "N=1 ", "sleep ", "env ", "cat <<E\n"] {
+        for outer in WAYS {
+            for inner in WAYS {
+                for last in ["; git status", "\nPRIVATE here", " PRIVATE"] {
+                    let name = command_name("${first}${outer.replace("@", inner.replace("@", "x; PRIVATE here"))}${last}")
+                    assert name == "(other)" || name == "(a pause with sleep)" || (NAMES.any { n => n == name })
+                }
+            }
+        }
+    }
+    assert !(NAMES.any { n => n.contains("PRIVATE") })
 }
 
 test "a pause counts only where a command can stand" {
     assert command_name("echo sleep 123") == "echo"
     assert command_name("echo 'a; sleep 123'") == "echo"
+    assert command_name("echo $$'can\\'t; sleep 123 here'") == "echo"
     assert command_name("cat <<E\nsleep 5\nE") == "cat"
+    assert command_name("cat <<'EOF'\n\tEOF\nsleep 5\nEOF") == "cat"
     assert command_name("grep x log # sleep 5") == "grep"
-    assert command_name("make && sleep 5 && tail log") == "(a pause with sleep)"
-    assert command_name("(sleep 5; tail log)") == "(a pause with sleep)"
-    assert command_name("cat log\nsleep $$N") == "(a pause with sleep)"
-    assert command_name("while true; do /bin/sleep 5; done") == "(a pause with sleep)"
+    for c in ["make && sleep 5 && tail log", "(sleep 5; tail log)", "cat log\nsleep $$N", "while true; do /bin/sleep 5; done", "env sleep 10", "command sleep 12", "env A=b sleep 5", "make & sleep 5"] {
+        assert command_name(c) == "(a pause with sleep)"
+    }
+    assert command_name("command -v git") == "command"
     assert command_name("cd /p && git log 2>&1 | head") == "git log"
 }
 

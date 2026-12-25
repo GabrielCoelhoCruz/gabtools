@@ -10,6 +10,6 @@ agentstat -w              # how long the agents waited, by tool and by shell com
 
 A call copied into a resumed session counts once.
 
-A wait runs from the call to its answer, so it includes a permission prompt and calls that ran before it in the same step. Of a shell command only the program and its subcommand are shown, never text that was quoted. A command that runs `sleep` counts as a pause, but not one that hands a `sleep` in quotes to another shell, such as `ssh`.
+A wait runs from the call to its answer, so it includes a permission prompt and calls that ran before it in the same step. A shell command is shown under its first program, if that is on the list in `shell.blood`, and otherwise as `(other)`. Nothing is ever shown of the command itself, since it can hold secrets. A command that runs `sleep` counts as a pause, but not one that hands a `sleep` in quotes to another shell, such as `ssh`.
 
 Part of [gabtools](../../README.md).

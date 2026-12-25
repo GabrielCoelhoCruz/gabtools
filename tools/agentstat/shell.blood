@@ -1,185 +1,157 @@
-/// Which program a shell command runs, told without ever keeping text that was quoted: it can hold anything.
+/// Which program a shell command runs. The rest of a command can hold anything, so what is shown never comes from it:
+/// `command_name` answers with a name of `NAMES` or with one of two labels. Shell is hard to read right, and this
+/// reads only as much of it as the numbers need. Where it is wrong, time lands in the wrong row, and no text gets out.
 namespace agentstat
 
-/// Quotes and substitutions inside one another deeper than this are given up on.
-const DEEPEST: u64 = 40
+/// The programs, and for some their subcommands, that have a row of their own. All others share one.
+pub const NAMES: Vec<str> = [
+    "7z", "adb", "agent-browser", "agentstat", "apt", "apt-get", "awk", "aws", "az", "base64", "basename", "bash", "bat", "bc", "bh", "bh api",
+    "bh issue", "bh pr", "bh run", "blood", "blood bench", "blood build", "blood check", "blood guide", "blood lint", "blood map", "blood new",
+    "blood pkg", "blood profile", "blood run", "blood show", "blood test", "blood toolchain", "brew", "bun", "bun add", "bun build", "bun install",
+    "bun pm", "bun run", "bun test", "bun x", "bundle", "bunx", "bzip2", "caddy", "cargo", "cargo bench", "cargo build", "cargo check",
+    "cargo clippy", "cargo doc", "cargo fmt", "cargo install", "cargo metadata", "cargo run", "cargo test", "cargo tree", "cargo-nextest", "cat",
+    "chmod", "chown", "clang", "clang-format", "claude", "cmake", "cmp", "codesign", "codex", "column", "comm", "command", "core", "cp", "curl",
+    "cut", "date", "dd", "defaults", "deno", "df", "dif", "diff", "dig", "dirname", "ditto", "docker", "docker build", "docker buildx",
+    "docker compose", "docker cp", "docker exec", "docker images", "docker info", "docker inspect", "docker logs", "docker ps", "docker pull",
+    "docker rm", "docker run", "docker stop", "dotnet", "du", "echo", "env", "eval", "exec", "executor", "exit", "expr", "false", "fd", "fetch",
+    "ffmpeg", "ffprobe", "file", "files", "find", "flock", "flyctl", "fmt", "fold", "gabawk", "gabcat", "gabcsv", "gabjq", "gabmd", "gabsed",
+    "gabsql", "gabtoml", "gcc", "gcloud", "gh", "gh api", "gh auth", "gh cache", "gh issue", "gh label", "gh pr", "gh release", "gh repo", "gh run",
+    "gh search", "gh secret", "gh variable", "gh workflow", "ghlook", "git", "git add", "git am", "git apply", "git archive", "git bisect",
+    "git blame", "git branch", "git bundle", "git cat-file", "git check-ignore", "git checkout", "git cherry-pick", "git clean", "git clone",
+    "git commit", "git config", "git diff", "git fetch", "git for-each-ref", "git grep", "git init", "git log", "git ls-files", "git ls-remote",
+    "git ls-tree", "git merge", "git merge-base", "git merge-tree", "git mv", "git pull", "git push", "git rebase", "git reflog", "git remote",
+    "git reset", "git restore", "git rev-list", "git rev-parse", "git revert", "git rm", "git show", "git stash", "git status", "git submodule",
+    "git switch", "git tag", "git update-ref", "git worktree", "gitleaks", "gitlook", "glow", "go", "go build", "go fmt", "go mod", "go run",
+    "go test", "go vet", "gradle", "grep", "gsh", "gunzip", "gzip", "hdiutil", "head", "helm", "heroku", "hexdump", "hostname", "hyperfine", "id",
+    "img", "install", "ioreg", "java", "jest", "join", "jq", "jslook", "just", "kill", "killall", "kubectl", "launchctl", "ld", "less", "ln", "loc",
+    "lockf", "logger", "look", "ls", "lsof", "magick", "make", "man", "md5", "md5sum", "mdfind", "mdls", "mise", "mktemp", "mongosh", "mv", "mysql",
+    "nc", "netstat", "nice", "ninja", "nl", "nm", "node", "nohup", "npm", "npm ci", "npm exec", "npm i", "npm init", "npm install", "npm pack",
+    "npm publish", "npm run", "npm test", "npm view", "npx", "npx eslint", "npx expo", "npx jest", "npx next", "npx playwright", "npx prettier",
+    "npx tsc", "npx tsx", "npx vitest", "nums", "nvm", "onbox", "op", "open", "openssl", "osascript", "otool", "pandoc", "paste", "patch", "pbcopy",
+    "pbpaste", "perl", "pg_ctl", "pgrep", "php", "pick", "ping", "pip", "pip3", "pkill", "playwright", "plutil", "pmset", "pnpm", "pnpm add",
+    "pnpm build", "pnpm dlx", "pnpm exec", "pnpm i", "pnpm install", "pnpm run", "pnpm test", "poetry", "prettier", "printenv", "printf", "procs",
+    "ps", "psql", "pwd", "pytest", "python", "python3", "race", "read", "readlink", "realpath", "redis-cli", "rename", "rg", "rm", "rmdir", "rsync",
+    "ruby", "ruff", "rustc", "rustfmt", "rustup", "sample", "say", "scp", "screen", "screencapture", "sed", "seq", "sh", "sha256sum", "shasum",
+    "shellcheck", "shrink", "shuf", "sips", "sort", "split", "sqlite3", "ssh", "stat", "strings", "sudo", "supabase", "sw_vers", "swift", "swiftc",
+    "sysctl", "system_profiler", "systemctl", "tail", "tailscale", "tally", "tar", "tee", "terraform", "test", "time", "timeout", "tmux", "top",
+    "touch", "tr", "trash", "tree", "true", "tsc", "type", "ulimit", "umask", "uname", "uniq", "unlink", "unset", "unzip", "uptime", "uv", "uv pip",
+    "uv run", "uv sync", "uv tool", "uv venv", "uvx", "vercel", "vim", "vite", "vitest", "vm_stat", "wait", "waitfor", "watch", "wc", "weigh",
+    "wget", "which", "whoami", "whois", "wrangler", "xargs", "xcodebuild", "xcrun", "xxd", "yarn", "yes", "yq", "yt-dlp", "zip", "zsh", "zstd",
+]
 
-/// The place after a quoted text that starts at `at`, or the end if it is never closed.
-priv fn after_quote(d: [u8], at: u64, depth: u64) -> u64 {
-    let quote = d[at]
+const OTHER: str = "(other)"
+const PAUSE: str = "(a pause with sleep)"
+
+/// The place after a quoted text that starts at `at`. In `"` and in `$'` a backslash can keep a quote from ending it.
+priv fn after_quote(d: [u8], at: u64) -> u64 {
+    let slashes = d[at] == '"' || (at > 0 && d[at - 1] == '$')
     let i = at + 1
-    while i < d.len() {
-        if d[i] == quote { return i + 1 }
-        if d[i] == '\\' && quote != '\'' { i += 2 } else if quote == '"' && d[i] == '$' && i + 1 < d.len() && d[i + 1] == '(' {
-            i = after_brackets(d, i + 1, depth + 1)
-        } else { i += 1 }
-    }
-    d.len()
+    while i < d.len() && d[i] != d[at] { i += if slashes && d[i] == '\\' { 2 } else { 1 } }
+    i + 1
 }
 
-/// The place after the bracket that closes the one at `at`.
-priv fn after_brackets(d: [u8], at: u64, depth: u64) -> u64 {
-    if depth > DEEPEST { return d.len() }
-    let open = d[at]
-    let close: u8 = if open == '(' { ')' } else { '}' }
-    let left: u64 = 1
-    let ends: Vec<str> = []
-    let i = at + 1
-    while i < d.len() {
-        let c = d[i]
-        if c == '\\' { i += 2 } else if c == '\'' || c == '"' || c == '`' { i = after_quote(d, i, depth) } else if c == '\n' { i = after_heredocs(d, i + 1, mut ends) } else if open == '(' && c == '#' && (d[i - 1] == ' ' || d[i - 1] == '\n' || d[i - 1] == '(') { i = std.bytes.find_byte(d, i, d.len(), '\n') } else if open == '(' && starts_heredoc(d, i) { i = read_heredoc(d, i, mut ends) } else {
-            i += 1
-            if c == open { left += 1 }
-            if c == close {
-                left -= 1
-                if left == 0 { return i }
-            }
-        }
-    }
-    d.len()
-}
-
-/// `<<END` and `<<-'END'`, but not `<<<` nor the shift in `1 << 3`.
-priv fn starts_heredoc(d: [u8], at: u64) -> bool {
-    if at + 2 >= d.len() || d[at] != '<' || d[at + 1] != '<' { return false }
+/// The place after the heredoc that `<<` at `at` begins, from the next line on. If its last line never comes it isn't
+/// one, as in `1 << 3`, and the place is where that next line starts.
+priv fn after_heredoc(d: [u8], at: u64, body: u64) -> u64 {
     let i = at + 2
-    while i < d.len() && (d[i] == '-' || d[i] == ' ') { i += 1 }
-    i < d.len() && d[i] != '<' && d[i] != '\n' && !(d[i] >= '0' && d[i] <= '9')
-}
-
-/// Notes the word that ends a heredoc, and answers the place after it.
-priv fn read_heredoc(d: [u8], at: u64, mut ends: Vec<str>) -> u64 {
-    let i = at + 2
-    while i < d.len() && (d[i] == '-' || d[i] == ' ') { i += 1 }
-    let word = std.bytes.Bytes.new()
-    while i < d.len() && !" \t\n;|&()<>".contains(std.text.from_utf8_lossy([d[i]])) {
-        if d[i] != '\'' && d[i] != '"' && d[i] != '\\' { word.push_bytes(d[i..i + 1]) }
+    let tabs = i < d.len() && d[i] == '-'
+    if tabs { i += 1 }
+    while i < d.len() && d[i] == ' ' { i += 1 }
+    let end = std.bytes.Bytes.new()
+    while i < d.len() && !is_break(d[i]) {
+        if d[i] != '\'' && d[i] != '"' && d[i] != '\\' { end.push_bytes(d[i..i + 1]) }
         i += 1
     }
-    ends.push(std.text.from_utf8_lossy(word.view_of()))
-    i
-}
-
-/// The place after the texts of the heredocs that begin at `at`, where a line starts.
-priv fn after_heredocs(d: [u8], at: u64, mut ends: Vec<str>) -> u64 {
-    let i = at
-    for end in ends {
-        while i < d.len() {
-            let stop = std.bytes.find_byte(d, i, d.len(), '\n')
-            let from = i
-            while from < stop && d[from] == '\t' { from += 1 }
-            let over = std.bytes.cmp(d[from..stop], end) is .Equal
-            i = std.num.min(stop + 1, d.len())
-            if over { break }
-        }
+    let line = body
+    while end.len() > 0 && line < d.len() {
+        let stop = std.bytes.find_byte(d, line, d.len(), '\n')
+        while tabs && line < stop && d[line] == '\t' { line += 1 }
+        if std.bytes.cmp(d[line..stop], end.view_of()) is .Equal { return stop + 1 }
+        line = stop + 1
     }
-    ends.clear()
-    i
+    body
 }
 
-/// The words of a command, with `;` for whatever ends one command and starts the next. In place of a quoted text or
-/// a substitution a word only holds a `"`, so no such word can pass for a name.
+/// What ends a word.
+priv fn is_break(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '|' || c == '&' || c == '(' || c == ')' || c == '`' || c == '<' || c == '>' }
+
+/// The words of a command, with `;` wherever another command can start. A `"` stands for each quoted text.
 pub fn words_of(command: str) -> Vec<str> {
     let d: [u8] = command
     let out: Vec<str> = []
-    let ends: Vec<str> = []
+    let docs: Vec<u64> = []
+    let from: u64 = 0
     let word = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < d.len() {
         let c = d[i]
-        let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
-        let last: u8 = if word.len() > 0 { word.view_of()[word.len() - 1] } else { 0 }
-        if c == ' ' || c == '\t' || c == '\r' {
-            push_word(mut out, mut word)
+        from = i
+        i += 1
+        if c == '\\' {
+            // Before a line's end it joins two lines.
+            if i < d.len() && d[i] != '\n' { word.push_bytes("\"") }
             i += 1
-        } else if c == '\n' {
-            push_word(mut out, mut word)
-            out.push(";")
-            i = after_heredocs(d, i + 1, mut ends)
-        } else if c == '\\' {
-            if next != '\n' { word.push_bytes("\"") }
-            i += 2
-        } else if c == '\'' || c == '"' || c == '`' {
+        } else if c == '\'' || c == '"' {
             word.push_bytes("\"")
-            i = after_quote(d, i, 0)
-        } else if (c == '$' || c == '<' || c == '>') && next == '(' || c == '$' && next == '{' {
-            word.push_bytes("\"")
-            i = after_brackets(d, i + 1, 0)
-        } else if c == '(' && last == '=' {
-            // A list, as in `A=(b c)`.
-            word.push_bytes("\"")
-            i = after_brackets(d, i, 0)
+            i = after_quote(d, from)
         } else if c == '#' && word.len() == 0 {
             i = std.bytes.find_byte(d, i, d.len(), '\n')
-        } else if starts_heredoc(d, i) {
-            push_word(mut out, mut word)
-            i = read_heredoc(d, i, mut ends)
-        } else if c == '<' && next == '<' {
-            // `<<<`, and a shift.
-            word.push_bytes("\"")
-            i += if i + 2 < d.len() && d[i + 2] == '<' { 3 } else { 2 }
-        } else if c == ';' || c == '|' || c == ')' || c == '(' || c == '&' && last != '>' && last != '<' && next != '>' {
-            // A name right before a bracket is that of a function being written.
-            if c == '(' && word.len() > 0 { word.push_bytes("\"") }
-            push_word(mut out, mut word)
-            out.push(";")
-            i += 1
-        } else {
-            word.push_bytes(d[i..i + 1])
-            i += 1
+        } else if !is_break(c) { word.push_bytes(d[from..i]) } else {
+            // `2>&1` and `&>` don't end a command.
+            let joined = c == '&' && ((from > 0 && (d[from - 1] == '>' || d[from - 1] == '<')) || (i < d.len() && d[i] == '>'))
+            if word.len() > 0 { out.push(std.text.from_utf8_lossy(word.view_of())) }
+            word = std.bytes.Bytes.new()
+            if c == '<' && i < d.len() && d[i] == '<' {
+                if i + 1 < d.len() && d[i + 1] == '<' { i += 1 } else { docs.push(from) }
+                i += 1
+            } else if c == '<' || c == '>' || joined { out.push("<") } else if c != ' ' && c != '\t' && c != '\r' { out.push(";") }
+            if c == '\n' {
+                for doc in docs { i = after_heredoc(d, doc, i) }
+                docs.clear()
+            }
         }
     }
-    push_word(mut out, mut word)
+    if word.len() > 0 { out.push(std.text.from_utf8_lossy(word.view_of())) }
     out
 }
 
-priv fn push_word(mut out: Vec<str>, mut word: std.bytes.Bytes) {
-    if word.len() == 0 { return }
-    out.push(std.text.from_utf8_lossy(word.view_of()))
-    word = std.bytes.Bytes.new()
-}
-
-priv fn is_name(word: str) -> bool {
-    let d: [u8] = word
-    if d.len() == 0 { return false }
-    for c in d { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':') { return false } }
-    !word.starts_with("-")
-}
-
-/// Whether a word sets a variable, as `A=b` does. Its value may be a secret.
+/// Whether a word sets a variable, as `A=b` does.
 priv fn sets(word: str) -> bool {
     let d: [u8] = word
-    let eq = std.bytes.find_byte(d, 0, d.len(), '=')
-    eq > 0 && eq < d.len() && is_name(word[0..eq])
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == '=' { return i > 0 }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    false
 }
 
-/// The word without the folders before it.
-priv fn program(word: str) -> str {
-    let slash = if std.bytes.rfind_byte(word, '/') is .Some(at) { at + 1 } else { 0 }
-    word[slash..word.len()].clone()
+/// The entry of the list that is this name.
+priv fn listed(name: str) -> Option<str> {
+    for n in NAMES { if n == name { return .Some(n.clone()) } }
+    .None
 }
 
-/// A short name for a shell command: its program, for some with the subcommand. Never more of it. A command that
-/// runs `sleep` somewhere is counted as that, whatever stands around it.
+/// The name for a shell command: its first program, for some with the subcommand. One that runs `sleep` somewhere is a
+/// pause, whatever stands around it.
 pub fn command_name(command: str) -> str {
     let words = words_of(command)
-    let name = ""
+    let name: Option<str> = .None
     let i: u64 = 0
     while i < words.len() {
         let w = words[i]
-        if w == ";" || sets(w) || w is "do" | "then" | "else" | "elif" | "time" | "while" | "until" | "if" | "!" | "{" {
+        let next: str = if i + 1 < words.len() { words[i + 1].clone() } else { ";" }
+        let before = w is "env" | "command" | "nohup" | "exec" && next != ";" && !next.starts_with("-")
+        if before || w == ";" || sets(w) || w is "do" | "then" | "else" | "elif" | "time" | "while" | "until" | "if" | "!" | "{" {
             i += 1
             continue
         }
-        let first = program(w)
-        let more = i + 1 < words.len() && words[i + 1] != ";"
-        if first == "sleep" && more { return "(a pause with sleep)" }
+        let slash = if std.bytes.rfind_byte(w, '/') is .Some(at) { at + 1 } else { 0 }
+        let program = w[slash..w.len()].clone()
+        if program == "sleep" && next != ";" { return PAUSE }
         let around = w is "cd" | "mkdir" | "export" | "set" | "source" | "." | "for" | "done" | "fi" | "esac" | "}"
-        if name == "" && !around {
-            let sub = first is "git" | "gh" | "bh" | "npm" | "pnpm" | "bun" | "npx" | "cargo" | "docker" | "blood" | "go" | "uv"
-            name = if !is_name(first) { "(other)" } else if sub && more && is_name(words[i + 1]) { "${first} ${words[i + 1]}" } else { first }
-        }
+        if name is .None && !around { name = .Some(listed("${program} ${next}") ?? (listed(program) ?? OTHER)) }
         while i < words.len() && words[i] != ";" { i += 1 }
     }
-    if name == "" { "(other)" } else { name }
+    name ?? OTHER
 }
