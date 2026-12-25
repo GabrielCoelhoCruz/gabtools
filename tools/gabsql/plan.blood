@@ -273,7 +273,7 @@ priv fn fill_wants(mut c: Ctx, s: u32, i: u32, mut way: Way) {
         let y = t.columns[k]
         let real = y.aff is .Real
         let other = if real && y.other.kind is .Int { gabsql.real(y.other.i().to_f64()) } else { y.other }
-        let w = Want { field: t.field(k.to_u32()), reg: x.regs[k], real, other }
+        let w = Want { field: t.field(k.to_u32()), reg: x.regs[k], real, other, odd: y.odd }
         if index && way.covers {
             for j in 0..way.parts.len() { if way.parts[j].column.to_u64() == k { w.field = j; break } }
             way.index_wants.push(w)

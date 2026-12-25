@@ -334,7 +334,7 @@ priv fn Binder.name_outs(mut b: Binder, s: u32) fails { Stop } {
             // The column's own name, however the query writes it.
             let (t, i) = b.q.owners[z.a]
             let source = b.q.selects[t].sources[i]
-            if source.row == z.a && (source.table == NONE || b.tables[source.table].id == NONE || is_row_name(b.q.names[z.b])) { b.q.names[z.b].clone() } else if source.row == z.a { b.tables[source.table].columns[b.tables[source.table].id].name.clone() } else {
+            if source.row == z.a && source.table == NONE { b.q.names[z.b].clone() } else if source.row == z.a && b.tables[source.table].id == NONE { "rowid" } else if source.row == z.a { b.tables[source.table].columns[b.tables[source.table].id].name.clone() } else {
                 let k = source.regs.find_index({ r => r == z.a }) ?? 0
                 b.column_name(t, i, k.to_u32())
             }

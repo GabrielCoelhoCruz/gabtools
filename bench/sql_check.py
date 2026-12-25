@@ -24,7 +24,7 @@ SEED = option("--seed", 1)
 ROUNDS = option("--rounds", 12)
 KEEP = "--keep" in args
 if KEEP: args.remove("--keep")
-PARTS = ["written", "queries", "large", "output", "refused", "broken", "logs", "moving"]
+PARTS = ["written", "schemas", "queries", "large", "output", "refused", "broken", "logs", "moving"]
 BIN = args[0] if args and args[0] not in PARTS else os.path.join(HERE, "..", "bin")
 WANTED = [a for a in args if a in PARTS] or PARTS
 TOOL = os.path.join(os.path.abspath(BIN), "gabsql")
@@ -528,6 +528,38 @@ def large():
             ("select max(id), name from people", 1), ("select age, max(score), name from people group by age", 0), ("select strftime('%m', day), count(*) from orders group by 1", 0), ("select sum(id * 9000000000000) from orders", 1), ("select upper(name) || '-' || age from people order by 1, id limit 100", 1), ("select age from people union select count from orders", 0),
         ]: compare(con, file, sql, bool(ordered), loose=indexes or " join " in sql)
     con.close()
+
+def schemas():
+    """Tables whose definition says something about how their rows are stored, and queries that depend on it."""
+    many = "with recursive c(i) as (select 1 union all select i + 1 from c where i < 2000) "
+    lookups = ["select a, b from t where a = 7", "select count(*) from t where a > 1990", "select a from t order by a limit 2", "select a from t order by a desc limit 2"]
+    cases = [("create table t(%s)%s; insert into t %s select i, 'r' || i from c" % (columns, rest, many), lookups) for columns, rest in [
+        ("a integer primary key desc, b", ""), ("a text primary key desc, b", ""), ("a integer, b, primary key(a desc)", ""), ("a integer, b, primary key(a autoincrement)", ""),
+        ("a integer, b, primary key(a desc)", " without rowid"), ("a integer primary key desc, b", " without rowid"), ("a text, b, primary key(a desc)", " without rowid")]]
+    cases += [("create table t(%s, b); insert into t(b) values ('x'), ('y')" % column, ["select * from t"]) for column in ['"id" "integer" primary key', "id [INTEGER] primary key", 'id "int" primary key', "id integer(4) primary key", 'id "INTEGER"(4) primary key', 'id "integer" big primary key']]
+    cases += [("create table t(a); insert into t values (1); alter table t add column b %s default %s" % (kind, value), ["select typeof(b), b from t"]) for kind in ["", "integer", "text", "real"]
+        for value in ["(-5)", "( +7 )", "((5))", "Null", "(Null)", "-'3'", "-9223372036854775808", "(-(5))", "'x'", "-1.5", "true", "x'41'", "('it''s')", "abc", "-'abc'", "-'5 x'", "-x'3132'"]]
+    cases += [("create table t(a, b default (datetime('now'))); insert into t values (1, 2)", ["select * from t"]),
+        ("create table t(a, b collate nocase); insert into t values (1, 'xa'), (null, 'yb'); create index i1 on t(a is null); create index i2 on t(b like 'x%'); create index i3 on t(b collate binary desc, a asc)", ["select * from t", "select * from t where b = 'XA'", "select * from t order by b collate binary desc"]),
+        ("create table t(a primary key, b) without rowid; insert into t values (1, 2); create index i on t(b is null)", ["select * from t"]),
+        ("create table t(a, b); insert into t values (1, 'y'), (1, 'x'), (1, 'y'), (2, 'w'), (2, 'y'), (2, 'y'), (1, 'w'), (2, 'x')", ["select x.a, (select distinct b from t where a = x.a order by b limit 1 offset 2) from t x group by 1", "select x.a, 'w' in (select distinct b from t where a = x.a order by b desc limit 4) from t x group by 1"]),
+        ("create table t(a integer primary key, b); insert into t with recursive c(i) as (select 1 union all select i + 1 from c where i < 60000) select i, case when i > 59990 then 'late' || (i % 20) else 'v' || (i % 3) end from c", ["select count(*) from (select distinct b from t limit 5)", "select count(*) from (select distinct b from t limit 10)", "select count(*) from (select distinct b from t limit 100)"])]
+    for k, (made, queries) in enumerate(cases):
+        file = path("schema%d.db" % k)
+        con = connect(file)
+        con.executescript(made + ";")
+        for sql in queries: check("%s; %s" % (made, sql), run(file, sql)[:2], ("".join("|".join("" if v is None else v.decode() if isinstance(v, bytes) else repr(float("%.15g" % v)) if isinstance(v, float) else str(v) for v in row) + "\n" for row in con.execute(sql)).encode(), 0))
+        con.close()
+    file = path("schema0.db")
+    for sql, said in [("with x as (select 1 as v), a as (with b as (select v from x) select v from b) select v from (with x as (select 2 as v) select v from a)", b"1\n"),
+            ("with x as (select 1 as v), a as (select v from x) select v from (with x as (select 2 as v), b as (select v from a union all select v from x) select v from b)", b"1\n2\n")]: check(sql, run(file, sql)[:2], (said, 0))
+    cut = path("cut.db")
+    con = connect(cut); con.executescript("create table t(a); create index i on t(a); pragma writable_schema = on; update sqlite_schema set sql = 'CREATE INDEX i ON t(' where name = 'i';"); con.close()
+    out, status, err = run(cut, "select * from t")
+    check("a definition that ends too early", (out, status, "trap" in err), (b"", 2, False))
+    for sql in ["with recursive t(n) as (select 1 union all select n + 1 from t where n < 2) select * from t", "with c as (select a from t), t as (select 1 as a) select * from c", "with t as (select a from t) select * from t", "select 1 = not"]:
+        out, status, err = run(file, sql)
+        check("%s is refused" % sql, (out, status, "trap" in err), (b"", 2, False))
 
 def output():
     con, file, tables = new_file("out.db", 60)
