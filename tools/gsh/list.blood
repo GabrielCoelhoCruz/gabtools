@@ -16,8 +16,11 @@ priv fn list_of(move texts: Vec<str>) -> List {
     List { straight: cells.len(), gaps: 0, cells }
 }
 
+/// The number of the last one, or -1.
+priv fn last_of(l: List) -> i64 { if l.cells.is_empty() { -1 } else { l.cells[l.cells.len() - 1].at } }
+
 /// The number behind the last one.
-priv fn end_of(l: List) -> i64 { if l.cells.is_empty() { 0 } else { l.cells[l.cells.len() - 1].at + 1 } }
+priv fn end_of(l: List) -> i64 { if l.cells.is_empty() { 0 } else { l.cells[l.cells.len() - 1].at.checked_add(1) ?? std.i64.MAX } }
 
 /// Where an element is or would be.
 priv fn place_in(l: List, n: i64) -> u64 {

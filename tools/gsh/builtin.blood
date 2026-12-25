@@ -272,6 +272,17 @@ priv fn status_word(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World
     (n & 255).to_u8()
 }
 
+/// Whether each folder that a .. leaves is there. The short path would hide one that isn't.
+priv fn has_steps(old: str, to: str) -> bool needs { World } {
+    if !to.contains("..") { return true }
+    let path = if to.starts_with("/") { "/" } else { old.clone() }
+    for step in to.split("/") {
+        if step == ".." && !((try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) && s.kind is .Dir) { return false }
+        path = std.path.normalize("${path}/${step}")
+    }
+    true
+}
+
 priv fn change_folder(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     let first: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
     let args: Vec<str> = argv[first..].to_vec()
@@ -288,9 +299,13 @@ priv fn change_folder(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { Wor
     if to == "" { return 0 }
     let old = sh.folder.clone()
     let full = std.path.normalize(if to.starts_with("/") { to } else { "${old}/${to}" })
-    if !enter(full) && !enter(to) {
-        complain(mut sh, fds, "cd: ${to}: no such folder, or no permission")
-        return 1
+    if !has_steps(old, to) || !enter(full) {
+        if !enter(to) {
+            complain(mut sh, fds, "cd: ${to}: no such folder, or no permission")
+            return 1
+        }
+        // Behind a link, .. can lead elsewhere than the text says.
+        full = here()
     }
     sh.folder = full.clone()
     put_text(mut sh, OLDPWD, old, fds)?
@@ -370,6 +385,10 @@ priv fn kill(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
         complain(mut sh, fds, "kill: no such signal")
         return 1
     }
+    if i >= argv.len() {
+        complain(mut sh, fds, "kill needs the number of a process")
+        return 1
+    }
     let status: u8 = 0
     for x in argv[i..] {
         let sent = false
@@ -394,8 +413,13 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     }
     for x in argv[1..] {
         status = 127
-        for i in 0..sh.jobs.len() { if whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) { status = wait_job(mut sh, i) } }
-        if status == 127 { complain(mut sh, fds, "wait: ${x} is no process of this shell") }
+        // A job can end with 127 as well.
+        let mine = false
+        for i in 0..sh.jobs.len() { if whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) {
+            mine = true
+            status = wait_job(mut sh, i)
+        } }
+        if !mine { complain(mut sh, fds, "wait: ${x} is no process of this shell") }
     }
     status
 }

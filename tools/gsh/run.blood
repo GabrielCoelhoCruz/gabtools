@@ -81,7 +81,12 @@ priv fn read_file(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str n
     let piece = std.bytes.Bytes.zeroed(65_536)
     loop {
         let n = Os.read(o.fds.read, mut piece.slice_mut(0, 65_536))
-        if n <= 0 { break }
+        if n < 0 {
+            close_all(o.files)
+            complain(mut sh, fds, "cannot read the file in $$(< )")
+            return ""
+        }
+        if n == 0 { break }
         text.push_bytes(piece.view_range(0, n.to_u64()))
     }
     close_all(o.files)
@@ -268,10 +273,13 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
         }
         .Test { ask } => sh.status = if answer(mut sh, code, ask, fds)? { 0 } else { 1 }
         .Sum { sum } => {
+            sh.lacking = false
             let n = try work_out(mut sh, code, sum, fds)
+            // A wrong sum is only false, but a variable that has to be there ends the shell.
+            let lacking = sh.lacking
             sh.status = match n {
                 .Ok(x) => if x == 0 { 1 } else { 0 }
-                .Err(.Exit { code: 1 }) => 1
+                .Err(.Exit { code: 1 }) if !lacking => 1
                 .Err(e) => fail e
             }
         }
@@ -286,11 +294,13 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
 
 /// One turn of a loop. False if it was the last.
 priv fn turn(mut sh: Shell, code: Code, body: Vec<Item>, fds: Fds, tested: bool) -> bool needs { World } fails { Stop } {
+    // An EXIT trap in there sets it to 0.
+    let loops = sh.loops
     sh.loops += 1
     let nest = sh.nest
     let done = try run_list(mut sh, code, body, fds, tested)
     sh.nest = nest
-    sh.loops -= 1
+    sh.loops = loops
     match done {
         .Ok(_) => true
         .Err(.Break { levels }) => {
@@ -422,11 +432,11 @@ priv fn assign_list(mut sh: Shell, code: Code, slot: u64, add: bool, items: Vec<
     for (spot, text) in ready {
         if spot is .Some(at) {
             put_spot(mut sh, slot, at, text.clone(), false, fds)?
-            if at is .At { n } { next = n + 1 }
+            if at is .At { n } { next = n.checked_add(1) ?? n }
             continue
         }
         put_spot(mut sh, slot, .At { n: next }, text.clone(), false, fds)?
-        next += 1
+        next = next.checked_add(1) ?? next
     }
 }
 
@@ -632,6 +642,8 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
     fds.errors = solid(mut sh, outer.errors)
     let pids: Vec<i32> = []
     let codes: Vec<u8> = []
+    // A part that never ran makes the whole pipe fail.
+    let broken = false
     let input = fds.read
     for i in 0..stages.len() {
         let last = i + 1 == stages.len()
@@ -674,6 +686,10 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
                 let done = try run_command(mut sh, code, stages[i], Fds { read: input, write, errors: fds.errors }, tested, false)
                 end_child(mut sh, code, done, Fds { read: input, write, errors: fds.errors })
             }
+            if pid < 0 {
+                complain(mut sh, fds, "cannot start another process")
+                broken = true
+            }
             pids.push(pid)
             codes.push(if pid < 0 { 1 } else { 0 })
         } else {
@@ -695,7 +711,7 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
         if pids[i] > 0 { codes[i] = reap(pids[i]) }
         if codes[i] != 0 { failed = codes[i] }
     }
-    sh.status = if sh.pipefail { failed } else { codes[codes.len() - 1] }
+    sh.status = if sh.pipefail || broken { failed } else { codes[codes.len() - 1] }
     if sh.pipes { put_list(mut sh, sh.pipe_slot, ["${c}" for c in codes], fds)? }
 }
 
@@ -731,6 +747,18 @@ priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds) 
         become_child(mut sh)
         for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
         if fds.read == 0 { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
+        // This process is the subshell of a ( ) already. One more inside of it would keep its traps from running.
+        if stages.len() == 1 { if stages[0].body is .Group { apart: true, body } {
+            let opened = try redirect(mut sh, code, stages[0].redirects, fds, false)
+            match opened {
+                .Ok(.Some(o)) => {
+                    let ended = try run_list(mut sh, code, body, o.fds, false)
+                    end_child(mut sh, code, ended, o.fds)
+                }
+                .Ok(.None) => end_child(mut sh, code, .Err(.Exit { code: 1 }), fds)
+                .Err(e) => end_child(mut sh, code, .Err(e), fds)
+            }
+        } }
         let done: Result<(), Stop> = if stages.len() == 1 { try run_command(mut sh, code, stages[0], fds, false, false) } else { try run_pipe(mut sh, code, stages, fds, false) }
         end_child(mut sh, code, done, fds)
     }

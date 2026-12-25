@@ -90,11 +90,14 @@ priv fn divides(sh: Shell, d: [u8]) -> bool {
 }
 
 /// The status after a variable that had to be there.
-priv fn missing(sh: Shell) -> u8 { if sh.level > 0 { 1 } else { 127 } }
+priv fn missing(mut sh: Shell) -> u8 {
+    sh.lacking = true
+    if sh.level > 0 { 1 } else { 127 }
+}
 
 priv fn unset_name(mut sh: Shell, fds: Fds, slot: u64) needs { World } fails { Stop } {
     complain(mut sh, fds, "${name_of(sh, slot)} isn't set")
-    fail Stop.Exit { code: missing(sh) }
+    fail Stop.Exit { code: missing(mut sh) }
 }
 
 /// Most words are one text, one variable or one sum that stays one word. This gives that word, or nothing if there is
@@ -129,7 +132,9 @@ priv fn expand(mut sh: Shell, code: Code, words: Vec<Word>, fds: Fds) -> Vec<str
             let n = from
             while if step > 0 { n <= to } else { n >= to } {
                 done.push("${n}")
-                n += step
+                let next: Option<i64> = try n.checked_add(step)
+                let .Some(m) = next else { break }
+                n = m
             }
             continue
         }
@@ -281,7 +286,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
             set = one is .Some(_)
             if one is .None && sh.strict && op != .Else && op != .Keep && op != .Must && op != .Then {
                 complain(mut sh, fds, "${shown_of(sh, of)} isn't set")
-                fail Stop.Exit { code: missing(sh) }
+                fail Stop.Exit { code: missing(mut sh) }
             }
             list.push(one ?? "")
         }
@@ -301,7 +306,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         .Must => if !there {
             let why = expand_one(mut sh, code, words[0], fds)?
             complain(mut sh, fds, "${shown_of(sh, of)}: ${if why == "" { "isn't set" } else { why }}")
-            fail Stop.Exit { code: missing(sh) }
+            fail Stop.Exit { code: missing(mut sh) }
         }
         .Keep => if !there {
             let value = expand_one(mut sh, code, words[0], fds)?

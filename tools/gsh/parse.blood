@@ -1284,7 +1284,7 @@ priv fn read_words(mut p: Parser, mut into: Vec<Word>, argument: bool) fails { S
         return ()
     }
     let all = braces(text)
-    if all.len() == 1 {
+    if all.len() == 1 && all[0] == text {
         into.push(w)
         return ()
     }
@@ -1538,6 +1538,7 @@ priv fn read_dollar(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails { S
     } else if c == '"' && !quoted { fail Syntax { line, why: "$$\"...\" isn't supported" } } else {
         p.at += 1
         let name = read_name(mut p)
+        if name == "" && peek(p, 0) == '-' { fail Syntax { line, why: "`$$-` isn't supported" } }
         if name == "" { parts.push(.Text { text: "$$", quoted: true }) } else if name == "LINENO" { parts.push(.Text { text: "${p.line}", quoted }) } else if is_name(name.byte(0), true) { parts.push(.Var { slot: ask(mut p, name)?, quoted }) } else { parts.push(.Param { of: sign_of(name), op: .Plain, colon: false, words: [], sums: [], fixed: [], quoted }) }
     }
 }

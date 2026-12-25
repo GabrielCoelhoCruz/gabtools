@@ -521,15 +521,18 @@ priv fn series(text: str) -> Vec<str> {
         let width = if zeros { std.num.max(p[0].len(), p[1].len()) } else { 0 }
         let n = a
         while if a <= b { n <= b } else { n >= b } {
-            let digits = "${if n < 0 { 0 - n } else { n }}"
+            let text = "${n}"
             let sign: str = if n < 0 { "-" } else { "" }
+            let digits = text[sign.len()..].clone()
             while digits.len() + sign.len() < width { digits = "0${digits}" }
             out.push("${sign}${digits}")
-            n += if a <= b { by } else { 0 - by }
+            let next: Option<i64> = try n.checked_add(if a <= b { by } else { 0 - by })
+            let .Some(m) = next else { break }
+            n = m
         }
         return out
     }
-    if p[0].len() != 1 || p[1].len() != 1 || !is_name(p[0].byte(0), true) || !is_name(p[1].byte(0), true) { return out }
+    if p[0].len() != 1 || p[1].len() != 1 || !is_alphabetic(p[0].byte(0)) || !is_alphabetic(p[1].byte(0)) { return out }
     let a = p[0].byte(0).to_i64()
     let b = p[1].byte(0).to_i64()
     let n = a
@@ -538,10 +541,14 @@ priv fn series(text: str) -> Vec<str> {
         let c = n.to_u8()
         let one = std.text.from_utf8_lossy([c])
         out.push(if is_name(c, true) { one } else if c == '\\' { "''" } else { "\\${one}" })
-        n += if a <= b { by } else { 0 - by }
+        let next: Option<i64> = try n.checked_add(if a <= b { by } else { 0 - by })
+        let .Some(m) = next else { break }
+        n = m
     }
     out
 }
+
+priv fn is_alphabetic(c: u8) -> bool { c != '_' && is_name(c, true) }
 
 priv fn is_padded(text: str) -> bool {
     let i: u64 = if text.starts_with("-") { 1 } else { 0 }

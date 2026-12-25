@@ -150,6 +150,7 @@ touch ran; 10> f
 touch ran; cat <<'E
 touch ran; echo "$x" ${RANDOM}
 touch ran; x=$BASH_VERSION
+touch ran; echo "$-"
 '''
 # Scripts with an empty line between them, and ~~ for one inside. bash 3.2 can't run those in FIVE.
 MORE = r'''
@@ -382,6 +383,26 @@ printf '%s\n' 'while read -r a || [ -n "$a" ]; do echo "$a"; done' > w; seq 2000
 seq 60 | { read a; (read b; echo $b); x=$(read c; echo $c; (read d; echo $d)); echo $x; f() { read "$1"; }; f e; f g; echo $e $g; if read h && [ $h = 8 ]; then echo yes; fi; until read i; do :; done; while read j; do [ $j = 20 ] && break; done; echo $i $j; echo in | { read k; echo $k; }; read l; sh -c 'read m; echo $m'; read n; read o; echo $l $n $o; { read q; echo $q; } < /dev/null; (exec cat | head -1) > /dev/null; }; seq 9 | (trap 'read t; echo t$t' EXIT; read a; echo $a); seq 9 | { (trap 'read t; echo t$t' EXIT; read a; echo $a); read b; echo $b; }
 
 seq 2000 | { n=0; while read a; do n=$((n+1)); [ $n = 700 ] && break; done; f() { cat | wc -l | tr -d ' '; }; echo $a; read a; echo $a; f; }; seq 2000 | { read a; seq 3 | { read b; read c; echo $b $c; }; read d; echo $a $d; echo x | { (read e; echo $e) | cat; }; read g; echo $g; cat | tail -1; }; seq 3000 | (while read a; do echo $a; done) | { while read a; do b=$a; done; echo $b; }
+
+x=1; f() { (local x=2; echo $x); echo $x; y=$(local x=3; echo $x); echo $y $x; }; f; echo $x; g() { local x=5; (local x=2; x=3; echo $x); (x=9; echo $x); echo $x; }; g; echo $x
+
+mkdir -p real/sub real/other; ln -s real/sub l; cd l/../other; (cd /; :); /bin/pwd; echo "$PWD"; echo $(cd /; pwd); cd ..; /bin/pwd
+
+{ trap 'echo bye' EXIT; sleep 1; } & p=$!; sleep 0.3; kill $p; wait $p; echo $?; { trap 'echo bye' EXIT; while :; do sleep 0.1; done; } & p=$!; sleep 0.3; kill -HUP $p; wait $p; echo $?
+
+( trap 'echo got; exit 9' TERM; while :; do sleep 0.1; done ) & p=$!; sleep 0.4; kill $p; wait $p; echo $?; ( trap 'echo bye' EXIT; sleep 1 ) & p=$!; sleep 0.3; kill $p; wait $p; echo $?; x=1; (x=2; exit 3) & wait $!; echo $? $x
+
+x=$(set -u; ((nope+1)); echo after); echo "$?[$x]"; ((1/0)); echo $?; ( ((1/0)); echo on )
+
+(trap 'echo cleanup' EXIT; echo body) > out & wait $!; cat out; (trap 'echo no' EXIT; echo x) > /no/such/out & wait $!; echo $?; (( $(set -u; echo 1; echo "$missing") / 0 )); echo survived
+
+echo f{_.._}.t f{_..c} x{1..2..3} {a..a} {4..4}y a{b}c {1..1}{2..2}; mkdir -p target; cd nonexistent/../target; echo $?; cd target/../target/..; echo $?; pwd | sed 's/.*\///' | wc -l | tr -d ' '; a[9]=first; a[10]=last; echo "${a[-1]} ${a[-2]}"
+
+mkfifo ff; for t in ff /dev/null .; do [[ -p $t ]] && echo p $t; [[ -c $t ]] && echo c $t; [[ -b $t ]] && echo b $t; [[ -S $t ]] && echo S $t; [ -p $t ] && echo pipe; done; rm ff
+
+[ +-5 -eq -5 ]; echo $?; [ +5 -eq 5 ]; echo $?; x=; kill -9 $x || echo failed; sh -c 'exit 127' & wait $!; echo $?; x=$(< /no/such/file) || echo failed
+
+re='[[:alpha:](]'; [[ a =~ $re ]]; echo ${#BASH_REMATCH[@]}; re='([[:digit:]]+)[])](x)'; [[ '12]x' =~ $re ]]; echo ${#BASH_REMATCH[@]} ${BASH_REMATCH[2]}
 '''
 # The same for bash 5 only: what 3.2 doesn't have, and scripts in which it has a bug.
 FIVE = r'''
