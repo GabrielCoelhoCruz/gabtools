@@ -125,6 +125,18 @@ place = []
 for script, text, kept, said in (('w /dev/stdout', 'a\nc', 'a\nc', 'a\nc'), *((s, 'a\nc\n', k, o) for s, k, o in (('1w /dev/stdout', 'a\nc\n', 'a\n'), ('s/a/b/w /dev/stdout', 'b\nc\n', 'b\n'), ('w /dev/stdout', 'a\nc\n', 'a\nc\n')))):
     (T/'place').write_text(text); p = subprocess.run([TOOL, '-i', script, 'place'], capture_output=True, text=True, env=ENV, cwd=T)
     if ((T/'place').read_text(), p.stdout, p.returncode) != (kept, said, 0): place.append(script); print('-i', script, repr((T/'place').read_text()), repr(p.stdout), p.returncode)
+# -z and -s as GNU sed has them, which macOS doesn't know. The files are a, first\n, and b, second\n.
+(T/'a').write_text('first\n'); (T/'b').write_text('second\n')
+for args, given, said in ((['-zn', '='], b'x\0y\n\0', b'1\0002\0'), (['-zn', 'l'], b'x\0y\n\0', b'x$\0y\\n$\0'), (['-zn', 'l 3'], b'xyz\0', b'xy\\\0z$\0'), (['-z', 'i hello'], b'x\0', b'hello\0x\0'), (['-z', 'i\\\ntwo\\\nlines'], b'x\0', b'two\nlines\0x\0'),
+        (['-z', 'c hello'], b'x\0', b'hello\0'), (['-z', 'a hello'], b'x\0', b'x\0hello\n'), (['-sn', '1{x;p;}', 'a', '-'], b'second\n', b'\n\n'), (['-sn', '1{x;p;x;h;}', 'a', 'b'], b'', b'\n\n'), (['-sn', '$p', 'a', '-', 'b'], b'q\nr\n', b'first\nr\nsecond\n'),
+        (['-s', '1d', '-', 'a'], b'q\nr\n', b'r\n'), (['-sn', '$=', '-', 'a'], b'q\nr\n', b'2\n1\n')):
+    p = subprocess.run([TOOL, *args], input=given, capture_output=True, env=ENV, cwd=T)
+    if (p.stdout, p.returncode) != (said, 0): place.append(args); print(args, p.stdout, p.returncode, p.stderr[:200])
+for script in ('1q', '1{p;q;}', '2{x;p;q;}'):  # Input without an end: only what is needed gets read.
+    yes = subprocess.Popen(['yes'], stdout=subprocess.PIPE); p = subprocess.Popen([TOOL, '-s', script, '-'], stdin=yes.stdout, stdout=subprocess.PIPE); yes.stdout.close()
+    try: p.communicate(timeout=8)
+    except subprocess.TimeoutExpired: p.kill(); place.append(script); print('-s', script, 'reads on without an end')
+    yes.kill(); yes.wait()
 print(f'{len(CASES)} calls ({sum(len(c[1][0]) > 262_144 for c in CASES)} on large input), {sum(u[0] == b"timeout" for u in usual)} without an end, {len(bad)} different, reference {"GNU" if GNU else "macOS"} sed')
 for i in bad[:int(os.environ.get('SHOW', 8))]: print(CASES[i][0], [d[:120] for d in CASES[i][1]], '\n  gabsed', mine[i][0][:200], mine[i][1:], '\n  usual ', usual[i][0][:200], usual[i][1:])
 sys.exit(bool(bad or place))
