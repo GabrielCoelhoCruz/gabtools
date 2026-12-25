@@ -3,7 +3,11 @@ namespace gsh
 
 priv fn whole(text: str) -> Option<i64> {
     let t = text.trim()
-    if t.starts_with("+") { t = t[1..].clone() }
+    if t.starts_with("+") {
+        t = t[1..].clone()
+        // One sign is enough.
+        if t.starts_with("-") || t.starts_with("+") { return .None }
+    }
     let n: Option<i64> = try std.num.parse_i64(t)
     n
 }
@@ -88,6 +92,11 @@ priv fn about(sh: Shell, op: str, text: str) -> bool needs { World } {
         "-f" => s.kind is .File
         "-d" => s.kind is .Dir
         "-s" => s.len > 0
+        // The kind of file is in the upper bits of its mode.
+        "-p" => s.mode >> 12 == 1
+        "-c" => s.mode >> 12 == 2
+        "-b" => s.mode >> 12 == 6
+        "-S" => s.mode >> 12 == 12
         _ => false
     }
 }
@@ -95,7 +104,7 @@ priv fn about(sh: Shell, op: str, text: str) -> bool needs { World } {
 /// `-v name` or `-v name[x]`.
 priv fn is_set(mut sh: Shell, code: Code, text: str, fds: Fds) -> bool needs { World } fails { Stop } {
     let end = std.bytes.find_byte(text, 0, text.len(), '[')
-    if !is_whole_name(text[0..end]) { return false }
+    if !is_whole_name(text[0..end]) || (end < text.len() && !text.ends_with("]")) { return false }
     let slot = slot_now(mut sh, text[0..end])
     if end == text.len() { return read_slot(sh, slot) is .Some(_) }
     let spot = spot_of(mut sh, code, slot, late_subscript(mut sh, text[end + 1..text.len() - 1]), fds)?
@@ -138,7 +147,12 @@ priv fn groups_in(d: [u8]) -> u64 {
     let i: u64 = 0
     while i < d.len() {
         if d[i] == '\\' { i += 1 } else if class {
-            if d[i] == ']' { class = false }
+            // [:alpha:] and the like have a ] of their own.
+            if d[i] == '[' && i + 1 < d.len() && (d[i + 1] == ':' || d[i + 1] == '.' || d[i + 1] == '=') {
+                let k = i + 2
+                while k + 1 < d.len() && !(d[k] == d[i + 1] && d[k + 1] == ']') { k += 1 }
+                if k + 1 < d.len() { i = k + 1 }
+            } else if d[i] == ']' { class = false }
         } else if d[i] == '[' {
             class = true
             if i + 1 < d.len() && d[i + 1] == '^' { i += 1 }
@@ -186,7 +200,7 @@ priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { 
 
 struct BadTest { why: str }
 
-const LETTERS: [str; 12] = ["-z", "-n", "-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-t"]
+const LETTERS: [str; 16] = ["-z", "-n", "-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-t", "-p", "-S", "-b", "-c"]
 
 /// [ ] with any number of words. How many there are decides what they mean.
 priv fn tested(mut sh: Shell, code: Code, a: [str], fds: Fds) -> bool needs { World } fails { BadTest, Stop } {

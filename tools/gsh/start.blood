@@ -270,7 +270,8 @@ priv fn notice(mut sh: Shell, code: Code, fds: Fds) needs { World } fails { Stop
             settle(mut sh)
             let _ = std.sys.ProcSys.signal(signal, 0)
             unguard(mut sh)
-            let _ = std.sys.ProcSys.kill(sh.pid, signal)
+            // sh.pid is $$, which a copy of the shell shares with the one it comes from.
+            let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), signal)
             fail Stop.Exit { code: (128 + signal).to_u8() }
         }
         let status = sh.status
