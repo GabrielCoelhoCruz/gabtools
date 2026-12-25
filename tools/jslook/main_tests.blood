@@ -1,7 +1,7 @@
 namespace jslook
 
 priv fn shown(text: str, under: str, lines: u64) -> str fails { std.json.Bad } {
-    let s = Seen { shapes: Map.new(), records: 0 }
+    let s = Seen.new()
     read(mut s, text)?
     render(s, under, lines)
 }
@@ -26,6 +26,39 @@ test "one part, and a limit" {
     assert shown("{\"a\":1,\"c\":2}", "", 1)?.contains("(2 more paths")
 }
 
+test "a key with an escape isn't the one that is written like it" {
+    assert shown("{\"\\\\u0061\":1}\n{\"\\u0061\":2}", "", 0)?.starts_with("2 records, 3 paths\n")
+}
+
 test "broken JSON is refused" {
     assert (try shown("{\"a\":", "", 0)) is .Err(_)
+}
+
+/// The same text read in one go and in pieces.
+priv fn both(text: str) -> (str, str) needs { std.tasks.Tasks } fails { std.json.Bad } {
+    let (one, many) = (Seen.new(), Seen.new())
+    read(mut one, text)?
+    read_wide(mut many, text, 7)?
+    (render(one, "", 0), render(many, "", 0))
+}
+
+test "a large text read in pieces gives the same paths, in the same order" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = ""
+        // Kinds, keys and examples that first show up in later pieces, and more keys than are searched one by one.
+        for i in 0..600 { text.push("{\"id\":${i},\"k${i / 20}\":[${if i % 3 == 0 { "null" } else { "{\"\\u0061\":true}" }}],\"late\":${if i < 450 { "null" } else { "\"é ${i}\"" }}}\n") }
+        let (one, many) = both(text)?
+        assert one == many && one.starts_with("600 records, 93 paths\n")
+        // One value over many lines, which can't be cut.
+        let (a, b) = both("[\n${"{\"a\":\n1},\n".repeat(100)}2]")?
+        assert a == b && a.starts_with("1 records, 3 paths\n")
+    }
+}
+
+test "an error in a large text has its place in all of it" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = "${"{\"a\":1}\n".repeat(100)}{\"a\":}\n${"{\"a\":1}\n".repeat(100)}"
+        let s = Seen.new()
+        assert (try read_wide(mut s, text, 7)) is .Err(e) && e.at == 805
+    }
 }
