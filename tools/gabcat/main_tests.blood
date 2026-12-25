@@ -16,6 +16,11 @@ test "tokens have their kinds" {
     assert tokens_of("{\"a\": [\"b\", 2]}", "json") == "{key[\"a\"]: [text[\"b\"], number[2]]}"
 }
 
+test "<< inside of (( )) moves bits, elsewhere a text follows" {
+    for text in ["x=$$((1 << n))\nif\n", "x=$$((\n  1 << n\n))\nif\n", "((a = (b)<<c))\nif\n"] { assert tokens_of(text, "sh").ends_with("word[if]\n") }
+    for text in ["cat <<E\nif\n", "echo '(('; cat <<E\nif\n", "((a); b); cat <<E\nif\n", "((a);\ncat <<E\nif\n", "x=$$(((1) << 2)); cat <<E\nif\n"] { assert tokens_of(text, "sh").ends_with("text[if]\n") }
+}
+
 test "every line of a long token has its own colour" {
     assert tokens_of("/* a\n\nb */ c", "c") == "comment[/* a]\n\ncomment[b */] c"
 }

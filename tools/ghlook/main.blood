@@ -101,10 +101,12 @@ pub fn render(reply: str, all: bool) -> str fails { std.json.Bad } {
     let reviews = pr.field("latestReviews")?.field("nodes")?
     while reviews.next_elem()? is .Some(r) { out.push("review: ${text_of(r, "state")?} by ${login(r)?}\n") }
 
+    let unseen = pr.field("reviewThreads")?.field("totalCount")?.as_u64()?
     let threads = pr.field("reviewThreads")?.field("nodes")?
     let open: u64 = 0
     let lines = ""
     while threads.next_elem()? is .Some(t) {
+        if unseen > 0 { unseen -= 1 }
         if t.field("isResolved")?.as_bool()? { continue }
         open += 1
         let line = t.field("line")?
@@ -113,6 +115,7 @@ pub fn render(reply: str, all: bool) -> str fails { std.json.Bad } {
         if said.next_elem()? is .Some(c) { lines.push("  ${text_of(t, "path")?}${place} ${login(c)?}: ${first_line(text_of(c, "body")?, 160)}\n") }
     }
     out.push("open threads: ${open}\n${lines}")
+    if unseen > 0 { out.push("  (${unseen} more threads not read)\n") }
 
     let comments = pr.field("comments")?
     let total = comments.field("totalCount")?.as_u64()?
@@ -132,7 +135,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
             return 2
         }
         let cmd = std.sys.command("gh")
-        for w in ["api", "graphql", "-F", "owner=${t.owner}", "-F", "name=${t.name}", "-F", "number=${t.number}", "-f", "query=${QUERY}"] { std.sys.arg(mut cmd, w) }
+        // -F fills in {owner} and {repo}, but it would also make a number of a name like 2048.
+        let how = if t.owner == "{owner}" { "-F" } else { "-f" }
+        for w in ["api", "graphql", how.clone(), "owner=${t.owner}", how, "name=${t.name}", "-F", "number=${t.number}", "-f", "query=${QUERY}"] { std.sys.arg(mut cmd, w) }
         cmd.stderr = .Inherit
         let r = std.sys.Process.run_status(cmd)?
         if !(r.status is .Code(0)) { return 1 }

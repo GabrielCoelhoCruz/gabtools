@@ -282,7 +282,7 @@ pub fn too_long(d: [u8], pieces: Vec<Piece>, rows: u64, columns: u64) -> bool {
 priv fn changes(path: str) -> Vec<(u64, u64)> needs { std.sys.Process } fails { Complaint, std.sys.IoError } {
     let d: [u8] = path
     let (folder, name): (str, str) = if std.bytes.rfind_byte(d, '/') is .Some(i) { (path[..i + 1].clone(), path[i + 1..].clone()) } else { (".", path.clone()) }
-    let said = git(folder, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "-U0", "HEAD", "--", name.clone()])?
+    let said = git(folder, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--inter-hunk-context=0", "-U0", "HEAD", "--", name.clone()])?
     let out: Vec<(u64, u64)> = []
     if said.is_empty() {
         // Not a change, or a file that git doesn't have yet.
@@ -470,7 +470,15 @@ priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process
         if open is .Ok(false) { break }
     }
     let Sink { pager, watch } = move k
-    match move pager { .Some(child) => if (try child.close_exit()) is .Err(_) { status = 1 }, .None => {} }
+    match move pager {
+        .Some(child) => match try child.close_exit() {
+            // The shell's word for a program that can't be started. What the pager says of itself doesn't matter.
+            .Ok(.Code { code: 126 | 127 }) => status = complain("the pager can't be started, so nothing was shown. --no-pager prints the text", 1)
+            .Ok(_) => {}
+            .Err(_) => status = 1
+        }
+        .None => {}
+    }
     match move watch { .Some(w) => std.sys.Signals.close(move w) ?? (), .None => {} }
     status
 }
