@@ -61,7 +61,8 @@ fn emit(c: Ctx, mut w: Worker, mut s: Sink, id: u32, keys: [Val]) fails { Stop }
         let v = eval(c, mut w, n)?
         s.vals.push(w.keep(v))
     }
-    if c.q.selects[p.select].distinct {
+    // DISTINCT is about what the select shows, not about rows that are put aside to be looked up.
+    if c.q.selects[p.select].distinct && p.select == id {
         let wide = p.outs.len()
         let h: u64 = 0
         for k in 0..wide { h = hash_val(c, w, h, s.vals[mark + k], s.by[k]) }
