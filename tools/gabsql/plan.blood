@@ -344,6 +344,52 @@ priv fn hash_rule(c: Ctx, s: u32, i: u32, placed: u64, rules: [Rule]) -> Option<
     .None
 }
 
+/// An equality between a column of the first source and one of a query around this one. Only plain columns: working out
+/// anything else for rows that nobody asks for could fail. For the same reason what is asked before it must be sure to
+/// work, because the rows that don't fit are no longer asked.
+priv fn outer_rule(c: Ctx, s: u32, i: u32, rules: [Rule]) -> Option<(u32, u32, u32)> {
+    for r in rules {
+        let x = c.q.nodes[r.node]
+        if x.op is .Same && c.q.nodes[x.a].op is .Reg && c.q.nodes[x.b].op is .Reg {
+            for (l, v) in [(x.a, x.b), (x.b, x.a)] { if c.q.owners[c.q.nodes[l].a] == (s, i) && c.q.owners[c.q.nodes[v].a].0 != s { return .Some((r.node, l, v)) } }
+        }
+        if r.uses == 1u64 << i.to_u64() && !is_sure(c.q, r.node) { return .None }
+    }
+    .None
+}
+
+/// Whether working out an expression can't end in an error.
+priv fn is_sure(q: Query, n: u32) -> bool {
+    if n == NONE { return true }
+    let x = q.nodes[n]
+    match x.op {
+        .Reg | .Const | .Null => return true
+        .Call | .Cast | .Total | .Column | .Select | .Exists | .InSelect => return false
+        .Like | .Glob => if x.c != NONE { return false }
+        _ => {}
+    }
+    for k in [x.a, x.b, x.c] { if !is_sure(q, k) { return false } }
+    for k in x.first..x.first + x.count { if !is_sure(q, q.kids[k]) { return false } }
+    true
+}
+
+/// How often a select probably runs whose rows are looked up by `value`, which comes from a query around it.
+priv fn guess_runs(c: Ctx, s: u32, value: u32) -> f64 {
+    let regs: Vec<u32> = []
+    regs_in(c.q, value, mut regs)
+    let runs: f64 = 1.0
+    for r in regs {
+        let (t, i) = c.q.owners[r]
+        if t == s || i == NONE { continue }
+        let x = c.q.selects[t]
+        let table = x.sources[i].table
+        let rows = if table == NONE { 1000.0 } else { guess_rows(c.file, c.tables[table].root) }
+        if x.limit != NONE && x.order.is_empty() && !x.grouped { if c.q.nodes[x.limit].op is .Const && c.q.nodes[x.limit].val.kind is .Int { rows = std.num.min<f64>(rows, c.q.nodes[x.limit].val.i().to_f64()) } }
+        runs = std.num.max<f64>(runs, rows)
+    }
+    runs
+}
+
 /// Whether an expression uses a query around this one.
 fn is_outer(q: Query, s: u32, n: u32) -> bool {
     let regs: Vec<u32> = []
@@ -393,12 +439,22 @@ fn make_plan(mut c: Ctx, s: u32, mut extra: Vec<(u64, u32, Aff, Coll)>) -> Plan 
         let all = if way.kind is .Row && way.unique && hash_rule(c, s, i, placed, mine) is .Some(_) { guess_rows(c.file, way.root) } else { std.f64.INFINITY }
         let many = placed != 0 && all < rows && all < 4_000_000.0
         if many { way = way_to(c, s, i, 0, [], []); way.left = c.q.selects[s].sources[i].left }
-        if placed != 0 && way.kind is .Table | .Cover | .Rows {
-            if hash_rule(c, s, i, placed, mine) is .Some((node, inner, value)) {
+        if count == 1 { find_order(c, s, mut p, mut way) }
+        // A select inside of another one runs for each row around it. Reading its table once is enough to look them up,
+        // unless an index gives its rows in the order asked for. Those of a table stay in theirs, also from its end.
+        let inside = placed == 0 && c.q.selects[s].outer && way.guess < 4_000_000.0 && (!p.natural || p.terms.is_empty() || way.kind is .Table)
+        if (placed != 0 || inside) && way.kind is .Table | .Cover | .Rows {
+            let rule = if inside { outer_rule(c, s, i, mine) } else { hash_rule(c, s, i, placed, mine) }
+            if inside { if rule is .Some((_, _, value)) {
+                // One that ends at its first row may have found it soon, so it has to run more often to be worth it.
+                let soon = !c.q.selects[s].grouped && p.natural
+                if guess_runs(c, s, value) < (if soon { 100.0 } else { 8.0 }) { rule = .None }
+            } }
+            if rule is .Some((node, inner, value)) {
                 // Its rows go to a table of their own, with the value to look for in front.
                 let x = c.q.nodes[node]
-                let y = Plan { select: s, order: [i], ons: [[]], checks: [[]], outs: [inner] }
-                for r in mine { if r.uses == 1u64 << i.to_u64() && !is_outer(c.q, s, r.node) { y.checks[0].push(r.node) } }
+                let y = Plan { select: s, order: [i], ons: [[]], checks: [[]], outs: [inner], back: p.back }
+                for r in mine { if !inside && r.uses == 1u64 << i.to_u64() && !is_outer(c.q, s, r.node) { y.checks[0].push(r.node) } }
                 for r in way.regs {
                     way.copies.push((y.outs.len(), r))
                     y.outs.push(c.q.add(Node { op: .Reg, a: r, bound: true }))
@@ -409,13 +465,14 @@ fn make_plan(mut c: Ctx, s: u32, mut extra: Vec<(u64, u32, Aff, Coll)>) -> Plan 
                 for k in 0..way.regs.len() { copies.push((k + 1, way.regs[k])) }
                 fill_wants(mut c, s, i, mut old)
                 y.steps = [steps_of(c, old)?]
+                if p.back { y.steps[0].reverse() }
+                p.back = false
                 y.ways = [move old]
                 c.plans.push(move y)
                 way = Way { kind: .Hash, left: way.left, regs: way.regs.clone(), same: [value], turns: [x.turn], by: x.by(), copies, guess: if many { 1.0 } else { std.num.max<f64>(way.guess / 100.0, 1.0) } }
                 extra.push((p.ways.len(), (c.plans.len() - 1).to_u32(), x.turn, x.by()))
             }
         }
-        if count == 1 { find_order(c, s, mut p, mut way) }
         rows *= std.num.max<f64>(way.guess, 1.0)
         fill_wants(mut c, s, i, mut way)
         placed |= 1u64 << i.to_u64()

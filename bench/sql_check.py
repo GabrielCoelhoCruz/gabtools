@@ -248,7 +248,7 @@ def aggregate(ts, distinct=True):
     return f.replace("%s", c)
 
 def one_query(con, name, tables):
-    kind = rng.choice(["plain", "plain", "where", "where", "order", "order", "group", "group", "whole", "join", "join", "left", "distinct", "union", "from", "in", "scalar", "exists", "limit", "grouped order", "with"])
+    kind = rng.choice(["plain", "plain", "where", "where", "order", "order", "group", "group", "whole", "join", "join", "left", "distinct", "union", "from", "in", "scalar", "inside", "inside", "exists", "limit", "grouped order", "with"])
     t = rng.choice(tables)
     ts = [(t, "t")]
     source = "%s t" % t.name
@@ -308,6 +308,18 @@ def one_query(con, name, tables):
     elif kind == "exists":
         u = rng.choice(tables)
         go("select count(*) from %s where %sexists (select 1 from %s u where %s = %s)" % (source, rng.choice(["", "not "]), u.name, column(ts)[0], column([(u, "u")])[0]))
+    elif kind == "inside":
+        # Selects that look their rows up for each row around them.
+        u = rng.choice(tables)
+        a, b, x = column(ts)[0], column([(u, "u")])[0], column([(u, "u")])[0]
+        on = "%s = %s" % ((a, b) if rng.random() < 0.5 else (b, a)) + ("" if rng.random() < 0.6 else " and " + test([(u, "u")], 1))
+        inner = rng.choice(["select count(*), 1 from %s u where %s" % (u.name, on), "select count(%s), 1 from %s u where %s" % (x, u.name, on), "select min(%s), 1 from %s u where %s" % (x, u.name, on)]).replace(", 1 from", " from")
+        if u.rowid and not u.indexed:
+            last = " order by u.rowid%s limit 1" % rng.choice(["", " desc"])
+            inner = rng.choice([inner, "select %s from %s u where %s%s" % (x, u.name, on, last), "select group_concat(%s) from %s u where %s" % (x, u.name, on), "select %s from %s u where %s limit 1 offset 1" % (x, u.name, on)])
+        if t.indexed or not t.rowid: go("select count(*), count(y) from (select (%s) y from %s)" % (inner, source))
+        elif rng.random() < 0.7: go("select %s, (%s) from %s%s" % (a, inner, source, rng.choice(["", " limit 9", " limit 200"])))
+        else: go("select count(*) from %s where %s in (select %s from %s u where %s)" % (source, column(ts)[0], NO_INDEX + x, u.name, on))
     elif kind == "limit": go("select count(*) from (select * from %s%s limit %d offset %d)" % (source, where, rng.randrange(20), rng.randrange(5)))
     elif kind == "with": go("with w(a, b) as (select %s, %s from %s) select a, b from w where a is not null" % (column(ts)[0], column(ts)[0], source))
 
@@ -480,6 +492,15 @@ def written():
     for sql in WRITTEN.strip().split("\n"):
         # Which of 'Berlin' and 'berlin' a UNION shows has changed.
         if not (OLD and "union select name from person" in sql): compare(con, file, sql, " order by " in sql)
+    con.close()
+    # Selects that run for each row around them. One value can't be made positive, which is an error only for a row that is asked for.
+    file = path("inside.db")
+    con = connect(file)
+    con.executescript("create table t(x); create table u(y, z); insert into t values (1),(2),(3),(4),(5),(6),(7),(-9223372036854775808); insert into u values (1,-9223372036854775808),(1,42)")
+    for sql in ["select (select distinct count(*) from u where y = t.x) from t", "select distinct count(*) from t join u on u.y = t.x", "select distinct sum(u.y) from t join u on u.y = t.x",
+                "select (select count(*) from u where z = 8 and y = abs(t.x)) from t where x < 0", "select (select abs(z) from u where y = t.x order by rowid desc limit 1) from t",
+                "select (select z from u where y = t.x order by rowid limit 1) from t", "select (select z from u where y = t.x order by rowid desc limit 1 offset 1) from t", "select (select group_concat(z) from u where t.x = y) from t"]: compare(con, file, sql, True)
+    check("an error in a row that doesn't fit", run(file, "select (select count(*) from u where abs(z) > 0 and y = t.x) from t where x = 2")[1], 2)
     con.close()
 
 def large():
