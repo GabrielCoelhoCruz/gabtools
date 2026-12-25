@@ -1,0 +1,126 @@
+/// How long agents waited for their tools: from the call to its answer, by tool and by shell command.
+namespace agentstat
+
+/// Milliseconds since 1970 of a time such as `2026-12-22T10:00:00.123Z` or `2026-12-22T11:00:00+01:00`, or 0.
+pub fn millis_of(stamp: str) -> u64 {
+    let d: [u8] = stamp
+    if d.len() < 20 || d[10] != 'T' { return 0 }
+    let parts: Vec<u64> = []
+    for (from, to) in [(0u64, 4u64), (5u64, 7u64), (8u64, 10u64), (11u64, 13u64), (14u64, 16u64), (17u64, 19u64)] {
+        let n: u64 = 0
+        for i in from..to {
+            if d[i] < '0' || d[i] > '9' { return 0 }
+            n = n * 10 + (d[i] - '0').to_u64()
+        }
+        parts.push(n)
+    }
+    if parts[0] < 1970 || parts[1] == 0 || parts[1] > 12 || parts[2] == 0 { return 0 }
+    // Years that start in March have the leap day at their end.
+    let y = if parts[1] > 2 { parts[0] } else { parts[0] - 1 }
+    let month = (parts[1] + 9) % 12
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (month * 153 + 2) / 5 + parts[2] - 1 - 719_468
+    let ms: u64 = 0
+    let i: u64 = 19
+    if d[19] == '.' {
+        let unit: u64 = 100
+        i = 20
+        while i < d.len() && d[i] >= '0' && d[i] <= '9' {
+            ms += (d[i] - '0').to_u64() * unit
+            unit /= 10
+            i += 1
+        }
+    }
+    let here = (days * 86_400 + parts[3] * 3_600 + parts[4] * 60 + parts[5]) * 1_000 + ms
+    // How far that zone's clocks are ahead of UTC or behind it.
+    let ahead = i < d.len() && d[i] == '+'
+    if !ahead && !(i < d.len() && d[i] == '-') { return here }
+    let zone: u64 = 0
+    for c in d[i + 1..] { if c >= '0' && c <= '9' && zone < 10_000 { zone = zone * 10 + (c - '0').to_u64() } }
+    let off = (zone / 100 * 60 + zone % 100) * 60_000
+    if !ahead { here + off } else if here > off { here - off } else { 0 }
+}
+
+/// A call and its answer, in whichever order they are read. 0 stands for a time that isn't known yet.
+@derive(Copy)
+pub struct Asked { at: u64, answered: u64, tool: u64, command: Option<u64> }
+
+pub struct Waits {
+    /// Milliseconds waited, one for each call. `finish` fills them in.
+    tools: Map<str, Vec<u64>>
+    commands: Map<str, Vec<u64>>
+    asked: Map<str, Asked>
+}
+
+pub fn Waits.new() -> Waits { Waits { tools: Map.new(), commands: Map.new(), asked: Map.new() } }
+
+/// The earlier of two times, of which one may not be known.
+priv fn earlier(a: u64, b: u64) -> u64 { if a == 0 || (b > 0 && b < a) { b } else { a } }
+
+pub fn Waits.call(mut w: Waits, id: str, at: u64, tool: str, command: str) {
+    let empty: Vec<u64> = []
+    let row = w.tools.ensure_str(tool, empty.clone())
+    let line: Option<u64> = if command == "" { .None } else { .Some(w.commands.ensure_str(command, move empty)) }
+    let known = w.asked.ensure_str(id, Asked { at: 0, answered: 0, tool: row, command: .None })
+    w.asked.with_value_mut(known) { mut a =>
+        a.at = earlier(a.at, at)
+        a.tool = row
+        a.command = line
+    }
+}
+
+/// The first answer to a call ends its wait. A resumed session copies old calls and answers, and may be read first.
+pub fn Waits.answer(mut w: Waits, id: str, at: u64) {
+    let known = w.asked.ensure_str(id, Asked { at: 0, answered: 0, tool: 0, command: .None })
+    w.asked.with_value_mut(known) { mut a => a.answered = earlier(a.answered, at) }
+}
+
+/// Adds up the waits, once everything is read.
+pub fn Waits.finish(mut w: Waits) {
+    for a in w.asked.values_view() {
+        if a.at == 0 || a.answered < a.at { continue }
+        let ms = a.answered - a.at
+        w.tools.with_value_mut(a.tool) { mut v => v.push(ms) }
+        if a.command is .Some(row) { w.commands.with_value_mut(row) { mut v => v.push(ms) } }
+    }
+}
+
+pub struct Wait { name: str, calls: u64, total: u64, median: u64, slow: u64 }
+
+/// One row for each name, the most time waited first.
+pub fn rows_of(table: Map<str, Vec<u64>>) -> Vec<Wait> {
+    let rows: Vec<Wait> = []
+    table.for_each { name, list =>
+        if !list.is_empty() {
+            let v = list.clone()
+            v.sort()
+            let total: u64 = 0
+            for ms in v { total += ms }
+            rows.push(Wait { name: name.clone(), calls: v.len(), total, median: v[v.len() / 2], slow: v[v.len() * 9 / 10] })
+        }
+    }
+    rows.sort_by { a, b => if a.total == b.total { a.name.cmp(b.name) } else { b.total.cmp(a.total) } }
+    rows
+}
+
+priv fn tenths(ms: u64, unit: u64) -> str { "${ms / unit}.${ms % unit * 10 / unit}" }
+
+priv fn push_waits(mut out: str, title: str, table: Map<str, Vec<u64>>, top: u64) {
+    let rows = rows_of(table)
+    let shown = if top == 0 { rows.len() } else { std.num.min(top, rows.len()) }
+    out.push("\n${title} (${shown} of ${rows.len()})\n     hours     calls  median s  1 in 10 s\n")
+    for i in 0..shown {
+        let r = rows[i]
+        for (text, width) in [(tenths(r.total, 3_600_000), 10u64), ("${r.calls}", 10u64), (tenths(r.median, 1_000), 10u64), (tenths(r.slow, 1_000), 11u64)] {
+            for _i in std.num.min(text.len(), width)..width { out.push(" ") }
+            out.push(text)
+        }
+        out.push("  ${r.name}\n")
+    }
+}
+
+pub fn Waits.render(w: Waits, top: u64) -> str {
+    let out = ""
+    push_waits(mut out, "WAITED FOR TOOLS", w.tools, top)
+    push_waits(mut out, "WAITED FOR SHELL COMMANDS, by the first program", w.commands, top)
+    out
+}

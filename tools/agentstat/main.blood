@@ -6,6 +6,8 @@ namespace agentstat
 pub struct Args {
     @cli.Command(short: "n", help: "Rows per table (0 = all)", default: "10")
     top: u64,
+    @cli.Command(short: "w", help: "How long the agents waited, by tool and by shell command")
+    waits: bool,
     @cli.Command(positional: true, help: "Transcript files or folders (default: your Claude Code history)")
     paths: Vec<str>,
 }
@@ -36,12 +38,13 @@ pub struct Report {
     days: Map<str, Count>
     skills: Map<str, Count>
     seen: Map<str, Place>
+    waits: Waits
 }
 
 pub fn Report.new() -> Report {
     Report {
         files: 0, bad_lines: 0, unreadable: [], tools: Map.new(), projects: Map.new(), days: Map.new(),
-        skills: Map.new(), seen: Map.new(),
+        skills: Map.new(), seen: Map.new(), waits: Waits.new(),
     }
 }
 
@@ -64,18 +67,23 @@ pub struct Log {
 }
 
 pub enum Event {
-    Called { id: str, tool: str, project: str, day: str, skill: Option<str> }
+    Called { id: str, tool: str, project: str, day: str, skill: Option<str>, at: u64, command: str }
     Failed { id: str }
+    Answered { id: str, at: u64 }
 }
 
 pub fn Log.new() -> Log { Log { events: [], bad_lines: 0, unreadable: false } }
 
-priv fn read_call(line: std.json.Cursor, block: std.json.Cursor) -> Event fails { std.json.Bad } {
+priv fn read_call(line: std.json.Cursor, block: std.json.Cursor, waits: bool) -> Event fails { std.json.Bad } {
     let tool = block.field("name")?.as_str()?
     let stamp = line.str_or("timestamp", "")?
     let skill: Option<str> = .None
     if tool == "Skill" {
         if block.opt_field("input")? is .Some(input) { skill = .Some(input.str_or("skill", "unknown")?) }
+    }
+    let command = ""
+    if waits && tool == "Bash" {
+        if block.opt_field("input")? is .Some(input) { command = command_name(input.str_or("command", "")?) }
     }
     Event.Called {
         id: block.field("id")?.as_str()?,
@@ -83,11 +91,13 @@ priv fn read_call(line: std.json.Cursor, block: std.json.Cursor) -> Event fails 
         project: line.str_or("cwd", "unknown")?,
         day: if stamp.len() >= 10 && stamp.is_char_boundary(10) { stamp[0..10].clone() } else { "unknown" },
         skill,
+        at: if waits { millis_of(stamp) } else { 0 },
+        command: move command,
     }
 }
 
 /// Reads one transcript record.
-priv fn read_line(mut log: Log, text: [u8]) fails { std.json.Bad } {
+priv fn read_line(mut log: Log, text: [u8], waits: bool) fails { std.json.Bad } {
     let line = std.json.Cursor.new(text)
     let kind = line.str_or("type", "")?
     if kind != "assistant" && kind != "user" { return }
@@ -98,20 +108,23 @@ priv fn read_line(mut log: Log, text: [u8]) fails { std.json.Bad } {
     while blocks.next_elem()? is .Some(block) {
         if !(block.kind()? is .Object) { continue }
         let what = block.str_or("type", "")?
-        if kind == "assistant" && what == "tool_use" { log.events.push(read_call(line, block)?) }
+        if kind == "assistant" && what == "tool_use" { log.events.push(read_call(line, block, waits)?) }
         if kind == "user" && what == "tool_result" && (block.opt_bool("is_error")? ?? false) {
             log.events.push(Event.Failed { id: block.field("tool_use_id")?.as_str()? })
+        }
+        if waits && kind == "user" && what == "tool_result" {
+            log.events.push(Event.Answered { id: block.field("tool_use_id")?.as_str()?, at: millis_of(line.str_or("timestamp", "")?) })
         }
     }
 }
 
 /// Reads the lines of `text` up to `to`. A line that is not valid JSON is counted and skipped.
-priv fn read_lines(mut log: Log, text: [u8], to: u64) {
+priv fn read_lines(mut log: Log, text: [u8], to: u64, waits: bool) {
     let at: u64 = 0
     while at < to {
         let end = std.bytes.find_byte(text, at, to, '\n')
         if end > at {
-            try { read_line(mut log, text[at..end])? } catch { std.json.Bad { .. } => log.bad_lines += 1 }
+            try { read_line(mut log, text[at..end], waits)? } catch { std.json.Bad { .. } => log.bad_lines += 1 }
         }
         at = end + 1
     }
@@ -121,14 +134,14 @@ priv fn read_lines(mut log: Log, text: [u8], to: u64) {
 const PIECE: u64 = 1_048_576
 
 /// Reads a file piece by piece, so only its longest line has to fit in memory.
-pub fn read_log(path: str) -> Log needs { std.sys.Fs } {
+pub fn read_log(path: str, waits: bool) -> Log needs { std.sys.Fs } {
     let log = Log.new()
-    let whole = try { read_pieces(mut log, path)?; true } catch { std.sys.IoError { .. } => false }
+    let whole = try { read_pieces(mut log, path, waits)?; true } catch { std.sys.IoError { .. } => false }
     log.unreadable = !whole
     log
 }
 
-priv fn read_pieces(mut log: Log, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_pieces(mut log: Log, path: str, waits: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let held = std.bytes.Bytes.new()
@@ -140,12 +153,12 @@ priv fn read_pieces(mut log: Log, path: str) needs { std.sys.Fs } fails { std.sy
         from += got
         let .Some(last) = std.bytes.rfind_byte(held.view_range(seen, held.len()), '\n') else { continue }
         let done = seen + last + 1
-        read_lines(mut log, held.view_of(), done)
+        read_lines(mut log, held.view_of(), done, waits)
         let rest = std.bytes.Bytes.new()
         rest.push_bytes(held.view_range(done, held.len()))
         held = move rest
     }
-    read_lines(mut log, held.view_of(), held.len())
+    read_lines(mut log, held.view_of(), held.len(), waits)
 }
 
 /// Adds a file's calls. A resumed session copies old calls, so each id counts once.
@@ -154,7 +167,8 @@ pub fn Report.add(mut r: Report, log: Log) {
     r.bad_lines += log.bad_lines
     for e in log.events {
         match e {
-            .Called { id, tool, project, day, skill } => {
+            .Called { id, tool, project, day, skill, at, command } => {
+                if at > 0 { r.waits.call(id, at, tool, command) }
                 if r.seen.contains_str(id) { continue }
                 let place = Place {
                     tool: add_call(mut r.tools, tool),
@@ -166,6 +180,7 @@ pub fn Report.add(mut r: Report, log: Log) {
                 r.seen.insert(id.clone(), place)
             }
             .Failed { id } => r.add_failure(id)
+            .Answered { id, at } => r.waits.answer(id, at)
         }
     }
 }
@@ -198,13 +213,14 @@ pub fn list_files(mut out: Vec<str>, path: str) needs { std.sys.Fs } fails { std
 }
 
 /// Reads every file, on all processors, and adds them up in order.
-pub fn count_files(files: Vec<str>) -> Report needs { std.sys.Fs, std.tasks.Tasks } {
-    let logs = std.tasks.par_map_dynamic(files, 1) { path => read_log(path) }
+pub fn count_files(files: Vec<str>, waits: bool) -> Report needs { std.sys.Fs, std.tasks.Tasks } {
+    let logs = std.tasks.par_map_dynamic(files, 1) { path => read_log(path, waits) }
     let r = Report.new()
     for i in 0..logs.len() {
         if logs[i].unreadable { r.unreadable.push(files[i].clone()) }
         r.add(logs[i])
     }
+    r.waits.finish()
     r
 }
 
@@ -264,13 +280,13 @@ pub fn default_paths(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("agentstat", "agentstat 0.2.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("agentstat", "agentstat 0.3.0", std.os.args())?
         let paths = args.paths.clone()
         if paths.is_empty() { paths = default_paths(std.sys.Env.var("HOME") ?? ".")? }
         let files: Vec<str> = []
         for p in paths { list_files(mut files, p)? }
-        let r = provide { std.tasks.PoolTasks } { count_files(files) }
-        std.sys.Stdio.write_out(render(r, args.top))?
+        let r = provide { std.tasks.PoolTasks } { count_files(files, args.waits) }
+        std.sys.Stdio.write_out(if args.waits { r.waits.render(args.top) } else { render(r, args.top) })?
         for path in r.unreadable { std.sys.Stdio.eprintln("agentstat: cannot read ${path}") }
         if r.unreadable.is_empty() { 0 } else { 1 }
     } catch {

@@ -7,7 +7,7 @@ const SKILL: str = r#"{"type":"assistant","timestamp":"2026-12-23T10:00:00Z","cw
 priv fn read(lines: Vec<str>) -> Report {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.write_text("/t.jsonl", std.text.join(lines, "\n")) ?? ()
-        count_files(["/t.jsonl"])
+        count_files(["/t.jsonl"], true)
     }
 }
 
@@ -46,7 +46,7 @@ test "folders are searched for jsonl files only" {
         std.sys.write_text("/t/notes.txt", SKILL)?
         let files: Vec<str> = []
         list_files(mut files, "/t")?
-        let r = count_files(files)
+        let r = count_files(files, false)
         assert r.files == 1
         assert count_of(r.tools, "Bash") == (1, 0)
         assert count_of(r.tools, "Skill") == (0, 0)
@@ -71,7 +71,7 @@ test "a call copied into a second file counts once, and its failure there still 
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.write_text("/a.jsonl", CALL)?
         std.sys.write_text("/b.jsonl", "${CALL}\n${FAILED}\n")?
-        assert count_of(count_files(["/a.jsonl", "/b.jsonl"]).tools, "Bash") == (1, 1)
+        assert count_of(count_files(["/a.jsonl", "/b.jsonl"], false).tools, "Bash") == (1, 1)
     }
 }
 
@@ -85,7 +85,39 @@ test "a line longer than one piece is read whole" {
 
 test "a file that is gone is named" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
-        let r = count_files(["/gone.jsonl"])
+        let r = count_files(["/gone.jsonl"], false)
         assert r.unreadable.len() == 1 && r.unreadable[0] == "/gone.jsonl"
     }
+}
+
+test "times are read to the millisecond" {
+    assert millis_of("1970-01-01T00:00:00Z") == 0
+    assert millis_of("2026-12-24T23:06:48.934Z") == 1_798_153_608_934
+    assert millis_of("2024-02-29T12:00:00Z") == 1_709_208_000_000
+    assert millis_of("2024-03-01T00:00:00.5Z") == 1_709_251_200_500
+    assert millis_of("yesterday") == 0
+}
+
+test "a command is named by its program and nothing it was given" {
+    assert command_name("cd /p && TOKEN=abc git push origin main") == "git push"
+    assert command_name("/usr/bin/grep -r secret .") == "grep"
+    assert command_name("git -C /p log") == "git"
+    assert command_name("for i in 1 2; do echo $$i; done") == "echo"
+    assert command_name("$$TOOL x") == "(other)"
+    assert command_name("") == "(other)"
+}
+
+test "a pause anywhere names the command" {
+    assert command_name("until grep -q DONE log; do sleep 5; done") == "(a pause with sleep)"
+    assert command_name("make & sleep 0.5; tail log") == "(a pause with sleep)"
+    assert command_name("grep sleep src") == "grep"
+}
+
+test "a wait runs from the call to its first answer" {
+    let call = CALL.replace("\"input\":{}", "\"input\":{\"command\":\"git status\"}")
+    let answer = r#"{"type":"user","timestamp":"2026-12-22T10:00:02.500Z","message":{"content":[{"type":"tool_result","tool_use_id":"a"}]}}"#
+    let r = read([call.clone(), answer.clone(), call, answer.replace("10:00:02", "10:09:00")])
+    let rows = rows_of(r.waits.commands)
+    assert rows.len() == 1 && rows[0].name == "git status" && rows[0].calls == 1 && rows[0].total == 2_500
+    assert rows_of(r.waits.tools)[0].total == 2_500
 }
