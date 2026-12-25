@@ -147,7 +147,7 @@ priv fn number_end(d: [u8], from: u64) -> (u64, bool) fails { Bad } {
             if at < d.len() && (d[at] == '+' || d[at] == '-') { at += 1 }
             let first = at
             while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
-            if at == first || at - first > 9 { fail Bad { what: "a bad number", at: from } }
+            if at == first { fail Bad { what: "a bad number", at: from } }
         }
     } else if whole == 0 { fail Bad { what: "a bad number", at: from } }
     if at < d.len() && !ends_word(d[at]) { fail Bad { what: "a bad number", at: from } }

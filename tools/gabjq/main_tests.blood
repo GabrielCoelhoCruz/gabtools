@@ -85,6 +85,14 @@ test "a list is cut into pieces only where an element starts" {
     }
 }
 
+test "0 lies between numbers that a double takes for 0" {
+    provide { Maths } {
+        assert ran("[.[0] < .[1], .[1] < .[0], .[2] > .[3], .[0] == .[4], .[1] < .[5]]", "[0,1e-400,-0,-1e-400,0e-500,2e-400]")? == "[true,false,true,true,true]\n"
+        assert ran("sort", "[0.50000000000000001,0.5]")? == "[0.5,0.50000000000000001]\n"
+        assert ran("sort | map(. > 0)", "[2e-400,0,1e-400,-1e-400]")? == "[false,false,true,true]\n"
+    }
+}
+
 test "sorting reads each number once and still goes by digits that a double doesn't hold" {
     provide { Maths } {
         assert ran("sort", "[0.50000000000000002,3,0.50000000000000001,-0.12345678901234567]")? == "[-0.12345678901234567,0.50000000000000001,0.50000000000000002,3]\n"

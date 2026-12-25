@@ -329,7 +329,7 @@ priv fn print(mut r: Run, doc: Doc, v: Value) fails { Fault } {
         r.out.push_byte(',')
         line(mut r.out, r.style, 1)
         write(mut r.h, doc, v, r.style, 1, mut r.out)
-    } else if r.raw > 0 && is_text(v) {
+    } else if r.raw > 0 && is_text(v) && !r.style.ascii {
         let x = plain(mut r.h, doc, v)
         r.out.push_bytes(bytes(r.h, doc, x))
     } else { write(mut r.h, doc, v, r.style, 0, mut r.out) }
@@ -920,10 +920,6 @@ priv fn native(mut r: Run, p: Program, doc: Doc, step: u32, name: Native, first:
             if r.broken != "" { fail error(mut r, r.broken.clone()) }
         }
         .Halt => fail Fault { stop: .Halt, value: NOTHING, id: 0, past: 0 }
-        .Error if path != 0 => {
-            let x = only_or_input(mut r, p, doc, a, home, v)?
-            fail Fault { stop: .Error, value: x, id: 0, past: std.u64.MAX }
-        }
         .Debug | .Stderr if path != 0 => {
             let _ = function(mut r, p, doc, name, first, count, home, v, 0)?
             give(mut r, p, doc, then, v, path)?
@@ -934,8 +930,6 @@ priv fn native(mut r: Run, p: Program, doc: Doc, step: u32, name: Native, first:
         } else { arguments_from(mut r, p, doc, step, home, v, path, count, then)? }
     }
 }
-
-priv fn only_or_input(mut r: Run, p: Program, doc: Doc, a: u32, home: u32, v: Value) -> Value needs { Maths } fails { Fault } { if a == NONE { v } else { only(mut r, p, doc, a, home, v)? } }
 
 /// The first `most` values of a step.
 @inline(never)

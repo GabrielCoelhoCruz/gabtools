@@ -205,11 +205,16 @@ priv fn exponent_at(d: [u8], from: u64) -> i64 {
     if at < d.len() && (d[at] == '-' || d[at] == '+') { at += 1 }
     let x: i64 = 0
     while at < d.len() {
-        x = x * 10 + (d[at] - '0').to_i64()
+        // Beyond this every number is 0 or too large anyway.
+        if x < 1_000_000_000_000 { x = x * 10 + (d[at] - '0').to_i64() }
         at += 1
     }
     if negative { -x } else { x }
 }
+
+/// Whether the double `x` holds all of a written number. Near its ends it holds fewer than 15 digits, or none.
+@inline
+pub fn is_held(v: Value, x: f64) -> bool { v.a <= 15 && (v.a <= 4 || ((x >= 1e-290 || x <= -1e-290) && x <= 1e308 && x >= -1e308)) }
 
 pub fn compare_numbers(h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
     let (x, y) = (to_f64(h, doc, a), to_f64(h, doc, b))
@@ -218,11 +223,14 @@ pub fn compare_numbers(h: Heap, doc: Doc, a: Value, b: Value) -> Ordering {
     if x < y { return .Less }
     if x > y { return .Greater }
     // Two written numbers can differ in digits that a double doesn't hold.
-    if a.kind is .Num || b.kind is .Num || (a.a <= 15 && b.a <= 15) { return .Equal }
+    if a.kind is .Num || b.kind is .Num || (is_held(a, x) && is_held(b, y)) { return .Equal }
     let (p, q) = (bytes(h, doc, a), bytes(h, doc, b))
     let (m, e) = decimal(p)
     let (n, f) = decimal(q)
     if m.is_empty() && n.is_empty() { return .Equal }
+    // Beside 0 only the sign of the other one counts.
+    if m.is_empty() { return if q[0] == '-' { .Greater } else { .Less } }
+    if n.is_empty() { return if p[0] == '-' { .Less } else { .Greater } }
     let up = p[0] != '-'
     if up != (q[0] != '-') { return if up { .Greater } else { .Less } }
     let k = if m.len().to_i64() + e != n.len().to_i64() + f { (m.len().to_i64() + e).cmp(n.len().to_i64() + f) } else { std.bytes.cmp(m, n) }

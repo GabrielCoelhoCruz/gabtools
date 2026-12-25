@@ -455,14 +455,19 @@ priv fn sorted(mut r: Run, doc: Doc, items: Vec<Value>, keys: Vec<Value>) -> Vec
 
 priv fn sorted_pairs(mut r: Run, doc: Doc, items: Vec<Value>, keys: Vec<Value>) -> Vec<(Value, Value)> {
     let all: Vec<(Value, Value)> = Vec.with_capacity(items.len())
-    let (numbers, texts) = (true, true)
+    let (numbers, texts, held) = (true, true, true)
     for i in 0..items.len() {
         let k = plain(mut r.h, doc, keys[i])
-        if is_number(k) && !(k.kind is .Num) && k.a <= 15 { k = number(to_f64(r.h, doc, k)) }
+        if is_number(k) && !(k.kind is .Num) {
+            let x = to_f64(r.h, doc, k)
+            if is_held(k, x) { k = number(x) } else { held = false }
+        }
         if !(k.kind is .Num) || std.f64.from_bits(k.b) != std.f64.from_bits(k.b) { numbers = false }
         if !is_text(k) { texts = false }
         all.push((k, items[i]))
     }
+    // Beside a number with more digits than a double holds, the others need theirs too.
+    if !held { for i in 0..items.len() { if is_number(keys[i]) { all[i].0 = keys[i] } } }
     if numbers {
         all.sort_by { x, y => if std.f64.from_bits(x.0.b) < std.f64.from_bits(y.0.b) { .Less } else if std.f64.from_bits(x.0.b) > std.f64.from_bits(y.0.b) { .Greater } else { .Equal } }
         return all
@@ -1115,6 +1120,11 @@ priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, cou
             let found = matches(mut r, doc, v, a, r.values[base + 1], true)?
             yes(!found.is_empty())
         }
+        .Stderr if is_text(v) => {
+            let x = plain(mut r.h, doc, v)
+            r.errors.push(std.text.from_utf8_lossy(bytes(r.h, doc, x)))
+            v
+        }
         .Debug | .Stderr => {
             let out = std.bytes.Bytes.new()
             write(mut r.h, doc, v, COMPACT, 0, mut out)
@@ -1127,7 +1137,7 @@ priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, cou
             if is_text(v) {
                 let x = plain(mut r.h, doc, v)
                 r.errors.push(std.text.from_utf8_lossy(bytes(r.h, doc, x)))
-            } else {
+            } else if !(v.kind is .Null) {
                 let out = std.bytes.Bytes.new()
                 write(mut r.h, doc, v, COMPACT, 0, mut out)
                 r.errors.push("${std.text.from_utf8_lossy(out)}\n")
@@ -1187,8 +1197,9 @@ priv fn from_entries(mut r: Run, doc: Doc, v: Value) -> Value fails { Fault } {
 
 // Regular expressions
 
-/// A pattern that was used. `tail` is the same for a text that ends with a line end, before which `$` matches too.
-pub struct Compiled { text: str, m: Option<regex.Matcher>, back: Option<regex.PcreMatcher>, ascii: bool }
+/// A pattern that was used. `text` is what it is found by, `full` what was compiled, and `ascii` says that it can only be
+/// used on ASCII.
+pub struct Compiled { text: str, full: str, m: Option<regex.Matcher>, back: Option<regex.PcreMatcher>, ascii: bool }
 
 /// What a pattern found: where, and where each of its groups is.
 struct Hit { groups: Vec<Option<(u64, u64)>>, names: Vec<str> }
@@ -1340,7 +1351,7 @@ priv fn found(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, quic
         if why != "" { fail refused(mut r, "${why} in a regular expression isn't supported") }
         let changed: Option<str> = if soft { with_soft_ends(source) } else { .None }
         let full = "${if fold { "(?i)" } else { "" }}${if wide { "(?x)" } else { "" }}${changed ?? source.clone()}"
-        let c = Compiled { text: key, m: .None, back: .None, ascii: false }
+        let c = Compiled { text: key, full: full.clone(), m: .None, back: .None, ascii: false }
         let bad = ""
         try {
             if regex.needs_pcre(full) {
@@ -1359,6 +1370,9 @@ priv fn found(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, quic
         if is { hits.push(Hit { groups: [], names: [] }) }
         return (move hits, text)
     }
+    // Finds the longest match at a place, for the flag n.
+    let longest: Option<regex.Matcher> = .None
+    if skip_empty && c.m is .Some(_) { longest = try { .Some(regex.Matcher.compile(c.full, regex.CompileOptions { ucp: true, budget: .Runtime, longest: true })?) } catch { regex.Refused { .. } => .None } }
     let at: u64 = 0
     let broken = false
     let subject = std.text.from_utf8_lossy(d)
@@ -1377,11 +1391,19 @@ priv fn found(mut r: Run, doc: Doc, v: Value, pattern: Value, flags: Value, quic
         let .Some(all) = groups[0] else { break }
         if all.0 == all.1 {
             // jq goes on one byte behind an empty match, even inside a character.
-            if global && all.0 < d.len() && d[all.0] >= 128 { broken = true; break }
+            if global && !skip_empty && all.0 < d.len() && d[all.0] >= 128 { broken = true; break }
             at = all.0 + 1
+            // Without empty matches the bytes inside don't matter.
+            while skip_empty && at < d.len() && d[at] & 0xc0 == 0x80 { at += 1 }
         } else { at = all.1 }
-        if all.0 != all.1 || !skip_empty { hits.push(Hit { groups, names }) }
-        if !global && !(all.0 == all.1 && skip_empty) { break }
+        if all.0 != all.1 || !skip_empty { hits.push(Hit { groups, names }) } else {
+            // jq then takes another way to match at the same place. If the longest one is empty, there is none.
+            let most: Option<regex.Span> = if longest is .Some(m) { m.find_bytes_at(d, all.0) } else { .None }
+            // For a yes or no it is enough that there is something.
+            if quick && most is .Some(l) && l.lo < l.hi { hits.push(Hit { groups: [], names: [] }); break }
+            if !(most is .Some(l) && l.lo == all.0 && l.hi == all.0) { fail refused(mut r, "the flag n where a pattern matches nothing before it matches something isn't supported") }
+            continue
+        }
         if !global { break }
     }
     if broken { fail refused(mut r, "an empty match before a letter that isn't ASCII isn't supported") }
