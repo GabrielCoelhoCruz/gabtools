@@ -455,7 +455,7 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio, std.os.L
                 } } else {
                     let fd = std.sys.Fs.open(f, .Read)?
                     defer std.sys.Fs.close_quiet(move fd)
-                    while std.sys.Fs.read_some_max(fd, mut text, PIECE)? > 0 {
+                    while (std.sys.Fs.read_some_max(fd, mut text, PIECE) catch { e => fail e.with_path(f) }) > 0 {
                         say(text.view_of())?
                         text.clear()
                     }

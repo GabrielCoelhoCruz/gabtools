@@ -69,7 +69,7 @@ def refused(a, files=True, env=None):
     nr += 1; i = nr
     def job():
         x = scene(T/f'{i}x'); before = tree(x)
-        p = go([CORE, *a], b'', x, {**ENV, **(env or {})})
+        p = go([CORE, *[w.replace('@', str(x)) for w in a]], b'', x, {**ENV, **(env or {})})
         return a, ['refused'], p.returncode not in (0, 101) and tree(x) == before and p.stderr != b'', p, p, {}
     jobs.append(job)
 
@@ -146,7 +146,7 @@ for t in ['0', '1700000000', '1709164800', '951782400', '-86400', '4102444800', 
 if MAC:
     for v in ['-1d', '+1m', '-1m', '+1y', '-3w', '+36H', '-90M', '+5S', '+13m', '-14m', '+400d']:
         for t in ['1706716800', '1709208000', '1540695599', '1700000000']: same(['date', '-r', t, '-v' + v, '+%F %T %Z']); same(['date', '-r', t, '-v', v, '-v+1d', '+%F %T %z'])
-    for f, t in [('%Y-%m-%d %H:%M:%S', '2024-02-29 12:34:56'), ('%Y%m%d%H%M%S', '20200101000000'), ('%d/%m/%Y %H:%M:%S', '31/12/1999 23:59:59'), ('%s', '1700000000'), ('%Y-%m-%d', 'nonsense')]: same(['date', '-j', '-f', f, t, '+%s %F %T'])
+    for f, t in [('%Y-%m-%d %H:%M:%S', '2024-02-29 12:34:56'), ('%Y%m%d%H%M%S', '20200101000000'), ('%d/%m/%Y %H:%M:%S', '31/12/1999 23:59:59'), ('%s', '1700000000'), ('%s', '1541309400'), ('%s', '1541313000'), ('%s%%', '1541309400%'), ('%s%%', '1541313000%'), ('%%%Y-%m-%d %H:%M:%S', '%2024-02-29 12:34:56'), ('%Y-%m-%d', 'nonsense')]: same(['date', '-j', '-f', f, t, '+%s %F %T'])
     for o in ['-I', '-R', '-Idate', '-Iseconds', '-Iminutes', '-Ihours']: same(['date', '-r', '1700000000', o])
     same(['date', '-r', 'a', '+%F'], files=True)
 
@@ -164,7 +164,10 @@ for a in [['env', '-i'], E, [*E, 'A=3'], [*E, 'sh', '-c', 'echo $A$B; exit 7'], 
 # What core refuses on purpose. `rm` on these is never tried with the system's tool.
 for a in [['rm', '-rf', '.'], ['rm', '-rf', '..'], ['rm', '-rf', 'd/..'], ['rm', '-rf', 'd/.'], ['rm', '-rf', './'], ['rm', '-rf', ''], ['rm', '-f', 'a', ''], ['rm', 'a', '.'], ['rm', '/'], ['rm', '//'], ['rm', '-r', 'ld/'], ['rm', '-rf', 'ld/'], ['rm', '-i', 'a'], ['rm', '-P', 'a'], ['rm', '-rfx', 'd'],
           ['cp', '-R', 'd', 'd/sub/n'], ['cp', '-R', 'd', 'd'], ['cp', '-R', 'd', 'ld'], ['cp', '-i', 'a', 'b'], ['cp', 'a'], ['cp', '', 'n'], ['cp', 'a', 'dead'], ['mv', '-i', 'a', 'b'], ['mv', 'a'], ['chmod', '999', 'a'], ['chmod', 'z+x', 'a'], ['chmod', '-v', '600', 'a'], ['mkdir'], ['mkdir', ''], ['touch'], ['touch', '-t', '13', 'a'], ['touch', '-A', '01', 'a'],
-          ['ln'], ['ln', '-F', 'a', 'b'], ['ln', '-sf', 'a', 'a'], ['ln', '-sf', 'x', 'd/x'], ['ln', '-f', 'a', './a'], ['mktemp', 'abc'], ['mktemp', 'aXXXb'], ['tr', 'a'], ['tr', 'a', ''], ['tr', '-u'], ['tr', '-x', 'a', 'b'], ['nl', '-b', 'pa', 'a'], ['nl', '-l', '2', 'a'], ['base64', 'a'], ['base64', '-d', '-i', 'a'], ['base64', '-w', '0'], ['md5', '-x'], ['sha1', '-c', 'a'], ['date', '1200'], ['date', '-s', 'now'], ['date', '+%Q'], ['date', '+%-d'], ['date', '-v1d'], ['env', '-S', 'a b'], ['timeout', '-v', '1', 'true'], ['timeout', '-s', 'NOPE', '1', 'true'], ['tee', '-p', 'n']]: refused(a)
+          ['ln'], ['ln', '-F', 'a', 'b'], ['ln', '-sf', 'a', 'a'], ['ln', '-sf', 'x', 'd/x'], ['ln', '-sf', '@/a', 'a'], ['ln', '-f', 'a', './a'], ['ln', '-sf', '../ld/x', 'd/x'], ['mktemp', 'abc'], ['mktemp', 'aXXXb'], ['tr', 'a'], ['tr', 'a', ''], ['tr', '-u'], ['tr', '-x', 'a', 'b'], ['nl', '-b', 'pa', 'a'], ['nl', '-l', '2', 'a'], ['base64', 'a'], ['base64', '-d', '-i', 'a'], ['base64', '-w', '0'], ['md5', '-x'], ['sha1', '-c', 'a'], ['date', '1200'], ['date', '-s', 'now'], ['date', '+%Q'], ['date', '+%-d'], ['date', '-v1d'], ['env', '-S', 'a b'], ['timeout', '-v', '1', 'true'], ['timeout', '-s', 'NOPE', '1', 'true'], ['tee', '-p', 'n']]: refused(a)
+if MAC:
+    same(['mkdir', '-p', '-m', '700', 'fresh/..'], files=True); same(['mkdir', '-p', '-m', '700', 'fresh/n/'], files=True)
+    for m in ['-w', '-rw', '+w', 'a-w', '=rx', 'u+x,g-w']: same(['mkdir', '-m', m, 'fresh'], files=True)
 for home in ['d', 'd/', 'd/sub', 'ld', 'd/sub/deep']: refused(['rm', '-rf', 'a', 'd'], env={'HOME': home})
 
 with ThreadPoolExecutor(6) as ex:
@@ -187,6 +190,9 @@ p = go([CORE, 'rm', '-rf', 't'], b'', x); note('rm', p.returncode == 0 and not (
 
 (x/'loop/in').mkdir(parents=True); (x/'loop/in/back').symlink_to('..'); (x/'loop/f').write_text('f')
 p = go([CORE, 'cp', '-r', 'loop', 'loop2'], b'', x); note('cp', p.returncode == 1 and (x/'loop2/f').exists() and len(list((x/'loop2').rglob('*'))) == 2, 'a link back up', p)
+(x/'behind').symlink_to('b')
+p = go(['sh', '-c', 'umask 0300; exec "$0" mkdir -p -m 755 up/on', CORE], b'', x); note('mkdir', p.returncode == 0 and (x/'up/on').is_dir(), 'the mask closes the folder on the way', p)
+p = go([CORE, 'ln', '-f', 'behind', 'b'], b'', x); note('ln', p.returncode == 0 and not list(x.glob('.core-*')), 'left a file behind', p)
 # A deep and a wide tree; a folder that can't be emptied stays with a message.
 deep = x/'deep'; deep.joinpath(*['n'] * 150).mkdir(parents=True); wide = x/'wide'; wide.mkdir(); [(wide/f'f{i}').touch() for i in range(5000)]
 p = go([CORE, 'rm', '-r', 'deep', 'wide'], b'', x); note('rm', p.returncode == 0 and not deep.exists() and not wide.exists(), 'deep and wide', p)
@@ -224,6 +230,8 @@ if shutil.which('b3sum'):
 
 # A signal to timeout reaches the command, and what the command started ends too.
 p = subprocess.Popen([CORE, 'timeout', '20', 'sh', '-c', 'trap "exit 6" TERM; echo up; while :; do sleep 0.02; done'], stdout=subprocess.PIPE); p.stdout.readline(); p.terminate(); note('timeout', p.wait(5) == 6, 'TERM did not get through', p.returncode)
+p = subprocess.Popen([CORE, 'timeout', '-k', '5', '20', 'sleep', '20']); time.sleep(.5); p.terminate(); note('timeout', p.wait() == -15, 'a signal is no time-out', p.returncode)
+p = subprocess.Popen([CORE, 'timeout', '-k', '1.5', '20', 'sh', '-c', 'trap "" TERM; echo up; sleep 9'], stdout=subprocess.PIPE); p.stdout.readline(); start = time.time(); p.terminate(); time.sleep(1); p.terminate(); p.wait(); note('timeout', time.time() - start < 2.2, 'a second signal puts off the end', time.time() - start)
 mark = f'{random.randrange(10**6) + 1000}.25'; go([CORE, 'timeout', '0.2', 'sh', '-c', f'sleep {mark} & sleep {mark}'], b'', T); time.sleep(.2); note('timeout', subprocess.run(['pgrep', '-f', f'sleep {mark}'], capture_output=True).returncode == 1, 'left a process behind')
 t = time.time(); go([CORE, 'sleep', '0.2', '0.1s'], b'', T); note('sleep', .3 <= time.time() - t < 3, 'took', time.time() - t)
 # A reader that leaves early ends a long pipe.
