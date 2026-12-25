@@ -2,12 +2,12 @@
 """Checks `waitfor` with real files, processes, ports and commands, all at the same time.
 
 waitfor_check.py [--compare]    --compare also times it beside the loops and pauses that agents write."""
-import os, socket, statistics, subprocess, sys, tempfile, threading, time
+import atexit, os, shutil, socket, statistics, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 W = os.environ.get('WAITFOR') or str(Path(__file__).resolve().parent.parent/'bin/waitfor')
-T = Path(tempfile.mkdtemp(prefix='wf-')); CASES = []
+T = Path(tempfile.mkdtemp(prefix='wf-')); atexit.register(shutil.rmtree, T, True); CASES = []
 
 
 def case(f): CASES.append(f); return f
