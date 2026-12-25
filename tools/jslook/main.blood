@@ -215,7 +215,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             for p in args.paths {
                 let text = lines.open(p) catch { std.sys.IoError { .. } => { return complain("cannot read ${p}") } }
                 defer lines.close(move text)
-                read_wide(mut s, text.view_of(), lines.share(text.len()))?
+                read_wide(mut s, text.view_of(), lines.share(text.len())) catch { std.json.Bad { at, expected, .. } => { return complain("${p}: not JSON at byte ${at}: expected ${expected}") } }
             }
         }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(render(s, args.under, args.lines))?

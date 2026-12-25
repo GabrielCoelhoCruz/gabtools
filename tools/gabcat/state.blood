@@ -43,6 +43,8 @@ pub struct State {
     to: u64 = 0
     /// What a script is nested in, the innermost in the lowest byte, see `push`.
     stack: u64 = 0
+    /// In a shell script: how many parentheses are open since a `((`.
+    sums: u64 = 0
     /// Inside of a page: 1 for a script, 2 for a style, up to `limit`.
     inner: u64 = 0
     limit: u64 = 0

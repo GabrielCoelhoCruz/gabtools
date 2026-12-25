@@ -99,7 +99,8 @@ pub fn search(text: [u8], m: regex.Matcher, keep: u64, width: u64) -> (u64, Vec<
     while at < text.len() {
         let .Some(span) = regex.find_bytes(m, text[at..]) else { break }
         let lo = at + span.lo
-        if lo >= text.len() { break }
+        // Behind the last line end there is no line, but a last line may lack its end.
+        if lo >= text.len() && text[text.len() - 1] == '\n' { break }
         let start = if std.bytes.rfind_byte(text[at..lo], '\n') is .Some(i) { at + i + 1 } else { at }
         let end = std.bytes.find_byte(text, lo, text.len(), '\n')
         // A match may run over a line's end. Then the line has to match by itself.
@@ -181,7 +182,7 @@ pub fn search_all(roots: Vec<str>, all: bool, include: Vec<str>, m: regex.Matche
             if !include.is_empty() && !included(me.name(f), include) { continue }
             if !me.read(f, mut text) { mine.push(Found { path: me.path_of(f), total: 0, hits: [], unreadable: true }) } else if !is_binary(text.view_of()) {
                 let (total, hits) = search(unmarked(text.view_of()), m, show.keep, show.width)
-                if show.before + show.after > 0 && total > 0 { hits = surround(unmarked(text.view_of()), hits, show.before, show.after, show.width) }
+                if (show.before > 0 || show.after > 0) && total > 0 { hits = surround(unmarked(text.view_of()), hits, show.before, show.after, show.width) }
                 if total > 0 { mine.push(Found { path: me.path_of(f), total, hits, unreadable: false }) }
             }
         } }
@@ -213,7 +214,7 @@ pub fn search_large(path: str, m: regex.Matcher, show: Show) -> Found needs { st
             out.hits.push(Hit { line: before + h.line, near: false, text: h.text.clone() })
         }
     }
-    if show.before + show.after > 0 { out.hits = surround(d, out.hits, show.before, show.after, show.width) }
+    if show.before > 0 || show.after > 0 { out.hits = surround(d, out.hits, show.before, show.after, show.width) }
     out
 }
 
@@ -325,6 +326,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         found.retain { f => f.total > 0 || f.unreadable }
         found.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+        let unread: u64 = 0
+        for f in found { if f.unreadable { unread += 1 } }
+        // The list itself is for scripts, so this goes elsewhere.
+        if args.files_with_matches && unread > 0 { std.sys.Stdio.eprintln("look: ${unread} files unreadable") }
         let text = if args.files_with_matches { std.text.join(["${f.path}\n" for f in found if f.total > 0], "") } else { render(found, args.lines) }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
         if (found.any { f => f.total > 0 }) { 0 } else { 1 }

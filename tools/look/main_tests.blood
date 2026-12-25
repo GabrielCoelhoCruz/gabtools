@@ -69,6 +69,7 @@ priv fn around(text: str, before: u64, after: u64) -> str fails { regex.Refused 
 test "lines around a match, each once" {
     assert around("a\nb\nx\nc\nd\n", 1, 1)? == "2- 3: 4-"
     assert around("a\nb\nx\nc\nd\n", 9, 0)? == "1- 2- 3:"
+    assert around("a\nx\nb\n", std.u64.MAX, std.u64.MAX)? == "1- 2: 3-"
     assert around("x\na\nx\nx\nb", 1, 9)? == "1: 2- 3: 4: 5-"
     assert around("x\na\nb\nc\nx", 1, 1)? == "1: 2- 4- 5:"
     assert around("a\n", 1, 1)? == ""
@@ -80,6 +81,12 @@ test "a gap between lines around matches is marked" {
     found.push(Found { path: "f", total: 2, hits, unreadable: false })
     assert render(found, 60) == "f\n  1: x\n  2- a\n  --\n  9: x\n2 matching lines in 1 files\n"
     assert render(found, 2) == "f\n  1: x\n  2- a\n  (1 more)\n2 matching lines in 1 files, 1 shown\n"
+}
+
+test "a last line without an end is a line" {
+    assert search("abc", matcher("$$", false, false)?, 5, 80).0 == 1
+    assert search("a\nb", matcher("$$", false, false)?, 5, 80).0 == 2
+    assert search("a\nb\n", matcher("$$", false, false)?, 5, 80).0 == 2
 }
 
 test "names choose files" {

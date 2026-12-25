@@ -45,7 +45,10 @@ pub fn changes(repo: git.Repo, mut store: git.object.Store, tree: Option<git.Oid
         let c = Change { code: e.xy(), path: e.path.clone(), added: 0, deleted: 0, counted: false }
         if !e.path.ends_with("/") {
             let old = try { before(mut store, tree, e.path)? } catch { _ => [] }
-            let new = try { std.sys.Fs.read(std.path.join(repo.root, e.path))? } catch { std.sys.IoError { .. } => [] }
+            let path = std.path.join(repo.root, e.path)
+            // Of a link git keeps where it leads to, not what is there.
+            let link: Result<str, std.sys.IoError> = try std.sys.Fs.read_link(path)
+            let new = if link is .Ok(to) { std.bytes.of_str(to) } else { try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] } }
             if is_text(old) && is_text(new) {
                 let s = diff.stats(diff.diff_lines(old, new))
                 c.added = s.added
@@ -89,8 +92,11 @@ pub fn answer(folder: str, commits: u64, files: u64) -> str needs { std.sys.Fs }
             let w = git.rev.Walk.new(git.rev.WalkOptions { max_count: commits })
             w.push(h)
             for c in w.walk(mut store)? {
-                let day = std.time.format_rfc3339(std.time.Timestamp { ns: c.commit.committer.timestamp * 1_000_000_000 })
-                out.push("${c.oid.short_hex(8)} ${day[0..10]} ${c.commit.author.name}: ${c.commit.summary}\n")
+                // The day where the commit was made, as in git log.
+                let at: Option<i64> = try c.commit.committer.timestamp.checked_add(c.commit.committer.tz_offset_min.to_i64() * 60)
+                let seconds = at ?? c.commit.committer.timestamp
+                let day = std.time.civil_from_days(std.num.clamp<i64>(seconds / 86_400 - (if seconds % 86_400 < 0 { 1 } else { 0 }), std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY))
+                out.push("${c.oid.short_hex(8)} ${std.time.format_date(day)} ${c.commit.author.name}: ${c.commit.summary}\n")
             }
         }
     } else { out.push("no commits yet\n") }
@@ -100,6 +106,7 @@ pub fn answer(folder: str, commits: u64, files: u64) -> str needs { std.sys.Fs }
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
         let args = cli.parse_versioned<Args>("gitlook", "gitlook 0.1.0", std.os.args())?
+        if args.paths.len() > 1 { return complain("name one folder") }
         let folder: str = if args.paths.is_empty() { "." } else { args.paths[0].clone() }
         let text = try { answer(folder, args.commits, args.files)? } catch {
             git.Error.NotARepo => return complain("not a git checkout")
