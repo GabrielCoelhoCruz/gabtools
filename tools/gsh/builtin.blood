@@ -521,9 +521,10 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         .Shift => {
             let n = if argv.len() < 2 { 1 } else { whole(argv[1]) ?? -1 }
             if n < 0 || n.to_u64() > sh.args.len() - 1 { status = 1 } else {
-                let args: Vec<str> = [sh.args[0].clone()]
-                for x in sh.args[1 + n.to_u64()..] { args.push(x.clone()) }
-                sh.args = args
+                // $0 stays in front.
+                let own = sh.args[0].clone()
+                sh.args.drop_front(n.to_u64())
+                sh.args[0] = own
             }
         }
         .Exec => {
