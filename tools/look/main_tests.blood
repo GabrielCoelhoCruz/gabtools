@@ -54,6 +54,18 @@ test "ranges" {
     assert render_range("a\n", r, 80) == "f\n  (the file has 1 lines)\n"
 }
 
+test "grep's -n takes no number" {
+    let same: Vec<Vec<str>> = [["-n", "5", "x"], ["-n5", "x"], ["-n=5", "x"], ["-in", "5", "x"], ["-g", "-n", "x"], ["-C", "2", "x"], ["--", "-n", "x"], ["--lines", "9", "x"], ["-m1", "x"], ["-", "x"]]
+    for a in same { assert without_grep_n(a) == a }
+    assert without_grep_n(["-n", "x", "src"]) == ["x", "src"]
+    assert without_grep_n(["-n", "-i", "x"]) == ["-i", "x"]
+    assert without_grep_n(["-in", "x"]) == ["-i", "x"]
+    assert without_grep_n(["-ni", "x"]) == ["-i", "x"]
+    assert without_grep_n(["-nC", "2", "x"]) == ["-C", "2", "x"]
+    assert without_grep_n(["x", "src", "-n"]) == ["x", "src"]
+    assert without_grep_n(["x", "src", "-n", "-n", "7"]) == ["x", "src", "-n", "7"]
+}
+
 test "the rest is counted when the output is full" {
     let found: Vec<Found> = []
     for p in ["a", "b"] { found.push(Found { path: p.clone(), total: 3, hits: [Hit { line: 1, near: false, text: "t" }, Hit { line: 2, near: false, text: "t" }], unreadable: false }) }
