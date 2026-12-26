@@ -29,6 +29,11 @@ for d in (x for x in sys.argv[1:] if x != '--seed'):
                 if m: got[name].append(m[1] + m[2])
                 elif not l.startswith(b'  '): name = l; got[name] = []
             say(got == want, 'look, lines around', o, d, word)
+    # grep's -n takes no number, and a path that isn't there leaves the others.
+    plain = out(B+'look', 'import', d)
+    for w in (['-n', 'import', d], ['import', d, '-n']): say(out(B+'look', *w) == plain, 'look -n', d, w[0])
+    say(out(B+'look', '-in', 'import', d) == out(B+'look', '-i', 'import', d), 'look -in', d)
+    r = subprocess.run([B+'look', '-l', 'import', d, d+'/no such file'], capture_output=True, env=E); say(r.stdout == out(B+'look', '-l', 'import', d) and b'no such file' in r.stderr and r.returncode == (0 if r.stdout else 2), 'look, a missing path', d, r.returncode)
     for o in ([], ['-a']):
         want = sorted(out(FD, '--no-global-ignore-file', '-t', 'f', *(['-u'] if o else []), '.', d).splitlines()); got = sorted(out(B+'files', *o, '-n', '0', '*', d).splitlines())
         say(want == got, 'files', o, d, len(want), len(got), list(set(want) ^ set(got))[:4])
