@@ -21,9 +21,9 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `pick` | A fuzzy filter from input to output, the best first | `fzf --filter` |
 | `race` | Times commands in turns, and says when a difference is only noise | `hyperfine` |
 | `dif` | Differences between two files | `diff -u` |
-| `gitlook` | Branch, changes and last commits in one answer | `git status`, `git diff --stat`, `git log` |
+| `gitlook` | Branch, commits ahead of and behind `origin`, changes and last commits in one answer | `git status`, `git diff --stat`, `git log` |
 | `ghlook` | A pull request in one answer: failed checks, reviews, open threads, comments | `gh pr view`, `gh pr checks` |
-| `procs` | Programs by memory or processor time, and who listens on which port | `ps`, `lsof` |
+| `procs` | Programs by memory or processor time, and who listens on which port, with its command line | `ps`, `lsof` |
 | `waitfor` | Waits for a line in a file, a file, a port, a command or the end of a program, and ends right then | `sleep 30; tail`, `until ...; do sleep 5; done` |
 | `weigh` | The largest folders and files | `du` |
 | `onbox` | Runs a command for this git checkout on another machine | `rsync` and `ssh` |
@@ -41,7 +41,7 @@ look src/app.ts:10-40 b.ts:7    # these lines
 look -l useState src            # only the names of all files with a match
 look -g '*.ts' -C2 useState src # only in these files, with two lines around
 ghlook 42                       # or a link; -R owner/repo
-procs :3000                     # who listens there
+procs :3000                     # who listens there, and how it was started; procs 4711 for one process
 waitfor 'passed|FAIL' test.log -p vitest  # or until vitest ends without saying either
 onbox myserver -b dist -- make release
 ```

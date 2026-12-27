@@ -104,6 +104,23 @@ priv fn read_process(pid: u64) -> Option<Process> needs { Files } {
     .Some(named(move p))
 }
 
+/// The command line of a process, or nothing for a thread of the kernel.
+fn linux_command(pid: u64) -> str needs { Files } {
+    let room: u64 = 262_144
+    let buf = std.bytes.Bytes.zeroed(room)
+    let n = start_of("/proc/${pid}/cmdline", mut buf.slice_mut(0, room))
+    // A program that gave itself a title leaves zeros behind it.
+    while n > 0 && buf.view_of()[n - 1] == 0 { n -= 1 }
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(buf.view_of(), at, n, 0)
+        words.push(std.text.from_utf8_lossy(buf.view_range(at, end)))
+        at = end + 1
+    }
+    one_line(words)
+}
+
 /// Pieces of a list for the workers; a single one if it is short.
 priv fn shares(n: u64) -> Vec<(u64, u64)> {
     let size: u64 = if n < MANY { std.num.max<u64>(n, 1) } else { 32 }

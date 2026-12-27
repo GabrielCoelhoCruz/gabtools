@@ -1,6 +1,6 @@
 Package {
     name: "gitlook"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "gitlook.main"
     deps: [
         Dep { name: "git", source: .Blood, caps: [.Fs, .Env], allow_ffi: true }

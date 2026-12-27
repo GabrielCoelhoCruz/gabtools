@@ -1,4 +1,4 @@
-/// `gitlook`: where a git checkout stands, in one short answer: branch, changed files with their line counts, and
+/// `gitlook`: where a git checkout stands, in one short answer: branch, commits ahead and behind, changed files with their line counts, and
 /// the last commits. It only reads, and starts no other program.
 namespace gitlook
 
@@ -80,13 +80,54 @@ pub fn render_changes(list: Vec<Change>, most: u64) -> str {
     out
 }
 
+/// Commits that `to` has and `from` has not.
+priv fn beyond(mut store: git.object.Store, from: git.Oid, to: git.Oid) -> u64 needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if from == to { return 0 }
+    let w = git.rev.Walk.new(git.rev.WalkOptions.default())
+    w.push(to)
+    w.hide(from)
+    w.walk(mut store)?.len()
+}
+
+pub fn render_distance(name: str, ahead: u64, behind: u64) -> str {
+    if ahead == 0 && behind == 0 { "even with ${name}" } else { "${ahead} ahead, ${behind} behind ${name}" }
+}
+
+/// How far `head` is from the main branch and from its own branch at origin, as of the last fetch.
+fn distances(repo: git.Repo, mut store: git.object.Store, head: git.Oid, branch: Option<str>) -> str needs { std.sys.Fs } {
+    let main: str = "main"
+    let names: Vec<str> = ["HEAD", "main", "master"]
+    let parts: Vec<str> = []
+    for n in names {
+        let found: Option<git.refs.Ref> = try git.refs.read_ref(repo, "refs/remotes/origin/${n}")
+        let .Some(r) = found else { continue }
+        main = if r.target is .Symbolic { target } && target.starts_with("refs/remotes/origin/") { target[20..target.len()].clone() } else { n.clone() }
+        parts.push(distance(repo, mut store, head, main))
+        break
+    }
+    if parts.is_empty() { return "no main branch of origin to compare with\n" }
+    if branch is .Some(b) && b != main {
+        let own: Option<git.Oid> = try git.refs.resolve_ref(repo, "refs/remotes/origin/${b}")
+        parts.push(if own is .Some(_) { distance(repo, mut store, head, b) } else { "no origin/${b}" })
+    }
+    "${std.text.join(parts, "; ")}\n"
+}
+
+fn distance(repo: git.Repo, mut store: git.object.Store, head: git.Oid, branch: str) -> str needs { std.sys.Fs } {
+    try {
+        let there = git.refs.resolve_ref(repo, "refs/remotes/origin/${branch}")?
+        render_distance("origin/${branch}", beyond(mut store, there, head)?, beyond(mut store, head, there)?)
+    } catch { _ => "can't compare with origin/${branch}" }
+}
+
 pub fn answer(folder: str, commits: u64, files: u64) -> str needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let repo = git.open(folder)?
     let store = git.object.Store.open(repo)?
     let head = git.refs.resolve_head(repo)?
-    let branch = git.refs.head_branch(repo)? ?? "no branch"
+    let branch = git.refs.head_branch(repo)?
     let tree: Option<git.Oid> = if head is .Some(h) { .Some(store.read_commit(h)?.tree) } else { .None }
-    let out = "${repo.root}  ${branch}\n${render_changes(changes(repo, mut store, tree)?, files)}"
+    let far = if head is .Some(h) { distances(repo, mut store, h, branch) } else { "" }
+    let out = "${repo.root}  ${branch ?? "no branch"}\n${far}${render_changes(changes(repo, mut store, tree)?, files)}"
     if head is .Some(h) {
         if commits > 0 {
             let w = git.rev.Walk.new(git.rev.WalkOptions { max_count: commits })
@@ -105,7 +146,7 @@ pub fn answer(folder: str, commits: u64, files: u64) -> str needs { std.sys.Fs }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("gitlook", "gitlook 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("gitlook", "gitlook 0.2.0", std.os.args())?
         if args.paths.len() > 1 { return complain("name one folder") }
         let folder: str = if args.paths.is_empty() { "." } else { args.paths[0].clone() }
         let text = try { answer(folder, args.commits, args.files)? } catch {

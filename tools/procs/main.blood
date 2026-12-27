@@ -1,7 +1,8 @@
 /// `procs`: which programs use the most memory or processor time, and who listens on which port. For macOS and Linux.
 ///
-/// Programs of the same name are one line. `procs node` shows each process of that name, `procs :3000` who
-/// listens there and `procs :` every port. It only reads.
+/// Programs of the same name are one line. `procs node` shows each process of that name, `procs 4711` the process
+/// of that number with its command line, `procs :3000` who listens there, with the same, and `procs :` every port.
+/// It only reads.
 namespace procs
 
 @derive(cli.Command)
@@ -10,7 +11,7 @@ pub struct Args {
     cpu: bool,
     @cli.Command(short: "n", help: "Lines shown (0 = all)", default: "20")
     lines: u64,
-    @cli.Command(positional: true, help: "Part of a name, :PORT, or : for all ports")
+    @cli.Command(positional: true, help: "Part of a name, a process number, :PORT, or : for all ports")
     words: Vec<str>,
 }
 
@@ -21,6 +22,7 @@ extern service Kernel {
     fn info(pid: i32, flavor: i32, arg: u64, mut into: [u8]) -> i32 = "proc_pidinfo";
     fn socket(pid: i32, fd: i32, flavor: i32, mut into: [u8]) -> i32 = "proc_pidfdinfo";
     fn path(pid: i32, mut into: [u8]) -> i32 = "proc_pidpath";
+    fn control(@ptr name: [i32], names: u32, @ptr mut into: [u8], @ptr mut size: [u64], @ptr set: Option<[u8]>, set_size: u64) -> i32 = "sysctl";
 }
 
 pub struct Process {
@@ -136,6 +138,52 @@ fn listeners(p: Process) -> Vec<Listener> needs { Kernel } {
     out
 }
 
+/// The words a process was started with, from what macOS keeps: their count, the program's path, zeros, the words and
+/// then the environment, which may hold secrets and is never shown.
+pub fn read_words(d: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.len() < 4 { return out }
+    let count = u32_at(d, 0)
+    let at = std.bytes.find_byte(d, 4, d.len(), 0)
+    while at < d.len() && d[at] == 0 { at += 1 }
+    while out.len() < count && at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), 0)
+        out.push(std.text.from_utf8_lossy(d[at..end]))
+        at = end + 1
+    }
+    out
+}
+
+/// Characters shown of a command line. Whole scripts can be passed as one word.
+const LONGEST: u64 = 1_000
+
+/// The words on one line, as `ps` shows them, but not without end.
+pub fn one_line(words: Vec<str>) -> str {
+    let out = ""
+    let n: u64 = 0
+    for w in words {
+        if out != "" { out.push(" ") }
+        for c in w.chars() {
+            n += 1
+            if n > LONGEST { return "${out}..." }
+            if c < ' ' || c == '\u{7f}' { out.push(" ") } else { out.push_char(c) }
+        }
+    }
+    out
+}
+
+/// The command line of a process, or nothing if the system hides it.
+fn mac_command(pid: u64) -> str needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return "" }
+    // The most a command line and its environment can take.
+    let room: u64 = 1_048_576
+    let buf = std.bytes.Bytes.zeroed(room)
+    let size: [u64; 1] = [room]
+    // CTL_KERN, KERN_PROCARGS2.
+    if Kernel.control([1, 49, pid.to_i32()], 3, mut buf.slice_mut(0, room), mut size, .None, 0) != 0 { return "" }
+    one_line(read_words(buf.view_range(0, std.num.min(size[0], room))))
+}
+
 /// Fills in every process, or whoever listens on `port`, with 0 for any. Answers how many processes the system hides.
 fn mac_look(wants_ports: bool, port: u64, mut all: Vec<Process>, mut ports: Vec<Listener>) -> u64 needs { Kernel } {
     let hidden: u64 = 0
@@ -190,18 +238,27 @@ pub fn render_groups(rows: Vec<(str, u64, u64, u64)>, lines: u64) -> str {
     out
 }
 
-pub fn render_ports(list: Vec<Listener>) -> str {
-    let out = " PORT     PID  REACHED FROM   NAME\n"
+/// The ports with their programs' names, or with their command lines if those are given.
+pub fn render_ports(list: Vec<Listener>, commands: Vec<str>) -> str {
+    let out = " PORT     PID  REACHED FROM   ${if commands.is_empty() { "NAME" } else { "COMMAND" }}\n"
     let here = if std.os.linux() { "this machine  " } else { "this Mac      " }
-    for l in list { out.push("${right("${l.port}", 5)}  ${right(if l.pid == 0 { "?" } else { "${l.pid}" }, 6)}  ${if l.open { "other machines" } else { here }}  ${l.name}\n") }
+    for i in 0..list.len() {
+        let l = list[i]
+        let what: str = if i < commands.len() && commands[i] != "" { commands[i].clone() } else { l.name.clone() }
+        out.push("${right("${l.port}", 5)}  ${right(if l.pid == 0 { "?" } else { "${l.pid}" }, 6)}  ${if l.open { "other machines" } else { here }}  ${what}\n")
+    }
     out
 }
 
+priv fn row_head(last: str) -> str { "    PID     MEMORY   CPU TIME  ${last}\n" }
+
+priv fn row(p: Process, last: str) -> str { "${right("${p.pid}", 7)}  ${right("${p.memory / 1_000_000} MB", 9)}  ${right(time_text(p.cpu_ns), 9)}  ${last}\n" }
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("procs", "procs 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("procs", "procs 0.2.0", std.os.args())?
         if args.words.len() > 1 {
-            std.sys.Stdio.eprintln("procs: one word: part of a name, :PORT, or :")
+            std.sys.Stdio.eprintln("procs: one word: part of a name, a process number, :PORT, or :")
             return 2
         }
         let word: str = if args.words.is_empty() { "" } else { args.words[0].clone() }
@@ -224,7 +281,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 std.sys.Stdio.eprintln(if std.os.linux() { "procs: nothing listens there" } else { "procs: no process of yours listens there" })
                 return 1
             }
-            let _ = std.sys.Stdio.write_out_or_broken_pipe(render_ports(ports))?
+            let commands: Vec<str> = []
+            if port > 0 {
+                if std.os.target() is .Linux { provide { Files } { for l in ports { commands.push(linux_command(l.pid)) } } }
+                if std.os.target() is .MacOs { provide { Kernel } { for l in ports { commands.push(mac_command(l.pid)) } } }
+            }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(render_ports(ports, commands))?
             return 0
         }
         if word == "" {
@@ -234,12 +296,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
             return 0
         }
+        // The process of that number. If there is none, it may still be part of a name.
+        let wanted = std.num.parse_u64(word) ?? 0
+        if wanted > 0 { for p in all { if p.pid == wanted {
+            let command = ""
+            if std.os.target() is .Linux { provide { Files } { command = linux_command(wanted) } }
+            if std.os.target() is .MacOs { provide { Kernel } { command = mac_command(wanted) } }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe("${row_head("COMMAND")}${row(p, if command == "" { p.path } else { command })}")?
+            return 0
+        } } }
         let found: Vec<Process> = []
         for p in all { if std.text.lower(p.path).contains(std.text.lower(word)) { found.push(p.clone()) } }
         found.sort_by { a, b => if args.cpu { b.cpu_ns.cmp(a.cpu_ns) } else { b.memory.cmp(a.memory) } }
-        let out = "    PID     MEMORY   CPU TIME  PATH\n"
+        let out = row_head("PATH")
         let shown = if args.lines == 0 { found.len() } else { std.num.min(args.lines, found.len()) }
-        for i in 0..shown { out.push("${right("${found[i].pid}", 7)}  ${right("${found[i].memory / 1_000_000} MB", 9)}  ${right(time_text(found[i].cpu_ns), 9)}  ${found[i].path}\n") }
+        for i in 0..shown { out.push(row(found[i], found[i].path)) }
         if shown < found.len() { out.push("(${found.len() - shown} more)\n") }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
         if found.is_empty() { 1 } else { 0 }

@@ -17,3 +17,8 @@ test "a folder without git is refused" {
         assert said is .None
     }
 }
+
+test "the distance to a branch of origin" {
+    assert render_distance("origin/main", 0, 0) == "even with origin/main"
+    assert render_distance("origin/main", 2, 0) == "2 ahead, 0 behind origin/main"
+}
