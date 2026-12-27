@@ -71,10 +71,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let code: u8 = 0
         for p in args.paths {
             let bytes = std.sys.Fs.read(p)?
-            let line = try { describe(p, bytes)? } catch { _ => "" }
-            if line == "" {
-                std.sys.Stdio.eprintln("img: ${p} isn't a picture that I know")
-                code = 1
+            let line = try { describe(p, bytes)? } catch {
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                    std.sys.Stdio.eprintln("img: ${p} isn't a picture that I know")
+                    code = 1
+                    continue
+                }
             }
             std.sys.Stdio.write_out(line)?
         }
