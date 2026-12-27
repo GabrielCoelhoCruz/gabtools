@@ -80,6 +80,14 @@ try:
     check(len(steady) > 5 or not MAC, 'too few names to compare', len(steady)); check(p.returncode == 0, 'status')
     t = [seconds(m) for m in re.findall(r'^ *\d+ MB +(\S+) ', ask('-c', '-n', '0').stdout, re.M)]; check(all(q + 61 >= w for q, w in zip(t, t[1:])), 'sorted by time')
     check('more names)' in ask('-n', '1').stdout, 'says what it left out')
+    # One process by its number, with its command line.
+    odd = subprocess.Popen(['sleep', '30.5']); p = ask(str(odd.pid)); check(p.returncode == 0 and re.search(rf'^ *{odd.pid} .*  sleep 30\.5$', p.stdout, re.M) and len(p.stdout.splitlines()) == 2, 'a process by number', p.stdout); odd.kill(); odd.wait()
+    def told(pid): return subprocess.run(['ps', '-ww', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True).stdout.rstrip('\n')
+    mine = [q for q, v in processes().items() if q > 1][:300]
+    for q in mine[::10]:
+        x = told(q); p = ask(str(q)); y = told(q)
+        # ps shows other marks for signs outside ASCII. One that is hidden shows its path alone.
+        if x and x == y and x.isascii() and len(x) < 900 and not x.startswith('[') and x.count('  ') == 0: check(p.stdout.splitlines()[-1:] and p.stdout.splitlines()[-1].rstrip().endswith(x.rstrip()), 'command line', q, x, p.stdout)
     # Ports.
     socks = []
     for fam, host in [(socket.AF_INET, '127.0.0.1'), (socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::1'), (socket.AF_INET6, '::')]:
@@ -91,7 +99,7 @@ try:
     every = ask(':').stdout
     for s, q, far in socks:
         p = ask(f':{q}'); want = 'other machines' if far else 'this Mac' if MAC else 'this machine'
-        check(p.returncode == 0 and re.search(rf'^ *{q} +{os.getpid()}  {want} ', p.stdout, re.M) and len(p.stdout.splitlines()) == 2, 'port', q, want, p.stdout); check(re.search(rf'^ *{q} +{os.getpid()} ', every, re.M), 'missing in :', q)
+        check(p.returncode == 0 and re.search(rf'^ *{q} +{os.getpid()}  {want} ', p.stdout, re.M) and len(p.stdout.splitlines()) == 2 and str(Path(__file__).name) in p.stdout, 'port', q, want, p.stdout); check(re.search(rf'^ *{q} +{os.getpid()} ', every, re.M), 'missing in :', q)
     check(ask(f':{quiet.getsockname()[1]}').returncode == 1, 'a port nobody listens on'); check(ask(f':{talk[0].getsockname()[1]}').returncode == 1, 'the near end of a connection')
     # A child that shares the socket is listed too, and one port on both kinds is one line.
     kid = subprocess.Popen(['sleep', '30'], pass_fds=[socks[0][0].fileno()]); time.sleep(.2); p = ask(f':{port}'); check(f' {kid.pid} ' in p.stdout and len(p.stdout.splitlines()) == 3, 'a shared socket', p.stdout); kid.kill(); kid.wait()

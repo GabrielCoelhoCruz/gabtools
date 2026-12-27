@@ -1,6 +1,6 @@
 Package {
     name: "procs"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "procs.main"
-    ffi: Ffi { symbols: ["proc_listallpids", "proc_pidinfo", "proc_pidfdinfo", "proc_pidpath", "openat", "read", "readlinkat", "close"] }
+    ffi: Ffi { symbols: ["proc_listallpids", "proc_pidinfo", "proc_pidfdinfo", "proc_pidpath", "sysctl", "openat", "read", "readlinkat", "close"] }
 }

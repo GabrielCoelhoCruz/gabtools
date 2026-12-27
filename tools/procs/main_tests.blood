@@ -48,3 +48,20 @@ test "time" {
     assert time_text(ticks_to_ns(24_000_000)) == "1s"
     assert time_text(3_700_000_000_000) == "1h1m"
 }
+
+test "the words of a command line, never the environment" {
+    let d = "\u{3}\0\0\0/bin/x\0\0\0\0/bin/x\0a b\0\0TOKEN=secret\0"
+    assert one_line(read_words(d)) == "/bin/x a b "
+    assert one_line(read_words("\u{2}\0\0\0/bin/x\0x\0two\nlines\0K=v\0")) == "x two lines"
+    let long = one_line([std.text.repeat("x", 5_000), "end"])
+    assert long.len() == 1_003 && long.ends_with("x...")
+    for bad in ["", "\u{1}", "\u{1}\0\0\0", "\u{1}\0\0\0/bin/x"] { assert read_words(bad).is_empty() }
+}
+
+test "a port shows the command line if it is known" {
+    let list: Vec<Listener> = []
+    for pid in [7u64, 8] { list.push(Listener { port: 3_000, pid, name: "node", open: false }) }
+    let out = render_ports(list, ["node vite", ""])
+    assert out.contains("COMMAND\n") && out.contains("  node vite\n") && out.ends_with("  node\n")
+    assert render_ports(list, []).contains("NAME\n")
+}
