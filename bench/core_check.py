@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Random calls of `core` beside the macOS tools: output and success have to be equal."""
-import atexit, os, random, shutil, subprocess, sys, tempfile
+"""Random calls of `core` beside the macOS tools: output and success have to be equal.
+
+core prints as the macOS tools do. GNU's wc and uniq -c pad their numbers in another way, and its seq counts down only
+with a step, so on Linux the blanks around numbers don't count and seq gets that step."""
+import atexit, os, random, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 CORE = os.environ.get('CORE', str(Path(__file__).resolve().parent.parent/'bin/core')); N = int(sys.argv[1]) if len(sys.argv) > 1 else 1500; seed = int(sys.argv[2]) if len(sys.argv) > 2 else 1
@@ -13,6 +16,8 @@ def text():
     s = '\n'.join(word()+r.choice(['', ':', ' '])+word() if r.random() < .5 else word() for _ in range(BIG or r.choice([1, 3, 20, 3000])))
     return s+r.choice(['', '\n'])
 def pick(*x): return r.choice(x)
+MAC = sys.platform == 'darwin'
+def plain(a, o): return o if MAC or a[0] != 'wc' and a[:2] != ['uniq', '-c'] else re.sub(rb'(?m)^ *((?:\d+ +)*\d+)(?= |$)', lambda m: b' '.join(m[1].split()), o)
 def closed(d): return d if not d or d.endswith(b'\n') else d+b'\n'
 def call(i):
     f, g = T/f'{i}a', T/f'{i}b'; f.write_text(text()); g.write_text(text()); r.random() < .1 and (f.rename(T/f'{i}real'), f.symlink_to(T/f'{i}real')); files = pick([f], [f], [f, g], []); n = str(pick(0, 1, 2, 5, 2999, 9999)) ; two = [str(x) for x in files]; one = two[:1]
@@ -26,7 +31,7 @@ def call(i):
     elif t == 6: a = ['uniq', *pick([], ['-c'], ['-d'], ['-u']), *one]; b = a
     elif t == 7: a = ['cut', '-d', pick(':', ' '), '-f', lst, *two]; b = a
     elif t == 8: a = ['cut', '-c', lst, *two]; b = ['cut', '-b', lst, *two]
-    elif t == 9: a = ['seq', *pick([n], ['3', n], ['-5', '2', '9'], ['10', '-3', '-4'])]; b = a
+    elif t == 9: a = ['seq', *pick([n], ['3', n], ['-5', '2', '9'], ['10', '-3', '-4'])]; b = a if MAC or len(a) == 4 else ['seq', *(w := ['1', *a[1:]][-2:])[:1], *(['-1'] if int(w[1]) < int(w[0]) else []), w[1]]
     elif t == 10: a = ['sha256', *(two or ['-'])]; b = ['shasum', '-a', '256', *(two or ['-'])]
     elif t == 11: a = ['tac', *one]; b = ['tail', '-r', *one]
     else: p = pick('/', '//', 'a', 'a/', '/a', '/a/b.ts', 'a//b', './x', '..', 'a/b/', '//a', 'a//', '.ts'); a, b = pick((['basename', p],)*2, (['basename', p, '.ts'],)*2, (['dirname', p],)*2)
@@ -38,7 +43,7 @@ def call(i):
 def run(job):
     a, b, data = job; x = subprocess.run([CORE, *a], input=data, capture_output=True, env=ENV); y = subprocess.run(b, input=data, capture_output=True, env=ENV)
     # `tail -r` leaves a last line without a line end joined to the next one.
-    same = x.stdout == y.stdout and (x.returncode == 0) == (y.returncode == 0)
+    same = plain(a, x.stdout) == plain(a, y.stdout) and (x.returncode == 0) == (y.returncode == 0)
     if a[0] == 'tac': src = Path(a[1]).read_bytes() if len(a) > 1 else data; same = x.stdout == b''.join(l+b'\n' for l in reversed(src.split(b'\n')[:-1] if src.endswith(b'\n') or not src else src.split(b'\n')))
     return same, a, x.stdout[:200], y.stdout[:200], x.stderr[:200], y.stderr[:200]
 with ThreadPoolExecutor(6) as ex: out = list(ex.map(run, [call(i) for i in range(N)]))
