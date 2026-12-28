@@ -263,7 +263,7 @@ fn env(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.
 }
 
 /// How long the name in `NAME=VALUE` is; all of it if there is no value.
-priv fn name_len(v: std.bytes.Bytes) -> u64 { std.bytes.find_byte(v.view_of(), 0, v.len(), '=') }
+fn name_len(v: std.bytes.Bytes) -> u64 { std.bytes.find_byte(v.view_of(), 0, v.len(), '=') }
 
 fn nice(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
     let g = given(words, "", "n", [("adjustment", 'n')])?

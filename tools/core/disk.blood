@@ -1,4 +1,4 @@
-/// `df`: how much space the disks have.
+/// `df` and `du`: how much space the disks have, and what takes it.
 namespace core
 
 /// A mounted disk. The counts are in pieces of `unit` bytes. `taken` is what isn't free, `used` this disk's own part of
@@ -237,3 +237,58 @@ fn df(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { 
 }
 
 priv fn files_used(d: Disk) -> u64 { if d.files > d.files_free { d.files - d.files_free } else { 0 } }
+
+/// How `du` counts and prints. `unit` is `h` for people, `k` for blocks of 1024 bytes, or 0 for those of 512. Folders
+/// below `depth` are counted, not printed.
+@derive(Copy)
+struct Counting { unit: u8, depth: u64, end: u8 }
+
+fn du(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "0Phks", "d", [("null", '0'), ("no-dereference", 'P'), ("human-readable", 'h'), ("summarize", 's'), ("max-depth", 'd')])?
+    if has(g, 's') && has(g, 'd') { fail Refused { why: "-s is -d 0 already" } }
+    let depth: u64 = if has(g, 's') { 0 } else if value(g, 'd') is .Some(text) { whole(text.view_of())? } else { std.u64.MAX }
+    if g.rest.is_empty() { g.rest.push(own(".")) }
+    let how = Counting { unit: last_of(g, "hk"), depth, end: if has(g, '0') { 0 } else { '\n' } }
+    let seen: Set<(u64, u64)> = Set.new()
+    for name in g.rest { let _ = space_of(mut c, HERE, name.view_of(), name.view_of(), how, 0, mut seen) }
+}
+
+/// The blocks of 512 bytes that a name in the open folder `dir` takes, with all below it. Links count themselves. `seen`
+/// has the files with more than one name that were counted already.
+priv fn space_of(mut c: Call, dir: i32, name: [u8], shown: [u8], how: Counting, level: u64, mut seen: Set<(u64, u64)>) -> u64 needs { Sys, std.os.Libc } {
+    let (st, code) = ask(dir, name, NO_FOLLOW)
+    if code != 0 {
+        complain(mut c, shown, reason(code))
+        return 0
+    }
+    let s = seen_of(st, 0)
+    let blocks = std.sys.stat_blocks(st).to_u64()
+    if s.kind != .Folder {
+        if s.links > 1 && !seen.insert((s.dev, s.ino)) { return 0 }
+        if level == 0 { put_space(mut c, blocks, shown, how) }
+        return blocks
+    }
+    if level >= DEEPEST {
+        complain(mut c, shown, "is too deep")
+        return blocks
+    }
+    let fd: i32 = try { std.os.DirFd.into_raw(open_folder(dir, name, level > 0)?) } catch { std.os.Errno { code } => {
+        complain(mut c, shown, reason(code))
+        return 0
+    } }
+    defer close(fd)
+    for (child, _kind) in entries(fd, mut c, shown) { blocks += space_of(mut c, fd, child.view_of(), within(shown, child.view_of()).view_of(), how, level + 1, mut seen) }
+    if level <= how.depth { put_space(mut c, blocks, shown, how) }
+    blocks
+}
+
+priv fn put_space(mut c: Call, blocks: u64, shown: [u8], how: Counting) {
+    match how.unit {
+        'h' => put_wide(mut c.out, human(blocks * 512, 1_024), 4, true)
+        'k' => c.out.push_u64((blocks + 1) / 2)
+        _ => c.out.push_u64(blocks)
+    }
+    c.out.push_byte('\t')
+    c.out.push_bytes(shown)
+    c.out.push_byte(how.end)
+}

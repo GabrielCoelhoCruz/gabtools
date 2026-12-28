@@ -32,6 +32,7 @@ shareable extern service Sys {
     fn sys_chmod(dir: i32, @ptr path: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
     fn sys_fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
     fn sys_fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn sys_chown(dir: i32, @ptr path: [u8], user: u32, group: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
     fn sys_times(dir: i32, @ptr path: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
     fn sys_access(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat";
     fn sys_realpath(@ptr path: [u8], @ptr mut into: [u8]) -> u64 = "realpath";
@@ -45,6 +46,16 @@ shareable extern service Sys {
     // The text behind the names goes to `text`, and the first word of `entry` says where the name is.
     fn sys_user(id: u32, @ptr mut entry: [u8], mut text: [u8], mut found: u64) -> i32 = "getpwuid_r";
     fn sys_group(id: u32, @ptr mut entry: [u8], mut text: [u8], mut found: u64) -> i32 = "getgrgid_r";
+    fn sys_user_named(@ptr name: [u8], @ptr mut entry: [u8], mut text: [u8], mut found: u64) -> i32 = "getpwnam_r";
+    fn sys_group_named(@ptr name: [u8], @ptr mut entry: [u8], mut text: [u8], mut found: u64) -> i32 = "getgrnam_r";
+    fn sys_groups_of(@ptr name: [u8], first: u32, @ptr mut into: [u8], mut n: i32) -> i32 = "getgrouplist";
+    fn sys_groups(size: i32, @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "getgroups";
+    fn sys_getuid() -> u32 = "getuid";
+    fn sys_geteuid() -> u32 = "geteuid";
+    fn sys_getgid() -> u32 = "getgid";
+    fn sys_getegid() -> u32 = "getegid";
+    fn sys_uname(@ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "uname";
+    fn sys_config(name: i32) -> i64 = "sysconf";
     @target(os: "macos") fn sys_attributes(@ptr path: [u8], into: u64, size: u64, flags: i32) -> i64 fails { std.os.Errno } = "listxattr";
     @target(os: "macos") fn sys_acl(@ptr path: [u8], kind: i32) -> u64 = "acl_get_link_np";
     @target(os: "macos") fn sys_acl_free(acl: u64) -> i32 = "acl_free";
@@ -59,6 +70,10 @@ shareable extern service Sys {
     fn sys_mktime(mut tm: Moment) -> i64 = "mktime";
     fn sys_strftime(mut into: [u8], @ptr format: [u8], tm: Moment) -> u64 = "strftime";
     fn sys_strptime(@ptr text: [u8], @ptr format: [u8], mut tm: Moment) -> u64 = "strptime";
+
+    fn sys_regcomp(@ptr mut regex: [u8], @ptr pattern: [u8], flags: i32) -> i32 = "regcomp";
+    fn sys_regexec(@ptr regex: [u8], @ptr text: [u8], count: u64, @ptr mut places: [u8], flags: i32) -> i32 = "regexec";
+    fn sys_regfree(@ptr mut regex: [u8]) = "regfree";
 
     fn sys_setenv(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 fails { std.os.Errno } = "setenv";
     fn sys_unsetenv(@ptr name: [u8]) -> i32 = "unsetenv";
@@ -390,14 +405,17 @@ pub fn run_more(words: [std.bytes.Bytes]) -> Option<u8> needs { Sys, std.os.Libc
             "sha1" => sums(mut c, .Sha1, rest)?
             "sha384" => sums(mut c, .Sha384, rest)?
             "sha512" => sums(mut c, .Sha512, rest)?
+            "b2sum" => sums(mut c, .Blake2b, rest)?
             "b3" => sums(mut c, .Blake3, rest)?
             "touch" => touch(mut c, rest)?
             "mkdir" => mkdir(mut c, rest)?
+            "rmdir" => rmdir(mut c, rest)?
             "mktemp" => mktemp(mut c, rest)?
             "ln" => ln(mut c, rest)?
             "readlink" => readlink(mut c, rest)?
             "realpath" => realpath(mut c, rest)?
             "chmod" => chmod(mut c, rest)?
+            "chown" => chown(mut c, rest)?
             "cp" => cp(mut c, rest)?
             "mv" => mv(mut c, rest)?
             "rm" => rm(mut c, rest)?
@@ -414,6 +432,13 @@ pub fn run_more(words: [std.bytes.Bytes]) -> Option<u8> needs { Sys, std.os.Libc
             "stat" => stat(mut c, rest)?
             "ls" => ls(mut c, rest)?
             "df" => df(mut c, rest)?
+            "du" => du(mut c, rest)?
+            "expr" => expr(mut c, rest)?
+            "pwd" => pwd(mut c, rest)?
+            "uname" => uname(mut c, rest)?
+            "id" => id(mut c, rest)?
+            "nproc" => nproc(mut c, rest)?
+            "printenv" => printenv(mut c, rest)?
             _ => return .None
         }
         flush(mut c)?

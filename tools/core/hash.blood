@@ -1,8 +1,8 @@
-/// `md5`, `sha1`, `sha384`, `sha512` and `b3`, and what `sha256` shares with them.
+/// `md5`, `sha1`, `sha384`, `sha512`, `b2sum` and `b3`, and what `sha256` shares with them.
 namespace core
 
 @derive(Copy, Eq)
-pub enum Sum { Md5, Sha1, Sha256, Sha384, Sha512, Blake3 }
+pub enum Sum { Md5, Sha1, Sha256, Sha384, Sha512, Blake2b, Blake3 }
 
 pub fn blake3(d: [u8]) -> [u8; 32] needs { std.tasks.Tasks } { if d.len() < lines.LARGE * 2 { std.hash.blake3(d) } else { in_branches(d, 8) } }
 
@@ -51,6 +51,7 @@ fn one_sum(d: [u8], kind: Sum) -> str needs { std.tasks.Tasks } {
         .Sha256 => std.enc.hex_str(std.crypto.sha256(d))
         .Sha384 => std.enc.hex_str(std.crypto.sha384(d))
         .Sha512 => std.enc.hex_str(std.crypto.sha512(d))
+        .Blake2b => std.enc.hex_str(std.crypto.blake2b_512(d))
         .Blake3 => std.enc.hex_str(blake3(d))
     }
 }
@@ -71,7 +72,14 @@ fn contents(name: [u8]) -> std.ReadMap needs { Sys, std.os.Libc } fails { std.os
     std.ReadMap.from_bytes(move text)
 }
 
-/// Lines as `shasum` and `b3sum` print them.
+/// A name that would break the line is written with `\n`, `\r` and `\\`, and then the line starts with a `\`.
+pub fn escaped(name: [u8]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    for b in name { match b { '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\\' => out.push_str("\\\\"), _ => out.push_byte(b) } }
+    if out.len() == name.len() { .None } else { .Some(out) }
+}
+
+/// Lines as `shasum`, `b2sum` and `b3sum` print them.
 fn sums(mut c: Call, kind: Sum, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
     let g = given(words, "", "", [])?
     if g.rest.is_empty() { g.rest.push(own("-")) }
@@ -79,9 +87,11 @@ fn sums(mut c: Call, kind: Sum, words: [std.bytes.Bytes]) needs { Sys, std.os.Li
         try {
             let d = contents(name.view_of())?
             defer lines.close(move d)
+            let shown: Option<std.bytes.Bytes> = if kind == .Blake2b { escaped(name.view_of()) } else { .None }
+            if shown is .Some(_) { c.out.push_byte('\\') }
             c.out.push_str(sum_of(d.view_of(), kind))
             c.out.push_str("  ")
-            c.out.push_bytes(name.view_of())
+            c.out.push_bytes((shown ?? name.clone()).view_of())
             c.out.push_byte('\n')
         } catch { std.os.Errno { code } => complain(mut c, name.view_of(), reason(code)) }
     }
