@@ -167,8 +167,8 @@ pub fn Worker.lines(mut w: Worker, f: Item, mut text: std.bytes.Bytes, part: |[u
     } catch { std.os.Errno { .. } => false, std.sys.IoError { .. } => false }
 }
 
-/// How many lines end in the first `to` bytes of a file.
-pub fn Worker.lines_before(mut w: Worker, f: Item, to: u64, mut text: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.os.Libc } {
+/// How many lines end in the first `to` bytes of a file. None: they can't be read any more.
+pub fn Worker.lines_before(mut w: Worker, f: Item, to: u64, mut text: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs, std.os.Libc } {
     let n: u64 = 0
     let left = to
     try {
@@ -178,13 +178,13 @@ pub fn Worker.lines_before(mut w: Worker, f: Item, to: u64, mut text: std.bytes.
             text.clear()
             text.reserve(WINDOW)
             let got = std.sys.Fs.read_some_max(fd, mut text, std.num.min<u64>(left, WINDOW))?
-            if got == 0 { break }
+            if got == 0 { return .None }
             n += std.bytes.count_byte(text.view_of(), '\n')
             left -= got
         }
-    } catch { std.os.Errno { .. } => {}, std.sys.IoError { .. } => {} }
-    w.done += to - left
-    n
+    } catch { std.os.Errno { .. } => return .None, std.sys.IoError { .. } => return .None }
+    w.done += to
+    .Some(n)
 }
 
 /// From its open folder a file is found without going down the whole path again.

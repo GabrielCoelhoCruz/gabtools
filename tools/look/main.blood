@@ -278,7 +278,7 @@ priv fn in_pieces(mut me: tree.Worker, file: tree.Item, mut text: std.bytes.Byte
     }
     if good && start > 0 && !hits.is_empty() {
         // Few files get here, so the others are spared the counting.
-        let above = me.lines_before(file, start, mut text)
+        let .Some(above) = me.lines_before(file, start, mut text) else { return (0, [], false) }
         for h in mut hits { h.line += above }
     }
     (total, move hits, good)
