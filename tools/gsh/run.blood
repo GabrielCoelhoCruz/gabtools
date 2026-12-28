@@ -293,15 +293,15 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
         }
         .Count { first, cond, step, body } => {
             for s in first { let _ = work_out(mut sh, code, s, fds)? }
-            let some = false
+            // The first turn still sees the status from before. Without any turn it's 0.
+            if cond.len() > 0 && work_out(mut sh, code, cond[0], fds)? == 0 {
+                sh.status = 0
+                return ()
+            }
             loop {
-                if cond.len() > 0 && work_out(mut sh, code, cond[0], fds)? == 0 {
-                    if !some { sh.status = 0 }
-                    break
-                }
-                some = true
                 if !turn(mut sh, code, body, fds, tested)? { break }
                 for s in step { let _ = work_out(mut sh, code, s, fds)? }
+                if cond.len() > 0 && work_out(mut sh, code, cond[0], fds)? == 0 { break }
             }
         }
         .Case { of, arms } => {
