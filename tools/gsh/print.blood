@@ -3,7 +3,8 @@
 namespace gsh
 
 /// What stands behind the next line end: the texts of here-documents.
-struct Printer { p: Parser, late: str }
+/// `flat`: a command on its own, whose ( ) stays on one line.
+struct Printer { p: Parser, late: str, flat: bool = false }
 
 priv fn blanks(depth: u64) -> str { std.text.repeat("    ", depth) }
 
@@ -44,7 +45,7 @@ priv fn print_body(mut w: Printer, depth: u64) -> str fails { Syntax } {
 /// One command of the script as text, from a place to another.
 @inline(never)
 priv fn text_between(src: [u8], from: u64, to: u64) -> str {
-    let w = Printer { p: new_parser(), late: "" }
+    let w = Printer { p: new_parser(), late: "", flat: true }
     w.p.src = src[from..to].to_vec()
     w.p.end = to - from
     w.p.check = true
@@ -70,7 +71,7 @@ priv fn print_list(mut w: Printer, depth: u64, inline: bool) -> str fails { Synt
         skip_blanks(mut w.p)
         let c = peek(w.p, 0)
         let next = peek(w.p, 1)
-        joint = if inline { "; " } else { ";\n${blanks(depth)}" }
+        joint = if inline || w.flat { "; " } else { ";\n${blanks(depth)}" }
         if (c == '&' && next == '&') || (c == '|' && next == '|') {
             joint = if c == '&' { " && " } else { " || " }
             w.p.at += 2

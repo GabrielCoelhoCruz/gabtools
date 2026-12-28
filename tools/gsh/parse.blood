@@ -112,7 +112,8 @@ pub enum Body {
 }
 
 /// `text`: how bash writes it, if something in the script asks for that.
-pub struct Command { body: Body, redirects: Vec<Redirect>, line: u64 = 0, text: str = "" }
+/// `last`: a program here ends a subshell and could take its place, see `run_last`.
+pub struct Command { body: Body, redirects: Vec<Redirect>, line: u64 = 0, text: str = "", last: u8 = 0 }
 
 @derive(Copy, Eq)
 pub enum Link { Always, And, Or }
@@ -196,6 +197,8 @@ struct Parser {
     defined: Vec<str>
     /// By the number of the name.
     meanings: Vec<Meaning>
+    /// Where the last `}`, `fi` or the like ended. A word such as `}` or `then` may follow without a `;`.
+    shut: u64 = 0
 }
 
 /// What a text may do that the shell has to be ready for. `execs`: change its own files. `copies`: change something that only a
@@ -631,6 +634,7 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
             if out.is_empty() { out.push(Item { link, not: false, behind: false, fresh, stages: [] }) }
         } else { out.push(read_pipeline(mut p, link, key, fresh)?) }
         link = .Always
+        let end = p.at
         skip_blanks(mut p)
         let c = peek(p, 0)
         let next = peek(p, 1)
@@ -650,7 +654,7 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
                 chain.reverse()
                 out.push(Item { link: .Always, not: false, behind: true, fresh: chain[0].fresh, stages: [Command { body: .Group { apart: false, body: chain }, redirects: [] }] })
             }
-        } else if !at_end(p) && c != '\n' && c != ')' { fail Syntax { wrong: true, line: p.line, why: "`${next_text(p)}` doesn't belong here" } }
+        } else if !at_end(p) && c != '\n' && c != ')' && !(end == p.shut && key_here(p) == .Stop) { fail Syntax { wrong: true, line: p.line, why: "`${next_text(p)}` doesn't belong here" } }
     }
 }
 
@@ -674,6 +678,7 @@ priv fn read_pipeline(mut p: Parser, link: Link, first: Key, fresh: bool) -> Ite
         let how = read_pipe(mut p)?
         if how == 0 { return Item { link, not, behind: false, fresh, stages } }
         // `|&` also sends the errors along, after all other redirections.
+        if how == 2 && stages[stages.len() - 1].text != "" { stages[stages.len() - 1].text.push(" 2>&1") }
         if how == 2 { stages[stages.len() - 1].redirects.push(Redirect { fd: 2, way: .Same, to: .Text { text: "1", quoted: false, plain: true }, here: 0, bare: false }) }
         // The last one is a subshell as well.
         p.apart += 1
@@ -724,7 +729,7 @@ priv fn check_pipeline(mut p: Parser, first: Key) fails { Syntax } {
 
 /// Passes over a `!` in front of a command.
 priv fn read_not(mut p: Parser) -> bool {
-    if peek(p, 0) != '!' || (peek(p, 1) != ' ' && peek(p, 1) != '\t') { return false }
+    if peek(p, 0) != '!' || (peek(p, 1) != ' ' && peek(p, 1) != '\t' && (peek(p, 1) != '(' || p.glob)) { return false }
     p.at += 1
     skip_blanks(mut p)
     true
@@ -805,7 +810,12 @@ priv fn read_function(mut p: Parser, name: str) -> Body fails { Syntax } {
 priv fn read_command(mut p: Parser, key: Key) -> Command fails { Syntax } {
     let from = p.at
     let c = read_plain(mut p, key)?
-    if p.asks.spells && !p.check { c.text = text_between(p.src, from, p.at) }
+    if p.asks.spells && !p.check {
+        c.text = text_between(p.src, from, p.at)
+        // Behind these the redirections aren't shown.
+        let close: str = if c.body is .Test { .. } { "]]" } else { "))" }
+        if c.redirects.len() > 0 && (c.body is .Test { .. } || c.body is .Sum { .. }) { while c.text.len() > 2 && !c.text.ends_with(close) { c.text = c.text[0..c.text.floor_char_boundary(c.text.len() - 1)].clone() } }
+    }
     c
 }
 
@@ -862,7 +872,10 @@ priv fn read_plain(mut p: Parser, key: Key) -> Command fails { Syntax } {
         .Test { ask }
     } else if key == .Open {
         p.at += 1
+        // The body of a function that is about to run.
+        let whole = p.depth == 1 && !p.lines && !p.check
         let body = read_filled(mut p)?
+        if whole { mark_last(mut body, 3) }
         expect(mut p, "}")?
         .Group { apart: false, body }
     } else if peek(p, 1) == '(' && is_sum(p, p.at + 2) {
@@ -874,6 +887,7 @@ priv fn read_plain(mut p: Parser, key: Key) -> Command fails { Syntax } {
         p.at += 1
         p.apart += 1
         let body = read_filled(mut p)?
+        mark_last(mut body, 1)
         p.apart -= 1
         if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
         p.at += 1
@@ -884,7 +898,18 @@ priv fn read_plain(mut p: Parser, key: Key) -> Command fails { Syntax } {
         skip_blanks(mut p)
         if !read_redirect(mut p, mut redirects)? { break }
     }
+    if redirects.is_empty() { p.shut = p.at }
     Command { body, redirects, line }
+}
+
+/// Marks the last command of a subshell or a function, if it's a plain one that nothing looks at.
+priv fn mark_last(mut list: Vec<Item>, how: u8) {
+    if list.is_empty() { return }
+    let n = list.len() - 1
+    if list[n].not || list[n].behind || list[n].stages.len() != 1 { return }
+    if !(list[n].stages[0].body is .Simple { .. }) { return }
+    if list[n].link != .Always { for i in 1..n { if list[i].link == .Always { return } } }
+    list[n].stages[0].last = how
 }
 
 /// The name in `coproc NAME { commands; }`, or nothing. In front of a plain command there is none.
@@ -1226,7 +1251,24 @@ priv fn read_simple(mut p: Parser) -> Command fails { Syntax } {
         if c == '(' { fail Syntax { wrong: true, line: p.line, why: "`(` doesn't belong here" } }
         if closes(p, p.at) { break }
         if words.is_empty() || declaring {
+            let from = p.at
+            let line = p.line
             if read_set(mut p)? is .Some(set) {
+                if declaring && p.braces && !(set.value is .Many { .. }) && std.bytes.find_byte(p.src, from, p.at, '{') < p.at {
+                    // Behind `declare` and the like a { } counts as in any argument.
+                    let all = braces(piece(p, from, p.at))
+                    if all.len() > 1 {
+                        let after = p.line
+                        for one in all {
+                            p.line = line
+                            let o = enter_text(mut p, one)
+                            if read_set(mut p)? is .Some(more) { items.push(.Set { set: more }) }
+                            leave_text(mut p, move o)
+                        }
+                        p.line = after
+                        continue
+                    }
+                }
                 if declaring { items.push(.Set { set }) } else { sets.push(set) }
                 continue
             }
@@ -1751,6 +1793,8 @@ priv fn read_word(mut p: Parser, stops: str) -> Word fails { Syntax } {
     let groups: u64 = 0
     // Only the first = of an argument opens a value.
     let seen = p.at > 0 && p.src[p.at - 1] == '='
+    // Inside "${x-...}" a pair of ' stays, but a } between them ends nothing.
+    let single = false
     loop {
         if at_end(p) {
             if inner { fail Syntax { wrong: true, line, why: "`}` is missing" } }
@@ -1758,6 +1802,11 @@ priv fn read_word(mut p: Parser, stops: str) -> Word fails { Syntax } {
             break
         }
         let c = peek(p, 0)
+        if inner && single && c == '}' {
+            text.push_byte(c)
+            p.at += 1
+            continue
+        }
         if inner { if stops.byte(0) == c || (stops.len() > 1 && stops.byte(1) == c) { break } } else if groups > 0 {
             if c == '(' || c == ')' {
                 groups = if c == '(' { groups + 1 } else { groups - 1 }
@@ -1800,6 +1849,7 @@ priv fn read_word(mut p: Parser, stops: str) -> Word fails { Syntax } {
                 flush(mut parts, mut text, p.literal)
                 parts.push(.Text { text: "'", quoted: true })
                 p.at += 1
+                single = !single && std.bytes.find_byte(p.src, p.at, p.end, '\'') < p.end
             } else { read_special(mut p, mut parts, mut text)? }
         } else { take_letter(mut p, mut text) }
     }
@@ -1815,6 +1865,7 @@ priv fn read_sub(mut p: Parser, mut parts: Vec<Part>) fails { Syntax } {
     p.at += 2
     p.apart += 1
     let list = read_list(mut p)?
+    mark_last(mut list, 2)
     p.apart -= 1
     if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
     p.at += 1
@@ -1923,6 +1974,7 @@ priv fn read_backticks(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails 
     p.literal = false
     p.apart += 1
     let list = read_list(mut p)?
+    mark_last(mut list, 2)
     p.apart -= 1
     if !at_end(p) || p.waiting.len() > 0 { fail Syntax { wrong: true, line, why: "`${next_text(p)}` doesn't belong in ` `" } }
     p.literal = was
@@ -1978,6 +2030,7 @@ priv fn read_dollar(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails { S
         p.literal = false
         p.apart += 1
         let list = read_list(mut p)?
+        mark_last(mut list, 2)
         p.apart -= 1
         p.literal = was
         if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }

@@ -302,7 +302,10 @@ priv fn change_folder(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { Wor
         complain(mut sh, fds, "cd: ${if back { "OLDPWD" } else { "HOME" }} isn't set")
         return 1
     }
-    if to == "" { return 0 }
+    if to == "" {
+        put_text(mut sh, OLDPWD, sh.folder.clone(), fds)?
+        return 0
+    }
     let shows = back
     if !to.starts_with("/") && !to.starts_with("./") && !to.starts_with("../") && to != "." && to != ".." && !back {
         if read_slot(sh, slot_now(mut sh, "CDPATH")) is .Some(places) && places != "" { for dir in places.split(":") {
@@ -361,6 +364,7 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
     for a in argv[g.from..] {
         let end = std.bytes.find_byte(a, 0, a.len(), '[')
         let slot = slot_now(mut sh, a[0..end])
+        if g.has("n") && sh.vars[slot].kind != .Ref { continue }
         if !functions && !g.has("n") && sh.vars[slot].kind == .Ref {
             if meant_place(mut sh, slot, fds)? is .Some((to, spot)) {
                 drop_spot(mut sh, to, spot, fds)?
@@ -374,7 +378,14 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
                 if sh.vars[slot].kind == .List { put_list(mut sh, slot, [], fds)? } else { drop_var(mut sh, slot, fds)? }
                 continue
             }
-            if sh.vars[slot].kind == .Unset { continue }
+            if inner == "" { continue }
+            if sh.vars[slot].kind == .Unset {
+                if sh.vars[slot].said {
+                    complain(mut sh, fds, "unset: ${a}: this is no list")
+                    status = 1
+                }
+                continue
+            }
             let spot = spot_of(mut sh, code, slot, late_subscript(mut sh, inner), fds)?
             if spot is .At { n } && (n < 0 || (n > 0 && sh.vars[slot].kind != .List)) {
                 complain(mut sh, fds, "unset: ${a}: there is no such element")
@@ -461,8 +472,9 @@ priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } 
         let calls = has_flag(sh, 'T')
         let depth = sh.calls
         let list: Vec<Trap> = if sh.outer_traps.len() > 0 { sh.outer_traps.clone() } else { sh.traps.clone() }
-        let inner = sh.outer_traps.len() > 0
-        list.retain { t => t.signal < ON_ERR || (if t.signal == ON_ERR { all } else { calls }) || (t.home == depth && !inner) }
+        list.retain { t => t.signal < ON_ERR || (if t.signal == ON_ERR { all } else { calls }) || t.home == depth }
+        // Those that were ignored when the shell started show as if a trap had done it.
+        for s: i32 in 1..32 { if !list.any({ t => t.signal == s }) && sh.deaf_to(s) { list.push(Trap { signal: s, action: "" }) } }
         // bash has the one for DEBUG in front of the one for ERR.
         list.sort_by { a, b => (if a.signal == ON_ERR { ON_DEBUG } else if a.signal == ON_DEBUG { ON_ERR } else { a.signal }).cmp(if b.signal == ON_ERR { ON_DEBUG } else if b.signal == ON_DEBUG { ON_ERR } else { b.signal }) }
         let out = ""
@@ -506,6 +518,14 @@ priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } 
             let calls = sh.calls
             sh.traps.retain { t => t.signal != signal || t.home != calls }
             continue
+        }
+        if signal == 0 {
+            if action != "-" && !sh.leaves {
+                // From here on the signals without a trap run this one first, and go on to do so if they get one and lose it again.
+                sh.leaves = true
+                sh.bare = 0
+                for t in sh.traps { if t.signal > 0 && t.signal < ON_ERR { sh.bare |= bit(t.signal) } }
+            }
         }
         sh.traps.retain { t => t.signal != signal }
         // Those two can't be held.
@@ -769,7 +789,7 @@ priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: boo
             sh.vars[PATH] = path
             if found is .Some(full) { rest[0] = full }
         }
-        run_words(mut sh, code, [], move rest, b, 0, fds, tested && !(b is .Some(x) && x == .Eval), false)?
+        run_words(mut sh, code, [], move rest, b, 0, fds, tested && !(sh.inverted && b is .Some(x) && x == .Eval), false)?
         return sh.status
     }
     let status: u8 = 1

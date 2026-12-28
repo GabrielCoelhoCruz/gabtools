@@ -135,6 +135,8 @@ priv fn in_class(class: [u8], c: u8) -> bool {
 pub fn expand_files(pattern: str, g: Globs) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = [if pattern.starts_with("/") { "/" } else { "" }]
     let pieces = pattern.split("/")
+    // Whether a piece before this one was no plain name.
+    let open = false
     for i in 0..pieces.len() {
         let piece = pieces[i]
         let last = i + 1 == pieces.len()
@@ -145,15 +147,20 @@ pub fn expand_files(pattern: str, g: Globs) -> Vec<str> needs { std.sys.Fs } {
         }
         let next: Vec<str> = []
         if g.stars && piece == "**" {
+            if !last && pieces[i + 1] == "**" { continue }
+            // As bash has it, links to folders count unless nothing stands in front and something behind.
+            let ends = i + 2 == pieces.len() && pieces[i + 1] == ""
             for base in found {
-                if !last || base != "" { next.push(base.clone()) }
-                all_below(base, g.dots, last, mut next)
+                if last && open && base.ends_with("/") { next.push(base[0..base.len() - 1].clone()) } else if !last || base != "" { next.push(base.clone()) }
+                all_below(base, g.dots, last, ends || base != "", mut next)
             }
+            open = true
             found = move next
             continue
         }
         let groups = g.extended && has_groups(piece)
         let plain: Option<str> = if groups { .None } else { unpatterned(piece) }
+        if plain is .None { open = true }
         for base in found {
             if plain is .Some(name) {
                 let path = "${base}${name}"
@@ -171,19 +178,21 @@ pub fn expand_files(pattern: str, g: Globs) -> Vec<str> needs { std.sys.Fs } {
         }
         found = move next
     }
+    if g.stars { found.retain { x => x != "" } }
     found.sort_by { a, b => std.bytes.cmp(a, b) }
     if found.len() == 1 && (found[0] == "" || found[0] == "/") { return [] }
     found
 }
 
-/// Everything below a folder, or only the folders, each with a / behind it. Links to folders aren't followed.
-priv fn all_below(base: str, dots: bool, files: bool, mut into: Vec<str>) needs { std.sys.Fs } {
+/// Everything below a folder, or only the folders, each with a / behind it. Links to folders aren't followed, and only count as
+/// folders with `links`.
+priv fn all_below(base: str, dots: bool, files: bool, links: bool, mut into: Vec<str>) needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(if base == "" { "." } else { base }) ?? []
     for e in entries {
         if e.name.starts_with(".") && !dots { continue }
         let path = "${base}${e.name}"
-        if files { into.push(path.clone()) } else if e.kind is .Dir { into.push("${path}/") }
-        if e.kind is .Dir { all_below("${path}/", dots, files, mut into) }
+        if files { into.push(path.clone()) } else if e.kind is .Dir || (links && !(e.kind is .File) && about_folder(path)) { into.push("${path}/") }
+        if e.kind is .Dir { all_below("${path}/", dots, files, links, mut into) }
     }
 }
 
@@ -625,7 +634,8 @@ priv fn step_over(d: [u8], i: u64) -> u64 {
     if c == '\\' { return std.num.min(i + 2, d.len()) }
     if c == '\'' || c == '"' || c == '`' {
         let k = i + 1
-        while k < d.len() && d[k] != c { k = if c != '\'' { step_over(d, k) } else { k + 1 } }
+        // A ' means nothing between ", and neither does a " between `.
+        while k < d.len() && d[k] != c { k = if c != '\'' && (d[k] == '\\' || (c == '"' && (d[k] == '$' || d[k] == '`'))) { step_over(d, k) } else { k + 1 } }
         return std.num.min(k + 1, d.len())
     }
     if i + 1 < d.len() && ((c == '$' && d[i + 1] == '{') || ((c == '$' || c == '<' || c == '>') && d[i + 1] == '(')) {

@@ -293,10 +293,40 @@ pub struct Shell {
     command_kept: str = ""
     /// Whether the commands around the one that runs brought their own input, so that a command with & may read from it.
     fed: bool = false
+    /// The same for all of a part of a pipe that isn't the first.
+    piped_in: bool = false
+    /// Where the variables in front of the builtin that runs start among `locals`.
+    own_from: u64 = 0xffff_ffff_ffff_ffff
+    /// How many processes ended that a trap for CHLD hasn't seen.
+    ended: u64 = 0
+    /// The values of `declare` and of elements are no assignments to `whole_word`.
+    apiece: bool = false
+    /// What `declare -g` changed among the `locals` from before the subshell.
+    redone: Vec<(u64, Var)> = []
     /// The command that runs is all a copy of the shell does, so its EXIT trap belongs to it.
     final: bool = false
     /// A word is read that is never cut, or a `$( )` inside of one. bash joins an unquoted $* there without blanks.
     whole_word: bool = false
+    /// Whether an `eval` or `source` runs whose status something looks at: -e doesn't end the shell in there, but a trap for ERR that
+    /// is set in there counts.
+    shielded: bool = false
+    /// Whether what looks at the status of the command that runs is a `!` and nothing else.
+    inverted: bool = false
+    /// Whether -e ends the shell, and not the script. `broken`: a variable that wasn't there does.
+    fell: bool = false
+    broken: bool = false
+    /// The signal the shell is to end with once everything is unwound, or 0.
+    doomed: i32 = 0
+    /// Signals that had a trap already when the first EXIT trap was set. Without theirs bash dies of them without running it.
+    bare: u64 = 0
+    leaves: bool = false
+    /// The words of a command in a pipe are read as if by the shell around it, and only then BASH_SUBSHELL counts one more.
+    outside: bool = false
+    /// The trap for ERR ran already for the failure that is looked at.
+    noted: bool = false
+    /// The command that runs is the last one of a subshell: 1 in ( ), 2 in $( ) or <( ), 4 at the end of a function that is itself
+    /// one of 2. 5 is anything else in such a function.
+    tail: u8 = 0
     /// The signal that ended the last program, or 0.
     struck: i32 = 0
     /// Signals that were ignored when the shell started, a bit each, and those it looked at. They stay so.
@@ -548,6 +578,7 @@ priv fn changed(mut sh: Shell, slot: u64) {
     if sh.vars[slot].marks & WATCHED != 0 { heed(mut sh, slot) }
     if slot == OPTIND { sh.letter = 0 }
     if slot == IFS {
+        sh.whole_word = false
         sh.ifs = read_slot(sh, IFS) ?? " \t\n"
         sh.usual = sh.ifs == " \t\n"
     }
@@ -596,7 +627,10 @@ priv fn put_other(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { Wo
             put_spot(mut sh, slot, .At { n: 0 }, text, false, fds)?
             if sh.exports { sh.vars[slot].exported = true }
         }
-        .Table => put_spot(mut sh, slot, .Key { text: "0" }, text, false, fds)?
+        .Table => {
+            put_spot(mut sh, slot, .Key { text: "0" }, text, false, fds)?
+            if sh.exports { sh.vars[slot].exported = true }
+        }
         .Ref => put_ref(mut sh, slot, text, fds)?
         _ => put_live(mut sh, slot, text, fds)?
     }
@@ -628,6 +662,10 @@ priv fn add_text(mut sh: Shell, slot: u64, more: str, fds: Fds) needs { World } 
 priv fn spot_of(mut sh: Shell, code: Code, slot: u64, sub: Subscript, fds: Fds) -> Spot needs { World } fails { Stop } {
     if sh.vars[slot].kind == .Table { return .Key { text: expand_one(mut sh, code, sub.key, fds)? } }
     if sub.sum.is_empty() {
+        if sub.key is .Text { text: "", .. } {
+            complain(mut sh, fds, "${name_of(sh, slot)}[]: nothing stands in the [ ]")
+            fail Stop.Line { far: false }
+        }
         complain(mut sh, fds, "the [ ] of ${name_of(sh, slot)} is no sum, and it's no table (declare -A)")
         fail Stop.Line { far: true }
     }
@@ -805,7 +843,7 @@ const OPTIONS: u64 = 0xffff_ffff_ffff_fffe
 
 /// `unset` for a variable that is local to a function further out: the one from before comes back.
 priv fn unset_outer(mut sh: Shell, slot: u64) -> bool {
-    if is_local(sh, slot) && !sh.vars[slot].temp { return false }
+    if is_local(sh, slot) && (!sh.vars[slot].temp || sh.vars[slot].said) { return false }
     let i = sh.locals.len()
     while i > 0 {
         i -= 1
@@ -846,6 +884,11 @@ priv fn keep(mut sh: Shell, slot: u64) {
     while i > sh.floor {
         i -= 1
         if sh.locals[i].slot == slot {
+            // What stands in front of the builtin itself goes to the next one further out, if a function has one.
+            if i >= sh.own_from { for k in 0..i { if sh.locals[k].slot == slot {
+                sh.locals[i].slot = GONE
+                return
+            } } }
             sh.locals[i].stays = true
             return
         }
@@ -868,11 +911,11 @@ priv fn put_back(mut sh: Shell, a: Aside) {
 }
 
 /// What a subshell can change besides variables.
-struct Rest { args: Vec<str>, folder: str, flags: u64, shopts: u64, trapped: u64, stack: u64, seed: i64, rolled: i64, born: i64, busy: u64, fed: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64, tells: bool, floor: u64 }
+struct Rest { args: Vec<str>, folder: str, flags: u64, shopts: u64, trapped: u64, stack: u64, seed: i64, rolled: i64, born: i64, busy: u64, fed: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64, tells: bool, floor: u64, word: str, bare: u64, leaves: bool }
 
 priv fn enter_subshell(mut sh: Shell) -> Rest needs { World } {
     if sh.jobs.len() > 0 { sh.outer_jobs = sh.jobs.clone() }
-    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), flags: sh.flags, shopts: sh.shopts, trapped: sh.trapped, stack: sh.stack.len(), seed: sh.seed, rolled: sh.rolled, born: sh.born, busy: sh.busy, fed: sh.fed, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose, tells: sh.tells, floor: sh.floor }
+    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), flags: sh.flags, shopts: sh.shopts, trapped: sh.trapped, stack: sh.stack.len(), seed: sh.seed, rolled: sh.rolled, born: sh.born, busy: sh.busy, fed: sh.fed, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose, tells: sh.tells, floor: sh.floor, word: if sh.under { sh.last_word.clone() } else { "" }, bare: sh.bare, leaves: sh.leaves }
     sh.floor = sh.locals.len()
     if sh.traps.len() > 0 {
         r.traps = sh.traps.clone()
@@ -888,6 +931,8 @@ priv fn enter_subshell(mut sh: Shell) -> Rest needs { World } {
 @inline(never)
 priv fn leave_traps(mut sh: Shell) {
     sh.outer_traps = sh.traps.clone()
+    sh.bare = 0
+    sh.leaves = false
     let errors = has_flag(sh, 'E')
     let calls = has_flag(sh, 'T')
     sh.traps.retain { t => (t.action == "" && t.signal != 0) || (t.signal == ON_ERR && errors) || (t.signal > ON_ERR && calls) }
@@ -899,6 +944,7 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
     // The variables that a `local` in here put aside come first. The journal has what they were before the subshell.
     while sh.locals.len() > r.locals { if sh.locals.try_pop() is .Some(a) && a.slot < OPTIONS { put_back(mut sh, a) } }
     while sh.journal.len() > r.journal { if sh.journal.try_pop() is .Some(a) { put_back(mut sh, a) } }
+    while sh.redone.try_pop() is .Some((i, var)) { if i < sh.locals.len() { sh.locals[i].var = var } }
     sh.level -= 1
     sh.apart -= 1
     sh.trapped = r.trapped
@@ -912,6 +958,7 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
     if sh.tells && !r.tells { tell(mut sh) }
     sh.nest = r.nest
     sh.floor = r.floor
+    if sh.under { sh.last_word = r.word.clone() }
     sh.replaced = r.replaced
     sh.looked = false
     if sh.subs.len() > r.subs { end_subs(mut sh, r.subs) }
@@ -932,6 +979,8 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
         note_shopts(mut sh)
     }
     sh.loops = r.loops
+    sh.bare = r.bare
+    sh.leaves = r.leaves
     sh.last = r.last
     sh.letter = r.letter
     if traps {
@@ -939,6 +988,7 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
         note_traps(mut sh)
         guard(mut sh)
     }
+    if sh.guarded { child_ended(mut sh, true) }
 }
 
 priv fn enter(folder: str) -> bool needs { Os } {

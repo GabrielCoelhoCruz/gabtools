@@ -149,6 +149,7 @@ priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, 
                 sh.atoms.clear()
                 sh.deep = 0
                 sh.looked = false
+                if sh.pipes || sh.multi { note_status(mut sh, fds)? }
                 if list.is_empty() { at += 1 }
             }
         }
@@ -183,7 +184,23 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
     sh.texts += 1
     sh.depth += 1
     let at_line = sh.at_line
+    let tail = sh.tail
+    sh.tail = 0
+    // What stands in front of the `eval` itself isn't in front of what it runs.
+    let own_from = sh.own_from
+    sh.own_from = std.u64.MAX
+    let outside = sh.outside
+    if outside {
+        sh.outside = false
+        sh.apart += 1
+    }
     let done = try run_rest(mut sh, from, line, functions, fds, tested, false)
+    sh.tail = tail
+    sh.own_from = own_from
+    if outside {
+        sh.outside = true
+        sh.apart -= 1
+    }
     sh.texts -= 1
     sh.depth -= 1
     sh.at_line = at_line
@@ -201,6 +218,33 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
     sh.nest -= LATE_NEST
 }
 
+/// The same for an `eval` or `source` that something looks at. What was set before it doesn't count in there, neither -e nor a trap for
+/// ERR. But what it sets itself does, except -e in an && or || or the like.
+@inline(never)
+priv fn run_looked_at(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds: Fds) needs { World } fails { Stop } {
+    let negated = sh.inverted
+    let shielded = sh.shielded
+    let careful = sh.careful
+    let quiet = sh.quiet
+    let kept: Vec<Trap> = []
+    for t in sh.traps { if t.signal == ON_ERR { kept.push(t.clone()) } }
+    if kept.len() > 0 { sh.traps.retain { t => t.signal != ON_ERR } }
+    if negated && careful { turn(mut sh, 'e', false) }
+    sh.shielded = shielded || !negated
+    sh.quiet = true
+    note_traps(mut sh)
+    let done = try run_late(mut sh, text, name, line, file, fds, false)
+    sh.quiet = quiet
+    sh.shielded = shielded
+    if negated && careful { turn(mut sh, 'e', true) }
+    if kept.len() > 0 {
+        sh.traps.retain { t => t.signal != ON_ERR }
+        for t in move kept { sh.traps.push(t) }
+    }
+    note_traps(mut sh)
+    done?
+}
+
 /// Whether the first argument is an option, which neither of the two has.
 priv fn has_option(mut sh: Shell, argv: Vec<str>, fds: Fds) -> bool needs { World } {
     if argv.len() < 2 || !argv[1].starts_with("-") || argv[1] == "-" || argv[1] == "--" { return false }
@@ -215,8 +259,14 @@ priv fn eval(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Worl
     let from: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
     let file = current_file(sh)
     let line = sh.line
-    if argv.len() == from + 1 { return run_late(mut sh, argv[from], "eval", line, file, fds, tested)? }
-    run_late(mut sh, std.text.join(argv[from..].to_vec(), " "), "eval", line, file, fds, tested)?
+    let command = if sh.spells { sh.command.clone() } else { "" }
+    let joined = if argv.len() == from + 1 { "" } else { std.text.join(argv[from..].to_vec(), " ") }
+    let text: view str = if argv.len() == from + 1 { argv[from] } else { joined }
+    let done: Result<(), Stop> = if tested { try run_looked_at(mut sh, text, "eval", line, file, fds) } else { try run_late(mut sh, text, "eval", line, file, fds, false) }
+    if sh.spells { sh.command = command }
+    // An error in there that ends the shell got this far.
+    if sh.broken && !sh.inline && done is .Err(.Exit { code }) { done = .Err(end_here(mut sh, code, fds)) }
+    done?
 }
 
 @inline(never)
@@ -255,9 +305,26 @@ priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Wo
     let called = sh.at_line
     sh.running.push(Running { function: 0, file, from: current_file(sh), line: called })
     if sh.tells { tell(mut sh) }
-    let done = try run_late(mut sh, text, argv[at], 1, file, fds, tested)
+    let command = if sh.spells { sh.command.clone() } else { "" }
+    // The trap for DEBUG doesn't reach into a file without `set -T`.
+    let hidden: Vec<Trap> = []
+    if sh.traced && !has_flag(sh, 'T') {
+        for t in sh.traps { if t.signal == ON_DEBUG { hidden.push(t.clone()) } }
+        if hidden.len() > 0 {
+            sh.traps.retain { t => t.signal != ON_DEBUG }
+            note_traps(mut sh)
+        }
+    }
+    let done: Result<(), Stop> = if tested { try run_looked_at(mut sh, text, argv[at], 1, file, fds) } else { try run_late(mut sh, text, argv[at], 1, file, fds, false) }
+    if sh.spells { sh.command = command }
     if sh.traps.len() > 0 && (done is .Ok(_) || done is .Err(.Return { .. })) { run_hook(mut sh, ON_RETURN, fds)? }
-    if done is .Err(.Exit { code }) { done = .Err(end_here(mut sh, code, fds)) }
+    if hidden.len() > 0 {
+        sh.traps.retain { t => t.signal != ON_DEBUG }
+        for t in move hidden { sh.traps.push(t) }
+        note_traps(mut sh)
+    }
+    if sh.fell { sh.broken = true }
+    if done is .Err(.Exit { code }) && !sh.fell && sh.doomed == 0 && !(sh.broken && sh.inline) { done = .Err(end_here(mut sh, code, fds)) }
     sh.sourced -= 1
     let _ = sh.running.try_pop()
     if sh.tells { tell(mut sh) }

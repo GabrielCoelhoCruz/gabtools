@@ -58,7 +58,11 @@ priv fn meant_place(mut sh: Shell, slot: u64, fds: Fds) -> Option<(u64, Spot)> n
     let end = std.bytes.find_byte(text, 0, text.len(), '[')
     if end == text.len() || !text.ends_with("]") { return .None }
     let to = slot_now(mut sh, text[0..end])
-    let spot = spot_of(mut sh, EMPTY_CODE, to, late_subscript(mut sh, text[end + 1..text.len() - 1]), fds)?
+    let sub = late_subscript(mut sh, text[end + 1..text.len() - 1])
+    if text.contains("$$") || text.contains("\"") || text.contains("'") || text.contains("`") || text.contains("\\") {
+        if (try late_set(mut sh, "${text}=")) is .Ok(.Some(s)) { if s.sub.len() > 0 { sub = s.sub[0].clone() } }
+    }
+    let spot = spot_of(mut sh, EMPTY_CODE, to, sub, fds)?
     .Some((to, spot))
 }
 
@@ -81,7 +85,7 @@ priv fn put_ref(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { Worl
     // One without a target takes its first value for it.
     if !is_target(text) {
         complain(mut sh, fds, "`${text}` is no name for a reference")
-        fail Stop.Line { far: false }
+        fail .Denied
     }
     open_var(mut sh, at, fds)?
     sh.vars[at].text = text
@@ -200,7 +204,11 @@ priv fn all_vars(sh: Shell) -> str {
     let out = ""
     for i in sorted_vars(sh) {
         let kind = sh.vars[i].kind
-        if kind == .Unset || kind == .Ref { continue }
+        if kind == .Unset { continue }
+        if kind == .Ref {
+            if sh.vars[i].text != "" { out.push("${name_of(sh, i)}=${plain_quoted(sh.vars[i].text)}\n") }
+            continue
+        }
         out.push("${name_of(sh, i)}=${if kind == .List || kind == .Table { shown_list(sh, i) } else if read_slot(sh, i) == .Some("") { "" } else { plain_quoted(read_slot(sh, i) ?? "") }}\n")
     }
     for name in sorted_functions(sh) { out.push(shown_function(sh, name)) }
@@ -247,10 +255,16 @@ priv fn wants(how: Builtin, words: [str]) -> Wants {
 @inline(never)
 priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<Named>, fds: Fds) needs { World } fails { Stop } {
     // All words first: they may have options in them. A value of its own stays what it is.
+    let apiece = sh.apiece
+    sh.apiece = true
+    defer { sh.apiece = apiece }
     let on = flags.clone()
     let off = ""
     let ready: Vec<(Option<Set>, str)> = []
     let leading = true
+    // bash assigns the lists of a line while it reads the words, and everything else after that.
+    let several = items.len() > 1
+    let failed_one = false
     for x in items {
         match x {
             .Set { set } => {
@@ -259,6 +273,13 @@ priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<
                     // The trace shows it, and nothing may be read twice for that.
                     let text = if set.value is .One { word } { expand_one(mut sh, code, word, fds)? } else if set.value is .Number { text, .. } { text.clone() } else { "" }
                     ready.push((.None, "${name_of(sh, set.slot)}${if set.add { "+" } else { "" }}=${text}"))
+                } else if several && set.sub.is_empty() && set.value is .One { word } {
+                    let text = expand_one(mut sh, code, word, fds)?
+                    ready.push((.Some(Set { slot: set.slot, sub: [], add: set.add, value: .One { word: .Text { text, quoted: true, plain: true } } }), ""))
+                } else if several && set.value is .Many { .. } && !has_flag(sh, 'x') && (how != .Local || sh.calls > 0) && !on.contains("f") && !on.contains("F") && !on.contains("p") && !on.contains("t") && !on.contains("I") {
+                    if !declare_one(mut sh, code, how, on.replace("r", ""), off, .Some(set.clone()), "", fds)? { failed_one = true }
+                    // What is said about it counts once all of it is there.
+                    if on.contains("r") || how == .Readonly { ready.push((.None, name_of(sh, set.slot))) }
                 } else { ready.push((.Some(set.clone()), "")) }
             }
             .Word { word } => {
@@ -290,8 +311,12 @@ priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<
         fail Stop.Exit { code: 2 }
     }
     if on.contains("f") || on.contains("F") { return declare_functions(mut sh, how, on, ready, fds)? }
+    if ready.is_empty() && several && !leading && !on.contains("p") {
+        sh.status = if failed_one { 1 } else { 0 }
+        return ()
+    }
     if ready.is_empty() || (on.contains("p") && how != .Export && how != .Readonly) { return show_vars(mut sh, how, on, ready, fds)? }
-    let status: u8 = 0
+    let status: u8 = if failed_one { 1 } else { 0 }
     for (set, text) in ready { if !declare_one(mut sh, code, how, on, off, set, text, fds)? { status = 1 } }
     sh.status = status
 }
@@ -456,6 +481,7 @@ priv fn declare_one(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
             outer.function = mine.function
             sh.vars[slot] = outer
             let done = try declare_now(mut sh, code, how, on, off, slot, set, value, add, fds)
+            if sh.level > sh.base { sh.redone.push((i, sh.locals[i].var.clone())) }
             sh.locals[i].var = sh.vars[slot].clone()
             sh.vars[slot] = mine
             return done?
@@ -509,10 +535,10 @@ priv fn declare_now(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
             sh.vars[slot] = before
         }
     }
-    if sh.vars[slot].temp && sh.calls > 0 && (how == .Export || how == .Readonly || on.contains("x") || on.contains("r")) { keep(mut sh, slot) }
+    if sh.vars[slot].temp && !(sh.vars[slot].said && is_local(sh, slot)) && (sh.calls > 0 || sh.locals.len() > sh.own_from) && (how == .Export || how == .Readonly || on.contains("x") || on.contains("r")) { keep(mut sh, slot) }
     touch(mut sh, slot)
     sh.vars[slot].said = true
-    if sh.exports {
+    if sh.exports && !on.contains("a") && !on.contains("A") && !(whole_list is .Some(_)) && sh.vars[slot].kind != .List && sh.vars[slot].kind != .Table {
         sh.vars[slot].exported = true
         sh.env_old = true
     }
@@ -597,7 +623,7 @@ priv fn read_entries(mut sh: Shell, code: Code, items: Vec<Entry>, table: bool, 
 /// declare -n name=other
 priv fn declare_ref(mut sh: Shell, slot: u64, value: Option<str>, on: str, fds: Fds) -> bool needs { World } fails { Stop } {
     let name = name_of(sh, slot)
-    let target: str = if value is .Some(v) { v.clone() } else if sh.vars[slot].kind == .Text { sh.vars[slot].text.clone() } else { "" }
+    let target: str = if value is .Some(v) { v.clone() } else if sh.vars[slot].kind == .Text || sh.vars[slot].kind == .Number { read_slot(sh, slot) ?? "" } else { "" }
     if sh.vars[slot].kind == .List || sh.vars[slot].kind == .Table {
         complain(mut sh, fds, "${name}: a list can't be a reference")
         return false

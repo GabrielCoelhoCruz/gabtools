@@ -40,3 +40,28 @@ test "options of patterns" {
         assert said("[[ aab == +(a)b ]] && echo y; [[ w =~ \\w ]] && echo y; [[ a =~ \\w ]] || echo n; [[ a1 =~ ([a-z])([0-9]) ]] && echo $${BASH_REMATCH[2]}") == "y\ny\nn\n1"
     }
 }
+
+test "words such as } and then may follow a command that closes itself" {
+    for x in ["f() { if a; then b; fi }", "f() { case x in y) ;; esac }", "if case x in y) ;; esac then b; fi", "{ { a; } }", "{ (a) }", "while { a; } do b; done", "!(a)", "if !(a); then b; fi"] { assert why(x) == "" }
+    for x in ["{ a }", "if a then b; fi", "f() { a > b }"] { assert why(x) != "" }
+}
+
+test "values behind local and declare are read before any of the names change" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("a=o; f() { local a=1 b=$$a; echo $$b; }; f; declare c=1 d=$$c; echo [$$d]") == "o\n[]"
+        assert said("y=2; f() { local y=1 x=(a $$y) n=$${#x[@]}; echo $${x[1]} $$n; }; f") == "2 2"
+    }
+}
+
+test "eval and source leave -e and a trap for ERR to whoever looks at them" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("set -e; eval 'false; echo in' || echo o; ! eval 'false; echo on'; echo end") == "in\non\nend"
+        assert said("trap 'echo A' ERR; eval 'false; trap \"echo B\" ERR; false' || echo o; false") == "B\no\nA"
+    }
+}
+
+test "a pattern out of a variable starts with # or % as one in the script does" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("v=a#b; p='#'; echo $${v/$$p/_} \"$${v/\"$$p\"/_}\" $${v//$$p/_}; x=; echo \"$${x/*/none}\"; echo \"$${y-'}'}\"") == "_a#b a_b a_b\nnone\n'}'"
+    }
+}

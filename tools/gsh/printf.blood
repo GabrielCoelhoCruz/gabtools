@@ -259,7 +259,8 @@ priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs 
         if ended || next >= argv.len() || next == before { break }
     }
     if into is .Some(name) {
-        if !put_named(mut sh, code, name, text_of(out), fds)? {
+        // A value ends where a zero byte stands.
+        if !put_named(mut sh, code, name, text_of(out.view_of()[0..std.bytes.find_byte(out.view_of(), 0, out.len(), 0)]), fds)? {
             complain(mut sh, fds, "printf: `${name}` is no name")
             return 2
         }

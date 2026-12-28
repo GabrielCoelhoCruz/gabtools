@@ -71,7 +71,16 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "
 - `look` counts matching lines, leaves out binary files, and follows `.gitignore`. `-a` searches everything but binary files.
 - `tally` compares whole lines. `uniq` stops at a zero byte.
 - `core` refuses options it doesn't know. `bench/core_check.py` makes random calls beside the macOS tools. `cut` and `uniq` end a last line that the file leaves open, as GNU's do.
-- `gsh` refuses what it doesn't know, such as `select`, `alias`, `mapfile` and `exec` with only a redirection, before it runs anything. Text that only exists while the script runs, for `eval` or in a file for `source`, is checked at that moment: if something in it isn't known, none of it runs and the script ends with status 2. A mistake in such a text, such as a wrong sum, also stops all of it, where bash runs the rest. `bench/gsh_check.py` compares it with bash. It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces, since it leaves nothing for others anyway. Other loops, such as one with `break` or `echo` in it, are slower there than in Maria's shell. Don't use it as `/bin/sh`.
+- `gsh` runs scripts for bash 5.2. It refuses what it doesn't know before it runs anything: expanding aliases, `compgen`, `complete`, `bind`, `enable`, `history`, `/dev/tcp`, files from number 100 on, `set -k`, `-t` and `-v`. Text that only exists while the script runs, for `eval` or in a file for `source`, is checked at that moment: if something in it isn't known, none of it runs and the script ends with status 2. `bench/gsh_check.py` compares it with bash. Where it isn't like bash:
+  - Complaints have their own words, and don't name the script and the line.
+  - A script from standard input is read to its end first, so its commands can't read lines of it.
+  - bash keeps files of its own from number 10 on, and a script can write to them by accident. In `gsh` they aren't there.
+  - `=~` uses the C library's patterns. In the Linux build a count such as `{300}` is too large, and `[[.a.]]` is an error.
+  - A wrong sum such as `n++ + )` is found before any of it is worked out, so `n` stays as it was.
+  - `local -n x=x`, a reference to a variable of the same name further out, ends the script with status 2.
+  - `set -o posix` changes the main things only. Ctrl+C while a `( )` runs in the shell itself, and what a trap for CHLD counts, can differ.
+  - It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces. Other loops are slower there than in Maria's shell.
+  - It has no line editing, history or completion. Don't use it as `/bin/sh`.
 - `gabsed`, `gabawk` and `gabjq` refuse what they don't know in the same way. In a group with `|`, `gabsed` takes the longest choice, as POSIX and macOS do, and GNU's the first. `gabawk` counts bytes, not letters.
 - `gabsql` reads one `SELECT`. It refuses window functions, JSON functions, UTF-16 databases and a few more. A sum of decimals over a join can differ from SQLite's in the last digits.
 - `gabtoml` writes dates, `inf` and `nan` as text in JSON. `fmt` ends lines with `\n`.

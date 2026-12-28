@@ -56,7 +56,7 @@ priv fn subscript_of(g: Gathered, mut names: Map<str, u64>) -> Subscript {
         }
         from = i + 1
     }
-    if parts.is_empty() { parts.push(.Text { text: "", quoted: true }) }
+    if parts.is_empty() { return Subscript { key: .Text { text: "", quoted: true, plain: true }, sum: [] } }
     let made = try compile(g, mut names)
     Subscript { key: word_of(move parts), sum: if made is .Ok(s) { [s.clone()] } else { [] } }
 }
@@ -149,8 +149,8 @@ priv fn operator(mut r: Reader) -> (Do, u64, u64) {
         '!' => if next == '=' { (.NotEqual, 6, 2) } else { (.NotEqual, 0, 0) }
         '<' => if next == '<' { if sets { (.Left, 0, 0) } else { (.Left, 8, 2) } } else if next == '=' { (.LessEqual, 7, 2) } else { (.Less, 7, 1) }
         '>' => if next == '>' { if sets { (.Right, 0, 0) } else { (.Right, 8, 2) } } else if next == '=' { (.GreaterEqual, 7, 2) } else { (.Greater, 7, 1) }
-        '+' => if next == '=' { (.Add, 0, 0) } else { (.Add, 9, 1) }
-        '-' => if next == '=' { (.Take, 0, 0) } else { (.Take, 9, 1) }
+        '+' => if next == '=' || (next == '+' && is_name(after(r, 2), true)) { (.Add, 0, 0) } else { (.Add, 9, 1) }
+        '-' => if next == '=' || (next == '-' && is_name(after(r, 2), true)) { (.Take, 0, 0) } else { (.Take, 9, 1) }
         '*' => if next == '*' { (.Power, 11, 2) } else if next == '=' { (.Times, 0, 0) } else { (.Times, 10, 1) }
         '/' => if next == '=' { (.Divide, 0, 0) } else { (.Divide, 10, 1) }
         '%' => if next == '=' { (.Rest, 0, 0) } else { (.Rest, 10, 1) }
@@ -179,6 +179,8 @@ priv fn unary(mut r: Reader, mut names: Map<str, u64>) -> u64 fails { BadMath } 
     let x: u64 = if (c == '+' || c == '-') && twice && is_name(after(r, 2), true) {
         r.at += 2
         let of = primary(mut r, mut names)?
+        let sign = sign(mut r)
+        if (sign == '+' || sign == '-') && after(r, 1) == sign { fail BadMath { why: "`${shown(r.d)}`: only a variable can be set" } }
         add_node(mut r, .Step, of, 1, if c == '+' { 1 } else { -1 })
     } else if c == '-' || c == '+' || c == '!' || c == '~' {
         r.at += 1

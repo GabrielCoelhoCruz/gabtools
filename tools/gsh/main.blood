@@ -1,4 +1,4 @@
-/// `gsh`: a small shell for scripts, with the parts of bash that scripts use most.
+/// `gsh`: a shell for scripts written for bash.
 ///
 /// It reads the whole script first. If there is something in it that it doesn't know, it says where and runs
 /// nothing, so a script isn't left half done for a missing feature. A text that only exists while the script runs, for `eval`
@@ -10,17 +10,20 @@ gsh FILE [ARGUMENT]...
 gsh -n FILE                only say whether it could run this
 gsh                        commands from standard input, one line at a time in a terminal
 
-Knows: programs, pipes, && || ! ; &  > >> >| < 2> 2>&1 &> &>> << <<- <<<  'quotes' "quotes" $'quotes' \ ` `
-       functions, if, case, while, until, for, for (( )), { }, ( ), (( )), [[ ]] with patterns and =~
-       $NAME, lists and tables (declare -A), $? $# $@ $* $1 $$ $!, $(commands), $((sums)), {a,b} {1..9}
-       ${NAME} with :- - := = :? ? :+ + # ## % %% / // ^ ^^ , ,, :from:count, ${#NAME}, ${!NAME}, ${!LIST[@]}
-       * ? [a-z] [[:alpha:]] in file names, ~, IFS, <(commands) >(commands)
-       : true false echo printf pwd cd exit export local readonly declare unset set (-e -u -f -o pipefail) read (-r -a)
-       test [ break continue return shift exec wait (-n -p) kill trap getopts command
-       eval source .   whose text is read when they run: if there is something in it that gsh doesn't know, none of it runs
+Knows: programs, pipes and |&, && || ! ; &  > >> >| < <> 2> 2>&1 &> &>> << <<- <<<, files 0 to 99 and {name}>
+       'quotes' "quotes" $'quotes' \ ` `  functions, if, case, while, until, for, for (( )), select, time, coproc
+       { }, ( ), (( )), [[ ]] with patterns and =~, $NAME, lists and tables, $(commands), $((sums)), {a,b} {1..9}
+       ${NAME} with :- - := = :? ? :+ + # ## % %% / // ^ ^^ , ,, :from:count @Q and the like, ${#NAME}, ${!NAME}, ${!NAM*}
+       * ? [a-z] [[:alpha:]] ** and @(a|b) in file names, ~, IFS, <(commands) >(commands)
+       : true false echo printf pwd cd pushd popd dirs exit export local readonly declare typeset unset set shopt let read
+       mapfile test [ break continue return shift exec wait jobs fg bg disown kill trap getopts command builtin type hash
+       umask ulimit caller times eval source .
+       traps for signals, EXIT, ERR, DEBUG and RETURN, set -x and the other letters but k, t and v
+       $RANDOM, $SECONDS, $BASHPID, $FUNCNAME, $BASH_SOURCE, $BASH_LINENO, $BASH_COMMAND, $PIPESTATUS and the like
+Refuses before it runs anything: expanding aliases, compgen, complete, bind, enable, history, fc, help, suspend, logout,
+       /dev/tcp, /dev/udp, files from 100 on, set -k -t -v, declare -t -I
+       What eval and source run is read at that moment: if there is something in it that gsh doesn't know, none of it runs
        and the script ends with 2
-Refuses before it runs anything: alias, select, time, coproc, |&, files beyond 0, 1 and 2, shopt,
-       mapfile, let, declare -i and -n, traps for ERR and DEBUG, $RANDOM and other names that bash fills in
 "#
 
 priv fn here() -> str needs { Os } {
@@ -96,6 +99,7 @@ priv fn run_script(mut sh: Shell, from: u64) -> bool needs { World } {
 priv fn leave(mut sh: Shell) -> u8 needs { World } {
     if sh.traps.len() > 0 { run_exit_trap(mut sh, TERMINAL) }
     settle(mut sh)
+    if sh.doomed > 0 { die(mut sh) }
     std.sys.ProcSys._exit(sh.status.to_i32())
     sh.status
 }

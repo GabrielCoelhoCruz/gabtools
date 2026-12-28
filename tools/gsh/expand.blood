@@ -46,7 +46,7 @@ priv fn push_pattern(mut pattern: str, text: str, quoted: bool) {
     let from: u64 = 0
     if quoted { for i in 0..d.len() {
         let c = d[i]
-        if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || c == '&' || c == '-' || c == '!' || c == '^' || c == '(' || c == ')' || c == '|' {
+        if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || c == '&' || c == '-' || c == '!' || c == '^' || c == '(' || c == ')' || c == '|' || (i == 0 && (c == '#' || c == '%') && pattern == "") {
             if i > from { pattern.push(text[from..i]) }
             pattern.push_byte('\\')
             from = i
@@ -60,7 +60,7 @@ priv fn add_value(mut sh: Shell, mut f: Fields, text: str, quoted: bool) needs {
     if quoted || !f.split { return add(mut f, text, quoted) }
     let d: [u8] = text
     let at: u64 = 0
-    if sh.usual && !f.open && !f.special && is_literal(d) {
+    if sh.usual && !f.open && !f.special && is_literal(d) && !(sh.glob.extended && text.contains("(")) {
         // Without files to find, words between blanks can go straight to the others. The last one may go on behind this.
         loop {
             while at < d.len() && parts_words(sh, d[at]) { at += 1 }
@@ -102,7 +102,7 @@ priv fn parts_words(sh: Shell, c: u8) -> bool {
 
 /// Whether a text without quotes may become several words or files. `[` alone doesn't.
 priv fn divides(sh: Shell, d: [u8]) -> bool {
-    for c in d { if parts_words(sh, c) || c == '*' || c == '?' || (c == '[' && d.len() > 1) { return true } }
+    for c in d { if parts_words(sh, c) || c == '*' || c == '?' || (c == '[' && d.len() > 1) || (c == '(' && sh.glob.extended) { return true } }
     false
 }
 
@@ -113,6 +113,7 @@ priv fn missing(sh: Shell) -> u8 {
 
 priv fn unset_name(mut sh: Shell, fds: Fds, slot: u64) needs { World } fails { Stop } {
     complain(mut sh, fds, "${name_of(sh, slot)} isn't set")
+    sh.broken = true
     fail Stop.Exit { code: missing(sh) }
 }
 
@@ -130,8 +131,8 @@ priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
         .Parts { parts } => {
             if parts.len() != 1 { return .None }
             let .Param { of: .Slot { slot }, op, fixed, quoted, .. } = parts[0] else { return .None }
-            if fixed.is_empty() || sh.vars[slot].kind != .Text { return .None }
-            if sh.glob.extended || sh.any_case { return .None }
+            if fixed.is_empty() || sh.vars[slot].kind != .Text || sh.vars[slot].text == "" { return .None }
+            if sh.glob.extended || sh.any_case || !sh.ampersand { return .None }
             let text = reshape(op, sh.vars[slot].text, fixed[0], fixed[1])
             if quoted || !split || (text != "" && !divides(sh, text)) { .Some(text) } else { .None }
         }
@@ -172,7 +173,7 @@ priv fn expand(mut sh: Shell, code: Code, words: [Word], fds: Fds) -> Vec<str> n
 priv fn expand_one(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
     if plainly(sh, w, false) is .Some(x) { return x }
     let was = sh.whole_word
-    sh.whole_word = true
+    sh.whole_word = !sh.apiece
     defer { sh.whole_word = was }
     let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false }
     expand_into(mut sh, code, w, mut f, fds)?
@@ -328,13 +329,14 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
             set = one is .Some(_)
             if one is .None && sh.strict && op != .Else && op != .Keep && op != .Must && op != .Then {
                 complain(mut sh, fds, "${shown_of(sh, of)} isn't set")
+                sh.broken = true
                 fail Stop.Exit { code: missing(sh) }
             }
             list.push(one ?? "")
         }
     }
     // Several empty ones are nothing for * if nothing stands between them.
-    let nothing = list.is_empty() || (list[0] == "" && (list.len() == 1 || (join && sh.ifs == "" && std.text.join(list, "") == "")))
+    let nothing = list.is_empty() || (list[0] == "" && (list.len() == 1 || (join && quoted && sh.ifs == "" && std.text.join(list, "") == "")))
     let there = set && !(colon && nothing)
     match op {
         .Plain => ()
@@ -350,6 +352,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         .Must => if !there {
             let why = expand_one(mut sh, code, words[0], fds)?
             complain(mut sh, fds, "${shown_of(sh, of)}: ${if why == "" { "isn't set" } else { why }}")
+            sh.broken = true
             fail Stop.Exit { code: missing(sh) }
         }
         .Keep => if !there {
@@ -370,18 +373,27 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
             done?
             list = [value]
         }
-        .Cut => cut(mut sh, code, of, many, sums, mut list, fds)?
+        .Cut => {
+            cut(mut sh, code, of, many, sums, mut list, fds)?
+            if list.is_empty() && !many && join { list = [""] }
+        }
         .Remade => remade_all(mut sh, code, of, many, words, there, mut list, fds)?
         _ => {
             let pattern = if fixed.len() > 0 { fixed[0].clone() } else { expand_pattern(mut sh, code, words[0], fds)? }
             let new = if fixed.len() > 0 { fixed[1].clone() } else if words.len() > 1 { expand_pattern(mut sh, code, words[1], fds)? } else { "" }
             if new != "" && !sh.ampersand { new = new.replace("&", "\\&") }
+            let op = op
+            if op == .Change && fixed.is_empty() && (pattern.starts_with("#") || pattern.starts_with("%")) {
+                // These two also count out of a variable.
+                op = if pattern.starts_with("#") { .ChangeHead } else { .ChangeTail }
+                pattern = pattern[1..].clone()
+            }
             let odd = (sh.glob.extended && has_groups(pattern)) || (sh.any_case && new_kind(op))
-            for i in 0..list.len() { list[i] = if odd { group_reshape(op, list[i], pattern, new, sh.any_case) } else { reshape(op, list[i], pattern, new) } }
+            for i in 0..list.len() { list[i] = if list[i] == "" && new_kind(op) { filled(sh, op, pattern, new, set) } else if odd { group_reshape(op, list[i], pattern, new, sh.any_case) } else { reshape(op, list[i], pattern, new) } }
         }
     }
     if many && join && (quoted || (sh.whole_word && sh.ifs == "" && f.split)) { return add(mut f, std.text.join(list, joint(sh)), true) }
-    if many && join && sh.ifs == "" && list.len() > 0 && (of is .Keys { .. } || of is .Names { .. }) { return add(mut f, std.text.join(list, " "), true) }
+    if many && join && sh.ifs == "" && list.len() > 0 && (of is .Keys { .. } || of is .Names { .. }) { return add(mut f, std.text.join(list, if of is .Keys { .. } { " " } else { "" }), true) }
     // An operator with a pattern joins as * does.
     let shaped = !quoted && sh.ifs != "" && op != .Plain && op != .Cut && op != .Else && op != .Must && op != .Keep
     if many && !f.split { return add(mut f, std.text.join(list, if join || shaped { joint(sh) } else { " " }), quoted) }
@@ -453,10 +465,11 @@ priv fn read_of(mut sh: Shell, code: Code, of: Of, fds: Fds) -> Option<str> need
             // A reference gives the name it stands for.
             if sh.vars[slot].kind == .Ref { return .Some(sh.vars[slot].text.clone()) }
             let text = read_now(mut sh, slot, fds)?
-            if text is .None && !sh.strict {
+            if text is .None && !sh.strict && (sh.vars[slot].kind == .Ref || !is_there(sh, slot)) {
                 report(mut sh, fds, "`$${!${name_of(sh, slot)}}`: it isn't set")?
                 fail Stop.Line { far: false }
             }
+            if text is .None && !sh.strict { return .None }
             through(mut sh, code, text ?? "", fds)?
         }
         .ThroughItem { slot, sub } => through(mut sh, code, read_of(mut sh, code, .Item { slot, sub: sub.clone() }, fds)? ?? "", fds)?
@@ -530,6 +543,15 @@ priv fn about_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.s
 /// Whether an operator changes pieces of a text, for which `nocasematch` counts.
 priv fn new_kind(op: Op) -> bool { op == .Change || op == .ChangeAll || op == .ChangeHead || op == .ChangeTail }
 
+/// What changing a pattern makes of an empty value.
+@inline(never)
+priv fn filled(sh: Shell, op: Op, pattern: str, new: str, set: bool) -> str {
+    let fits = if pattern == "" { op == .ChangeHead || op == .ChangeTail } else { matches_as(pattern, "", sh.glob.extended, sh.any_case) }
+    let out = std.bytes.Bytes.new()
+    if set && fits { put_new(mut out, new, "") }
+    std.text.from_utf8_lossy(out)
+}
+
 /// ${x@Q} and the like, for one value or each of several.
 @inline(never)
 priv fn remade_all(mut sh: Shell, code: Code, of: Of, many: bool, words: Vec<Word>, there: bool, mut list: Vec<str>, fds: Fds) needs { World } fails { Stop } {
@@ -558,6 +580,7 @@ priv fn remade_all(mut sh: Shell, code: Code, of: Of, many: bool, words: Vec<Wor
         return ()
     }
     if many && how == 'A' && of is .Args { .. } {
+        if list.is_empty() { return () }
         list = ["set -- ${std.text.join([single_quoted(x) for x in list], " ")}"]
         return ()
     }
@@ -582,7 +605,7 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
         let total = letters(sh, text).to_i64()
         if from < 0 { from += total }
         if from < 0 || from > total {
-            list[0] = ""
+            list = if of is .Every { .. } { [] } else { [""] }
             return ()
         }
         let to = if count is .Some(n) { if n < 0 { total + n } else if n > total - from { total } else { from + n } } else { total }
