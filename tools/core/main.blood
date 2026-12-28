@@ -4,7 +4,8 @@
 /// an error, never with a different answer. A few differ on purpose. Like GNU's, `cut` and `uniq` end the last line when
 /// the file doesn't, and `xargs -I` keeps the blanks in a line and has no limit of 255 bytes. `cksum -` reads standard
 /// input. `stat -x` writes the mode 4755 as that, not as 44755, and `ls` is always in one column. `expr` doesn't work out
-/// the side of `|` or `&` that doesn't count, as GNU's doesn't, and what `\(...\)` matched can be a number. `nproc`, `b2sum`
+/// the side of `|` or `&` that doesn't count, as GNU's doesn't, and what `\(...\)` matched can be a number. `nproc`, `b2sum`,
+/// `sha256sum` and its like
 /// and the options of `realpath` that macOS doesn't have are as GNU's.
 namespace core
 
@@ -29,7 +30,8 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
   tee [-a] FILE...         standard input to the files and on
   md5 [-qr] [-s TEXT]      as macOS prints it
   sha1, sha384, sha512     checksums, as shasum prints them
-  b2sum                    BLAKE2b with 512 bits, as b2sum prints it
+  md5sum, sha1sum, sha256sum, sha384sum, sha512sum, b2sum [-c [--quiet] [--status]]   as GNU's; b2sum has 512 bits,
+                           and -c checks the files in a list of sums
   b3                       BLAKE3 on all cores, as b3sum prints it
   cksum                    the CRC of POSIX and the size, on all cores
   cmp [-l | -s] FILE FILE  the first byte that differs, or all of them; status 1 if there is one

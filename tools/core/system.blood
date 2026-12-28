@@ -60,6 +60,7 @@ shareable extern service Sys {
     @target(os: "macos") fn sys_acl(@ptr path: [u8], kind: i32) -> u64 = "acl_get_link_np";
     @target(os: "macos") fn sys_acl_free(acl: u64) -> i32 = "acl_free";
     @target(os: "linux") fn sys_attribute(@ptr path: [u8], @ptr name: [u8], into: u64, size: u64) -> i64 fails { std.os.Errno } = "lgetxattr";
+    @target(os: "linux") fn sys_attribute_names(@ptr path: [u8], into: u64, size: u64) -> i64 fails { std.os.Errno } = "llistxattr";
     fn sys_statfs(@ptr path: [u8], @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "statfs";
     @target(os: "macos") fn sys_mounts(@ptr mut into: [u8], size: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat";
     @target(os: "macos") fn sys_volume(@ptr path: [u8], @ptr what: [u32], mut into: [u8], options: u32) -> i32 fails { std.os.Errno } = "getattrlist";
@@ -333,6 +334,8 @@ fn real(path: [u8]) -> Option<std.bytes.Bytes> needs { Sys } {
     let buf = std.bytes.Bytes.zeroed(4_097)
     if path.len() == 0 || Sys.sys_realpath(c_text(path).view_of(), mut buf.slice_mut(0, 4_097)) == 0 { return .None }
     buf.truncate(std.bytes.find_byte(buf.view_of(), 0, buf.len(), 0))
+    // musl keeps two slashes at the start, which mean the same as one here.
+    if buf.len() > 1 && buf.byte(0) == '/' && buf.byte(1) == '/' { return .Some(own(buf.view_range(1, buf.len()))) }
     .Some(buf)
 }
 
@@ -405,7 +408,12 @@ pub fn run_more(words: [std.bytes.Bytes]) -> Option<u8> needs { Sys, std.os.Libc
             "sha1" => sums(mut c, .Sha1, rest)?
             "sha384" => sums(mut c, .Sha384, rest)?
             "sha512" => sums(mut c, .Sha512, rest)?
-            "b2sum" => sums(mut c, .Blake2b, rest)?
+            "md5sum" => gnu_sums(mut c, .Md5, 32, "MD5", rest)?
+            "sha1sum" => gnu_sums(mut c, .Sha1, 40, "SHA1", rest)?
+            "sha256sum" => gnu_sums(mut c, .Sha256, 64, "SHA256", rest)?
+            "sha384sum" => gnu_sums(mut c, .Sha384, 96, "SHA384", rest)?
+            "sha512sum" => gnu_sums(mut c, .Sha512, 128, "SHA512", rest)?
+            "b2sum" => gnu_sums(mut c, .Blake2b, 128, "BLAKE2b", rest)?
             "b3" => sums(mut c, .Blake3, rest)?
             "touch" => touch(mut c, rest)?
             "mkdir" => mkdir(mut c, rest)?
