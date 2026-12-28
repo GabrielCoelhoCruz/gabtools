@@ -2,13 +2,14 @@
 namespace gsh
 
 /// The words a word becomes. `open` is the one still being read. `pattern` is its text with a \ in front of what was
-/// quoted; it is only kept if somebody needs it.
-struct Fields { done: Vec<str>, plain: str, pattern: str, special: bool, open: bool, split: bool, patterns: bool, spaced: bool, inner: bool }
+/// quoted; it is only kept if somebody needs it, for file names from the first sign on that makes it one (`special`). Until then
+/// what follows place `loose` in `plain` wasn't quoted.
+struct Fields { done: Vec<str>, plain: str, pattern: str, special: bool, open: bool, split: bool, patterns: bool, spaced: bool, inner: bool, loose: u64 }
 
 priv fn close_field(mut sh: Shell, mut f: Fields) needs { std.sys.Fs } {
     if !f.open { return }
-    // The command `[` is no pattern: that takes a `]` too.
-    let pattern = f.special && !sh.literal && (f.pattern.contains("*") || f.pattern.contains("?") || f.pattern.contains("]") || (sh.glob.extended && has_groups(f.pattern)))
+    // The command `[` is no pattern: that takes a `]` too. Neither is a \* out of a variable.
+    let pattern = f.special && !sh.literal && (((f.pattern.contains("*") || f.pattern.contains("?") || f.pattern.contains("]")) && unpatterned(f.pattern) is .None) || (sh.glob.extended && has_groups(f.pattern)))
     let files: Vec<str> = if pattern { expand_files(f.pattern, sh.glob) } else { [] }
     if sh.skipped.len() > 0 {
         // GLOBIGNORE goes by the whole path, and never lets . and .. through.
@@ -21,8 +22,11 @@ priv fn close_field(mut sh: Shell, mut f: Fields) needs { std.sys.Fs } {
         for x in files { f.done.push(x.clone()) }
         f.plain = ""
     }
-    f.pattern = ""
-    f.special = false
+    if f.special {
+        f.pattern = ""
+        f.special = false
+    }
+    f.loose = 0
     f.open = false
 }
 
@@ -33,11 +37,17 @@ priv fn add(mut f: Fields, text: str, quoted: bool) {
     f.spaced = false
     f.plain.push(text)
     if !f.patterns { return }
-    if !quoted {
-        let d: [u8] = text
-        for c in d { if c == '*' || c == '?' || c == '[' || c == '(' { f.special = true } }
+    if f.special { return push_pattern(mut f.pattern, text, quoted) }
+    if quoted {
+        f.loose = f.plain.len()
+        return
     }
-    push_pattern(mut f.pattern, text, quoted)
+    let d: [u8] = text
+    for c in d { if is_in(FILES, c) { f.special = true } }
+    if f.special {
+        push_pattern(mut f.pattern, f.plain[0..f.loose], true)
+        f.pattern.push(f.plain[f.loose..])
+    }
 }
 
 /// Adds to a pattern. What was quoted stands for itself in it, also the & of `${x/a/b}`.
@@ -117,6 +127,36 @@ priv fn unset_name(mut sh: Shell, fds: Fds, slot: u64) needs { World } fails { S
     fail Stop.Exit { code: missing(sh) }
 }
 
+/// The word that texts and variables next to each other make, such as "a $b" or a$b, or nothing if there is more to it.
+@inline(never)
+priv fn joined(sh: Shell, parts: Vec<Part>, split: bool) -> Option<str> {
+    let out = ""
+    let whole = !split
+    for x in parts { match x {
+        .Text { text, quoted } => {
+            if quoted { whole = true } else if split {
+                let d: [u8] = text
+                for c in d { if is_in(FILES, c) { return .None } }
+            }
+            out.push(text)
+        }
+        .Var { slot, quoted } => {
+            if quoted { whole = true }
+            let kind = sh.vars[slot].kind
+            if kind == .Text {
+                if split && !quoted {
+                    let d: [u8] = sh.vars[slot].text
+                    for c in d { if is_in(FILES, c) || parts_words(sh, c) { return .None } }
+                }
+                out.push(sh.vars[slot].text)
+            } else if kind == .Number && (quoted || !split || sh.usual) { std.text.push_i64(mut out, sh.vars[slot].n) } else { return .None }
+        }
+        _ => return .None
+    } }
+    // Without quotes an empty one is no word at all.
+    if whole || out != "" { .Some(out) } else { .None }
+}
+
 /// Most words are one text, one variable or one sum that stays one word. This gives that word, or nothing if there is
 /// more to it.
 priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
@@ -129,7 +169,7 @@ priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
             if quoted || !split || (sh.vars[slot].text != "" && !divides(sh, sh.vars[slot].text)) { .Some(sh.vars[slot].text.clone()) } else { .None }
         }
         .Parts { parts } => {
-            if parts.len() != 1 { return .None }
+            if parts.len() != 1 { return joined(sh, parts, split) }
             let .Param { of: .Slot { slot }, op, fixed, quoted, .. } = parts[0] else { return .None }
             if fixed.is_empty() || sh.vars[slot].kind != .Text || sh.vars[slot].text == "" { return .None }
             if sh.glob.extended || sh.any_case || !sh.ampersand { return .None }
@@ -156,7 +196,7 @@ priv fn expand(mut sh: Shell, code: Code, words: [Word], fds: Fds) -> Vec<str> n
             }
             continue
         }
-        let f = Fields { done: std.mem.replace(mut done, []), plain: "", pattern: "", special: false, open: false, split: true, patterns: true, spaced: false, inner: false }
+        let f = Fields { done: std.mem.replace(mut done, []), plain: "", pattern: "", special: false, open: false, split: true, patterns: true, spaced: false, inner: false, loose: 0 }
         expand_into(mut sh, code, w, mut f, fds)?
         close_field(mut sh, mut f)
         done = std.mem.replace(mut f.done, [])
@@ -180,21 +220,21 @@ priv fn expand_one(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { 
 priv fn expand_long(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
     if sh.usual || sh.ifs != "" {
         // Nothing asks for `whole_word`.
-        let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false }
+        let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false, loose: 0 }
         expand_into(mut sh, code, w, mut f, fds)?
         return move f.plain
     }
     let was = sh.whole_word
     sh.whole_word = !sh.apiece
     defer { sh.whole_word = was }
-    let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false }
+    let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false, loose: 0 }
     expand_into(mut sh, code, w, mut f, fds)?
     move f.plain
 }
 
 /// A word as a pattern, in which what was quoted stands for itself.
 priv fn expand_pattern(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
-    let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: true, spaced: false, inner: false }
+    let f = Fields { done: [], plain: "", pattern: "", special: true, open: false, split: false, patterns: true, spaced: false, inner: false, loose: 0 }
     expand_into(mut sh, code, w, mut f, fds)?
     move f.pattern
 }
@@ -223,7 +263,7 @@ priv fn expand_regex(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs 
                 .Run { quoted, .. } => quoted
                 _ => false
             }
-            let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false }
+            let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false, loose: 0 }
             expand_part(mut sh, code, part, mut f, fds)?
             push_regex(mut out, f.plain, quoted)
         }

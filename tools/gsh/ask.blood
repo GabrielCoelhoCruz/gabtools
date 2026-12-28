@@ -84,7 +84,7 @@ priv fn trace_pattern(mut sh: Shell, code: Code, x: str, op: str, right: Word, f
             .Run { quoted, .. } => quoted
             _ => false
         }
-        let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: true, spaced: false, inner: false }
+        let f = Fields { done: [], plain: "", pattern: "", special: true, open: false, split: false, patterns: true, spaced: false, inner: false, loose: 0 }
         expand_part(mut sh, code, part, mut f, fds)?
         pattern.push(f.pattern)
         if quoted { for c in f.plain.chars() {

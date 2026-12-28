@@ -236,6 +236,10 @@ priv fn signs(d: [u8]) -> [u64; 4] {
 }
 
 const ENDS: [u64; 4] = signs(" \t\n;&|<>()")
+/// What makes a word one that may name files, and what changes the meaning of such a sign.
+const FILES: [u64; 4] = signs("*?[(\\")
+/// What counts in the search for the end of a sum.
+const SUMS: [u64; 4] = signs("()\\'\"`")
 /// What means something in a pattern.
 const WILD: [u64; 4] = signs("*?[]\\&-!^()|")
 const NAMES: [u64; 4] = signs("_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
@@ -2223,7 +2227,9 @@ priv fn read_sum(mut p: Parser, until: u8) -> Sum fails { Syntax } {
 priv fn is_sum(p: Parser, from: u64) -> bool {
     let depth: u64 = 0
     let i = from
-    while i < p.end {
+    loop {
+        while i < p.end && !is_in(SUMS, p.src[i]) { i += 1 }
+        if i >= p.end { break }
         let c = p.src[i]
         if c == '(' { depth += 1 } else if c == ')' {
             if depth == 0 { return i + 1 < p.end && p.src[i + 1] == ')' }

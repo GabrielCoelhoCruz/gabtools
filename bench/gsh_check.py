@@ -1126,6 +1126,16 @@ echo next $?
 '''
 # What only bash 5 has, and what gsh once refused.
 NEW = r'''
+touch ab abc 'a[b]' 'a*c' ']x' x1; b='['; e=']'; s='*'; q='?'; echo a$b"b"$e; echo a${b}b$e*; echo $b"ab"$e*; echo "a"$s; echo "a$s"; echo a"*"$s; echo a$q; echo $b$b; echo a$b$e; v='a\*'; echo $v; echo $v"c"; w='a\'; echo $w*; echo $w"*c"; echo $w$s; echo "$w"$s
+
+n=5; m=; u='x y'; t=' z '; set -- $n$m a$n "$n$m" $m$m "$m$m" $m"" a$u b"$u"c $t$n $n$t. "$t$n"; echo $#; printf '<%s>' "$@"; echo; IFS=5; set -- a$n b$n$n. "c$n" $u$n; echo $#; printf '<%s>' "$@"; echo; IFS=; set -- a$u $m$m $n$u; echo $#; printf '<%s>' "$@"; unset IFS; echo; set -- $nope$m a$nope "$nope$m"; echo $#
+
+set -u; n=1; echo "a$n" a$n; (echo "a$nope"); echo $?; (x=a$nope; echo no); echo $?; l=(1 2); echo a$l "b$l" "c$n$l"; declare -A k; k[a$n]=v; echo ${k[a1]}; declare -n r=n; echo "r$r" r$r; echo "s$SECONDS" | grep -c '^s[0-9]'
+
+shopt -s extglob nullglob; touch ax bx; p='+(a|b)'; a=@; echo $p"x"; echo "$p"x; echo $p$p; echo $a"(a|b)"x; echo a$a; echo !(a*); z='!(a*)'; echo $z; echo x$z; echo "x"$z; case ax in $p"x") echo in;; esac; case 'a*' in a"*") echo star;; esac; x='a*b'; echo ${x/"*"/-} ${x/\*/&&} "${x#a"*"}" ${x%"*b"}; y='&'; echo ${x/a/$y$y} ${x/a/"$y"} ${x/a/x$y}
+
+x=$((1+(2*3))); eval 'y=$(((1+2)*3)); z=$((2)); ((w=(1+1)*2)); echo $x $y $z $w'; echo $(( (1) )) $((")"0 2>/dev/null)); (( (1) )) && ((echo in); echo out); echo $((echo a); echo b)
+
 (eval 'echo $((1/0)); echo no'; echo z); echo $?; x=abc; (eval 'echo ${x:1:-9}'; echo z); echo $?; y=$(eval 'echo $((1/0))'; echo z); echo "[$y]" $?
 
 f() { eval 'echo $((1/0))'; echo z; }; f; echo $?; (f; echo w); echo $?; y=$(f; echo w); echo "[$y]" $?
