@@ -104,7 +104,7 @@ const SWAP: [i32; 2] = [2, 5]
 const MEMORY_SIZE: [i32; 2] = [6, 24]
 const PAGE_SIZE: [i32; 2] = [6, 7]
 const VM_INFO: i32 = 4
-/// The first form of `vm_statistics64`, in words of 4 bytes. Every macOS fills it.
+/// The `vm_statistics64` layout through the fields we read, in 4-byte words (present on every macOS 15+).
 const VM_INFO_WORDS: u32 = 38
 /// Where `proc_taskallinfo` counts the threads that run right now.
 const THREADS_RUNNING: u64 = 224
