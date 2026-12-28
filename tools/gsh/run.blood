@@ -2,7 +2,7 @@
 // this process and is undone afterwards. Only a command with & and a loop, group or function in front of a | need a copy.
 namespace gsh
 
-pub fn run_list(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+pub fn run_list(mut sh: Shell, code: Code, list: [Item], fds: Fds, tested: bool) needs { World } fails { Stop } {
     // Whoever catches a failure puts this back, so nothing has to be caught here.
     sh.nest += 1
     if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
@@ -34,12 +34,13 @@ pub fn run_list(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bo
     sh.nest -= 1
 }
 
-/// The same as `run_list` for commands without a tree.
-priv fn run_lane(mut sh: Shell, code: Code, lane: Lane, fds: Fds, tested: bool) needs { World } fails { Stop } {
-    let sets: u64 = 0
-    let words: u64 = 0
+/// The same as `run_list` for commands without a tree, from number `at` on, which counts up.
+priv fn run_lane(mut sh: Shell, code: Code, lane: Lane, mut at: u64, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    let sets: u64 = if at == 0 { 0 } else { lane.commands[at - 1].sets }
+    let words: u64 = if at == 0 { 0 } else { lane.commands[at - 1].words }
     let subs = sh.subs.len()
-    for c in lane.commands {
+    while at < lane.commands.len() {
+        let c: view Untied = lane.commands[at]
         if sh.guarded { notice(mut sh, code, fds)? }
         run_simple(mut sh, code, lane.sets[sets..c.sets], lane.words[words..c.words], c.head, [], [], fds, tested, false)?
         if sh.subs.len() > subs { end_subs(mut sh, subs) }
@@ -47,6 +48,7 @@ priv fn run_lane(mut sh: Shell, code: Code, lane: Lane, fds: Fds, tested: bool) 
         if sh.careful && sh.status != 0 && !tested { fail Stop.Exit { code: sh.status } }
         sets = c.sets
         words = c.words
+        at += 1
     }
     if sh.guarded { notice(mut sh, code, fds)? }
 }
@@ -93,6 +95,8 @@ priv fn finish(mut sh: Shell, code: Code, done: Result<(), Stop>, fds: Fds) -> u
     match done {
         .Err(.Exit { code }) => sh.status = code
         .Err(.Return { code }) => sh.status = code
+        .Err(.Line { .. }) => sh.status = 1
+        .Err(.Denied) => sh.status = 1
         _ => ()
     }
     if sh.traps.len() > 0 { run_exit_trap(mut sh, code, fds) }
@@ -220,6 +224,23 @@ priv fn redirect(mut sh: Shell, code: Code, list: Vec<Redirect>, fds: Fds, reads
                 return .None
             }
             let path = words[0].clone()
+            // The shell's own files may be others than the process has.
+            if sub_number(path) is .Some(n) && n < 3 {
+                let own = if n == 0 { o.fds.read } else if n == 1 { o.fds.write } else { o.fds.errors }
+                if own == MEMORY || (own >= 0 && own == sh.spill) {
+                    // Of a pipe a second look is the same pipe.
+                    place(mut o.fds, r, own)
+                    continue
+                }
+                if own == HERE {
+                    own = scratch()
+                    let _ = put(own, sh.here.text.view_range(sh.here.at, sh.here.text.len()))
+                    let _ = Os.lseek(own, 0, 0)
+                    o.files.push(own)
+                }
+                settle(mut sh)
+                if own >= 0 { path = "/dev/fd/${own}" }
+            }
             let flags: i32 = match r.way {
                 .Read => std.os.O_CLOEXEC
                 .Append => std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND
@@ -235,12 +256,17 @@ priv fn redirect(mut sh: Shell, code: Code, list: Vec<Redirect>, fds: Fds, reads
             }
         }
         o.files.push(fd)
-        if r.way == .Both || r.way == .BothAppend {
-            o.fds.write = fd
-            o.fds.errors = fd
-        } else if r.fd == 0 { o.fds.read = fd } else if r.fd == 1 { o.fds.write = fd } else { o.fds.errors = fd }
+        place(mut o.fds, r, fd)
     }
     .Some(o)
+}
+
+/// Puts a file where a redirection wants it.
+priv fn place(mut fds: Fds, r: Redirect, fd: i32) {
+    if r.way == .Both || r.way == .BothAppend {
+        fds.write = fd
+        fds.errors = fd
+    } else if r.fd == 0 { fds.read = fd } else if r.fd == 1 { fds.write = fd } else { fds.errors = fd }
 }
 
 priv fn not_opened(code: i32) -> str { if code == 2 { "no such file or folder" } else if code == 13 { "no permission" } else if code == 21 { "is a folder" } else { "cannot open it" } }
@@ -300,22 +326,32 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             let list: Vec<str> = if given { expand(mut sh, code, over, fds)? } else { sh.args[1..].to_vec() }
             // The first turn still sees the status from before.
             if list.is_empty() { sh.status = 0 }
+            if sh.vars[slot].fixed && list.len() > 0 {
+                report(mut sh, fds, "${name_of(sh, slot)} is read-only")?
+                return failed(mut sh)
+            }
             for x in move list {
                 put_text(mut sh, slot, x, fds)?
                 if !turn(mut sh, code, body, fds, tested)? { break }
             }
         }
         .Count { first, cond, step, body } => {
-            for s in first { let _ = work_out(mut sh, code, s, fds)? }
+            for s in first { if sum_of(mut sh, code, s, fds)? is .None { return failed(mut sh) } }
             // The first turn still sees the status from before. Without any turn it's 0.
-            if cond.len() > 0 && work_out(mut sh, code, cond[0], fds)? == 0 {
-                sh.status = 0
-                return ()
+            if cond.len() > 0 {
+                let .Some(n) = sum_of(mut sh, code, cond[0], fds)? else { return failed(mut sh) }
+                if n == 0 {
+                    sh.status = 0
+                    return ()
+                }
             }
             loop {
                 if !turn(mut sh, code, body, fds, tested)? { break }
-                for s in step { let _ = work_out(mut sh, code, s, fds)? }
-                if cond.len() > 0 && work_out(mut sh, code, cond[0], fds)? == 0 { break }
+                for s in step { if sum_of(mut sh, code, s, fds)? is .None { return failed(mut sh) } }
+                if cond.len() > 0 {
+                    let .Some(n) = sum_of(mut sh, code, cond[0], fds)? else { return failed(mut sh) }
+                    if n == 0 { break }
+                }
             }
         }
         .Case { of, arms } => {
@@ -337,17 +373,22 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             }
             if empty { sh.status = 0 }
         }
-        .Test { ask } => sh.status = if answer(mut sh, code, ask, fds)? { 0 } else { 1 }
-        .Sum { sum } => {
-            sh.lacking = false
-            let n = try work_out(mut sh, code, sum, fds)
-            // A wrong sum is only false, but a variable that has to be there ends the shell.
-            let lacking = sh.lacking
-            sh.status = match n {
-                .Ok(x) => if x == 0 { 1 } else { 0 }
-                .Err(.Exit { code: 1 }) if !lacking => 1
-                .Err(e) => fail e
+        .Test { ask } => {
+            let yes = try answer(mut sh, code, ask, fds)
+            sh.status = match yes {
+                .Ok(x) => if x { 0 } else { 1 }
+                .Err(e) => {
+                    let mild = sh.lacking && (e is .Line { .. } || e is .Denied)
+                    sh.lacking = false
+                    if !mild { fail e }
+                    sh.deep = 0
+                    1
+                }
             }
+        }
+        .Sum { sum } => {
+            // A wrong sum is only false.
+            sh.status = if sum_of(mut sh, code, sum, fds)? is .Some(x) && x != 0 { 0 } else { 1 }
         }
         .Function { slot, at } => {
             touch(mut sh, slot)
@@ -355,6 +396,25 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             sh.status = 0
         }
         .Declare { how, flags, items } => declare(mut sh, code, how, flags, items, fds)?
+    }
+}
+
+priv fn failed(mut sh: Shell) { sh.status = 1 }
+
+/// The number of a sum that is a command of its own or part of one, or nothing if something is wrong with it.
+priv fn sum_of(mut sh: Shell, code: Code, sum: Sum, fds: Fds) -> Option<i64> needs { World } fails { Stop } {
+    let atoms = sh.atoms.len()
+    let deep = sh.deep
+    let n = try work_out(mut sh, code, sum, fds)
+    match n {
+        .Ok(x) => .Some(x)
+        .Err(.Line { .. }) => {
+            sh.atoms.truncate(atoms)
+            sh.deep = deep
+            .None
+        }
+        .Err(.Denied) => .None
+        .Err(e) => fail e
     }
 }
 
@@ -371,6 +431,7 @@ priv fn turn(mut sh: Shell, code: Code, body: Vec<Item>, fds: Fds, tested: bool)
         .Ok(_) => true
         .Err(.Break { levels }) => {
             if levels > 1 { fail Stop.Break { levels: levels - 1 } }
+            if sh.status != 0 && sh.careful && !tested { fail Stop.Exit { code: sh.status } }
             false
         }
         .Err(.Continue { levels }) => {
@@ -469,7 +530,7 @@ priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World 
         _ => ""
     }
     if set.sub.len() > 0 {
-        let spot = spot_of(mut sh, code, set.slot, set.sub[0], fds)?
+        let spot = spot_set(mut sh, code, set.slot, set.sub[0], fds)?
         return put_spot(mut sh, set.slot, spot, text, set.add, fds)?
     }
     add_text(mut sh, set.slot, text, fds)?
@@ -480,13 +541,27 @@ priv fn assign_list(mut sh: Shell, code: Code, slot: u64, add: bool, items: Vec<
     // All values are read before the old list goes.
     let table = sh.vars[slot].kind == .Table
     let ready: Vec<(Option<Spot>, str)> = []
+    let paired = table && items.len() > 0 && items[0].sub.is_empty()
+    if paired {
+        // A key and a value in turn.
+        for i in 0..items.len() {
+            if i % 2 == 1 { continue }
+            let key = expand_one(mut sh, code, items[i].word, fds)?
+            let value = if i + 1 < items.len() { expand_one(mut sh, code, items[i + 1].word, fds)? } else { "" }
+            if key == "" { complain(mut sh, fds, "${name_of(sh, slot)}: a key is empty") } else { ready.push((.Some(.Key { text: key }), value)) }
+        }
+    }
     for e in items {
+        if paired { break }
         if e.sub.len() > 0 {
-            let spot = spot_of(mut sh, code, slot, e.sub[0], fds)?
+            let spot = spot_set(mut sh, code, slot, e.sub[0], fds)?
             ready.push((.Some(spot), expand_one(mut sh, code, e.word, fds)?))
             continue
         }
-        if table { wrong(mut sh, fds, "the table ${name_of(sh, slot)} needs [key]=value")? }
+        if table {
+            complain(mut sh, fds, "the table ${name_of(sh, slot)} needs [key]=value")
+            continue
+        }
         for x in expand(mut sh, code, [e.word.clone()], fds)? { ready.push((.None, x.clone())) }
     }
     open_var(mut sh, slot, fds)?
@@ -508,6 +583,10 @@ priv fn assign_list(mut sh: Shell, code: Code, slot: u64, add: bool, items: Vec<
 
 @inline(never)
 priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<Named>, fds: Fds) needs { World } fails { Stop } {
+    if how == .Local && sh.calls == 0 {
+        complain(mut sh, fds, "local only works in a function")
+        return failed(mut sh)
+    }
     let status: u8 = 0
     for x in items {
         let slot: u64 = 0
@@ -533,7 +612,7 @@ priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<
                 if at < texts[i].len() { value = .Some(texts[i][at + 1..].clone()) }
             }
             if sh.vars[slot].fixed && (value is .Some(_) || x is .Set { .. }) {
-                complain(mut sh, fds, "${name_of(sh, slot)} is read-only")
+                if how == .Declare || how == .Local { complain(mut sh, fds, "${name_of(sh, slot)} is read-only") } else { report(mut sh, fds, "${name_of(sh, slot)} is read-only")? }
                 status = 1
                 continue
             }
@@ -550,6 +629,7 @@ priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<
             }
             let local = how == .Local || (how == .Declare && sh.calls > 0 && !flags.contains("g"))
             if local && !is_local(sh, slot) { make_local(mut sh, slot) }
+            if sh.vars[slot].temp && sh.calls > 0 && (how == .Export || how == .Readonly || flags.contains("x") || flags.contains("r")) { keep(mut sh, slot) }
             if flags.contains("A") && sh.vars[slot].kind != .Table {
                 open_var(mut sh, slot, fds)?
                 sh.vars[slot].kind = .Table
@@ -620,6 +700,14 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
         builtin = builtin_named(argv[0])
         if sh.names.index_of_str_opt(argv[0]) is .Some(slot) { function = sh.vars[slot].function }
     }
+    if argv.is_empty() {
+        for set in sets { assign_set(mut sh, code, set, outer)? }
+        if redirect(mut sh, code, redirects, outer, true)? is .Some(o) {
+            close_all(o.files)
+            if !sh.ran { sh.status = 0 }
+        } else { sh.status = 1 }
+        return ()
+    }
     let .Some(o) = redirect(mut sh, code, redirects, outer, function == 0 && builtin is .Some(b) && (b == .Read || harmless(b)))? else {
         sh.status = 1
         return ()
@@ -635,14 +723,10 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
 priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, builtin: Option<Builtin>, function: u64, fds: Fds, tested: bool, staged: bool) needs { World } fails { Stop } {
     let alone = sh.alone
     sh.alone = false
-    if argv.is_empty() {
-        for set in sets { assign_set(mut sh, code, set, fds)? }
-        if !sh.ran { sh.status = 0 }
-        return ()
-    }
     if function == 0 && builtin is .None {
         let given: Vec<str> = []
         for set in sets { if set.value is .One { word } { given.push("${name_of(sh, set.slot)}=${expand_one(mut sh, code, word, fds)?}") } else if set.value is .Number { text, .. } { given.push("${name_of(sh, set.slot)}=${text}") } }
+        for set in sets { if sh.vars[set.slot].fixed { report(mut sh, fds, "${name_of(sh, set.slot)} is read-only")? } }
         settle(mut sh)
         if alone && fds.write == MEMORY && sh.spill < 0 { return collect(mut sh, argv, given, fds) }
         let pid = start(mut sh, argv, given, fds)
@@ -657,17 +741,19 @@ priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, b
     for set in sets {
         let text = if set.value is .One { word } { expand_one(mut sh, code, word, fds)? } else if set.value is .Number { text, .. } { text.clone() } else { "" }
         if sh.vars[set.slot].fixed {
-            complain(mut sh, fds, "${name_of(sh, set.slot)} is read-only")
+            report(mut sh, fds, "${name_of(sh, set.slot)} is read-only")?
             continue
         }
         make_local(mut sh, set.slot)
+        sh.vars[set.slot].temp = true
         sh.vars[set.slot].exported = true
         put_text(mut sh, set.slot, text, fds)?
     }
     let given = sh.locals.len()
-    let done: Result<(), Stop> = if function > 0 { try call(mut sh, function - 1, move argv, fds, tested) } else { try run_builtin(mut sh, code, builtin ?? .Colon, argv, fds, tested) }
+    let done: Result<(), Stop> = if function > 0 { try call(mut sh, function - 1, move argv, mark, fds, tested) } else { try run_builtin(mut sh, code, builtin ?? .Colon, argv, fds, tested) }
     // What `eval` and `source` made local belongs to the function around them.
     if given > mark { if sh.locals.len() > given { end_some(mut sh, mark, given) } else { end_locals(mut sh, mark) } }
+    if done is .Err(.Denied) && function == 0 { return failed(mut sh) }
     done?
 }
 
@@ -693,7 +779,8 @@ priv fn collect(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) need
     sh.status = if pid < 0 { (0 - pid).to_u8() } else { reap(pid) }
 }
 
-priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+/// `mark`: where the variables in front of the call start among `locals`.
+priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, mark: u64, fds: Fds, tested: bool) needs { World } fails { Stop } {
     let ready: Box<Ready> = if sh.functions[function].ready.try_pop() is .Some(x) { x } else { build(mut sh, function) catch { Syntax { why, .. } => {
         complain(mut sh, fds, why)
         fail Stop.Exit { code: 2 }
@@ -703,7 +790,7 @@ priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, fds: Fds, tested
     let loops = sh.loops
     let frame = sh.frame
     let nest = sh.nest
-    sh.frame = sh.locals.len()
+    sh.frame = mark
     sh.loops = 0
     sh.calls += 1
     if sh.tracks { enter_file(mut sh, sh.functions[function].file) }

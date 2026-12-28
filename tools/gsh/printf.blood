@@ -215,7 +215,8 @@ priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs 
             match s.letter {
                 's' => pad(mut out, first_bytes(given, s.precision), s)
                 'q' => pad(mut out, first_bytes(quoted(given), s.precision), s)
-                'c' => pad(mut out, first_bytes(given, 1), s)
+                // Of nothing it writes a zero byte.
+                'c' => if given == "" { pad(mut out, "\u{0}", s) } else { pad(mut out, first_bytes(given, 1), s) }
                 'b' => {
                     let (text, stops) = unescape(given, .Argument)
                     pad(mut out, first_bytes(text, s.precision), s)

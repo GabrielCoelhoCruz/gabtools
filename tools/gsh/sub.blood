@@ -116,6 +116,10 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
     let slot: u64 = 0
     if w.name != "" {
         slot = slot_now(mut sh, w.name)
+        if sh.vars[slot].fixed {
+            complain(mut sh, fds, "wait: ${w.name} is read-only")
+            return 1
+        }
         drop_var(mut sh, slot, fds)?
     }
     let all = w.from >= argv.len()
@@ -125,7 +129,7 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
     if all && !w.next {
         for i in 0..sh.jobs.len() {
             let got = wait_job(mut sh, i)
-            if sh.jobs[i].code < 0 && got > 128 { return got }
+            if got > 128 && sh.guarded && calling(sh) > 0 { return got }
         }
         sh.jobs = []
         sh.loose = 0
@@ -162,7 +166,7 @@ priv fn wait_next(mut sh: Shell, these: Vec<i32>) -> (u8, i32) needs { World } {
     let none: [i32; 2] = [0; 2]
     loop {
         if sh.guarded {
-            let signal = pending(sh)
+            let signal = calling(sh)
             if signal > 0 { return ((128 + signal).to_u8(), 0) }
         }
         let left = false

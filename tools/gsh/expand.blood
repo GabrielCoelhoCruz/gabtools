@@ -101,14 +101,13 @@ priv fn divides(sh: Shell, d: [u8]) -> bool {
 }
 
 /// The status after a variable that had to be there.
-priv fn missing(mut sh: Shell) -> u8 {
-    sh.lacking = true
-    if sh.level > 0 { 1 } else { 127 }
+priv fn missing(sh: Shell) -> u8 {
+    if sh.level > 0 || !sh.inline || sh.careful { 1 } else { 127 }
 }
 
 priv fn unset_name(mut sh: Shell, fds: Fds, slot: u64) needs { World } fails { Stop } {
     complain(mut sh, fds, "${name_of(sh, slot)} isn't set")
-    fail Stop.Exit { code: missing(mut sh) }
+    fail Stop.Exit { code: missing(sh) }
 }
 
 /// Most words are one text, one variable or one sum that stays one word. This gives that word, or nothing if there is
@@ -301,12 +300,14 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
             set = one is .Some(_)
             if one is .None && sh.strict && op != .Else && op != .Keep && op != .Must && op != .Then {
                 complain(mut sh, fds, "${shown_of(sh, of)} isn't set")
-                fail Stop.Exit { code: missing(mut sh) }
+                fail Stop.Exit { code: missing(sh) }
             }
             list.push(one ?? "")
         }
     }
-    let there = set && !(colon && (list.is_empty() || (list.len() == 1 && list[0] == "")))
+    // Several empty ones are nothing for * if nothing stands between them.
+    let nothing = list.is_empty() || (list[0] == "" && (list.len() == 1 || (join && sh.ifs == "" && std.text.join(list, "") == "")))
+    let there = set && !(colon && nothing)
     match op {
         .Plain => ()
         .Count => {
@@ -321,11 +322,15 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         .Must => if !there {
             let why = expand_one(mut sh, code, words[0], fds)?
             complain(mut sh, fds, "${shown_of(sh, of)}: ${if why == "" { "isn't set" } else { why }}")
-            fail Stop.Exit { code: missing(mut sh) }
+            fail Stop.Exit { code: missing(sh) }
         }
         .Keep => if !there {
             let value = expand_one(mut sh, code, words[0], fds)?
-            if of is .Slot { slot } { put_text(mut sh, slot, value.clone(), fds)? }
+            if of is .Slot { slot } {
+                let done = try put_text(mut sh, slot, value.clone(), fds)
+                if done is .Err(.Denied) { fail Stop.Exit { code: 2 } }
+                done?
+            }
             list = [value]
         }
         .Cut => cut(mut sh, code, of, many, sums, mut list, fds)?
@@ -336,7 +341,20 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         }
     }
     if many && join && quoted { return add(mut f, std.text.join(list, joint(sh)), true) }
-    if many && !f.split { return add(mut f, std.text.join(list, if join { joint(sh) } else { " " }), quoted) }
+    // An operator with a pattern joins as * does.
+    let shaped = !quoted && sh.ifs != "" && op != .Plain && op != .Cut && op != .Else && op != .Must && op != .Keep
+    if many && !f.split { return add(mut f, std.text.join(list, if join || shaped { joint(sh) } else { " " }), quoted) }
+    if many && !quoted && !join && f.inner && !sh.usual && sh.ifs != "" {
+        // Inside of ${x-$@} they are one word, or several if IFS has a blank, and nobody cuts them.
+        if !sh.ifs.contains(" ") { return add(mut f, std.text.join(list, " "), true) }
+        for i in 0..list.len() {
+            if i > 0 { close_field(mut sh, mut f) }
+            add(mut f, list[i], true)
+        }
+        return ()
+    }
+    // Without quotes they are put together and cut again, which keeps an empty one if no blank parts them.
+    if many && !quoted && !sh.usual && sh.ifs != "" { return add_value(mut sh, mut f, std.text.join(list, joint(sh)), false) }
     let end = list.len()
     if quoted && f.split && end > 2 {
         // Those between the first and the last one touch nothing else in the word.
@@ -383,7 +401,7 @@ priv fn read_of(mut sh: Shell, code: Code, of: Of, fds: Fds) -> Option<str> need
             }
         }
         .Item { slot, sub } => {
-            let spot = spot_of(mut sh, code, slot, sub, fds)?
+            let .Some(spot) = spot_seen(mut sh, code, slot, sub, fds)? else { return .None }
             read_spot(sh, slot, spot)
         }
         .Through { slot } => {
@@ -394,8 +412,8 @@ priv fn read_of(mut sh: Shell, code: Code, of: Of, fds: Fds) -> Option<str> need
             }
             let n: Option<u64> = try std.num.parse_u64(name)
             let .Some(i) = n else {
-                wrong(mut sh, fds, "`$${!${name_of(sh, slot)}}`: `${name}` is no name")?
-                return .None
+                report(mut sh, fds, "`$${!${name_of(sh, slot)}}`: `${name}` is no name")?
+                fail Stop.Line { far: false }
             }
             if i < sh.args.len() { .Some(sh.args[i].clone()) } else { .None }
         }
@@ -424,7 +442,6 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
         list[0] = text[a..b].clone()
         return ()
     }
-    if count is .Some(n) && n < 0 { wrong(mut sh, fds, "`${n}`: a list can't be cut from its end")? }
     let left = count ?? std.i64.MAX
     let out: Vec<str> = []
     // $@ counts from $0, and a list by its numbers and not by how many there are.
@@ -445,10 +462,11 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
         first = 1
     }
     if from < 0 { from += total }
-    if from < 0 {
+    if from < 0 || from >= total {
         list = []
         return ()
     }
+    if count is .Some(n) && n < 0 { wrong(mut sh, fds, "`${n}`: a list can't be cut from its end")? }
     for i in 0..list.len() {
         let at = if i < places.len() { places[i] } else { i.to_i64() + first }
         if at >= from && left > 0 {

@@ -66,7 +66,18 @@ priv fn fresh_env(mut sh: Shell) {
     let env: Vec<str> = []
     for i in 0..sh.vars.len() {
         let kind = sh.vars[i].kind
-        if sh.vars[i].exported && (kind == .Text || kind == .Number) { env.push("${name_of(sh, i)}=${read_slot(sh, i) ?? ""}") }
+        if !sh.vars[i].exported { continue }
+        if kind == .Text || kind == .Number { env.push("${name_of(sh, i)}=${read_slot(sh, i) ?? ""}") } else if kind == .Unset {
+            // A local without a value doesn't hide the one from before.
+            let k = sh.locals.len()
+            while k > 0 {
+                k -= 1
+                if sh.locals[k].slot != i || !sh.locals[k].var.exported { continue }
+                let old = sh.locals[k].var.kind
+                if old == .Text { env.push("${name_of(sh, i)}=${sh.locals[k].var.text}") } else if old == .Number { env.push("${name_of(sh, i)}=${sh.locals[k].var.n}") } else { continue }
+                break
+            }
+        }
     }
     sh.env = env
     sh.env_old = false
@@ -170,14 +181,20 @@ priv fn wait_job(mut sh: Shell, i: u64) -> u8 needs { World } {
     let s = std.sys.SpawnStatus { value: 0 }
     let none: [i32; 2] = [0; 2]
     loop {
+        let signal = calling(sh)
+        if signal > 0 { return (128 + signal).to_u8() }
         let r: Option<i32> = try std.sys.ProcSys.wait(pid, mut s, 1)
         if r is .Some(p) && p == pid {
+            // The process may have sent one right before it ended.
+            let signal = calling(sh)
+            if signal > 0 {
+                sh.jobs[i].code = status_of(s.value).to_i32()
+                return (128 + signal).to_u8()
+            }
             sh.jobs[i].code = status_of(s.value).to_i32()
             return status_of(s.value)
         }
         if r is .None { return 127 }
-        let signal = pending(sh)
-        if signal > 0 { return (128 + signal).to_u8() }
         let _ = Os.poll(mut none, 0, 5)
     }
 }
@@ -247,11 +264,16 @@ priv fn unguard(mut sh: Shell) needs { World } {
     sh.guarded = false
 }
 
+/// The same for `wait`, which goes on when a process has ended.
+priv fn calling(sh: Shell) -> i32 needs { World } { among(sh, ~bit(if std.os.linux() { 17 } else { 20 })) }
+
 /// A held signal that has come, or 0.
-priv fn pending(sh: Shell) -> i32 needs { World } {
+priv fn pending(sh: Shell) -> i32 needs { World } { among(sh, ~0u64) }
+
+priv fn among(sh: Shell, these: u64) -> i32 needs { World } {
     let set = std.sys.SigSet { words: [0; 16] }
     let _ = std.sys.ProcSys.sigpending(mut set)
-    let come = set.words[0] & sh.held
+    let come = set.words[0] & sh.held & these
     if come == 0 { return 0 }
     for s: i32 in 1..32 { if come & bit(s) != 0 { return s } }
     0
@@ -290,7 +312,15 @@ priv fn run_text(mut sh: Shell, code: Code, text: str, fds: Fds) needs { World }
     let read = try parse_late(text, mut sh.names)
     fit(mut sh)
     match read {
-        .Ok(list) => run_list(mut sh, code, list, fds, false)?
+        .Ok(list) => {
+            let nest = sh.nest
+            let done = try run_list(mut sh, code, list, fds, false)
+            if done is .Err(.Line { far: false }) || done is .Err(.Denied) {
+                sh.nest = nest
+                return failed(mut sh)
+            }
+            done?
+        }
         .Err(e) => {
             complain(mut sh, fds, "trap: ${e.why}")
             fail Stop.Exit { code: 2 }

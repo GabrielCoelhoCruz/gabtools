@@ -107,7 +107,8 @@ pub struct Command { body: Body, redirects: Vec<Redirect> }
 pub enum Link { Always, And, Or }
 
 /// `behind`: with & after it.
-pub struct Item { link: Link, not: bool, behind: bool, stages: Vec<Command> }
+/// `fresh`: it starts a line.
+pub struct Item { link: Link, not: bool, behind: bool, fresh: bool, stages: Vec<Command> }
 
 /// What the tree points to: the texts of here-documents.
 pub struct Code { heres: Vec<Word> }
@@ -290,7 +291,7 @@ const AT_ONCE: u64 = 32
 struct Lane { sets: Vec<Set>, words: Vec<Word>, commands: Vec<Untied> }
 
 /// Where its values and words end, and what its first word is.
-struct Untied { sets: u64, words: u64, head: Head }
+struct Untied { sets: u64, words: u64, head: Head, fresh: bool }
 
 /// The commands of the next lines. Those that need no tree go to `lane`, and then there are no others. Nothing at all
 /// is the end.
@@ -520,7 +521,9 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
                 return out
             }
         }
-        skip_lines(mut p)?
+        skip_blanks(mut p)
+        let fresh = peek(p, 0) == '\n'
+        if fresh { skip_lines(mut p)? }
         let c = peek(p, 0)
         let key = key_here(p)
         if at_end(p) || c == ')' || (c == ';' && (peek(p, 1) == ';' || peek(p, 1) == '&')) || key == .Stop {
@@ -532,8 +535,8 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
         if p.check {
             check_pipeline(mut p, key)?
             // One stands for all.
-            if out.is_empty() { out.push(Item { link, not: false, behind: false, stages: [] }) }
-        } else { out.push(read_pipeline(mut p, link, key)?) }
+            if out.is_empty() { out.push(Item { link, not: false, behind: false, fresh, stages: [] }) }
+        } else { out.push(read_pipeline(mut p, link, key, fresh)?) }
         link = .Always
         skip_blanks(mut p)
         let c = peek(p, 0)
@@ -552,18 +555,18 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
                 let chain: Vec<Item> = []
                 while out.len() > first { if out.try_pop() is .Some(x) { chain.push(x) } }
                 chain.reverse()
-                out.push(Item { link: .Always, not: false, behind: true, stages: [Command { body: .Group { apart: false, body: chain }, redirects: [] }] })
+                out.push(Item { link: .Always, not: false, behind: true, fresh: chain[0].fresh, stages: [Command { body: .Group { apart: false, body: chain }, redirects: [] }] })
             }
         } else if !at_end(p) && c != '\n' && c != ')' { fail Syntax { wrong: true, line: p.line, why: "`${next_text(p)}` doesn't belong here" } }
     }
 }
 
 /// `first`: what its first word means.
-priv fn read_pipeline(mut p: Parser, link: Link, first: Key) -> Item fails { Syntax } {
+priv fn read_pipeline(mut p: Parser, link: Link, first: Key, fresh: bool) -> Item fails { Syntax } {
     let not = read_not(mut p)
     let stages: Vec<Command> = [read_command(mut p, if not { key_here(p) } else { first })?]
     while read_pipe(mut p)? { stages.push(read_command(mut p, key_here(p))?) }
-    Item { link, not, behind: false, stages }
+    Item { link, not, behind: false, fresh, stages }
 }
 
 /// The same for the first reading, which passes over most commands.
@@ -699,7 +702,7 @@ priv fn read_command(mut p: Parser, key: Key) -> Command fails { Syntax } {
         let body = read_filled(mut p)?
         expect(mut p, "}")?
         .Group { apart: false, body }
-    } else if peek(p, 1) == '(' {
+    } else if peek(p, 1) == '(' && is_sum(p, p.at + 2) {
         p.at += 2
         let sum = read_sum(mut p, '(')?
         close_sum(mut p)?
@@ -861,7 +864,7 @@ priv fn read_and(mut p: Parser) -> Ask fails { Syntax } {
 }
 
 const ONES: [str; 19] = ["-z", "-n", "-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-p", "-S", "-b", "-c", "-t", "-v", "-a", "-o"]
-const TWOS: [str; 14] = ["=", "==", "!=", "=~", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot"]
+const TWOS: [str; 15] = ["=", "==", "!=", "=~", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"]
 
 priv fn read_ask(mut p: Parser) -> Ask fails { Syntax } {
     skip_lines(mut p)?
@@ -1092,13 +1095,16 @@ priv fn read_lane(mut p: Parser, mut lane: Lane) fails { Syntax } {
     lane.words.clear()
     lane.commands.clear()
     while lane.commands.len() < AT_ONCE {
-        skip_lines(mut p)?
+        skip_blanks(mut p)
+        // Whoever reads this again has to see the line end too.
         let at = p.at
         let line = p.line
+        let fresh = peek(p, 0) == '\n'
+        if fresh { skip_lines(mut p)? }
         let next = p.next
         let head = read_untied(mut p, mut lane)?
         if head is .Some(h) && p.waiting.is_empty() && p.code.heres.is_empty() {
-            lane.commands.push(Untied { sets: lane.sets.len(), words: lane.words.len(), head: h })
+            lane.commands.push(Untied { sets: lane.sets.len(), words: lane.words.len(), head: h, fresh })
             continue
         }
         let n = lane.commands.len()
@@ -1213,9 +1219,8 @@ priv fn skim(mut p: Parser) -> bool {
         if std.bytes.find_byte(p.src, i + 1, end, '[') < end { return false }
         let builtin = meaning_of(mut p, slot_at(mut p, i, end))
         if builtin is .Some(b) {
-            let inside = p.within > 0 || p.late
             declaring = declares(b)
-            if declaring && (sets || (b == .Local && !inside)) { return false }
+            if declaring && sets { return false }
             if !declaring && !harmless(b) && !late_only(b) { return false }
         }
         named = true
@@ -1318,7 +1323,6 @@ priv fn literal(w: Word) -> Option<str> {
 
 priv fn read_declared(mut p: Parser, name: str, items: Vec<Named>, line: u64) -> Body fails { Syntax } {
     let how = builtin_named(name) ?? .Declare
-    if how == .Local && p.within == 0 && !p.late { fail Syntax { wrong: true, line, why: "`local` only works in a function" } }
     let flags = ""
     let rest: Vec<Named> = []
     for x in items {
@@ -1734,7 +1738,7 @@ priv fn read_quoted(mut p: Parser, mut parts: Vec<Part>, here: bool) fails { Syn
 priv fn read_dollar(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails { Syntax } {
     let c = peek(p, 1)
     let line = p.line
-    if c == '(' && peek(p, 2) == '(' {
+    if c == '(' && peek(p, 2) == '(' && is_sum(p, p.at + 3) {
         p.at += 3
         let sum = read_sum(mut p, '(')?
         close_sum(mut p)?
@@ -1898,7 +1902,29 @@ priv fn is_blank(d: [u8]) -> bool {
 priv fn read_sum(mut p: Parser, until: u8) -> Sum fails { Syntax } {
     let line = p.line
     let g = gather(mut p, until)?
-    try { compile(g, mut p.names)? } catch { BadMath { why } => fail Syntax { wrong: true, line, why } }
+    try { compile(g, mut p.names)? } catch { BadMath { why, unknown } => {
+        if unknown { fail Syntax { line, why } }
+        // bash only says so when it gets there.
+        let atoms: Vec<Atom> = []
+        for w in g.atoms { atoms.push(Atom { word: w.clone(), inside: false }) }
+        Sum { nodes: [], root: 0, atoms, subs: [], text: std.text.from_utf8_lossy(g.text), pasted: true }
+    } }
+}
+
+/// Whether what starts at `from`, behind `((`, ends with `))`. If not it's a group in a group.
+priv fn is_sum(p: Parser, from: u64) -> bool {
+    let depth: u64 = 0
+    let i = from
+    while i < p.end {
+        let c = p.src[i]
+        if c == '(' { depth += 1 } else if c == ')' {
+            if depth == 0 { return i + 1 < p.end && p.src[i + 1] == ')' }
+            depth -= 1
+        }
+        i = if c == '\\' || c == '\'' || c == '"' || c == '`' { step_over(p.src.view_range(0, p.end), i) } else { i + 1 }
+    }
+    // Nothing closes it, and reading it says so.
+    true
 }
 
 priv fn close_sum(mut p: Parser) fails { Syntax } {

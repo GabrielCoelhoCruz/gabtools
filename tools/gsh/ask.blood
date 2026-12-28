@@ -20,7 +20,7 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
         .One { op, word } => {
             let text = expand_one(mut sh, code, word, fds)?
             if op == "-v" { return is_set(mut sh, code, text, fds)? }
-            about(sh, op, text)
+            about(sh, op, own_file(sh, op, text, fds))
         }
         .Two { left, op, right } => {
             let x = expand_one(mut sh, code, left, fds)?
@@ -34,10 +34,13 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
             }
             let y = expand_one(mut sh, code, right, fds)?
             if number_test(op) is .Some(c) {
+                sh.lacking = true
                 let a = work_text(mut sh, code, x, fds)?
-                return compare(a, c, work_text(mut sh, code, y, fds)?)
+                let b = work_text(mut sh, code, y, fds)?
+                sh.lacking = false
+                return compare(a, c, b)
             }
-            between(x, op, y)
+            between(own_file(sh, op, x, fds), op, own_file(sh, op, y, fds))
         }
     }
 }
@@ -60,8 +63,30 @@ priv fn between(x: str, op: str, y: str) -> bool needs { World } {
         "<" => std.bytes.cmp(x, y) is .Less
         ">" => std.bytes.cmp(x, y) is .Greater
         "-nt" => newer(x, y)
+        "-ef" => same_file(x, y)
         _ => newer(y, x)
     }
+}
+
+/// The name under which the process has the shell's own files, such as /dev/stdin. What the shell keeps in memory looks like a
+/// pipe, which `about` knows by this name.
+priv fn own_file(sh: Shell, op: str, text: str, fds: Fds) -> str {
+    if op == "-t" {
+        let n = whole(text) ?? -1
+        return if n < 0 || n > 2 { text.clone() } else { "${if n == 0 { fds.read } else if n == 1 { fds.write } else { fds.errors }}" }
+    }
+    if !text.starts_with("/dev/") || op == "-n" || op == "-z" || op == "<" || op == ">" { return text.clone() }
+    let .Some(n) = sub_number(text) else { return text.clone() }
+    if n > 2 { return text.clone() }
+    let fd = if n == 0 { fds.read } else if n == 1 { fds.write } else { fds.errors }
+    if fd == MEMORY || fd == HERE || (fd >= 0 && fd == sh.spill) { "gsh:pipe" } else { "/dev/fd/${fd}" }
+}
+
+/// Whether two names lead to the same file.
+priv fn same_file(x: str, y: str) -> bool needs { World } {
+    let .Ok(a) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(x))) else { return false }
+    let .Ok(b) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(y))) else { return false }
+    a.dev == b.dev && a.inode == b.inode
 }
 
 /// A file that isn't there is older than any other.
@@ -72,6 +97,7 @@ priv fn newer(x: str, y: str) -> bool needs { World } {
 }
 
 priv fn about(sh: Shell, op: str, text: str) -> bool needs { World } {
+    if text == "gsh:pipe" && op != "-n" && op != "-z" { return op == "-p" || op == "-e" || op == "-r" || op == "-w" }
     let path = std.bytes.Bytes.new()
     path.push_str(text)
     path.push_byte(0)
@@ -107,8 +133,8 @@ priv fn is_set(mut sh: Shell, code: Code, text: str, fds: Fds) -> bool needs { W
     if !is_whole_name(text[0..end]) || (end < text.len() && !text.ends_with("]")) { return false }
     let slot = slot_now(mut sh, text[0..end])
     if end == text.len() { return read_slot(sh, slot) is .Some(_) }
-    let spot = spot_of(mut sh, code, slot, late_subscript(mut sh, text[end + 1..text.len() - 1]), fds)?
-    read_spot(sh, slot, spot) is .Some(_)
+    let spot = spot_seen(mut sh, code, slot, late_subscript(mut sh, text[end + 1..text.len() - 1]), fds)?
+    if spot is .Some(at) { read_spot(sh, slot, at) is .Some(_) } else { false }
 }
 
 /// The inside of a `[ ]` in a text that only exists now, as in unset 'a[1]'.
@@ -194,7 +220,7 @@ priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { 
             found.push(if a < 0 { "" } else { text_of(d[a.to_u64()..b.to_u64()]) })
         }
     }
-    put_list(mut sh, REMATCH, found, fds)?
+    if !sh.vars[REMATCH].fixed { put_list(mut sh, REMATCH, found, fds)? }
     hit
 }
 
@@ -210,7 +236,7 @@ priv fn tested(mut sh: Shell, code: Code, a: [str], fds: Fds) -> bool needs { Wo
     if n == 2 {
         if a[0] == "!" { return a[1] == "" }
         if a[0] == "-v" { return is_set(mut sh, code, a[1], fds)? }
-        if known(LETTERS, a[0]) { return about(sh, a[0], a[1]) }
+        if known(LETTERS, a[0]) { return about(sh, a[0], own_file(sh, a[0], a[1], fds)) }
         fail BadTest { why: "`${a[0]}` isn't a test this shell knows" }
     }
     if n == 3 {
@@ -222,7 +248,7 @@ priv fn tested(mut sh: Shell, code: Code, a: [str], fds: Fds) -> bool needs { Wo
             let .Some(y) = whole(a[2]) else { fail BadTest { why: "`${a[2]}` is no whole number" } }
             return compare(x, c, y)
         }
-        if op == "<" || op == ">" || op == "-nt" || op == "-ot" { return between(a[0], op, a[2]) }
+        if op == "<" || op == ">" || op == "-nt" || op == "-ot" || op == "-ef" { return between(own_file(sh, op, a[0], fds), op, own_file(sh, op, a[2], fds)) }
         if op == "-a" { return a[0] != "" && a[2] != "" }
         if op == "-o" { return a[0] != "" || a[2] != "" }
         if a[0] == "!" { return !tested(mut sh, code, a[1..3], fds)? }

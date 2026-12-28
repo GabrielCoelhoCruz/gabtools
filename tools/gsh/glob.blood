@@ -348,7 +348,21 @@ priv fn put_new(mut out: std.bytes.Bytes, new: [u8], found: [u8]) {
     }
 }
 
+/// Whether a pattern without * has a `[^]` or `[!]` with more behind it. As bash counts, that ] ends the [ ], so it only
+/// tries texts that are one longer than those that fit.
+priv fn odd_class(pattern: [u8]) -> bool {
+    let odd = false
+    let i: u64 = 0
+    while i < pattern.len() {
+        if pattern[i] == '*' { return false }
+        if pattern[i] == '[' && i + 3 < pattern.len() && (pattern[i + 1] == '^' || pattern[i + 1] == '!') && pattern[i + 2] == ']' && std.bytes.find_byte(pattern, i + 3, pattern.len(), ']') < pattern.len() { odd = true }
+        i += if pattern[i] == '\\' { 2 } else { 1 }
+    }
+    odd
+}
+
 priv fn replace_in(op: Op, text: [u8], pattern: [u8], new: [u8]) -> str {
+    if odd_class(pattern) { return std.text.from_utf8_lossy(text) }
     let out = std.bytes.Bytes.new()
     if pattern.len() == 0 && op != .ChangeHead && op != .ChangeTail { return std.text.from_utf8_lossy(text) }
     if op == .ChangeHead {

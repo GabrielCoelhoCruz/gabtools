@@ -63,7 +63,7 @@ priv fn run_script(mut sh: Shell, from: u64) -> bool needs { World } {
         sh.status = 2
         return false
     }
-    let done = try run_rest(mut sh, from, 1, functions, TERMINAL, false)
+    let done = try run_rest(mut sh, from, 1, functions, TERMINAL, false, true)
     let .Err(.Exit { code }) = done else { return false }
     sh.status = code
     true
@@ -116,6 +116,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             if path != "" { args = words.clone() }
         }
         let sh = new_shell(args)
+        sh.inline = first == "-c"
         sh.src = script
         if first == "" { sh.files = ["main"] } else if first != "-c" {
             sh.files = [first]

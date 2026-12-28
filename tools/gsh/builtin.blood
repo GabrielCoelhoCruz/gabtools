@@ -267,10 +267,26 @@ priv fn echo(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     if emit(mut sh, fds.write, out) { 0 } else { 1 }
 }
 
-priv fn levels(argv: Vec<str>) -> u64 {
+/// How many loops `break` and `continue` mean. A number below 1 ends all of them, and then the status is 1.
+priv fn levels(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u64 needs { World } fails { Stop } {
+    sh.status = 0
     if argv.len() < 2 { return 1 }
-    let n: Option<u64> = try std.num.parse_u64(argv[1])
-    std.num.max(n ?? 1, 1)
+    let .Some(n) = whole(argv[1]) else {
+        complain(mut sh, fds, "${argv[0]}: ${argv[1]}: a number is needed")
+        fail Stop.Exit { code: 128 }
+    }
+    one_word(mut sh, argv, fds)?
+    if n > 0 { return std.num.min(n.to_u64(), sh.loops) }
+    complain(mut sh, fds, "${argv[0]}: ${argv[1]}: no such number of loops")
+    sh.status = 1
+    sh.loops
+}
+
+/// More than one argument ends the line of the script.
+priv fn one_word(mut sh: Shell, argv: Vec<str>, fds: Fds) needs { World } fails { Stop } {
+    if argv.len() < 3 || (argv.len() == 3 && argv[1] == "--") { return () }
+    complain(mut sh, fds, "${argv[0]}: too many arguments")
+    fail Stop.Line { far: true }
 }
 
 /// The status behind `exit` and `return`.
@@ -331,7 +347,7 @@ priv fn put_named(mut sh: Shell, code: Code, name: str, move text: str, fds: Fds
     if !is_whole_name(name[0..end]) || (end < name.len() && !name.ends_with("]")) { return false }
     let slot = slot_now(mut sh, name[0..end])
     if end == name.len() { put_text(mut sh, slot, text, fds)? } else {
-        let spot = spot_of(mut sh, code, slot, late_subscript(mut sh, name[end + 1..name.len() - 1]), fds)?
+        let spot = spot_set(mut sh, code, slot, late_subscript(mut sh, name[end + 1..name.len() - 1]), fds)?
         put_spot(mut sh, slot, spot, text, false, fds)?
     }
     true
@@ -347,6 +363,11 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
         let slot = slot_now(mut sh, a[0..end])
         if end < a.len() && a.ends_with("]") {
             let spot = spot_of(mut sh, code, slot, late_subscript(mut sh, a[end + 1..a.len() - 1]), fds)?
+            if spot is .At { n } && n < 0 {
+                complain(mut sh, fds, "unset: ${a}: there is no such element")
+                status = 1
+                continue
+            }
             open_var(mut sh, slot, fds)?
             match spot {
                 .Key { text } => if sh.vars[slot].table.len() > 0 { let _ = sh.vars[slot].table[0].shift_remove(text) }
@@ -400,6 +421,9 @@ priv fn kill(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
         complain(mut sh, fds, "kill needs the number of a process")
         return 1
     }
+    // The system only forgets a process that has ended once somebody asked for its status.
+    let ended = std.sys.SpawnStatus { value: 0 }
+    for j in 0..sh.jobs.len() { if sh.jobs[j].code < 0 { look_at(mut sh, j, mut ended) } }
     let status: u8 = 0
     for x in argv[i..] {
         let sent = false
@@ -496,10 +520,12 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         }
         .Cd => status = change_folder(mut sh, argv, fds)?
         .Exit => {
+            one_word(mut sh, argv, fds)?
             if argv.len() < 2 && sh.leaving >= 0 { fail Stop.Exit { code: sh.leaving.to_u8() } }
             fail Stop.Exit { code: status_word(mut sh, argv, fds) }
         }
         .Return => {
+            one_word(mut sh, argv, fds)?
             if sh.calls > 0 || sh.sourced > 0 { fail Stop.Return { code: status_word(mut sh, argv, fds) } }
             complain(mut sh, fds, "return only works in a function or in a file that `source` reads")
             status = 2
@@ -522,14 +548,16 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         }
         .Read => status = read(mut sh, argv, fds)?
         .Break => if sh.loops > 0 {
-            sh.status = 0
-            fail Stop.Break { levels: std.num.min(levels(argv), sh.loops) }
+            let n = levels(mut sh, argv, fds)?
+            fail Stop.Break { levels: n }
         }
         .Continue => if sh.loops > 0 {
-            sh.status = 0
-            fail Stop.Continue { levels: std.num.min(levels(argv), sh.loops) }
+            let n = levels(mut sh, argv, fds)?
+            if sh.status == 1 { fail Stop.Break { levels: n } }
+            fail Stop.Continue { levels: n }
         }
         .Shift => {
+            one_word(mut sh, argv, fds)?
             let n = if argv.len() < 2 { 1 } else { whole(argv[1]) ?? -1 }
             if n < 0 || n.to_u64() > sh.args.len() - 1 { status = 1 } else {
                 // $0 stays in front.

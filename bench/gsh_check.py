@@ -109,10 +109,6 @@ touch ran; echo a >&-
 touch ran; echo 3> f
 touch ran; echo 10> f
 touch ran; echo a <> f
-touch ran; echo $((1+))
-touch ran; echo $((08))
-touch ran; echo $((5=3))
-touch ran; ((1 2))
 touch ran; echo "a
 touch ran; echo 'a
 touch ran; echo `ls
@@ -135,7 +131,6 @@ touch ran; echo ${x
 touch ran; echo ${x!}
 touch ran; [[ a = ]]
 touch ran; [[ a = b
-touch ran; local x=1
 touch ran; { trap 'if' EXIT; }
 touch ran; printf '%(%Y)T' 1
 touch ran; exec
@@ -673,6 +668,487 @@ printf '%s\n' 'while read -r a || [ -n "$a" ]; do s="$s$a"; done; echo "$s"' > w
 
 printf '%s\n' 'while read -r a || [ -n "$a" ]; do s="$s$a"; done; echo "$s"' > w; mkfifo p; seq 20000 > p & sh -c 'exec 3<p; "$SELF" w <&3 >o1 & "$SELF" -c "while read -r a || [ -n \"\$a\" ]; do echo \"\$a\"; done" <&3 >o2 & wait'; wait; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*; rm p
 '''
+# What an error ends: the line, the text of an eval, the script or nothing. And what stays of x=1 in front of a function.
+ERRORS = r'''
+f() { export x; }; x=o; x=t f; echo $x; env | grep ^x=
+
+g() { export x; }; w() { x=2 g; echo $x; }; x=1; x=t w; echo $x
+
+f() { local x; echo "[${x-U}]"; g; }; g() { local x; echo "[${x-U}]"; }; x=v f; x=w; f
+
+f() { local y+=b; echo "$y"; }; y=a f; y=z; f; echo $y
+
+x=1; f() { (unset x; echo ${x-u}); unset x; echo ${x-u}; }; x=t f; echo ${x-u}
+
+x=1; (f() { export x; }; x=2 f; echo $x); echo $x; env | grep -c ^x=
+
+f() { readonly x; }; x=3 f; echo $x; (x=4; echo no); echo $?
+
+f() { x=9; }; x=1; x=2 f; echo $x; x=2 eval "x=7"; echo $x; x=2 eval "export x"; echo $x
+
+echo a > f; [ -s /dev/stdin ] < f; echo $?; test -f /dev/stdin < f; echo $?; [[ -p /dev/stdin ]] < f; echo $?; echo x | { [ -p /dev/stdin ]; echo $?; }; [ /dev/stdin -ef f ] < f; echo $?; [ f -ef nof ]; echo $?; [[ f -ef ./f ]]; echo $?
+
+x=$(echo hi >/dev/stdout); echo "[$x]"; x=$(echo hi >/dev/fd/1; echo no >/dev/stderr); echo "[$x]"; { echo e >/dev/stderr; } 2>f; cat f; { echo o >/dev/stdout; } >f; cat f; x=$(echo b >>/dev/stdout; ls /none 2>/dev/stdout | wc -l); echo "$x"
+
+x=$([ -p /dev/stdout ] && echo pipe); echo $x; cat < /dev/stdin <<< hi; read v < /dev/stdin <<< no; echo p | { read v < /dev/stdin; echo $v; }
+
+sleep 0.1 & p=$!; sleep 0.3; kill -0 $p 2>/dev/null; echo $?; wait $p; echo $?; (exit 5) & p=$!; sleep .2; kill $p 2>/dev/null; echo $?; wait $p; echo $?
+
+trap "echo u" USR1; (sleep .2; kill -USR1 $$; sleep .2; exit 3) & wait; echo $?; wait $!; echo $?; wait $!; echo $?
+
+trap : CHLD; sleep .1 & sleep .2 & wait; echo $?; (exit 3) & wait -n; echo $?
+
+abc=def > /no/x; echo "$? $abc"; a=1 b=$(echo 2; exit 4) >/dev/null; echo "$? $a $b"; a=($(exit 4)) > $(echo f; exit 9); echo $?; > g; echo $?; > /no/g; echo $?
+
+((( 1 )) && echo in); echo $((2)); echo $(( (1+2)*3 )); echo $((echo a); (echo b)); ( (echo c); echo d ); x=$(( 1 ? (2) : 3 )); echo $x
+
+for i in 1 2; do break 0; echo in; done; echo $?; for i in 1 2; do for j in 1 2; do continue 0; done; echo in; done; echo $?; for i in 1 2; do break 9; done; echo $?; (for i in 1; do break x; done; echo no); echo $?
+
+x=abc; y=ab]; p="[^]]"; echo ${y//$p/z} ${x//[^]]/z} ${y//[^]a]/z} ${y//[!]]*/z} ${x//[^b]/z} ${x/[!]c]/z}; case a in $p) echo y;; esac
+
+declare -A a; a=([j]=1 2 3); echo $? ${#a[@]} ${a[j]}; a=(x 1 y 2); echo ${a[x]}${a[y]}; a=(k v l); echo ${#a[@]} "[${a[l]}]"; a+=(m 5); echo ${#a[@]}
+
+set -e; for i in 1 2; do break 0; done; echo on
+
+f() { echo $((1/0)); echo in; }
+f; echo same
+if true; then echo a; echo $((1/0)); echo b; fi; echo c
+echo d; for i in 1 2; do echo $i; x=$((1/0)); done
+echo e $?
+false || echo $((1/0)) || echo f
+echo g \
+ $((1/0)); echo h
+trap "echo bye" EXIT; echo $((1/0)); echo i
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo $((1/0)); echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo $((1/0)) || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo $((1/0)); echo in; }; f; echo same $?
+echo next $?
+eval 'echo $((1/0)); echo in'; echo same $?
+echo next $?
+(echo $((1/0)); echo in); echo same $?; v=$(echo $((1/0)); echo in); echo "$v" $?; { echo $((1/0)); echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; r=2; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; r=2 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { r=2; echo in; }; f; echo same $?
+echo next $?
+eval 'r=2; echo in'; echo same $?
+echo next $?
+(r=2; echo in); echo same $?; v=$(r=2; echo in); echo "$v" $?; { r=2; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; r=2 true; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; r=2 true || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { r=2 true; echo in; }; f; echo same $?
+echo next $?
+eval 'r=2 true; echo in'; echo same $?
+echo next $?
+(r=2 true; echo in); echo same $?; v=$(r=2 true; echo in); echo "$v" $?; { r=2 true; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; r=2 /bin/true; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; r=2 /bin/true || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { r=2 /bin/true; echo in; }; f; echo same $?
+echo next $?
+eval 'r=2 /bin/true; echo in'; echo same $?
+echo next $?
+(r=2 /bin/true; echo in); echo same $?; v=$(r=2 /bin/true; echo in); echo "$v" $?; { r=2 /bin/true; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; export r=2; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; export r=2 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { export r=2; echo in; }; f; echo same $?
+echo next $?
+eval 'export r=2; echo in'; echo same $?
+echo next $?
+(export r=2; echo in); echo same $?; v=$(export r=2; echo in); echo "$v" $?; { export r=2; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; x=$((1+)); echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; x=$((1+)) || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { x=$((1+)); echo in; }; f; echo same $?
+echo next $?
+eval 'x=$((1+)); echo in'; echo same $?
+echo next $?
+(x=$((1+)); echo in); echo same $?; v=$(x=$((1+)); echo in); echo "$v" $?; { x=$((1+)); echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; : $((08)); echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; : $((08)) || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { : $((08)); echo in; }; f; echo same $?
+echo next $?
+eval ': $((08)); echo in'; echo same $?
+echo next $?
+(: $((08)); echo in); echo same $?; v=$(: $((08)); echo in); echo "$v" $?; { : $((08)); echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; ((1/0)); echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; ((1/0)) || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { ((1/0)); echo in; }; f; echo same $?
+echo next $?
+eval '((1/0)); echo in'; echo same $?
+echo next $?
+(((1/0)); echo in); echo same $?; v=$(((1/0)); echo in); echo "$v" $?; { ((1/0)); echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; ((r=2)); echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; ((r=2)) || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { ((r=2)); echo in; }; f; echo same $?
+echo next $?
+eval '((r=2)); echo in'; echo same $?
+echo next $?
+(((r=2)); echo in); echo same $?; v=$(((r=2)); echo in); echo "$v" $?; { ((r=2)); echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo ${x:1:-9}; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo ${x:1:-9} || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo ${x:1:-9}; echo in; }; f; echo same $?
+echo next $?
+eval 'echo ${x:1:-9}; echo in'; echo same $?
+echo next $?
+(echo ${x:1:-9}; echo in); echo same $?; v=$(echo ${x:1:-9}; echo in); echo "$v" $?; { echo ${x:1:-9}; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo ${u?gone}; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo ${u?gone} || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo ${u?gone}; echo in; }; f; echo same $?
+echo next $?
+eval 'echo ${u?gone}; echo in'; echo same $?
+echo next $?
+(echo ${u?gone}; echo in); echo same $?; v=$(echo ${u?gone}; echo in); echo "$v" $?; { echo ${u?gone}; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo ${a[@]:1:-1}; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo ${a[@]:1:-1} || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo ${a[@]:1:-1}; echo in; }; f; echo same $?
+echo next $?
+eval 'echo ${a[@]:1:-1}; echo in'; echo same $?
+echo next $?
+(echo ${a[@]:1:-1}; echo in); echo same $?; v=$(echo ${a[@]:1:-1}; echo in); echo "$v" $?; { echo ${a[@]:1:-1}; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo ${!z}; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo ${!z} || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo ${!z}; echo in; }; f; echo same $?
+echo next $?
+eval 'echo ${!z}; echo in'; echo same $?
+echo next $?
+(echo ${!z}; echo in); echo same $?; v=$(echo ${!z}; echo in); echo "$v" $?; { echo ${!z}; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; a[-9]=1; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; a[-9]=1 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { a[-9]=1; echo in; }; f; echo same $?
+echo next $?
+eval 'a[-9]=1; echo in'; echo same $?
+echo next $?
+(a[-9]=1; echo in); echo same $?; v=$(a[-9]=1; echo in); echo "$v" $?; { a[-9]=1; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo ${a[-9]}; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo ${a[-9]} || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo ${a[-9]}; echo in; }; f; echo same $?
+echo next $?
+eval 'echo ${a[-9]}; echo in'; echo same $?
+echo next $?
+(echo ${a[-9]}; echo in); echo same $?; v=$(echo ${a[-9]}; echo in); echo "$v" $?; { echo ${a[-9]}; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo ${a[1 2]}; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo ${a[1 2]} || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo ${a[1 2]}; echo in; }; f; echo same $?
+echo next $?
+eval 'echo ${a[1 2]}; echo in'; echo same $?
+echo next $?
+(echo ${a[1 2]}; echo in); echo same $?; v=$(echo ${a[1 2]}; echo in); echo "$v" $?; { echo ${a[1 2]}; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; a[1 2]=3; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; a[1 2]=3 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { a[1 2]=3; echo in; }; f; echo same $?
+echo next $?
+eval 'a[1 2]=3; echo in'; echo same $?
+echo next $?
+(a[1 2]=3; echo in); echo same $?; v=$(a[1 2]=3; echo in); echo "$v" $?; { a[1 2]=3; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; unset r; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; unset r || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { unset r; echo in; }; f; echo same $?
+echo next $?
+eval 'unset r; echo in'; echo same $?
+echo next $?
+(unset r; echo in); echo same $?; v=$(unset r; echo in); echo "$v" $?; { unset r; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; read r <<< x; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; read r <<< x || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { read r <<< x; echo in; }; f; echo same $?
+echo next $?
+eval 'read r <<< x; echo in'; echo same $?
+echo next $?
+(read r <<< x; echo in); echo same $?; v=$(read r <<< x; echo in); echo "$v" $?; { read r <<< x; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; for r in 1; do :; done; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; for r in 1; do :; done || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { for r in 1; do :; done; echo in; }; f; echo same $?
+echo next $?
+eval 'for r in 1; do :; done; echo in'; echo same $?
+echo next $?
+(for r in 1; do :; done; echo in); echo same $?; v=$(for r in 1; do :; done; echo in); echo "$v" $?; { for r in 1; do :; done; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; [[ 1/0 -eq 1 ]]; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; [[ 1/0 -eq 1 ]] || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { [[ 1/0 -eq 1 ]]; echo in; }; f; echo same $?
+echo next $?
+eval '[[ 1/0 -eq 1 ]]; echo in'; echo same $?
+echo next $?
+([[ 1/0 -eq 1 ]]; echo in); echo same $?; v=$([[ 1/0 -eq 1 ]]; echo in); echo "$v" $?; { [[ 1/0 -eq 1 ]]; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; m[]=1; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; m[]=1 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { m[]=1; echo in; }; f; echo same $?
+echo next $?
+eval 'm[]=1; echo in'; echo same $?
+echo next $?
+(m[]=1; echo in); echo same $?; v=$(m[]=1; echo in); echo "$v" $?; { m[]=1; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo ${m[$n]}; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo ${m[$n]} || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo ${m[$n]}; echo in; }; f; echo same $?
+echo next $?
+eval 'echo ${m[$n]}; echo in'; echo same $?
+echo next $?
+(echo ${m[$n]}; echo in); echo same $?; v=$(echo ${m[$n]}; echo in); echo "$v" $?; { echo ${m[$n]}; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; printf -v r x; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; printf -v r x || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { printf -v r x; echo in; }; f; echo same $?
+echo next $?
+eval 'printf -v r x; echo in'; echo same $?
+echo next $?
+(printf -v r x; echo in); echo same $?; v=$(printf -v r x; echo in); echo "$v" $?; { printf -v r x; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; unset "a[-9]"; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; unset "a[-9]" || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { unset "a[-9]"; echo in; }; f; echo same $?
+echo next $?
+eval 'unset "a[-9]"; echo in'; echo same $?
+echo next $?
+(unset "a[-9]"; echo in); echo same $?; v=$(unset "a[-9]"; echo in); echo "$v" $?; { unset "a[-9]"; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; shift 1 2; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; shift 1 2 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { shift 1 2; echo in; }; f; echo same $?
+echo next $?
+eval 'shift 1 2; echo in'; echo same $?
+echo next $?
+(shift 1 2; echo in); echo same $?; v=$(shift 1 2; echo in); echo "$v" $?; { shift 1 2; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; return 1 2; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; return 1 2 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { return 1 2; echo in; }; f; echo same $?
+echo next $?
+eval 'return 1 2; echo in'; echo same $?
+echo next $?
+(return 1 2; echo in); echo same $?; v=$(return 1 2; echo in); echo "$v" $?; { return 1 2; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; break 1 2; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; break 1 2 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { break 1 2; echo in; }; f; echo same $?
+echo next $?
+eval 'break 1 2; echo in'; echo same $?
+echo next $?
+(break 1 2; echo in); echo same $?; v=$(break 1 2; echo in); echo "$v" $?; { break 1 2; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; for ((i=1/0;;)); do break; done; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; for ((i=1/0;;)); do break; done || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { for ((i=1/0;;)); do break; done; echo in; }; f; echo same $?
+echo next $?
+eval 'for ((i=1/0;;)); do break; done; echo in'; echo same $?
+echo next $?
+(for ((i=1/0;;)); do break; done; echo in); echo same $?; v=$(for ((i=1/0;;)); do break; done; echo in); echo "$v" $?; { for ((i=1/0;;)); do break; done; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; echo x > $((1/0)); echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; echo x > $((1/0)) || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { echo x > $((1/0)); echo in; }; f; echo same $?
+echo next $?
+eval 'echo x > $((1/0)); echo in'; echo same $?
+echo next $?
+(echo x > $((1/0)); echo in); echo same $?; v=$(echo x > $((1/0)); echo in); echo "$v" $?; { echo x > $((1/0)); echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; getopts a r; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; getopts a r || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { getopts a r; echo in; }; f; echo same $?
+echo next $?
+eval 'getopts a r; echo in'; echo same $?
+echo next $?
+(getopts a r; echo in); echo same $?; v=$(getopts a r; echo in); echo "$v" $?; { getopts a r; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; local w=1; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; local w=1 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { local w=1; echo in; }; f; echo same $?
+echo next $?
+eval 'local w=1; echo in'; echo same $?
+echo next $?
+(local w=1; echo in); echo same $?; v=$(local w=1; echo in); echo "$v" $?; { local w=1; echo in; } | cat
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; x=(1 2) r=3; echo same $?
+echo next $?
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; set -e; x=(1 2) r=3 || echo or; echo same
+echo next
+
+readonly r=1; set -- a b; x=abc; a=(1 2 3); declare -A m; f() { x=(1 2) r=3; echo in; }; f; echo same $?
+echo next $?
+eval 'x=(1 2) r=3; echo in'; echo same $?
+echo next $?
+(x=(1 2) r=3; echo in); echo same $?; v=$(x=(1 2) r=3; echo in); echo "$v" $?; { x=(1 2) r=3; echo in; } | cat
+echo next $?
+'''
 def split(block):
     out, cur = [], ''
     for l in block.strip('\n').split('\n'):
@@ -685,7 +1161,7 @@ def large(n, end):
                      f'  elif [[ $a == y* ]]; then f{(i*7+1)%n} x <<< "$b"; fi\n  cat <<E\nhere {i} $a\nE\n  h{i}() {{ echo "h{i} $1 $LINENO"; }}\n}}\n')
     return 'touch ran; h=0\n'+''.join(one(i)+(f'f{i//2} x {i}\n' if i % 97 == 3 else '') for i in range(n))+end
 LARGE = [large(700, 'f7 x; f8 y; f8 y; g=f600; $g x; f699 yy; (f5 x; f5() { echo five; }; f5); f5 x; echo $h\nf9() { echo nine; }; f9 | cat; x=$(f10 x); echo "$x"; f11 x & wait; trap "f12 x" EXIT\n')]
-LARGE_REFUSED = [large(700, 'last() {\n  echo $((1+))\n}\n'), large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { let x; }\n')]
+LARGE_REFUSED = [large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { let x; }\n')]
 def fuzz(r):
     """A script of random steps with lists, texts, patterns and pipes, in the places where the shell takes shortcuts."""
     v = lambda: r.choice('stu'); n = lambda: r.randrange(-3, 40) if r.random() < .9 else r.randrange(3000)
@@ -767,7 +1243,7 @@ if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'
 version = subprocess.run([BASH, '--version'], capture_output=True, text=True).stdout.split('\n')[0]; five = 'version 3' not in version
 paragraphs = lambda block: [p.replace('\n~~\n', '\n\n')+'\n' for p in block.strip('\n').split('\n\n')]
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else random.randrange(10**6); r = random.Random(seed); print('seed', seed)
-jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)] if five else [])
+jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+paragraphs(ERRORS)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)] if five else [])
 # K/N as a second argument runs the Kth of N parts, for several of them at the same time.
 if len(sys.argv) > 2: part, parts = map(int, sys.argv[2].split('/')); jobs = jobs[part-1::parts]
 def one(s): return s, go(BASH, s, home), go(GSH, s, home)

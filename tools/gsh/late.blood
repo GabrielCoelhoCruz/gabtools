@@ -66,8 +66,8 @@ priv fn tell(mut sh: Shell) {
 }
 
 /// Runs what stands in `sh.src` from a place on, after it was checked. `functions`: the number of its first function. Gives
-/// whether there was anything.
-priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, tested: bool) -> bool needs { World } fails { Stop } {
+/// whether there was anything. `top`: it's the script itself.
+priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, tested: bool, top: bool) -> bool needs { World } fails { Stop } {
     let p = new_parser()
     p.at = from
     p.end = sh.src.len()
@@ -77,6 +77,7 @@ priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, 
     p.lines = true
     let lane = Lane { sets: [], words: [], commands: [] }
     let some = false
+    let over = false
     loop {
         let read = try next_commands(mut sh, mut p, mut lane)
         if read is .Err(e) {
@@ -88,8 +89,47 @@ priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, 
         if list.is_empty() && lane.commands.is_empty() { return some }
         some = true
         let nest = sh.nest
-        if list.is_empty() { run_lane(mut sh, p.code, lane, fds, tested)? } else { run_list(mut sh, p.code, list, fds, tested)? }
-        sh.nest = nest
+        if !top {
+            let from: u64 = 0
+            if list.is_empty() { run_lane(mut sh, p.code, lane, mut from, fds, tested)? } else { run_list(mut sh, p.code, list, fds, tested)? }
+            sh.nest = nest
+            continue
+        }
+        // An error can end a line of the script. What comes behind that line goes on.
+        let at: u64 = 0
+        let size = if list.is_empty() { lane.commands.len() } else { list.len() }
+        while at < size {
+            if over {
+                if !(if list.is_empty() { lane.commands[at].fresh } else { list[at].fresh && list[at].link == .Always }) {
+                    at += 1
+                    continue
+                }
+                over = false
+            }
+            let done: Result<(), Stop> = if list.is_empty() { try run_lane(mut sh, p.code, lane, mut at, fds, tested) } else {
+                let end = at + 1
+                while end < size && !(list[end].fresh && list[end].link == .Always) { end += 1 }
+                let from = at
+                at = end
+                try run_list(mut sh, p.code, list[from..end], fds, tested)
+            }
+            sh.nest = nest
+            match done {
+                .Err(.Line { far }) => {
+                    if far && sh.inline { fail Stop.Exit { code: 1 } }
+                    over = true
+                }
+                .Err(.Denied) => over = true
+                _ => done?
+            }
+            if over {
+                sh.status = 1
+                sh.atoms.clear()
+                sh.deep = 0
+                sh.looked = false
+                if list.is_empty() { at += 1 }
+            }
+        }
     }
 }
 
@@ -117,9 +157,19 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
     if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
     let quiet = sh.quiet
     sh.quiet = quiet || tested
-    let done = try run_rest(mut sh, from, line, functions, fds, tested)
+    let nest = sh.nest
+    sh.texts += 1
+    let done = try run_rest(mut sh, from, line, functions, fds, tested, false)
+    sh.texts -= 1
     sh.quiet = quiet
     if sh.functions.len() == functions { sh.src.truncate(from) }
+    if done is .Err(.Line { far: false }) || done is .Err(.Denied) {
+        sh.nest = nest - LATE_NEST
+        sh.atoms.clear()
+        sh.deep = 0
+        sh.looked = false
+        return failed(mut sh)
+    }
     let some = done?
     if !some { sh.status = 0 }
     sh.nest -= LATE_NEST
@@ -204,9 +254,12 @@ priv fn find_text(sh: Shell, name: str) -> str needs { World } {
     name.clone()
 }
 
-/// The number of the open file in /dev/fd/N and /dev/stdin.
+/// The number of the open file in /dev/fd/N, /dev/stdin and the like.
 priv fn sub_number(path: str) -> Option<i32> {
+    if !path.starts_with("/dev/") { return .None }
     if path == "/dev/stdin" { return .Some(0) }
+    if path == "/dev/stdout" { return .Some(1) }
+    if path == "/dev/stderr" { return .Some(2) }
     if !path.starts_with("/dev/fd/") { return .None }
     let .Some(n) = plain_number(path[8..]) else { return .None }
     if n >= 0 && n < 65_536 { .Some(n.to_i32()) } else { .None }

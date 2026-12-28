@@ -1,13 +1,15 @@
 // $(( )), (( )) and the like: whole numbers of 64 bits. A sum is read once into a list of nodes and worked out from there.
 namespace gsh
 
-pub struct BadMath { why: str }
+/// `unknown`: it's fine in bash.
+pub struct BadMath { why: str, unknown: bool = false }
 
 /// Each expansion in a sum, and whether it stands inside a `[ ]`, which looks after its own.
 pub struct Atom { word: Word, inside: bool }
 
 /// `text` has a byte 1 for each atom. If an atom turns out to be no plain number, the text is put together and read
-/// again, as bash does with all of them. `pasted`: an atom touches a name or a number, so that has to happen anyway.
+/// again, as bash does with all of them. `pasted`: an atom touches a name or a number, or the text is no sum, which only
+/// counts once it runs. So that has to happen anyway.
 pub struct Sum { nodes: Vec<Node>, root: u64, atoms: Vec<Atom>, subs: Vec<Subscript>, text: str, pasted: bool }
 
 @derive(Copy, Eq)
@@ -219,7 +221,7 @@ priv fn primary(mut r: Reader, mut names: Map<str, u64>) -> u64 fails { BadMath 
     while is_name(after(r, 0), false) { r.at += 1 }
     if r.at == from { fail BadMath { why: "a number is missing in `${shown(r.d)}`" } }
     let name = std.text.from_utf8_lossy(r.d.view_of()[from..r.at])
-    if known(NEVER, name) || known(FROM_BASH, name) { fail BadMath { why: "$$${name} isn't supported" } }
+    if known(NEVER, name) || known(FROM_BASH, name) { fail BadMath { why: "$$${name} isn't supported", unknown: true } }
     let slot = slot_of(mut names, name).to_i64()
     if after(r, 0) != '[' { return add_node(mut r, .Name, 0, 0, slot) }
     let depth: u64 = 0
@@ -288,11 +290,11 @@ priv fn plain_number(d: [u8]) -> Option<i64> {
 
 priv fn wrong(mut sh: Shell, fds: Fds, why: str) needs { World } fails { Stop } {
     complain(mut sh, fds, why)
-    fail Stop.Exit { code: 1 }
+    fail Stop.Line { far: false }
 }
 
 pub fn work_out(mut sh: Shell, code: Code, s: Sum, fds: Fds) -> i64 needs { World } fails { Stop } {
-    if s.atoms.is_empty() { return work(mut sh, code, s, s.root, 0, fds)? }
+    if s.atoms.is_empty() && !s.pasted { return work(mut sh, code, s, s.root, 0, fds)? }
     // All expansions come first, as if they were text.
     let base = sh.atoms.len()
     let texts: Vec<str> = []
@@ -437,7 +439,7 @@ priv fn combine(mut sh: Shell, how: Do, x: i64, y: i64, fds: Fds) -> i64 needs {
 priv fn change(mut sh: Shell, code: Code, s: Sum, x: Node, base: u64, fds: Fds) -> i64 needs { World } fails { Stop } {
     let to = s.nodes[x.a]
     let slot = to.n.to_u64()
-    let spot: Option<Spot> = if to.what == .Item { .Some(spot_of(mut sh, code, slot, s.subs[to.a], fds)?) } else { .None }
+    let spot: Option<Spot> = if to.what == .Item { .Some(spot_set(mut sh, code, slot, s.subs[to.a], fds)?) } else { .None }
     let old: i64 = 0
     if x.what == .Step || x.how != .Set {
         old = if spot is .Some(at) { work_text(mut sh, code, read_spot(sh, slot, at) ?? "", fds)? } else { number_of(mut sh, code, slot, fds)? }
@@ -457,8 +459,8 @@ priv fn work(mut sh: Shell, code: Code, s: Sum, at: u64, base: u64, fds: Fds) ->
         .Name => number_of(mut sh, code, x.n.to_u64(), fds)?
         .Atom => sh.atoms[base + x.n.to_u64()]
         .Item => {
-            let spot = spot_of(mut sh, code, x.n.to_u64(), s.subs[x.a], fds)?
-            let text = read_spot(sh, x.n.to_u64(), spot)
+            let spot = spot_seen(mut sh, code, x.n.to_u64(), s.subs[x.a], fds)?
+            let text = if spot is .Some(at) { read_spot(sh, x.n.to_u64(), at) } else { Option.Some("0") }
             if text is .None && sh.strict { unset_name(mut sh, fds, x.n.to_u64())? }
             work_text(mut sh, code, text ?? "", fds)?
         }
