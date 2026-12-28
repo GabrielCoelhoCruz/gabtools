@@ -30,7 +30,7 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `shrink` | Packs and unpacks gzip files, keeps the original | `gzip` |
 | `img` | Size of an image, or a smaller copy | `sips` |
 | `fetch` | Gets a page over https | `curl` |
-| `core` | 39 everyday commands, such as `sort`, `wc`, `cp`, `tr`, `date` and `b3`: see `core --help` | the macOS ones |
+| `core` | 47 everyday commands, such as `sort`, `ls`, `cp`, `xargs`, `stat`, `date` and `b3`: see `core --help` | the macOS ones |
 | `gsh` | A shell for bash scripts that reads the whole script before it runs any of it | `sh` |
 | `agentstat` | Counts tool calls, errors and skills in Claude Code history, and how long agents waited | a script |
 | `web/webcount` | A WebAssembly module of 4 KB that counts lines, words and bytes | |

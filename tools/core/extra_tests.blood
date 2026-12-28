@@ -1,0 +1,132 @@
+namespace core
+
+priv fn made(words: [str], text: str) -> str fails { Refused } {
+    let s = Splitter.new(words[0].contains("0"), words[0].contains("I"))
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        if s.next(b)? {
+            out.push("<${show(s.word.view_of())}>")
+            s.clear()
+        }
+    }
+    if s.end()? { out.push("<${show(s.word.view_of())}>") }
+    out
+}
+
+test "xargs takes words apart by blanks, quotes and backslashes" {
+    assert made([""], "a  b\n\tc\n\n")? == "<a><b><c>" && made([""], "")? == "" && made([""], " \n ")? == ""
+    assert made([""], "\"q  r\" 's\\t' x\\ y \"\" u\"v w\"x")? == "<q  r><s\\t><x y><><uv wx>"
+    assert made([""], "a\\\nb")? == "<a\nb>" && made([""], "last")? == "<last>"
+}
+
+test "xargs -I takes lines and keeps the blanks in them" {
+    assert made(["I"], "  a  b \n\n\"c d\"\ne")? == "<a  b ><c d><e>" && made(["I"], " \t\n")? == ""
+}
+
+test "xargs -0 takes everything but a zero byte as it is" { assert made(["0"], "a b\0\0\"\n\0'")? == "<a b><\"\n><'>" }
+
+test "xargs says when a quote or the text ends too early" {
+    for bad in ["\"a", "'a\n'", "a\\", "a\0b"] { assert (try made([""], bad)) is .Err(_) }
+}
+
+test "xargs -I replaces every place, and nothing twice" {
+    assert show(replaced("a{}b{}", "{}", "{}{}").view_of()) == "a{}{}b{}{}"
+    assert show(replaced("", "x", "y").view_of()) == "" && show(replaced("xx", "x", "").view_of()) == "" && show(replaced("no", "x", "y").view_of()) == "no"
+}
+
+test "the CRC of cksum, in one piece and in many" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // As the `cksum` of macOS says.
+        assert posix_crc("", 1) == 4_294_967_295 && posix_crc("123456789", 1) == 930_766_865 && posix_crc("hello\nworld\n", 1) == 3_795_442_390
+        let d = std.bytes.Bytes.new()
+        for i in 0..5_000 { d.push_byte((i * i % 251).to_u8()) }
+        for n in [1u64, 7, 8, 9, 63, 4_999, 5_000] { for pieces in [2u64, 3, 8, 64] { assert posix_crc(d.view_range(0, n), pieces) == posix_crc(d.view_range(0, n), 1) } }
+    }
+}
+
+priv fn line(type_name: str, d: [u8]) -> str fails { Refused } {
+    let out = std.bytes.Bytes.new()
+    dump_line(mut out, d, read_units(type_name)?)
+    show(out.view_of())
+}
+
+test "od prints units with the lowest byte first, and blanks for what is missing" {
+    let full = "0123456789abcdef"
+    for name in ["x1", "x2", "x4", "o1", "o2", "o4"] { for n in [1u64, 5, 16] { assert line(name, full[0..n])?.len() == 67 } }
+    for name in ["c", "a"] { for n in [1u64, 5, 16] { assert line(name, full[0..n])?.len() == 66 } }
+    assert line("x1", b"\x01\xff")?.starts_with("    01  ff  ") && line("x2", b"\x01\xff\x02")?.starts_with("      ff01    0002  ") && line("x4", "abcd")?.starts_with("          64636261  ")
+    assert line("o1", b"\x01\xff")?.starts_with("   001 377 ") && line("o2", b"\xff\xff")?.starts_with("    177777 ")
+    assert line("c", b"a\n\x00\x80")?.starts_with("    a  \\n  \\0 200 ") && line("a", b"a\n\x00\x80 \x7f")?.starts_with("    a  nl nul  80  sp del ")
+    assert (try read_units("f4")) is .Err(_) && (try read_units("")) is .Err(_)
+}
+
+test "counts for od in three ways of writing" {
+    assert read_count("16")? == 16 && read_count("0x1F")? == 31 && read_count("020")? == 16 && read_count("0")? == 0
+    for bad in ["", "x", "1k", "08", "0x", "-1", "+1", " 1", "99999999999999999999"] { assert (try read_count(bad)) is .Err(_) }
+}
+
+test "sizes for people" {
+    for (n, want) in [(0u64, "0B"), (999u64, "999B"), (1_000u64, "1.0K"), (1_024u64, "1.0K"), (10_188u64, "9.9K"), (10_189u64, "10K"), (1_023_999u64, "1.0M"), (123_456_789u64, "118M"), (std.u64.MAX, "16E")] { assert human(n, 1_024) == want }
+    for (n, want) in [(0u64, "0"), (999u64, "999"), (1_339u64, "1.3k"), (9_950u64, "10k"), (1_037_753_640u64, "1.0G")] { assert human(n, 1_000) == want }
+}
+
+test "permissions in letters" {
+    for (mode, want) in [(0x81a4u32, "-rw-r--r--"), (0x41edu32, "drwxr-xr-x"), (0xa1ffu32, "lrwxrwxrwx"), (0x8dedu32, "-rwsr-sr-x"), (0x43ffu32, "drwxrwxrwt"), (0x8800u32, "---S------"), (0x1180u32, "prw-------")] { assert mode_text(mode) == want }
+}
+
+priv fn number_of(n: u64, minus: bool, base: u64, s: Shape) -> str {
+    let out = std.bytes.Bytes.new()
+    put_number(mut out, n, minus, true, base, s)
+    show(out.view_of())
+}
+
+test "numbers as C prints them" {
+    let s = Shape { sharp: false, plus: false, blank: false, left: false, zero: false, width: 0, exact: .None }
+    assert number_of(0, false, 10, s) == "0" && number_of(255, false, 16, Shape { sharp: true, ..s }) == "0xff" && number_of(8, false, 8, Shape { sharp: true, ..s }) == "010" && number_of(0, false, 16, Shape { sharp: true, ..s }) == "0"
+    assert number_of(7, true, 10, Shape { zero: true, width: 5, ..s }) == "-0007" && number_of(7, false, 10, Shape { plus: true, width: 4, ..s }) == "  +7" && number_of(7, false, 10, Shape { left: true, zero: true, width: 3, ..s }) == "7  "
+    assert number_of(7, false, 10, Shape { zero: true, width: 6, exact: .Some(3), ..s }) == "   007" && number_of(0, false, 10, Shape { exact: .Some(0), ..s }) == ""
+}
+
+test "device numbers taken apart" { assert device(if std.os.linux() { 0x10_3a05 } else { 0x103_0105 }) == (if std.os.linux() { (0x3au64, 0x105u64) } else { (1u64, 0x3_0105u64) }) }
+
+const MOUNTS: str = r#"22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+23 22 0:5 / /dev rw,nosuid shared:2 master:3 - devtmpfs udev rw,size=1k
+30 22 8:1 / /mnt/my\040disk rw - xfs /dev/sda1 rw
+31 22 0:40 / /mnt rw - tmpfs tmpfs rw
+32 22 8:2 / /mnt rw shared:9 - ext4 /dev/sdb1 rw
+broken line
+"#
+
+test "the mounts of Linux" {
+    let m = read_mounts(MOUNTS)
+    assert std.text.join([show(x.0.view_of()) for x in m], " ") == "/dev/nvme0n1p2 udev /dev/sda1 /dev/sdb1"
+    assert show(m[2].1.view_of()) == "/mnt/my disk"
+    for (path, want) in [("/", 0u64), ("/home/x", 0u64), ("/dev", 1u64), ("/dev/null", 1u64), ("/device", 0u64), ("/mnt/my disk/a", 2u64), ("/mnt/my", 3u64)] { assert mount_of(m.view_of(), path) == .Some(want) }
+    assert mount_of([], "/") is .None && show(unescaped("a\\134b\\").view_of()) == "a\\b\\"
+}
+
+test "the share in use is rounded up" { assert percent_used(0, 0) == 100 && percent_used(0, 5) == 0 && percent_used(1, 999) == 1 && percent_used(1, 1) == 50 && percent_used(999, 1) == 100 && percent_used(1, 0) == 100 }
+
+priv fn walk(path: str, links: bool) -> str needs { Sys, std.os.Libc } { if walked(path, links) is .Some(p) { show(p.view_of()) } else { "-" } }
+
+test "paths without links, dots and what is missing" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let temp = std.r#test.TempDir.with_prefix("core")?
+        defer temp.close_quiet()
+        let base = show((real(temp.path()) ?? own("")).view_of())
+        let _ = Sys.sys_symlink(c_text("missing/x").view_of(), HERE, c_text("${base}/far").view_of())?
+        let _ = Sys.sys_symlink(c_text("round").view_of(), HERE, c_text("${base}/round").view_of())?
+        for (path, want) in [("/", "/"), ("//a//./b/../c/", "/a/c"), ("/..", "/"), ("/../a/..", "/"), ("", "-")] { assert walk(path, false) == want }
+        assert walk("${base}/far/../y", false) == "${base}/y" && walk("${base}/far/../y", true) == "${base}/missing/y"
+        assert walk("${base}/round", false) == "${base}/round" && walk("${base}/round/x", true) == "-"
+        assert walk(".", false) == show((real(".") ?? own("")).view_of())
+    }
+}
+
+test "the system knows who owns its files" {
+    provide { std.os.Libc, Sys } {
+        let p = People { users: [], groups: [] }
+        assert person(mut p, 0, false) == "root" && person(mut p, 0, false) == "root" && p.users.len() == 1
+        assert person(mut p, 3_999_999_999, false) == "" && person(mut p, 3_999_999_999, true) == ""
+    }
+}

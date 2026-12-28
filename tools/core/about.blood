@@ -1,0 +1,321 @@
+/// `stat`, and what `ls` and `df` share with it: names of users, permissions in letters, sizes for people.
+namespace core
+
+/// A number in at most three digits and a letter. With `step` 1024 as `ls -h` prints sizes, with 1000 as `df -h` counts files.
+pub fn human(n: u64, step: u64) -> str {
+    // From here on, one digit after the point would round up to the next whole number.
+    let nearly: u64 = if step == 1_000 { 950 } else { 973 }
+    let (left, rest, scale): (u64, u64, u64) = (n, 0, 0)
+    while (left >= 1_000 || (left == 999 && rest >= nearly)) && scale < 6 {
+        rest = left % step
+        left /= step
+        scale += 1
+    }
+    let letter = if step == 1_000 { if scale == 0 { "" } else { " kMGTPE"[scale..scale + 1] } } else { "BKMGTPE"[scale..scale + 1] }
+    if scale > 0 && (left < 9 || (left == 9 && rest < nearly)) {
+        let tenths = (rest * 10 + step / 2) / step
+        return "${left + tenths / 10}.${tenths % 10}${letter}"
+    }
+    "${left + (rest + step / 2) / step}${letter}"
+}
+
+/// `text` and blanks up to `width`, before it or behind it.
+fn put_wide(mut out: std.bytes.Bytes, text: [u8], width: u64, right: bool) {
+    if !right { out.push_bytes(text) }
+    for _k in text.len()..std.num.max<u64>(width, text.len()) { out.push_byte(' ') }
+    if right { out.push_bytes(text) }
+}
+
+/// `-rwxr-xr-x` for the whole of `st_mode`.
+pub fn mode_text(mode: u32) -> str {
+    let out = match mode & 0xf000 { 0x1000 => "p", 0x2000 => "c", 0x4000 => "d", 0x6000 => "b", 0x8000 => "-", 0xa000 => "l", 0xc000 => "s", _ => "?" }
+    for (shift, special, both, alone) in [(6u32, 0x800u32, "s", "S"), (3u32, 0x400u32, "s", "S"), (0u32, 0x200u32, "t", "T")] {
+        let bits = mode >> shift
+        out.push(if bits & 4 != 0 { "r" } else { "-" })
+        out.push(if bits & 2 != 0 { "w" } else { "-" })
+        let runs = bits & 1 != 0
+        out.push(if mode & special != 0 { if runs { both } else { alone } } else if runs { "x" } else { "-" })
+    }
+    out
+}
+
+/// What `ls -F` puts behind a name.
+fn mark_of(mode: u32) -> str { match mode & 0xf000 { 0x1000 => "|", 0x4000 => "/", 0xa000 => "@", 0xc000 => "=", 0x8000 => if mode & 0x49 != 0 { "*" } else { "" }, _ => "" } }
+
+/// The two halves of a device number.
+fn device(dev: u64) -> (u64, u64) { if std.os.linux() { ((dev >> 8 & 0xfff) | (dev >> 32 & 0xffff_f000), (dev & 0xff) | (dev >> 12 & 0xffff_ff00)) } else { (dev >> 24 & 0xff, dev & 0xff_ffff) } }
+
+/// The names of users and groups that were asked for already. Those without a name have an empty one.
+struct People { users: Vec<(u32, str)>, groups: Vec<(u32, str)> }
+
+fn person(mut p: People, id: u32, group: bool) -> str needs { Sys } {
+    for (known, name) in if group { p.groups.view_of() } else { p.users.view_of() } { if known == id { return name.clone() } }
+    let entry = std.bytes.Bytes.zeroed(256)
+    let text = std.bytes.Bytes.zeroed(65_536)
+    let found: u64 = 0
+    let code = if group { Sys.sys_group(id, mut entry.slice_mut(0, 256), mut text.slice_mut(0, 65_536), mut found) } else { Sys.sys_user(id, mut entry.slice_mut(0, 256), mut text.slice_mut(0, 65_536), mut found) }
+    let name = ""
+    if code == 0 && found != 0 {
+        // The name is somewhere in `text`: how far behind its start says where.
+        let at = std.bytes.load_u64_le(entry.view_of(), 0) - Sys.sys_address(text.view_of(), 0, 0)
+        name = show(text.view_range(at, std.bytes.find_byte(text.view_of(), at, text.len(), 0)))
+    }
+    if group { p.groups.push((id, name.clone())) } else { p.users.push((id, name.clone())) }
+    name
+}
+
+/// A time by the C library's `strftime`, in local time.
+fn time_text(seconds: i64, format: [u8]) -> std.bytes.Bytes needs { Sys } fails { Refused } {
+    // A last letter tells an empty answer from a failure.
+    let shape = own(format)
+    shape.push_str(".\0")
+    let room = format.len() * 64 + 256
+    let out = std.bytes.Bytes.zeroed(room)
+    let n = Sys.sys_strftime(mut out.slice_mut(0, room), shape.view_of(), local(seconds))
+    if n == 0 { fail Refused { why: "the C library doesn't know the time format ${show(format)}" } }
+    out.truncate(n - 1)
+    out
+}
+
+/// When a file was made, where the system knows.
+priv fn birth(path: [u8], st: std.sys.CStat, through: bool) -> Option<std.os.Timespec> needs { Sys, std.os.Libc } {
+    if std.os.target() is .Linux {
+        let x = std.os.StatxBuf {
+            mask: 0, blksize: 0, attributes: 0, nlink: 0, uid: 0, gid: 0, mode: 0, pad0: 0, ino: 0, size: 0, blocks: 0, attributes_mask: 0, atime_sec: 0, atime_nsec: 0, atime_pad: 0, btime_sec: 0, btime_nsec: 0, btime_pad: 0,
+            ctime_sec: 0, ctime_nsec: 0, ctime_pad: 0, mtime_sec: 0, mtime_nsec: 0, mtime_pad: 0, rdev_major: 0, rdev_minor: 0, dev_major: 0, dev_minor: 0, spare: [0; 14],
+        }
+        let here = std.os.DirFd.from_raw(HERE)
+        defer { let _ = std.os.DirFd.into_raw(move here) }
+        // By way of `std`, which asks the kernel itself: older versions of musl have no `statx`.
+        if (try here.statx_in(c_text(path), 0, path.len(), if through { 0 } else { NO_FOLLOW }, std.os.STATX_BTIME, mut x)) is .Ok(_) && x.mask & std.os.STATX_BTIME != 0 { return .Some(std.os.Timespec { sec: x.btime_sec, nsec: x.btime_nsec.to_i64() }) }
+        return .None
+    }
+    std.sys.stat_birth(st)
+}
+
+/// The size of the pieces a file is best read in, which `std.sys` has no name for.
+priv fn piece_size(st: std.sys.CStat) -> u64 { st.words[if std.os.linux() { 7u64 } else { 14u64 }].to_u64() & 0xffff_ffff }
+
+/// One file for `stat`. `name` is how it was given, or empty for standard input.
+struct Asked { name: std.bytes.Bytes, st: std.sys.CStat, mode: u32, born: Option<std.os.Timespec> }
+
+const LINE: str = r#"%d %i %Sp %l %Su %Sg %r %z "%Sa" "%Sm" "%Sc" "%SB" %k %b %#Xf %N"#
+const BLOCK_TEXT: str = r#"  File: "%N"%n  Size: %-11z  FileType: %HT%n  Mode: (%OMp%03OLp/%.10Sp)         Uid: (%5u/%8Su)  Gid: (%5g/%8Sg)%nDevice: %Hd,%Ld   Inode: %i    Links: %l%nAccess: %Sa%nModify: %Sm%nChange: %Sc%n Birth: %SB"#
+
+fn stat(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "Lnx", "fct", [("dereference", 'L'), ("format", 'c')])?
+    let (mac, gnu) = (value(g, 'f'), value(g, 'c'))
+    let ways: u64 = (if has(g, 'f') { 1 } else { 0 }) + (if has(g, 'c') { 1 } else { 0 }) + (if has(g, 'x') { 1 } else { 0 })
+    if g.rest.is_empty() || ways > 1 { fail Refused { why: "stat [-Ln] [-x | -f FORMAT | -c FORMAT] [-t TIMEFORMAT] FILE..." } }
+    if gnu is .Some(_) && has(g, 't') { fail Refused { why: "-t is the time format of -f; -c has none" } }
+    let times = value(g, 't') ?? own(if has(g, 'x') { "%a %b %e %H:%M:%S %Y" } else { "%b %e %H:%M:%S %Y" })
+    let people = People { users: [], groups: [] }
+    for k in 0..g.rest.len() {
+        let name = g.rest[k].clone()
+        let (st, code) = ask_through(name.view_of(), has(g, 'L'))
+        if code != 0 {
+            complain(mut c, name.view_of(), reason(code))
+            continue
+        }
+        let a = Asked { name: name.clone(), st, mode: std.sys.stat_mode(st).to_u32(), born: birth(name.view_of(), st, has(g, 'L')) }
+        if gnu is .Some(f) { put_gnu(mut c.out, f.view_of(), a, mut people)? } else if mac is .Some(f) { put_mac(mut c.out, f.view_of(), a, times.view_of(), k + 1, mut people)? } else { put_mac(mut c.out, if has(g, 'x') { BLOCK_TEXT } else { LINE }, a, times.view_of(), k + 1, mut people)? }
+        // As on macOS, an empty format prints nothing at all.
+        if !has(g, 'n') && !(mac is .Some(f) && f.len() == 0) { c.out.push_byte('\n') }
+    }
+}
+
+/// How a field of `-f` is printed.
+@derive(Copy)
+struct Shape { sharp: bool, plus: bool, blank: bool, left: bool, zero: bool, width: u64, exact: Option<u64> }
+
+/// A number as C's `printf` prints it. `base` is 8, 10 or 16.
+priv fn put_number(mut out: std.bytes.Bytes, n: u64, minus: bool, signed: bool, base: u64, s: Shape) {
+    let digits = std.bytes.Bytes.new()
+    let left = n
+    while left > 0 {
+        digits.push_byte("0123456789abcdef".byte(left % base))
+        left /= base
+    }
+    let least = s.exact ?? 1
+    let start = if minus { "-" } else if signed && s.plus { "+" } else if signed && s.blank { " " } else if s.sharp && base == 16 && n > 0 { "0x" } else { "" }
+    if s.zero && !s.left && s.exact is .None && s.width > start.len() { least = std.num.max<u64>(least, s.width - start.len()) }
+    if s.sharp && base == 8 { least = std.num.max<u64>(least, digits.len() + 1) }
+    let text = own(start)
+    for _k in digits.len()..std.num.max<u64>(least, digits.len()) { text.push_byte('0') }
+    for k in 0..digits.len() { text.push_byte(digits.byte(digits.len() - 1 - k)) }
+    put_wide(mut out, text.view_of(), s.width, !s.left)
+}
+
+priv fn read_number(f: [u8], mut at: u64) -> u64 fails { Refused } {
+    let n: u64 = 0
+    while at < f.len() && f[at] >= '0' && f[at] <= '9' {
+        n = n * 10 + (f[at] - '0').to_u64()
+        if n > 4_096 { fail Refused { why: "a field of ${n} characters is too wide" } }
+        at += 1
+    }
+    n
+}
+
+/// Prints by a format like that of the `stat` on macOS: `%`, flags, width, precision, one of `DOUXFS`, one of `HML`, and
+/// what is asked for.
+priv fn put_mac(mut out: std.bytes.Bytes, f: [u8], a: Asked, times: [u8], number: u64, mut people: People) needs { Sys, std.os.Libc } fails { Refused } {
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' {
+            out.push_byte(f[i])
+            i += 1
+            continue
+        }
+        let from = i
+        i += 1
+        let s = Shape { sharp: false, plus: false, blank: false, left: false, zero: false, width: 0, exact: .None }
+        if i < f.len() && std.bytes.find_byte("nt%@", 0, 4, f[i]) < 4 {
+            match f[i] { 'n' => out.push_byte('\n'), 't' => out.push_byte('\t'), '%' => out.push_byte('%'), _ => out.push_u64(number) }
+            i += 1
+            continue
+        }
+        while i < f.len() {
+            match f[i] {
+                '#' => s.sharp = true
+                '+' => s.plus = true
+                ' ' => s.blank = true
+                '-' => s.left = true
+                '0' => s.zero = true
+                _ => break
+            }
+            i += 1
+        }
+        s.width = read_number(f, mut i)?
+        if i < f.len() && f[i] == '.' {
+            i += 1
+            s.exact = .Some(read_number(f, mut i)?)
+        }
+        let way: u8 = 0
+        if i < f.len() && std.bytes.find_byte("DOUXFS", 0, 6, f[i]) < 6 {
+            way = f[i]
+            i += 1
+        }
+        let part: u8 = 0
+        if i < f.len() && std.bytes.find_byte("HML", 0, 3, f[i]) < 3 {
+            part = f[i]
+            i += 1
+        }
+        let what: u8 = if i < f.len() { f[i] } else { 0 }
+        i = std.num.min<u64>(i + 1, f.len())
+        let bad = "the format ${show(f[from..i])} isn't supported"
+        // What the letters allow: a number, a text, a time, or a part of one.
+        let parts = match what { 'd' | 'r' => "HL", 'p' => "HML", 'T' => "HL", _ => "" }
+        let ways = match what { 'i' | 'l' | 'z' | 'b' | 'k' | 'f' => "DOUX", 'd' | 'r' => "OUX", 'p' | 'u' | 'g' => "DOUXS", 'a' | 'm' | 'c' | 'B' => "DOUXFS", 'N' | 'Y' | 'T' => "S", _ => "" }
+        if ways == "" || (part != 0 && std.bytes.find_byte(parts, 0, parts.len(), part) == parts.len()) || (way != 0 && std.bytes.find_byte(ways, 0, ways.len(), way) == ways.len()) { fail Refused { why: bad } }
+        let time: Option<std.os.Timespec> = match what { 'a' => .Some(std.sys.stat_atime(a.st)), 'm' => .Some(std.sys.stat_mtime(a.st)), 'c' => .Some(std.sys.stat_ctime(a.st)), 'B' => a.born, _ => .None }
+        if way == 'S' || ways == "S" {
+            let text = match what {
+                'p' => {
+                    let all = mode_text(a.mode)
+                    own(match part { 'H' => all[1..4], 'M' => all[4..7], 'L' => all[7..10], _ => all[0..10] })
+                }
+                'u' | 'g' => {
+                    let id = if what == 'u' { std.sys.stat_uid(a.st) } else { std.sys.stat_gid(a.st) }
+                    let name = person(mut people, id, what == 'g')
+                    own(if name == "" { "(${id})" } else { name })
+                }
+                'N' => own(a.name.view_of())
+                'Y' => {
+                    let to = if a.mode & 0xf000 == 0xa000 { link_text(HERE, a.name.view_of()) ?? std.bytes.Bytes.new() } else { std.bytes.Bytes.new() }
+                    let text = own(if way == 'S' && to.len() > 0 { " -> " } else { "" })
+                    text.push_bytes(to.view_of())
+                    text
+                }
+                'T' => own(if part != 'H' { mark_of(a.mode) } else { match a.mode & 0xf000 { 0x1000 => "Fifo File", 0x2000 => "Character Device", 0x4000 => "Directory", 0x6000 => "Block Device", 0x8000 => "Regular File", 0xa000 => "Symbolic Link", 0xc000 => "Socket", _ => "???" } })
+                _ => if time is .Some(t) { time_text(t.sec, times)? } else { own("-") }
+            }
+            put_wide(mut out, text.view_range(0, std.num.min<u64>(s.exact ?? text.len(), text.len())), s.width, !s.left)
+            continue
+        }
+        if std.bytes.find_byte("amcB", 0, 4, what) < 4 {
+            let t = time ?? std.os.Timespec { sec: 0, nsec: 0 }
+            let minus = t.sec < 0 && way != 'O' && way != 'U' && way != 'X'
+            let n = if minus { (-t.sec).to_u64() } else { t.sec.to_u64() }
+            if way == 'F' && s.exact != .Some(0) {
+                // The width counts the point and the digits behind it.
+                let digits = s.exact ?? 9
+                put_number(mut out, n, minus, true, 10, Shape { width: if s.width > digits + 1 { s.width - digits - 1 } else { 0 }, exact: .None, ..s })
+                let nano = "${t.nsec + 1_000_000_000}"
+                out.push_byte('.')
+                for k in 0..digits { out.push_byte(if k < 9 { nano.byte(k + 1) } else { '0' }) }
+            } else { put_number(mut out, n, minus, way == 0 || way == 'D' || way == 'F', match way { 'O' => 8, 'X' => 16, _ => 10 }, if way == 'F' { Shape { exact: .None, ..s } } else { s }) }
+            continue
+        }
+        let n: u64 = match what {
+            'd' | 'r' => {
+                let dev = if what == 'd' { std.sys.stat_dev(a.st) } else { std.sys.stat_rdev(a.st) }
+                match part { 'H' => device(dev).0, 'L' => device(dev).1, _ => dev }
+            }
+            'i' => std.sys.stat_ino(a.st)
+            'l' => std.sys.stat_nlink(a.st)
+            'z' => std.sys.stat_size(a.st).to_u64()
+            'b' => std.sys.stat_blocks(a.st).to_u64()
+            'k' => piece_size(a.st)
+            'f' => std.sys.stat_flags(a.st).to_u64()
+            'u' => std.sys.stat_uid(a.st).to_u64()
+            'g' => std.sys.stat_gid(a.st).to_u64()
+            _ => (match part { 'H' => a.mode >> 12, 'M' => a.mode >> 9 & 7, 'L' => a.mode & 0x1ff, _ => a.mode }).to_u64()
+        }
+        put_number(mut out, n, false, way == 'D', match way { 'O' => 8, 'X' => 16, 0 => if what == 'p' { 8 } else { 10 }, _ => 10 }, s)
+    }
+}
+
+/// Prints by a format like that of GNU's `stat -c`, without widths.
+priv fn put_gnu(mut out: std.bytes.Bytes, f: [u8], a: Asked, mut people: People) needs { Sys } fails { Refused } {
+    let i: u64 = 0
+    while i < f.len() {
+        if f[i] != '%' {
+            out.push_byte(f[i])
+            i += 1
+            continue
+        }
+        let what: u8 = if i + 1 < f.len() { f[i + 1] } else { 0 }
+        let plain = Shape { sharp: false, plus: false, blank: false, left: false, zero: false, width: 0, exact: .None }
+        match what {
+            '%' => out.push_byte('%')
+            'n' => out.push_bytes(a.name.view_of())
+            's' => out.push_u64(std.sys.stat_size(a.st).to_u64())
+            'b' => out.push_u64(std.sys.stat_blocks(a.st).to_u64())
+            'B' => out.push_str("512")
+            'o' => out.push_u64(piece_size(a.st))
+            'a' => put_number(mut out, (a.mode & 0xfff).to_u64(), false, false, 8, plain)
+            'A' => out.push_str(mode_text(a.mode))
+            'f' => put_number(mut out, a.mode.to_u64(), false, false, 16, plain)
+            'h' => out.push_u64(std.sys.stat_nlink(a.st))
+            'i' => out.push_u64(std.sys.stat_ino(a.st))
+            'u' => out.push_u64(std.sys.stat_uid(a.st).to_u64())
+            'g' => out.push_u64(std.sys.stat_gid(a.st).to_u64())
+            'U' | 'G' => {
+                let name = person(mut people, if what == 'U' { std.sys.stat_uid(a.st) } else { std.sys.stat_gid(a.st) }, what == 'G')
+                out.push_str(if name == "" { "UNKNOWN" } else { name })
+            }
+            'd' => out.push_u64(std.sys.stat_dev(a.st))
+            'D' => put_number(mut out, std.sys.stat_dev(a.st), false, false, 16, plain)
+            't' => put_number(mut out, device(std.sys.stat_rdev(a.st)).0, false, false, 16, plain)
+            'T' => put_number(mut out, device(std.sys.stat_rdev(a.st)).1, false, false, 16, plain)
+            'F' => out.push_str(match a.mode & 0xf000 { 0x1000 => "fifo", 0x2000 => "character special file", 0x4000 => "directory", 0x6000 => "block special file", 0x8000 => if std.sys.stat_size(a.st) == 0 { "regular empty file" } else { "regular file" }, 0xa000 => "symbolic link", 0xc000 => "socket", _ => "weird file" })
+            'X' => out.push_i64(std.sys.stat_atime(a.st).sec)
+            'Y' => out.push_i64(std.sys.stat_mtime(a.st).sec)
+            'Z' => out.push_i64(std.sys.stat_ctime(a.st).sec)
+            'W' => out.push_i64((a.born ?? std.os.Timespec { sec: 0, nsec: 0 }).sec)
+            'x' => put_time(mut out, .Some(std.sys.stat_atime(a.st)))?
+            'y' => put_time(mut out, .Some(std.sys.stat_mtime(a.st)))?
+            'z' => put_time(mut out, .Some(std.sys.stat_ctime(a.st)))?
+            'w' => put_time(mut out, a.born)?
+            _ => fail Refused { why: "the format ${show(f[i..std.num.min<u64>(i + 2, f.len())])} isn't supported" }
+        }
+        i += 2
+    }
+}
+
+/// `2026-12-28 02:50:54.935744345 -0300`
+priv fn put_time(mut out: std.bytes.Bytes, time: Option<std.os.Timespec>) needs { Sys } fails { Refused } {
+    let .Some(t) = time else { return out.push_byte('-') }
+    let nano = "${t.nsec + 1_000_000_000}"
+    out.push_bytes(time_text(t.sec, "%Y-%m-%d %H:%M:%S.${nano[1..10]} %z")?.view_of())
+}

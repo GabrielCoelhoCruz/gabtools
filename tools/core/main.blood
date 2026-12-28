@@ -1,8 +1,9 @@
 /// `core`: small everyday tools in one program: `core sort -n FILE`, `core wc -l FILE`.
 ///
 /// Each prints what the macOS tool of that name prints with `LC_ALL=C`. An option it doesn't know ends with
-/// an error, never with a different answer. Only `cut` and `uniq` differ on purpose: like GNU's, they end the last
-/// line when the file doesn't.
+/// an error, never with a different answer. A few differ on purpose. Like GNU's, `cut` and `uniq` end the last line when
+/// the file doesn't, and `xargs -I` keeps the blanks in a line and has no limit of 255 bytes. `cksum -` reads standard
+/// input. `stat -x` writes the mode 4755 as that, not as 44755, and `ls` is always in one column.
 namespace core
 
 const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard input)
@@ -27,18 +28,30 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
   md5 [-qr] [-s TEXT]      as macOS prints it
   sha1, sha384, sha512     checksums, as shasum prints them
   b3                       BLAKE3 on all cores, as b3sum prints it
+  cksum                    the CRC of POSIX and the size, on all cores
+  cmp [-l | -s] FILE FILE  the first byte that differs, or all of them; status 1 if there is one
+  od [-A d|o|x|n] [-t x1|x2|x4|o1|o2|o4|c|a] [-j SKIP] [-N COUNT] [-v]   bytes in numbers; also -b -c -o -x
 
   cp [-Rapfnv] FROM... TO  a copy takes its place only when it is complete;
                            -R copies links, -r follows them, as on macOS
   mv [-fnv] FROM... TO
   rm [-rdfv] FILE...       never /, ., .. or the home folder
   mkdir [-pv] [-m MODE], touch [-acmh] [-r FILE | -t TIME], chmod [-Rh] MODE
-  ln [-sfnv] FILE... NAME, readlink [-fn], realpath [-q], mktemp [-dqu] [-t NAME | -p FOLDER]
+  ln [-sfnv] FILE... NAME, readlink [-fn], mktemp [-dqu] [-t NAME | -p FOLDER]
+
+  realpath [-qsm]          -s leaves links as they are, -m takes names that don't exist
+
+  ls [-1aAdFhlrRtS]        one name per line, also on a terminal; blocks of 512 bytes
+  stat [-Lnx] [-f FORMAT [-t TIMEFORMAT] | -c FORMAT] FILE...   -f as on macOS, -c as GNU's
+  df [-hkP] [FILE]...      space on the disks, in blocks of 512 bytes
+  which [-as] NAME...      where in PATH a command is
 
   date [-u] [-r SECONDS|FILE] [-v SHIFT] [-j -f FORMAT TIME] [-I | -R | +FORMAT]
   sleep TIME...            seconds, or with s, m, h or d
   env [-i] [-u NAME] [NAME=VALUE]... [COMMAND], nice [-n N] COMMAND
   timeout [-fp] [-s SIGNAL] [-k TIME] TIME COMMAND    status 124 when time is up
+  xargs [-0r] [-n N | -I TEXT] [-P N] [COMMAND]   words of standard input as arguments. Nothing runs without any;
+                           -I puts each line in place of TEXT; -P 0 is 256 at once; status 1 if one failed
   true, false
 "#
 

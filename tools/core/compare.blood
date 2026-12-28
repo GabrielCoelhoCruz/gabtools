@@ -1,0 +1,325 @@
+/// `cmp`, `cksum` and `od`: files as bytes and nothing else.
+namespace core
+
+fn cmp(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "ls", "", [("quiet", 's'), ("silent", 's'), ("verbose", 'l')])?
+    let (quiet, every) = (has(g, 's'), has(g, 'l'))
+    if g.rest.len() != 2 || (quiet && every) { fail Refused { why: "cmp [-l | -s] FILE FILE" } }
+    let names = [own(shown_input(g.rest[0].view_of())), own(shown_input(g.rest[1].view_of()))]
+    if std.bytes.eq(g.rest[0].view_of(), "-") && std.bytes.eq(g.rest[1].view_of(), "-") { fail Refused { why: "standard input can only be one of the two" } }
+    let fds: [i32; 2] = [-1, -1]
+    defer {
+        close(fds[0])
+        close(fds[1])
+    }
+    for k in 0u64..2 {
+        let code: i32 = try {
+            fds[k] = open_in(g.rest[k].view_of())?
+            if look_fd(fds[k]).kind == .Folder { std.os.EISDIR } else { 0 }
+        } catch { std.os.Errno { code } => code }
+        if code != 0 {
+            if !quiet { complain(mut c, names[k].view_of(), reason(code)) }
+            c.status = 2
+            return
+        }
+    }
+    let (a, b) = (look_fd(fds[0]), look_fd(fds[1]))
+    if quiet && a.kind == .File && b.kind == .File && fds[0] != 0 && fds[1] != 0 {
+        // Files in /proc say 0, whatever is in them.
+        if a.size != b.size && a.size > 0 && b.size > 0 {
+            c.status = 1
+            return
+        }
+    }
+    let (x, y) = (std.bytes.Bytes.with_capacity(PIECE), std.bytes.Bytes.with_capacity(PIECE))
+    let (at, line): (u64, u64) = (0, 1)
+    loop {
+        x.clear()
+        y.clear()
+        for k in 0u64..2 {
+            let code: i32 = try {
+                if k == 0 { fill(fds[0], mut x, PIECE)? } else { fill(fds[1], mut y, PIECE)? }
+                0
+            } catch { std.os.Errno { code } => code }
+            if code != 0 {
+                complain(mut c, names[k].view_of(), reason(code))
+                c.status = 2
+                return
+            }
+        }
+        let both = std.num.min(x.len(), y.len())
+        let i: u64 = 0
+        loop {
+            i += std.bytes.common_prefix_len(x.view_range(i, both), y.view_range(i, both))
+            if i == both { break }
+            c.status = 1
+            if quiet { return }
+            if !every {
+                c.out.push_bytes(names[0].view_of())
+                c.out.push_byte(' ')
+                c.out.push_bytes(names[1].view_of())
+                c.out.push_str(" differ: char ${at + i + 1}, line ${line + std.bytes.count_byte(x.view_range(0, i), '\n')}\n")
+                return
+            }
+            put_wide(mut c.out, "${at + i + 1}", 6, true)
+            for v in [x.byte(i), y.byte(i)] {
+                c.out.push_byte(' ')
+                let octal = [if v >= 64 { '0' + (v >> 6) } else { ' ' }, if v >= 8 { '0' + (v >> 3 & 7) } else { ' ' }, '0' + (v & 7)]
+                c.out.push_bytes(octal)
+            }
+            c.out.push_byte('\n')
+            if c.out.len() > BLOCK { flush(mut c)? }
+            i += 1
+        }
+        if x.len() != y.len() {
+            c.status = 1
+            if !quiet { say_error(c, "EOF on ${show(names[if x.len() < y.len() { 0u64 } else { 1u64 }].view_of())}") }
+            return
+        }
+        if x.len() < PIECE { return }
+        at += both
+        line += std.bytes.count_byte(x.view_of(), '\n')
+    }
+}
+
+priv fn shown_input(name: [u8]) -> [u8] { if std.bytes.eq(name, "-") { "stdin" } else { name } }
+
+/// Reads until `n` bytes are there or the file ends. A pipe gives less at a time.
+priv fn fill(fd: i32, mut b: std.bytes.Bytes, n: u64) needs { Sys, std.os.Libc } fails { std.os.Errno } { while b.len() < n { if take(fd, mut b, n - b.len())? == 0 { break } } }
+
+// `cksum`: a CRC with the highest bit first, over the bytes and then over their number.
+
+const POLYNOMIAL: u32 = 0x04c1_1db7
+
+/// `[k * 256 + b]` is the CRC of byte `b` with `k` zeros behind it, so that eight bytes are done in one step.
+priv fn crc_table() -> Vec<u32> {
+    let t: Vec<u32> = []
+    for b in 0u32..256 {
+        let r = b << 24
+        for _k in 0..8 { r = r << 1 ^ (if r >> 31 == 1 { POLYNOMIAL } else { 0 }) }
+        t.push(r)
+    }
+    for i in 256u64..2_048 { t.push(t[i - 256] << 8 ^ t[(t[i - 256] >> 24).to_u64()]) }
+    t
+}
+
+priv fn crc_on(table: [u32], start: u32, d: [u8]) -> u32 {
+    let r = start
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        let w = std.bytes.load_u64_le(d, at)
+        // The first four bytes meet what is left of those before.
+        let a = std.u32.swap_bytes((w & 0xffff_ffff).to_u32()) ^ r
+        let b = std.u32.swap_bytes((w >> 32).to_u32())
+        r = table[1_792 + (a >> 24).to_u64()] ^ table[1_536 + (a >> 16 & 255).to_u64()] ^ table[1_280 + (a >> 8 & 255).to_u64()] ^ table[1_024 + (a & 255).to_u64()] ^
+            table[768 + (b >> 24).to_u64()] ^ table[512 + (b >> 16 & 255).to_u64()] ^ table[256 + (b >> 8 & 255).to_u64()] ^ table[(b & 255).to_u64()]
+        at += 8
+    }
+    for i in at..d.len() { r = r << 8 ^ table[(r >> 24 ^ d[i].to_u32()).to_u64()] }
+    r
+}
+
+/// The product of two polynomials, without what the CRC's own goes into.
+priv fn crc_times(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for k in 0u32..32 {
+        out = out << 1 ^ (if out >> 31 == 1 { POLYNOMIAL } else { 0 })
+        if b >> (31 - k) & 1 == 1 { out ^= a }
+    }
+    out
+}
+
+/// What a CRC becomes when `n` zero bytes follow: times x to the power of 8n.
+priv fn crc_shift(crc: u32, n: u64) -> u32 {
+    let (out, square, left): (u32, u32, u64) = (crc, 0x100, n)
+    while left > 0 {
+        if left & 1 == 1 { out = crc_times(out, square) }
+        square = crc_times(square, square)
+        left >>= 1
+    }
+    out
+}
+
+/// The CRC of `cksum`. It starts at 0, so pieces can be done side by side and put together.
+pub fn posix_crc(d: [u8], pieces: u64) -> u32 needs { std.tasks.Tasks } {
+    let table = crc_table()
+    let size = d.len() / std.num.max<u64>(pieces, 1) + 1
+    let starts: Vec<u64> = [k * size for k in 0..(d.len() + size - 1) / size]
+    let parts = std.tasks.par_map_dynamic(starts, 1) { from => crc_on(table, 0, d[from..std.num.min<u64>(from + size, d.len())]) }
+    let r: u32 = 0
+    for k in 0..parts.len() { r = crc_shift(r, std.num.min<u64>(size, d.len() - starts[k])) ^ parts[k] }
+    let left = d.len()
+    while left > 0 {
+        r = r << 8 ^ table[(r >> 24 ^ (left & 255).to_u32()).to_u64()]
+        left >>= 8
+    }
+    ~r
+}
+
+fn cksum(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let g = given(words, "", "", [])?
+    let bare = g.rest.is_empty()
+    if bare { g.rest.push(own("-")) }
+    for name in g.rest {
+        try {
+            let d = contents(name.view_of())?
+            defer lines.close(move d)
+            c.out.push_str("${posix_crc(d.view_of(), lines.share(d.view_of().len()))} ${d.view_of().len()}")
+            if !bare {
+                c.out.push_byte(' ')
+                c.out.push_bytes(name.view_of())
+            }
+            c.out.push_byte('\n')
+        } catch { std.os.Errno { code } => complain(mut c, name.view_of(), reason(code)) }
+    }
+}
+
+// `od`
+
+/// Several files as one. A file that can't be read is left out, with a message.
+priv struct Feed { names: Vec<std.bytes.Bytes>, next: u64, fd: i32 }
+
+/// Reads on until `b` holds `n` bytes or all files are at their end.
+priv fn feed(mut c: Call, mut f: Feed, mut b: std.bytes.Bytes, n: u64) needs { Sys, std.os.Libc } {
+    while b.len() < n {
+        let code: i32 = try {
+            if f.fd < 0 {
+                if f.next == f.names.len() { return }
+                f.next += 1
+                f.fd = open_in(f.names[f.next - 1].view_of())?
+            }
+            if take(f.fd, mut b, n - b.len())? > 0 { continue }
+            0
+        } catch { std.os.Errno { code } => code }
+        if code != 0 { complain(mut c, f.names[f.next - 1].view_of(), reason(code)) }
+        close(f.fd)
+        f.fd = -1
+    }
+}
+
+/// A count like `16`, `0x10` or `020`.
+pub fn read_count(text: [u8]) -> u64 fails { Refused } {
+    let base: u8 = if text.len() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X') { 16 } else if text.len() > 1 && text[0] == '0' { 8 } else { 10 }
+    let at: u64 = if base == 16 { 2 } else { 0 }
+    let n: Option<u64> = if text.len() == 0 { .None } else { try std.bytes.parse_u64(text, base, mut at) }
+    if n is .Some(count) && at == text.len() { return count }
+    fail Refused { why: "${show(text)} is no count; write 16, 0x10 or 020" }
+}
+
+/// How `od` prints: units of `size` bytes, each `wide` characters in all.
+@derive(Copy)
+struct Units { kind: u8, size: u64, wide: u64 }
+
+pub fn read_units(text: [u8]) -> Units fails { Refused } {
+    match show(text) {
+        "x1" => Units { kind: 'x', size: 1, wide: 4 }
+        "x2" => Units { kind: 'x', size: 2, wide: 8 }
+        "x4" | "x" => Units { kind: 'x', size: 4, wide: 16 }
+        "o1" => Units { kind: 'o', size: 1, wide: 4 }
+        "o2" => Units { kind: 'o', size: 2, wide: 8 }
+        "o4" | "o" => Units { kind: 'o', size: 4, wide: 16 }
+        "c" => Units { kind: 'c', size: 1, wide: 4 }
+        "a" => Units { kind: 'a', size: 1, wide: 4 }
+        other => fail Refused { why: "the type ${other} isn't supported; there are x1, x2, x4, o1, o2, o4, c and a" }
+    }
+}
+
+const NAMES: str = "nulsohstxetxeotenqackbel bs ht nl vt ff cr so sidledc1dc2dc3dc4naksynetbcan emsubesc fs gs rs us sp"
+
+/// One line of `od` without the place in front: up to 16 bytes, and blanks for those that are missing.
+pub fn dump_line(mut out: std.bytes.Bytes, d: [u8], u: Units) {
+    // Letters stand one place further left than numbers.
+    out.push_str(if u.kind == 'c' || u.kind == 'a' { " " } else { "  " })
+    let at: u64 = 0
+    while at < 16 {
+        if at >= d.len() { put_wide(mut out, "", u.wide, true) } else if u.kind == 'x' || u.kind == 'o' {
+            let n: u64 = 0
+            for k in 0..std.num.min<u64>(u.size, d.len() - at) { n |= d[at + k].to_u64() << k * 8 }
+            let (bits, digits): (u64, u64) = if u.kind == 'x' { (4, u.size * 2) } else { (3, (u.size * 8 + 2) / 3) }
+            put_wide(mut out, "", u.wide - digits, true)
+            for k in 0..digits { out.push_byte("0123456789abcdef".byte(n >> (digits - 1 - k) * bits & ((1u64 << bits) - 1))) }
+        } else {
+            let b = d[at]
+            out.push_byte(' ')
+            if u.kind == 'a' && b <= 32 { out.push_bytes(NAMES[b.to_u64() * 3..b.to_u64() * 3 + 3]) } else if u.kind == 'a' && b == 127 { out.push_str("del") } else if b >= 32 && b < 127 {
+                out.push_str("  ")
+                out.push_byte(b)
+            } else if u.kind == 'a' {
+                out.push_byte(' ')
+                for k in [b >> 4, b & 15] { out.push_byte("0123456789abcdef".byte(k.to_u64())) }
+            } else {
+                let short = match b { 0 => " \\0", 7 => " \\a", 8 => " \\b", 9 => " \\t", 10 => " \\n", 11 => " \\v", 12 => " \\f", 13 => " \\r", _ => "" }
+                out.push_str(short)
+                if short == "" { for k in [b >> 6, b >> 3 & 7, b & 7] { out.push_byte('0' + k) } }
+            }
+        }
+        at += u.size
+    }
+    out.push_byte('\n')
+}
+
+priv fn put_place(mut out: std.bytes.Bytes, at: u64, base: u8) {
+    if base == 'n' { return }
+    put_number(mut out, at, false, false, match base { 'd' => 10, 'x' => 16, _ => 8 }, Shape { sharp: false, plus: false, blank: false, left: false, zero: true, width: 7, exact: .None })
+}
+
+fn od(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "vbcox", "AtjN", [])?
+    let base: u8 = if value(g, 'A') is .Some(a) { if a.len() == 1 && std.bytes.find_byte("doxn", 0, 4, a.byte(0)) < 4 { a.byte(0) } else { fail Refused { why: "-A takes d, o, x or n" } } } else { 'o' }
+    let units = Units { kind: 'o', size: 2, wide: 8 }
+    let types: u64 = 0
+    for (letter, text) in g.given {
+        units = match letter { 't' => read_units(text.view_of())?, 'b' => read_units("o1")?, 'c' => read_units("c")?, 'o' => read_units("o2")?, 'x' => read_units("x2")?, _ => continue }
+        types += 1
+    }
+    if types > 1 { fail Refused { why: "one type at a time" } }
+    let skip: u64 = if value(g, 'j') is .Some(t) { read_count(t.view_of())? } else { 0 }
+    let left: u64 = if value(g, 'N') is .Some(t) {
+        // 070 is 70 on macOS and 56 for GNU.
+        if t.len() > 1 && t.byte(0) == '0' && t.byte(1) >= '0' && t.byte(1) <= '9' { fail Refused { why: "-N takes no number with a 0 in front" } }
+        read_count(t.view_of())?
+    } else { std.u64.MAX }
+    if left == 0 { fail Refused { why: "-N needs at least one byte" } }
+    let f = Feed { names: if g.rest.is_empty() { [own("-")] } else { g.rest.clone() }, next: 0, fd: -1 }
+    let b = std.bytes.Bytes.with_capacity(BLOCK)
+    let gone: u64 = 0
+    while gone < skip {
+        b.clear()
+        feed(mut c, mut f, mut b, std.num.min(BLOCK, skip - gone))
+        if b.is_empty() { fail Refused { why: "there are only ${gone} bytes to skip" } }
+        gone += b.len()
+    }
+    let at = skip
+    let before = std.bytes.Bytes.new()
+    let starred = false
+    while left > 0 {
+        b.clear()
+        // Pieces of whole lines, so that only the last line can be a short one.
+        feed(mut c, mut f, mut b, std.num.min(BLOCK, left))
+        if b.is_empty() { break }
+        left -= b.len()
+        let from: u64 = 0
+        while from < b.len() {
+            let row = b.view_range(from, std.num.min<u64>(from + 16, b.len()))
+            if !has(g, 'v') && row.len() == 16 && std.bytes.eq(before.view_of(), row) {
+                if !starred { c.out.push_str("*\n") }
+                starred = true
+            } else {
+                starred = false
+                if base == 'n' { c.out.push_str("       ") } else { put_place(mut c.out, at + from, base) }
+                dump_line(mut c.out, row, units)
+                before.clear()
+                before.push_bytes(row)
+            }
+            from += 16
+        }
+        at += b.len()
+        if c.out.len() > BLOCK { flush(mut c)? }
+    }
+    close(f.fd)
+    // Where nothing was read or left out, there is no place to name.
+    if at > 0 {
+        put_place(mut c.out, at, base)
+        c.out.push_byte('\n')
+    }
+}

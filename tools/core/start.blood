@@ -276,11 +276,11 @@ fn nice(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails 
         if down { by = -by }
     }
     // Only root may go faster. The command runs all the same, as with the system's `nice`.
-    if Sys.sys_set_priority(0, 0, Sys.sys_priority(0, 0) + by) != 0 { std_error(c, "the priority stays as it is") }
+    if Sys.sys_set_priority(0, 0, Sys.sys_priority(0, 0) + by) != 0 { say_error(c, "the priority stays as it is") }
     become(mut c, g.rest.view_of())?
 }
 
-priv fn std_error(c: Call, why: str) needs { Sys, std.os.Libc } { let _ = try put(2, "core ${c.tool}: ${why}\n") }
+fn say_error(c: Call, why: str) needs { Sys, std.os.Libc } { let _ = try put(2, "core ${c.tool}: ${why}\n") }
 
 // `timeout`
 

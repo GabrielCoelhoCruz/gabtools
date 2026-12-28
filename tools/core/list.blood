@@ -1,0 +1,186 @@
+/// `ls`.
+namespace core
+
+/// How `ls` lists. `order` is `t` for time, `S` for size, or 0 for names.
+@derive(Copy)
+struct Listing { hidden: bool, dots: bool, long: bool, marks: bool, deep: bool, itself: bool, people: bool, turned: bool, order: u8, screen: bool }
+
+/// A name in a list. `kind` is what the folder says of it, 0 if it says nothing. `st` is empty where nobody needs it.
+struct Name { text: std.bytes.Bytes, kind: u8, st: std.sys.CStat }
+
+const FOLDER: u8 = 4
+
+fn ls(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "1aAdFhlrRtS", "", [("all", 'a'), ("almost-all", 'A'), ("directory", 'd'), ("classify", 'F'), ("human-readable", 'h'), ("reverse", 'r'), ("recursive", 'R')])?
+    let how = Listing {
+        hidden: has(g, 'a') || has(g, 'A'), dots: has(g, 'a'), long: last_of(g, "1l") == 'l', marks: has(g, 'F'), deep: has(g, 'R') && !has(g, 'd'), itself: has(g, 'd'),
+        people: has(g, 'h'), turned: has(g, 'r'), order: last_of(g, "tS"), screen: Sys.sys_isatty(1) == 1,
+    }
+    if g.rest.is_empty() { g.rest.push(own(".")) }
+    let people = People { users: [], groups: [] }
+    let (files, folders): (Vec<Name>, Vec<Name>) = ([], [])
+    for name in g.rest {
+        // As on macOS, a link to a folder stands for the folder only where the list says nothing about the link itself.
+        let through = !how.long && !how.itself && !how.marks
+        let (st, code) = ask_through(name.view_of(), through)
+        if code != 0 {
+            complain(mut c, name.view_of(), reason(code))
+            continue
+        }
+        let n = Name { text: name.clone(), kind: kind_of(st), st }
+        if n.kind == FOLDER && !how.itself { folders.push(move n) } else { files.push(move n) }
+    }
+    put_names(mut c, "", files, how, false, mut people)?
+    // Whether something stands above already, and whether folders are called by name.
+    let above = !files.is_empty()
+    for k in in_order(folders, how) { list_folder(mut c, folders[k].text.view_of(), how, g.rest.len() > 1, mut above, mut people)? }
+}
+
+priv fn kind_of(st: std.sys.CStat) -> u8 { (std.sys.stat_mode(st).to_u32() >> 12 & 15).to_u8() }
+
+/// The places of the names, in the order they are printed.
+priv fn in_order(names: Vec<Name>, how: Listing) -> Vec<u64> {
+    let order: Vec<u64> = [k for k in 0..names.len()]
+    order.sort_by { a, b =>
+        let (x, y) = (names[a].st, names[b].st)
+        let first = match how.order {
+            't' => {
+                let (s, t) = (std.sys.stat_mtime(x), std.sys.stat_mtime(y))
+                if s.sec != t.sec { t.sec.cmp(s.sec) } else { t.nsec.cmp(s.nsec) }
+            }
+            'S' => std.sys.stat_size(y).cmp(std.sys.stat_size(x))
+            _ => Ordering.Equal
+        }
+        let by_name = if first is .Equal { std.bytes.cmp(names[a].text.view_of(), names[b].text.view_of()) } else { first }
+        if how.turned { by_name.reverse() } else { by_name }
+    }
+    order
+}
+
+priv fn list_folder(mut c: Call, path: [u8], how: Listing, called: bool, mut above: bool, mut people: People) needs { Sys, std.os.Libc } fails { Refused } {
+    if called || above {
+        if above { c.out.push_byte('\n') }
+        put_name(mut c.out, path, how.screen)
+        c.out.push_str(":\n")
+        above = true
+    }
+    let names: Vec<Name> = []
+    try {
+        let dir = open_folder(HERE, path, false)?
+        defer close(std.os.DirFd.into_raw(move dir))
+        let cursor = std.os.DirCursor.new()
+        let buf = std.bytes.Bytes.new()
+        if how.dots { for dot in [".", ".."] { names.push(Name { text: own(dot), kind: FOLDER, st: std.sys.zero_stat() }) } }
+        while cursor.next(dir, mut buf, 262_144)? is .Some(e) {
+            if !how.hidden && buf.byte(e.name_off) == '.' { continue }
+            names.push(Name { text: own(buf.view_range(e.name_off, e.name_off + e.name_len)), kind: e.dtype, st: std.sys.zero_stat() })
+        }
+    } catch { std.os.Errno { code } => complain(mut c, path, reason(code)) }
+    let asks = how.long || how.order != 0
+    let gone: Vec<std.bytes.Bytes> = []
+    for n in mut names {
+        // The folder alone doesn't say which files are programs.
+        if !asks && n.kind != 0 && !(how.marks && n.kind == 8) { continue }
+        let (st, code) = ask(HERE, within(path, n.text.view_of()).view_of(), NO_FOLLOW)
+        if code != 0 {
+            complain(mut c, within(path, n.text.view_of()).view_of(), reason(code))
+            gone.push(n.text.clone())
+            continue
+        }
+        n.st = st
+        n.kind = kind_of(st)
+    }
+    if !gone.is_empty() { names.retain { n => !gone.any({ g => std.bytes.eq(g.view_of(), n.text.view_of()) }) } }
+    let order = put_names(mut c, path, names, how, true, mut people)?
+    if !names.is_empty() { above = true }
+    if c.out.len() > BLOCK { flush(mut c)? }
+    if !how.deep { return }
+    for k in order {
+        let n = names[k]
+        if n.kind != FOLDER || std.bytes.eq(n.text.view_of(), ".") || std.bytes.eq(n.text.view_of(), "..") { continue }
+        let below = within(path, n.text.view_of())
+        // Folders whose contents are in the cloud would be fetched. macOS leaves them out, too.
+        if std.os.target() is .MacOs { if far_away(ask(HERE, below.view_of(), NO_FOLLOW).0) { continue } }
+        list_folder(mut c, below.view_of(), how, true, mut above, mut people)?
+    }
+}
+
+priv fn far_away(st: std.sys.CStat) -> bool { std.sys.stat_flags(st) & 0x4000_0000 != 0 }
+
+/// On a terminal, bytes that would steer it become `?`.
+priv fn put_name(mut out: std.bytes.Bytes, name: [u8], screen: bool) { if screen { for b in name { out.push_byte(if b < 32 || b == 127 { '?' } else { b }) } } else { out.push_bytes(name) } }
+
+/// Prints names, and answers in which order. `inside` is for those of a folder, which have a sum above them.
+priv fn put_names(mut c: Call, folder: [u8], names: Vec<Name>, how: Listing, inside: bool, mut people: People) -> Vec<u64> needs { Sys, std.os.Libc } fails { Refused } {
+    let order = in_order(names, how)
+    if !how.long {
+        for k in order {
+            put_name(mut c.out, names[k].text.view_of(), how.screen)
+            if how.marks { c.out.push_str(mark_of(if names[k].kind == 8 || inside == false { std.sys.stat_mode(names[k].st).to_u32() } else { names[k].kind.to_u32() << 12 })) }
+            c.out.push_byte('\n')
+        }
+        return order
+    }
+    // Links, user, group and size, and how wide each column is.
+    let rows: Vec<[str; 4]> = []
+    let widths: [u64; 4] = [1, 0, 0, if how.people { 5 } else { 1 }]
+    let sum: u64 = 0
+    for k in order {
+        let st = names[k].st
+        let (user, group) = (std.sys.stat_uid(st), std.sys.stat_gid(st))
+        let row: [str; 4] = ["${std.sys.stat_nlink(st)}", person(mut people, user, false), person(mut people, group, true), if names[k].kind == 2 || names[k].kind == 6 { std.text.from_utf8_lossy(hex(std.sys.stat_rdev(st)).view_of()) } else if how.people { human(std.sys.stat_size(st).to_u64(), 1_024) } else { "${std.sys.stat_size(st)}" }]
+        if row[1] == "" { row[1] = "${user}" }
+        if row[2] == "" { row[2] = "${group}" }
+        for i in 0u64..4 { widths[i] = std.num.max(widths[i], row[i].len()) }
+        sum += std.sys.stat_blocks(st).to_u64()
+        rows.push(move row)
+    }
+    if inside { c.out.push_str("total ${sum}\n") }
+    let today = now().sec
+    for i in 0..order.len() {
+        let n = names[order[i]]
+        let path = if inside { within(folder, n.text.view_of()) } else { n.text.clone() }
+        c.out.push_str(mode_text(std.sys.stat_mode(n.st).to_u32()))
+        c.out.push_str(more_rights(path.view_of(), n.st))
+        c.out.push_byte(' ')
+        put_wide(mut c.out, rows[i][0], widths[0], true)
+        c.out.push_byte(' ')
+        put_wide(mut c.out, rows[i][1], widths[1] + 2, false)
+        put_wide(mut c.out, rows[i][2], widths[2] + 2, false)
+        put_wide(mut c.out, rows[i][3], widths[3], true)
+        // The time of day for the last half year, and the year for what is older, or not yet.
+        let t = std.sys.stat_mtime(n.st).sec
+        c.out.push_bytes(time_text(t, if t + 182 * 86_400 > today && t <= today { " %b %e %H:%M " } else { " %b %e  %Y " })?.view_of())
+        put_name(mut c.out, n.text.view_of(), how.screen)
+        if how.marks { c.out.push_str(mark_of(std.sys.stat_mode(n.st).to_u32())) }
+        if n.kind == 10 {
+            c.out.push_str(" -> ")
+            put_name(mut c.out, (link_text(HERE, path.view_of()) ?? std.bytes.Bytes.new()).view_of(), how.screen)
+        }
+        c.out.push_byte('\n')
+    }
+    order
+}
+
+priv fn hex(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_number(mut out, n, false, false, 16, Shape { sharp: true, plus: false, blank: false, left: false, zero: false, width: 0, exact: .None })
+    out
+}
+
+/// What stands behind the permissions: `@` for attributes, `+` for a list of further rights, `%` for a file that is only
+/// in the cloud. On Linux only `+` is known.
+priv fn more_rights(path: [u8], st: std.sys.CStat) -> str needs { Sys, std.os.Libc } {
+    let name = c_text(path)
+    if std.os.target() is .MacOs {
+        if far_away(st) { return "%" }
+        // 1 means the link itself.
+        if (Sys.sys_attributes(name.view_of(), 0, 0, 1) ?? 0) > 0 { return "@" }
+        let acl = Sys.sys_acl(name.view_of(), 0x100)
+        if acl == 0 { return " " }
+        let _ = Sys.sys_acl_free(acl)
+        return "+"
+    }
+    if std.os.target() is .Linux { for kind in ["system.posix_acl_access", "system.posix_acl_default"] { if (Sys.sys_attribute(name.view_of(), c_text(kind).view_of(), 0, 0) ?? 0) > 0 { return "+" } } }
+    " "
+}

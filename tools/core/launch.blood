@@ -1,0 +1,213 @@
+/// `which` finds commands, and `xargs` starts them.
+namespace core
+
+fn which(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "as", "", [])?
+    if g.rest.is_empty() { fail Refused { why: "which [-as] NAME..." } }
+    let folders: Vec<std.bytes.Bytes> = []
+    if std.os.env_bytes("PATH") is .Some(path) {
+        let at: u64 = 0
+        while at <= path.len() {
+            let end = std.bytes.find_byte(path.view_of(), at, path.len(), ':')
+            // An empty part means the folder at hand.
+            folders.push(own(if end == at { "." } else { path.view_range(at, end) }))
+            at = end + 1
+        }
+    }
+    for name in g.rest {
+        let found = false
+        let places: Vec<std.bytes.Bytes> = []
+        if std.bytes.find_byte(name.view_of(), 0, name.len(), '/') < name.len() { places.push(name.clone()) } else if name.len() > 0 {
+            for f in folders {
+                let p = own(f.view_of())
+                p.push_byte('/')
+                p.push_bytes(name.view_of())
+                places.push(move p)
+            }
+        }
+        for p in places {
+            if look(HERE, p.view_of(), 0).kind != .File || (try Sys.sys_access(HERE, c_text(p.view_of()).view_of(), 1, 0)) is .Err(_) { continue }
+            found = true
+            if !has(g, 's') {
+                c.out.push_bytes(p.view_of())
+                c.out.push_byte('\n')
+            }
+            if !has(g, 'a') { break }
+        }
+        if !found { c.status = 1 }
+    }
+}
+
+// `xargs`
+
+/// Takes a text apart into words, piece by piece, as `xargs` does: blanks part them, quotes and `\` keep blanks.
+///
+/// With `zeros` only a zero byte ends a word. With `rows` only a line end does, and blanks before a line are left out.
+pub struct Splitter { zeros: bool, rows: bool, quote: u8, escaped: bool, any: bool, word: std.bytes.Bytes }
+
+pub fn Splitter.new(zeros: bool, rows: bool) -> Splitter { Splitter { zeros, rows, quote: 0, escaped: false, any: false, word: std.bytes.Bytes.new() } }
+
+/// Takes one more byte. Answers whether it ended a word, which is then in `word` until `clear`.
+pub fn Splitter.next(mut s: Splitter, b: u8) -> bool fails { Refused } {
+    if s.zeros {
+        if b != 0 { s.word.push_byte(b) }
+        return b == 0 && s.word.len() > 0
+    }
+    if b == 0 { fail Refused { why: "a zero byte in the input; -0 is for that" } }
+    if s.escaped {
+        s.escaped = false
+        s.word.push_byte(b)
+        return false
+    }
+    if s.quote != 0 {
+        if b == '\n' { fail Refused { why: "unterminated quote" } }
+        if b == s.quote { s.quote = 0 } else { s.word.push_byte(b) }
+        return false
+    }
+    match b {
+        '"' | '\'' => s.quote = b
+        '\\' => s.escaped = true
+        '\n' => return s.any
+        ' ' | '\t' => {
+            if !s.rows { return s.any }
+            if s.any { s.word.push_byte(b) }
+            return false
+        }
+        _ => s.word.push_byte(b)
+    }
+    s.any = true
+    false
+}
+
+/// The input is at its end: whether a last word is left.
+pub fn Splitter.end(s: Splitter) -> bool fails { Refused } {
+    if s.quote != 0 { fail Refused { why: "unterminated quote" } }
+    if s.escaped { fail Refused { why: "a backslash at the end of the input" } }
+    if s.zeros { s.word.len() > 0 } else { s.any }
+}
+
+pub fn Splitter.clear(mut s: Splitter) {
+    s.word.clear()
+    s.any = false
+}
+
+/// `text` with `new` wherever `old` was.
+pub fn replaced(text: [u8], old: [u8], new: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let next = std.bytes.find(text, at, text.len(), old)
+        out.push_bytes(text[at..next])
+        if next == text.len() { break }
+        out.push_bytes(new)
+        at = next + old.len()
+    }
+    out
+}
+
+/// The commands `xargs` has running. `over` says that no more are to be started, and `status` how it ends.
+struct Runs { vars: Words, actions: std.bytes.Bytes, attr: std.bytes.Bytes, open: u64, most: u64, over: bool }
+
+/// Waits until at most `n` commands run.
+priv fn wait_for(mut c: Call, mut r: Runs, name: [u8], n: u64) needs { Sys, std.os.Libc } {
+    while r.open > n {
+        let status: i32 = 0
+        // An alarm or the like can wake it up early.
+        if Sys.sys_waitpid(-1, mut status, 0) < 0 { continue }
+        r.open -= 1
+        let (died, code) = (status & 0x7f, status >> 8 & 0xff)
+        if died == 0 && code == 0 { continue }
+        if c.status == 0 { c.status = 1 }
+        if (died != 0 || code == 255) && !r.over {
+            r.over = true
+            complain(mut c, name, if died != 0 { "ended by signal ${died}, so nothing more is started" } else { "ended with status 255, so nothing more is started" })
+        }
+    }
+}
+
+priv fn start(mut c: Call, mut r: Runs, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } {
+    wait_for(mut c, mut r, words[0].view_of(), r.most - 1)
+    if r.over { return }
+    let argv = c_words(words)
+    let pid: i32 = 0
+    let code = Sys.sys_spawnp(mut pid, c_text(words[0].view_of()).view_of(), Sys.sys_address(r.actions.view_of(), 0, 0), r.attr.view_of(), argv.at.view_of(), r.vars.at.view_of())
+    let _ = stay(argv)
+    if code != 0 {
+        r.over = true
+        not_started(mut c, words[0].view_of(), code)
+        return
+    }
+    r.open += 1
+}
+
+/// How many bytes the words of one command may take, with 8 for the place of each. Linux allows more in all, but not in
+/// one word.
+const ROOM: u64 = if std.os.linux() { 131_072 } else { 1_044_480 }
+
+fn xargs(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "0r", "nIP", [("null", '0'), ("no-run-if-empty", 'r'), ("max-args", 'n'), ("max-procs", 'P')])?
+    if g.rest.is_empty() { g.rest.push(own("echo")) }
+    let mark = value(g, 'I') ?? std.bytes.Bytes.new()
+    let rows = has(g, 'I')
+    if rows && mark.len() == 0 { fail Refused { why: "-I needs a text to replace" } }
+    if rows && has(g, 'n') { fail Refused { why: "-I takes one line at a time, so -n has no place beside it" } }
+    if rows && std.bytes.find(g.rest[0].view_of(), 0, g.rest[0].len(), mark.view_of()) < g.rest[0].len() { fail Refused { why: "-I replaces arguments, not the command itself" } }
+    // As on macOS, a command gets 5000 words at most.
+    let many: u64 = if value(g, 'n') is .Some(t) { whole(t.view_of())? } else { 5_000 }
+    if many == 0 { fail Refused { why: "-n needs at least 1" } }
+    let most: u64 = if value(g, 'P') is .Some(t) { whole(t.view_of())? } else { 1 }
+    let all = std.os.environ_bytes()
+    let fixed: u64 = 0
+    for w in g.rest { fixed += w.len() + 9 }
+    // macOS counts the environment, too.
+    if !std.os.linux() { for v in all { fixed += v.len() + 9 } }
+    let r = Runs { vars: c_words(all.view_of()), actions: std.bytes.Bytes.zeroed(512), attr: std.bytes.Bytes.zeroed(512), open: 0, most: if most == 0 { 256 } else { most }, over: false }
+    // Whoever started this may ignore the ends of children. The system would then tell nothing about them here, either.
+    let _ = Sys.sys_signal(SIG_CHILD, 0)
+    // The input is for `xargs` alone, so commands read from nothing.
+    let _ = Sys.sys_actions_new(mut r.actions.slice_mut(0, 512))
+    let _ = Sys.sys_actions_open(mut r.actions.slice_mut(0, 512), 0, c_text("/dev/null").view_of(), 0, 0)
+    let _ = Sys.sys_attr_new(mut r.attr.slice_mut(0, 512))
+    let s = Splitter.new(has(g, '0'), rows)
+    let line = g.rest.clone()
+    let size = fixed
+    let input = std.bytes.Bytes.with_capacity(BLOCK)
+    try {
+        while !r.over {
+            input.clear()
+            let got = take(0, mut input, BLOCK) catch { std.os.Errno { code } => fail Refused { why: "cannot read: ${reason(code)}" } }
+            // One round more after the last byte, for a word that nothing ends.
+            for i in 0..std.num.max<u64>(got, 1) {
+                if r.over || !(if got == 0 { s.end()? } else { s.next(input.byte(i))? }) { continue }
+                let more = s.word.len() + 9
+                if fixed + more > ROOM { fail Refused { why: "a word of ${s.word.len()} bytes is too long for a command" } }
+                if rows {
+                    let one = [replaced(w.view_of(), mark.view_of(), s.word.view_of()) for w in g.rest]
+                    start(mut c, mut r, one.view_of())
+                } else {
+                    if size + more > ROOM {
+                        start(mut c, mut r, line.view_of())
+                        line = g.rest.clone()
+                        size = fixed
+                    }
+                    line.push(own(s.word.view_of()))
+                    size += more
+                    if line.len() - g.rest.len() == many {
+                        start(mut c, mut r, line.view_of())
+                        line = g.rest.clone()
+                        size = fixed
+                    }
+                }
+                s.clear()
+            }
+            if got == 0 { break }
+        }
+        if !r.over && line.len() > g.rest.len() { start(mut c, mut r, line.view_of()) }
+    } catch { Refused { why } => {
+        say_error(c, why)
+        c.status = 1
+    } }
+    wait_for(mut c, mut r, g.rest[0].view_of(), 0)
+    let _ = stay(r.vars)
+    let _ = r.actions.len().black_box()
+}
