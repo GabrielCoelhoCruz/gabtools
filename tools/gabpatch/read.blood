@@ -1,5 +1,5 @@
 /// Reads a patch: which files it is about, and what it does to each.
-namespace patch
+namespace gabpatch
 
 pub struct Refused { why: str, status: u8 }
 

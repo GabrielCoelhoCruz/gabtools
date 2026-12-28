@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks `patch` and `dif` against each other, `git` and the system's own `patch`.
+"""Checks `gabpatch` and `dif` against each other, `git` and the system's own `patch`.
 
 Random texts are changed at random. A diff has to turn the old one into the new one, and back again with -R. Whatever
 is refused has to leave every file as it was, down to its time and permissions."""
@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent.parent/'bin'
-PATCH = str(Path(os.environ.get('PATCH') or BIN/'patch').resolve())
+PATCH = str(Path(os.environ.get('GABPATCH') or os.environ.get('PATCH') or BIN/'gabpatch').resolve())
 DIF = str(Path(os.environ.get('DIF') or BIN/'dif').resolve())
 SYSTEM = '/usr/bin/patch' if os.path.exists('/usr/bin/patch') else None
 ROUNDS = int(os.environ.get('ROUNDS', 150))
@@ -95,7 +95,7 @@ def many(seed, root):
     for way, have, want in ([], a, b), (['-R'], b, a):
         d = base/('back' if way else 'there'); d.mkdir(); fill(d, have); (base/'p').write_bytes(diff); before = stamps(d)
         q = run([PATCH, '--dry-run', *way, '-i', str(base/'p')], d); out.append((q.returncode == 0 and stamps(d) == before, 'git, dry run', way, seed, q.stderr))
-        q = run([PATCH, *way, '-p1', '--input', str(base/'p')], d); out.append((q.returncode == 0 and tree(d) == want, 'git', way, seed, q.stderr, q.stdout)); out.append((not list(d.rglob('.patch.*')), 'something is left over', seed))
+        q = run([PATCH, *way, '-p1', '--input', str(base/'p')], d); out.append((q.returncode == 0 and tree(d) == want, 'git', way, seed, q.stderr, q.stdout)); out.append((not list(d.rglob('.gabpatch.*')), 'something is left over', seed))
         # The second time nothing fits. The first file that doesn't must keep all others from being written.
         before = stamps(d); q = run([PATCH, *way], d, diff)
         if q.returncode: out.append((stamps(d) == before, 'refused, but something was written', seed, q.stderr))
@@ -144,7 +144,7 @@ def by_hand(root):
     big = b''.join(b'line %d\n' % i for i in range(200_000)); new = big.replace(b'line 77\n', b'').replace(b'line 199999\n', b'the end'); d = fresh(o=big, n=new, f=big); q = run([PATCH, 'f'], d, run([DIF, 'o', 'n'], d).stdout); check(q.returncode == 0 and (d/'f').read_bytes() == new, 'a large file', q.stderr)
 
 
-root = tempfile.mkdtemp(prefix='patch-check.')
+root = tempfile.mkdtemp(prefix='gabpatch-check.')
 try:
     # Nearly all the time goes into starting programs, so a few run side by side.
     with ThreadPoolExecutor(4) as pool:
