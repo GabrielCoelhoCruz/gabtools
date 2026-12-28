@@ -76,28 +76,33 @@ priv fn compare_texts(mut w: Answer, o: Asked, a: Side, b: Side, old: [u8], new:
         let (x, y) = (without_cr(old), without_cr(new))
         return compare_texts(mut w, o, a, b, x.view_of(), y.view_of(), nested, true)
     }
+    // A script for ed can't say that the last line has no end, so that is trouble even if nothing else is.
+    if o.style == .Ed && !o.count && !binary {
+        if is_open(old) { w.lose(called(o, a, false), "No newline at end of file\n") }
+        if is_open(new) { w.lose(called(o, b, true), "No newline at end of file\n") }
+    }
     let columns = o.style == .Side && !o.brief && !o.count
     if same && (!columns || binary) {
-        if o.say_same { say_differ(mut w, o, a, b, "Files ", " are identical\n") }
+        if o.say_same && w.status == 0 { say_differ(mut w, o, a, b, "Files ", " are identical\n") }
         return
     }
     if binary {
-        w.status = 1
+        w.status = std.num.max<u8>(w.status, 1)
         return say_differ(mut w, o, a, b, if o.brief { "Files " } else { "Binary files " }, " differ\n")
     }
     if o.brief && !o.folds() && !o.skips() {
-        w.status = 1
+        w.status = std.num.max<u8>(w.status, 1)
         return say_differ(mut w, o, a, b, "Files ", " differ\n")
     }
     // The usual case has a way of its own.
     let usual = !o.folds() && !o.skips() && !o.minimal && !o.color
     if o.count && usual {
-        w.status = 1
+        w.status = std.num.max<u8>(w.status, 1)
         w.out.push_str(count(old, new))
         return if nested { put_counted(mut w.out, o, a, b) }
     }
     if usual && o.style == .Unified && !o.functions && o.titles.is_empty() && !o.brief {
-        w.status = 1
+        w.status = std.num.max<u8>(w.status, 1)
         let text = plain_unified(o, a, b, old, new)
         if o.bare { text = without_blanks(text.view_of()) }
         // A large text isn't copied again.
@@ -109,15 +114,9 @@ priv fn compare_texts(mut w: Answer, o: Asked, a: Side, b: Side, old: [u8], new:
     }
     let c = changes_of(o, old, new)
     let differs = c.all.any { x => !x.idle }
-    w.status = if differs { 1 } else { 0 }
-    // A script for ed can't say that the last line has no end.
-    if o.style == .Ed && !o.brief && !o.count {
-        if is_open(old) { w.lose(called(o, a, false), "No newline at end of file\n") }
-        if is_open(new) { w.lose(called(o, b, true), "No newline at end of file\n") }
-        if !differs && w.status == 2 { return }
-    }
+    if differs { w.status = std.num.max<u8>(w.status, 1) }
     if !differs && !columns {
-        if o.say_same { say_differ(mut w, o, a, b, "Files ", " are identical\n") }
+        if o.say_same && w.status == 0 { say_differ(mut w, o, a, b, "Files ", " are identical\n") }
         return
     }
     if o.brief { return say_differ(mut w, o, a, b, "Files ", " differ\n") }

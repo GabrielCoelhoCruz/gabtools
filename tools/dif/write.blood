@@ -268,6 +268,20 @@ priv fn Columns.put(z: Columns, mut out: std.bytes.Bytes, line: [u8], left: u64)
     let (at, wrote) = (0u64, 0u64)
     let i: u64 = 0
     while i < line.len() {
+        // Most of a line is plain letters, and what lies beyond the column only matters if something goes back.
+        let run = i
+        while run < line.len() && line[run] >= ' ' && line[run] < 127 { run += 1 }
+        if run > i {
+            let fit = if at < z.half { std.num.min<u64>(run - i, z.half - at) } else { 0 }
+            if fit > 0 {
+                out.push_bytes(line[i..i + fit])
+                wrote = at + fit
+            }
+            at += run - i
+            i = run
+            if at > z.half && std.bytes.find_byte(line, i, line.len(), '\r') == line.len() && std.bytes.find_byte(line, i, line.len(), 8) == line.len() { return wrote }
+            continue
+        }
         let c = line[i]
         let size: u64 = 1
         if c == '\t' {
@@ -291,7 +305,7 @@ priv fn Columns.put(z: Columns, mut out: std.bytes.Bytes, line: [u8], left: u64)
                 }
             }
         } else {
-            let room: u64 = if c >= ' ' && c < 127 { 1 } else { 0 }
+            let room: u64 = 0
             // These take no room, but in a full column they would show.
             let shows = c == 11 || c == 12 || (c >= 128 && z.wide)
             if c >= 128 && z.wide {

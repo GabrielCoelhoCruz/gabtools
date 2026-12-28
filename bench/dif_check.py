@@ -151,15 +151,17 @@ def one(seed):
     # With -Z, GNU's forgets -E. Its manual doesn't say so, and here both count.
     if '-E' in folds and '-Z' in folds and not {'-w', '-b'} & set(folds): his = None
     if his and mine == his: out.append((True,))
-    elif his and apart: out.append((False, say, args, loc, apart_at(his, mine)))
+    # Where empty lines repeat there can be several, too.
+    elif his and apart and len(set(folded(a, args))) == len(folded(a, args)): out.append((False, say, args, loc, apart_at(his, mine)))
     elif his: out.append((mine[0] == his[0] or '-d' not in args and bool(skips), say, args, 'status', his[0], mine[0])); out.append((None, 'another diff that is as good'))
     if b'\0' in a + b: return out
     x, y = folded(a, args), folded(b, args)
     if not skips: out.append((mine[0] == (2 if kind == 'e' and x != y and not (a + b'\n').endswith(b'\n\n') and (a and a[-1:] != b'\n' or b and b[-1:] != b'\n') else int(x != y)) or kind == 'e', say, args, 'status by itself', mine[0]))
     # The same call as a patch, plain, so that nothing but the options about lines counts.
     way, front = r.choice([(['-u'], ['-u']), (['-U0'], ['-u']), (['-c'], ['-c']), (['--normal'], ['-n'])]); code, diff, _ = run([DIF, *way, *folds, '-a', '--label=f', '--label=f', 'old', 'new'], d)
-    # Apple's patch can't read a context diff that leaves out the side without changes, as GNU's do.
-    if code == 1 and not skips and (GNU_PATCH or way != ['-c']):
+    # A context diff leaves out a side without changes. Apple's patch can't read that, and none can if the lines around differ in
+    # what doesn't count.
+    if code == 1 and not skips and (way != ['-c'] or GNU_PATCH and not folds):
         (d/'f').write_bytes(a.replace(b'\r\n', b'\n') if '--strip-trailing-cr' in folds else a); c, o, e = run([PATCH, '-s', '-F0', '-N', *front, *(['--binary'] if GNU_PATCH else []), 'f'], d, diff); got = (d/'f').read_bytes()
         out.append((c == 0 and folded(got, folds) == y and (folds or got == b), say, 'patch', way, folds, c, o[:200], e[:200], diff[:300]))
     code, script, _ = run([DIF, '-n', '-d', *folds, '-a', 'old', 'new'], d); changed = 0; at = 0

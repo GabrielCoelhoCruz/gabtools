@@ -153,20 +153,28 @@ priv fn listed(o: Asked, s: Side, top: bool, mut w: Answer) -> Listed needs { st
     out
 }
 
-/// Whether a folder is one of those above it. Only a link on the way can do that.
-priv fn goes_round(path: [u8]) -> bool needs { std.os.Libc } {
+/// Whether a folder is one of those above it, up to the one that was named, whose path is `root` long. Only a link on the
+/// way can do that.
+priv fn goes_round(path: [u8], root: u64) -> bool needs { std.os.Libc } {
     let here = see(path, false)
     let to = path.len()
     while std.bytes.rfind_byte(path[0..to], '/') is .Some(slash) {
         to = slash
-        if to == 0 { break }
+        if to < root || to == 0 { break }
         if same_file(here, see(path[0..to], false)) { return true }
     }
     false
 }
 
+/// How long the path of a named folder is without the slashes at its end.
+priv fn length_of(s: Side) -> u64 {
+    let n = s.name.len()
+    while n > 0 && s.name.byte(n - 1) == '/' { n -= 1 }
+    n
+}
+
 /// Goes through two folders by the names in them.
-priv fn read_pair(o: Asked, p: Pair, top: bool) -> Vec<Item> needs { std.os.Libc } {
+priv fn read_pair(o: Asked, p: Pair, roots: (u64, u64), top: bool) -> Vec<Item> needs { std.os.Libc } {
     let w = Answer.new()
     let (l, r) = (listed(o, p.a, top, mut w), listed(o, p.b, top, mut w))
     // What is missing in a folder that can't be read isn't known.
@@ -202,7 +210,7 @@ priv fn read_pair(o: Asked, p: Pair, top: bool) -> Vec<Item> needs { std.os.Libc
             } else if (link || p.linked) && !o.links {
                 item = .Folders { pair: Pair { a: a.clone(), b: b.clone(), linked: true }, node: 0 }
                 // As long as one side still leads to something new, there is something to compare.
-                if (a.missing || goes_round(a.name.view_of())) && (b.missing || goes_round(b.name.view_of())) {
+                if (a.missing || goes_round(a.name.view_of(), roots.0)) && (b.missing || goes_round(b.name.view_of(), roots.1)) {
                     let lost = Answer.new()
                     lost.lose(if a.missing { b.name.view_of() } else { a.name.view_of() }, "recursive directory loop")
                     item = .Said { w: lost }
@@ -221,7 +229,8 @@ priv const FEW: u64 = 12
 priv const BATCH: u64 = 4_096
 
 fn compare_folders(o: Asked, top: Pair) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
-    let nodes: Vec<Vec<Item>> = [read_pair(o, top, true)]
+    let roots = (length_of(top.a), length_of(top.b))
+    let nodes: Vec<Vec<Item>> = [read_pair(o, top, roots, true)]
     let level: Vec<u64> = [0]
     while !level.is_empty() {
         let next: Vec<Pair> = []
@@ -233,7 +242,7 @@ fn compare_folders(o: Asked, top: Pair) -> u8 needs { std.sys.Fs, std.sys.Stdio,
             after.push(node)
             nodes[n][k] = .Folders { pair: kept, node }
         } } }
-        if next.len() < FEW { for p in next { nodes.push(read_pair(o, p, false)) } } else { nodes.append_move(std.tasks.par_map_dynamic(next, 4) { p => read_pair(o, p, false) }) }
+        if next.len() < FEW { for p in next { nodes.push(read_pair(o, p, roots, false)) } } else { nodes.append_move(std.tasks.par_map_dynamic(next, 4) { p => read_pair(o, p, roots, false) }) }
         level = move after
     }
     // The order of the names, folders with what is in them.
