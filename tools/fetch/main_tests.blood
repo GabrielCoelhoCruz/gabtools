@@ -116,3 +116,79 @@ test "a status from 400 on is no answer" {
     assert e.why == "the server answered 404. f wasn't written" && e.status == 1
     assert (try checked(500, "")).is_err()
 }
+
+/// The list of authorities for an address on Linux with these variables, among the files that are there.
+priv fn listed(url: str, more: Vec<str>, move env: std.sys.EnvMap) -> Roots needs { std.sys.Fs } fails { cli.Usage, Refused, std.sys.IoError, std.NotFound } {
+    let line = more.clone()
+    line.push(url.clone())
+    let r = provide { std.sys.Stdio.Null } { plan(read(line))? }
+    let .Some(c) = provide { std.sys.Env.Fixed(move env) } { roots(r, true)? } else { fail std.NotFound {} }
+    c
+}
+
+test "where each Linux keeps its authorities" {
+    let places: Vec<(str, str, str)> = [
+        ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/certs/4042bcee.0", "/etc/ssl/certs"),
+        ("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/directory-hash/4042bcee.0", "/etc/pki/ca-trust/extracted/pem/directory-hash"),
+        ("/etc/pki/tls/certs/ca-bundle.crt", "", ""), ("/etc/ssl/ca-bundle.pem", "", ""), ("/etc/ssl/cert.pem", "", ""),
+    ]
+    for p in places {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all(std.path.parent(p.0)?)?
+            std.sys.write_text(p.0, "x")?
+            if p.1 != "" {
+                std.sys.Fs.make_dir_all(std.path.parent(p.1)?)?
+                std.sys.write_text(p.1, "x")?
+            }
+            let c = listed("https://a", [], std.sys.EnvMap.empty())?
+            // The folder is quicker, and the file is there for what the folder doesn't know.
+            assert c.folder == p.2
+            assert (if p.2 == "" { c.file } else { c.spare }) == p.0
+            // For http nothing is read unless it leads to https, so there is no folder to look through.
+            assert listed("http://a", [], std.sys.EnvMap.empty())?.file == p.0
+        }
+    }
+}
+
+test "a request that can't start over takes the file at once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/ssl/certs")?
+        std.sys.write_text("/etc/ssl/certs/4042bcee.0", "x")?
+        assert listed("https://a", ["-L", "-d", "x"], std.sys.EnvMap.empty())?.folder == "/etc/ssl/certs"
+        std.sys.write_text("/etc/ssl/certs/ca-certificates.crt", "x")?
+        let calls: Vec<Vec<str>> = [["-L", "-d", "x"], ["-L", "-X", "DELETE"], ["-i"]]
+        for more in calls {
+            let c = listed("https://a", more, std.sys.EnvMap.empty())?
+            assert c.folder == "" && c.spare == "" && c.file == "/etc/ssl/certs/ca-certificates.crt"
+        }
+        assert listed("https://a", ["-d", "x"], std.sys.EnvMap.empty())?.folder == "/etc/ssl/certs"
+    }
+}
+
+test "without a list https is refused, and http isn't" {
+    provide { std.sys.MemFs } {
+        let status = try {
+            let _ = listed("https://a", [], std.sys.EnvMap.empty())?
+            0
+        } catch { Refused { status, .. } => status, _ => ? }
+        assert status == 77
+        let c = listed("http://a", [], std.sys.EnvMap.empty())?
+        assert c.file == "" && c.folder == "" && c.spare == ""
+    }
+}
+
+test "a list that is named counts alone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/ssl/certs")?
+        std.sys.write_text("/etc/ssl/certs/ca-certificates.crt", "x")?
+        let c = listed("https://a", [], std.sys.EnvMap.from([("SSL_CERT_FILE", "/mine")])?)?
+        assert c.file == "/mine" && c.folder == "" && c.spare == ""
+        let d = listed("https://a", [], std.sys.EnvMap.from([("SSL_CERT_DIR", "/ours")])?)?
+        assert d.file == "" && d.folder == "/ours" && d.spare == ""
+    }
+}
+
+test "names that openssl rehash gives" {
+    assert is_hash("4042bcee.0")
+    for no in ["4042bcee.1", "4042bcee", "ISRG_X1.pem", "4042BCEE.0", "4042bceeé", "", "ca-cert.0"] { assert !is_hash(no) }
+}

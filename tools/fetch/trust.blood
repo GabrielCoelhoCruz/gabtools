@@ -1,0 +1,50 @@
+/// Whose word counts for a certificate: where this machine keeps its list of authorities.
+///
+/// The system's libcurl on macOS knows that by itself. The one built in on Linux runs on any distribution, so it's told.
+namespace fetch
+
+/// A folder with a file for each authority, named by hash, and a file with all of them. Empty is none.
+pub struct Roots {
+    folder: str
+    file: str
+    /// The file to try if the folder doesn't know the authority, for somebody who added one to the file alone.
+    spare: str
+}
+
+/// One file with all of them, on Debian, Arch and Alpine, then Fedora and RHEL new and old, openSUSE, and a bare Alpine.
+priv const FILES: [str; 5] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"]
+priv const FOLDERS: [str; 2] = ["/etc/ssl/certs", "/etc/pki/ca-trust/extracted/pem/directory-hash"]
+
+/// Which list to check against. `.None` leaves it to libcurl. `SSL_CERT_FILE` and `SSL_CERT_DIR` count alone if given.
+pub fn roots(r: Request, linux: bool) -> Option<Roots> needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    if r.insecure { return .None }
+    let file = std.sys.Env.var_non_empty("SSL_CERT_FILE") ?? ""
+    let folder = std.sys.Env.var_non_empty("SSL_CERT_DIR") ?? ""
+    if file != "" || folder != "" { return .Some(Roots { folder, file, spare: "" }) }
+    if !linux { return .None }
+    for f in FILES { if file == "" && (std.sys.Fs.exists(f) ?? false) { file = f.clone() } }
+    // Reading a file with 150 authorities takes longer than all the rest. From a folder only the one that is needed is
+    // read. For http neither is, unless it leads to https.
+    if is_https(r.url) && (file == "" || repeatable(r)) {
+        for f in FOLDERS { if folder == "" && has_hashes(f) { folder = f.clone() } }
+    }
+    if folder != "" { return .Some(Roots { folder, file: "", spare: file }) }
+    if file == "" && is_https(r.url) { fail Refused { why: "no list of certificate authorities on this machine, so ${r.url} can't be checked. Install ca-certificates, or name a list in SSL_CERT_FILE", status: 77 } }
+    .Some(Roots { folder: "", file, spare: "" })
+}
+
+/// Whether the request can start over once a later server's certificate wasn't recognised, with nothing sent or printed twice.
+priv fn repeatable(r: Request) -> bool { !r.follow || (r.method.is_none() && r.body.is_none() && !r.include) }
+
+/// Whether a folder has files named as `openssl rehash` does, such as `4042bcee.0`.
+priv fn has_hashes(folder: str) -> bool needs { std.sys.Fs } {
+    let names = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => { return false } }
+    for e in names { if is_hash(e.name) { return true } }
+    false
+}
+
+pub fn is_hash(name: str) -> bool {
+    if name.len() != 10 || !name.ends_with(".0") { return false }
+    for i in 0..8 { if !((name.byte(i) >= '0' && name.byte(i) <= '9') || (name.byte(i) >= 'a' && name.byte(i) <= 'f')) { return false } }
+    true
+}

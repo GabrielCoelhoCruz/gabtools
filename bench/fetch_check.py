@@ -2,16 +2,19 @@
 """Checks `fetch` beside the system's curl, against servers of its own on this machine.
 
     FETCH=./bin/fetch python3 bench/fetch_check.py    OFFLINE=1 leaves out the real https servers, BENCH=1 adds times
+    CONTAINER=1 also changes this machine's certificates, names and DNS server, so only as root in a container to throw away
 
 Both make the same call, and have to print the same, end with the same status and send the server the same request.
 Where fetch differs on purpose, the check says how. A certificate that nobody vouches for has to be refused."""
-import gzip, http.server, json, os, random, shutil, socket, ssl, statistics, subprocess, sys, tempfile, threading, time
+import contextlib, gzip, http.server, json, os, random, select, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 FETCH = str(Path(os.environ.get('FETCH') or Path(__file__).resolve().parent.parent/'bin/fetch').resolve())
 CURL = os.environ.get('CURL') or '/usr/bin/curl'
 ENV = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')} | {'LC_ALL': 'C'}
+# Whether this is the static Linux build, which finds the list of authorities by itself.
+BUILT_IN = b'AWS-LC' in subprocess.run([FETCH, '--version'], capture_output=True).stdout
 BIG = random.Random(1).randbytes(1 << 20) * 64
 TEXT = b'one\ntwo\0\xff\n' * 50
 bad, n, lock = [], 0, threading.Lock()
@@ -59,23 +62,41 @@ class Server(http.server.BaseHTTPRequestHandler):
     do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = answer
 
 
+class Proxy(Server):
+    """Answers for any address itself, and passes CONNECT on to this machine's port of that number."""
+    def answer(self): self.rfile.read(int(self.headers.get('Content-Length') or 0)); self.reply(200, f'proxy {self.command} {self.path} {self.headers.get("Proxy-Authorization")}'.encode())
+    do_GET = do_POST = answer
+    def do_CONNECT(self):
+        self.server.tunnels.append(self.path); self.close_connection = True
+        with socket.create_connection(('127.0.0.1', int(self.path.rsplit(':', 1)[1]))) as up:
+            self.wfile.write(b'HTTP/1.1 200 OK\r\n\r\n'); ends = [self.connection, up]
+            while True:
+                for a in select.select(ends, [], [])[0]:
+                    data = a.recv(65536)
+                    if not data: return
+                    ends[a is self.connection].sendall(data)
+
+
 class Quiet(http.server.ThreadingHTTPServer):
     daemon_threads = True; request_queue_size = 128
     def handle_error(self, *_): pass
 
 
-def serve(context=None):
-    s = Quiet(('127.0.0.1', 0), Server)
+class Quiet6(Quiet): address_family = socket.AF_INET6
+
+
+def serve(context=None, kind=Quiet, at='127.0.0.1'):
+    s = kind((at, 0), Server)
     if context: s.socket = context.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=s.serve_forever, daemon=True).start(); return s.server_address[1]
 
 
-def run(tool, args, cwd=None, text=b''): return subprocess.run([tool, *args], cwd=cwd, input=text, capture_output=True, env=ENV, timeout=15)
+def run(tool, args, cwd=None, text=b'', env={}): return subprocess.run([tool, *args], cwd=cwd, input=text, capture_output=True, env=ENV | env, timeout=15)
 
 
-def both(*args, text=b'', status=None, curl=()):
+def both(*args, text=b'', status=None, curl=(), env={}):
     """The same call to both. `status` is what fetch ends with where it isn't curl's own, `curl` what only curl needs to be told."""
-    a, b = run(CURL, ['-sS', *curl, *args], text=text), run(FETCH, args, text=text)
+    a, b = run(CURL, ['-sS', *curl, *args], text=text, env=env), run(FETCH, args, text=text, env=env)
     check(a.stdout == b.stdout, 'output', args, a.stdout[:200], b.stdout[:200], b.stderr)
     check(b.returncode == (a.returncode if status is None else status), 'status', args, a.returncode, b.returncode, b.stderr)
     check((b.returncode == 0) == (b.stderr == b''), 'says why, and only then', args, b.returncode, b.stderr)
@@ -90,7 +111,8 @@ def main():
         port = serve(); H = f'http://127.0.0.1:{port}'; S = f'https://localhost:{serve(context)}'
         with socket.socket() as s: s.bind(('127.0.0.1', 0)); closed = f'http://127.0.0.1:{s.getsockname()[1]}'
         with ThreadPoolExecutor(8) as pool:
-            jobs = {f.__name__: pool.submit(f, H, S, closed, root) for f in (plain, sending, redirects, errors, files, stopping, trust, usage) + (() if os.environ.get('OFFLINE') else (public,))}
+            jobs = {f.__name__: pool.submit(f, H, S, closed, root) for f in (plain, sending, redirects, errors, files, stopping, trust, usage, certificates, versions, proxies, names) + (() if os.environ.get('OFFLINE') else (public,))}
+        if os.environ.get('CONTAINER'): jobs['container'] = ThreadPoolExecutor(1).submit(container, H, S, closed, root)
         for name, job in jobs.items(): check(not job.exception(), 'broke off', name, repr(job.exception()))
         if os.environ.get('BENCH'): bench(H)
     finally: shutil.rmtree(root)
@@ -180,6 +202,142 @@ def trust(H, S, closed, root):
     b = run(FETCH, ['-s', S + '/text']); check(b.returncode == 60 and b.stdout == b.stderr == b'', 'refuses it quietly', b)
 
 
+def sign(root, name, san, ca='ca', alone=False, expired=False):
+    """A key and a certificate, signed by `ca` or by itself."""
+    def openssl(*a): subprocess.run(['openssl', *a], check=True, capture_output=True, cwd=root)
+    (root/f'{name}.cnf').write_text(f'[req]\ndistinguished_name=n\nprompt=no\nx509_extensions=e\n[n]\nCN={name}\n[e]\n' + ('basicConstraints=critical,CA:TRUE\n' if san is None else f'subjectAltName={san}\n'))
+    if alone or san is None: openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-config', f'{name}.cnf', '-keyout', f'{name}.key', '-out', f'{name}.pem')
+    else:
+        openssl('req', '-newkey', 'rsa:2048', '-nodes', '-config', f'{name}.cnf', '-keyout', f'{name}.key', '-out', f'{name}.csr')
+        if expired:
+            (root/'db').write_text(''); (root/'serial').write_text('1234\n'); (root/'issue.cnf').write_text('[ca]\ndefault_ca=c\n[c]\ndatabase=db\nserial=serial\nnew_certs_dir=.\ndefault_md=sha256\npolicy=p\n[p]\ncommonName=supplied\n')
+            openssl('ca', '-batch', '-config', 'issue.cnf', '-cert', f'{ca}.pem', '-keyfile', f'{ca}.key', '-in', f'{name}.csr', '-startdate', '20260101000000Z', '-enddate', '20260201000000Z', '-extfile', f'{name}.cnf', '-extensions', 'e', '-out', f'{name}.pem', '-notext')
+        else: openssl('x509', '-req', '-in', f'{name}.csr', '-CA', f'{ca}.pem', '-CAkey', f'{ca}.key', '-set_serial', str(random.getrandbits(60)), '-days', '2', '-extfile', f'{name}.cnf', '-extensions', 'e', '-out', f'{name}.pem')
+
+
+def secure(root, name, **limits):
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(root/f'{name}.pem', root/f'{name}.key')
+    for k, v in limits.items(): c.set_ciphers(v) if k == 'ciphers' else setattr(c, k, v)
+    return serve(c)
+
+
+def certificates(H, S, closed, root):
+    d = root/'ca'; d.mkdir(); sign(d, 'ca', None); sign(d, 'other', None)
+    here = 'DNS:localhost,IP:127.0.0.1'
+    sign(d, 'good', here); sign(d, 'expired', here, expired=True); sign(d, 'elsewhere', 'DNS:example.com'); sign(d, 'alone', here, alone=True); sign(d, 'stranger', here, ca='other')
+    at = {n: f'https://localhost:{secure(d, n)}/text' for n in ('good', 'expired', 'elsewhere', 'alone', 'stranger')}
+    file, folder, empty = {'SSL_CERT_FILE': str(d/'ca.pem')}, d/'hashed', d/'empty'; folder.mkdir(); empty.mkdir()
+    name = subprocess.run(['openssl', 'x509', '-hash', '-noout', '-in', d/'ca.pem'], check=True, capture_output=True, text=True).stdout.strip(); shutil.copy(d/'ca.pem', folder/f'{name}.0')
+    ways = [file] + ([{'SSL_CERT_DIR': str(folder)}, {'SSL_CERT_DIR': str(folder), 'SSL_CERT_FILE': str(d/'other.pem')}] if BUILT_IN else [])
+    for env in ways:
+        b = run(FETCH, [at['good']], env=env); check(b.returncode == 0 and b.stdout == TEXT, 'an authority that is named', env, b)
+        b = run(FETCH, [at['good'].replace('localhost', '127.0.0.1')], env=env); check(b.returncode == 0 and b.stdout == TEXT, 'an address in the certificate', env, b)
+        b = run(FETCH, ['-L', f'{H}/to?302,{at["good"]}'], env=env); check(b.returncode == 0 and b.stdout == TEXT, 'from http to https', env, b)
+        for n in ('expired', 'elsewhere', 'alone') + (() if 'other' in str(env) else ('stranger',)):
+            for args in [at[n]], [f'{H}/to?302,{at[n]}'], ['-d', 'secret', at[n]]:
+                b = run(FETCH, args, env=env); check(b.returncode == 60 and b.stdout == b'' and b.stderr, 'refuses', n, args, env, b)
+            b = run(FETCH, ['-k', at[n]], env=env); check(b.returncode == 0 and b.stdout == TEXT, '-k', n, b)
+    # Without the name of an authority none of them is known, and a list that isn't there is no reason to go without.
+    for n in at: b = run(FETCH, [at[n]]); check(b.returncode == 60 and b.stdout == b'', 'refuses without a name', n, b)
+    (d/'noise').write_bytes(b'nothing\n')
+    for env in {'SSL_CERT_FILE': str(d/'gone')}, {'SSL_CERT_FILE': str(d/'noise')}, *([{'SSL_CERT_DIR': str(empty)}, {'SSL_CERT_DIR': str(d/'gone')}] if BUILT_IN else []):
+        b = run(FETCH, [at['good']], env=env); check(b.returncode in (60, 77) and b.stdout == b'' and b.stderr, 'refuses with a list that is no use', env, b)
+        b = run(FETCH, [H + '/text'], env=env); check(b.returncode == 0 and b.stdout == TEXT, 'http needs no list', env, b)
+    # A public server isn't vouched for by an authority of ours. On macOS the system's list counts too, as for its curl.
+    if not os.environ.get('OFFLINE') and sys.platform != 'darwin': b = run(FETCH, ['-m', '20', 'https://example.com'], env=file); check(b.returncode == 60 and b.stdout == b'', 'only the list that is named', b)
+
+
+def versions(H, S, closed, root):
+    d = root/'tls'; d.mkdir(); sign(d, 'ca', None); sign(d, 'good', 'DNS:localhost'); v = ssl.TLSVersion; env = {'SSL_CERT_FILE': str(d/'ca.pem')}
+    import warnings; warnings.simplefilter('ignore', DeprecationWarning)
+    for top, status in (v.TLSv1_1, 35), (v.TLSv1_2, 0), (v.TLSv1_3, 0):
+        port = secure(d, 'good', ciphers='DEFAULT:@SECLEVEL=0', minimum_version=top, maximum_version=top)
+        if status:
+            old = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); old.check_hostname = False; old.verify_mode = ssl.CERT_NONE; old.set_ciphers('DEFAULT:@SECLEVEL=0'); old.minimum_version = top
+            with contextlib.suppress(ssl.SSLError), socket.create_connection(('127.0.0.1', port)) as raw, old.wrap_socket(raw) as t: check(t.version() == 'TLSv1.1', 'the old server works', t.version())
+        for flags in [], ['-k']: b = run(FETCH, [*flags, f'https://localhost:{port}/text'], env=env); check((b.returncode, b.stdout) == (status, b'' if status else TEXT), 'TLS', top, flags, b)
+    b = run(FETCH, ['--version']); check(b.returncode == 0 and b.stdout.startswith(b'fetch ') and b'\nlibcurl/' in b.stdout, 'names its libraries', b); check(run(FETCH, ['-V']).stdout == b.stdout, '-V')
+    if BUILT_IN:
+        pins = dict(l.split()[0].split('=') for l in (Path(__file__).resolve().parent.parent/'linux/fetch/libs.sh').read_text().splitlines() if l.startswith(('CURL=', 'AWSLC=', 'ZLIB=')))
+        check(b.stdout.decode().split()[2:] == [f'libcurl/{pins["CURL"]}', f'AWS-LC/{pins["AWSLC"]}', f'zlib/{pins["ZLIB"]}'], 'the versions that linux/fetch/libs.sh names, and nothing else', b.stdout, pins)
+
+
+def proxies(H, S, closed, root):
+    s = Quiet(('127.0.0.1', 0), Proxy); s.tunnels = []; threading.Thread(target=s.serve_forever, daemon=True).start(); P = f'http://127.0.0.1:{s.server_address[1]}'
+    port = S.rsplit(':', 1)[1]; far = 'http://far.invalid/x'
+    b = both(far, env={'http_proxy': P}); check(b.stdout == b'proxy GET http://far.invalid/x None', 'http_proxy', b)
+    b = both('-d', 'a', far, env={'http_proxy': P.replace('//', '//me:word@')}); check(b'Basic bWU6d29yZA==' in b.stdout, 'a login for the proxy', b)
+    both(far, env={'all_proxy': P}); both(far, env={'ALL_PROXY': P}); both(far, env={'HTTP_PROXY': P}); both(far, env={'https_proxy': P})
+    for skip in '127.0.0.1', '*', 'far.invalid,127.0.0.1': b = both(H + '/text', env={'http_proxy': P, 'no_proxy': skip}); check(b.stdout == TEXT, 'no_proxy', skip, b)
+    both(H + '/text', env={'http_proxy': P, 'NO_PROXY': '127.0.0.1'}); b = both(H + '/text', env={'http_proxy': P, 'no_proxy': 'far.invalid'}); check(b.stdout.startswith(b'proxy'), 'not in no_proxy', b)
+    for env in {'https_proxy': P}, {'HTTPS_PROXY': P}:
+        b = both('-k', S + '/text', env=env); check(b.stdout == TEXT and s.tunnels[-1:] == [f'localhost:{port}'], 'https_proxy', b, s.tunnels)
+        b = both(S + '/text', env=env); check(b.returncode == 60 and b.stdout == b'', 'checks the certificate behind a proxy', b)
+    n = len(s.tunnels); both('-k', S + '/text', env={'https_proxy': P, 'no_proxy': 'localhost'}); check(len(s.tunnels) == n, 'no_proxy for https', s.tunnels)
+    both(far, env={'http_proxy': closed})
+
+
+def names(H, S, closed, root):
+    check(run(FETCH, [H.replace('127.0.0.1', 'localhost') + '/text']).stdout == TEXT, 'localhost')
+    try: port = serve(kind=Quiet6, at='::1')
+    except OSError: return
+    b = both(f'http://[::1]:{port}/text'); check(b.stdout == TEXT, 'IPv6', b)
+
+
+class Dns(threading.Thread):
+    """A DNS server on 127.0.0.1:53 with a few names. An answer with many addresses is cut short over UDP, as it has to be."""
+    def __init__(self):
+        super().__init__(daemon=True); self.asked = []; self.udp = socket.socket(type=socket.SOCK_DGRAM); self.udp.bind(('127.0.0.1', 53)); self.tcp = socket.create_server(('127.0.0.1', 53))
+        threading.Thread(target=self.streams, daemon=True).start(); self.start()
+
+    def answer(self, q, how):
+        at, name = 12, []
+        while q[at]: name.append(q[at + 1:at + 1 + q[at]].decode()); at += q[at] + 1
+        kind = struct.unpack('>H', q[at + 1:at + 3])[0]; name = '.'.join(name); self.asked.append((name, kind, how))
+        have = {('plain.test', 1): ['127.0.0.1'], ('six.test', 28): ['::1'], ('short.lan.test', 1): ['127.0.0.1'], ('many.test', 1): ['127.0.0.1'] * 200}
+        found = have.get((name, kind), []); known = any(n == name for n, _ in have); cut = how == 'udp' and len(found) > 20
+        body = b'' if cut else b''.join(b'\xc0\x0c' + struct.pack('>HHIH', kind, 1, 60, len(a)) + a for a in (socket.inet_pton(socket.AF_INET6 if kind == 28 else socket.AF_INET, x) for x in found))
+        return q[:2] + struct.pack('>HHHHH', 0x8180 | (0x200 if cut else 0) | (0 if known else 3), 1, 0 if cut else len(found), 0, 0) + q[12:at + 5] + body
+
+    def run(self):
+        while True:
+            q, who = self.udp.recvfrom(4096)
+            if b'silent' not in q: self.udp.sendto(self.answer(q, 'udp'), who)
+
+    def streams(self):
+        while True:
+            c, _ = self.tcp.accept()
+            with contextlib.suppress(Exception), c:
+                c.settimeout(3); n = struct.unpack('>H', c.recv(2, socket.MSG_WAITALL))[0]; a = self.answer(c.recv(n, socket.MSG_WAITALL), 'tcp'); c.sendall(struct.pack('>H', len(a)) + a); c.recv(1)
+
+
+def container(H, S, closed, root):
+    """What only changing the machine can show. Runs after the rest."""
+    port = H.rsplit(':', 1)[1]; d = root/'machine'; d.mkdir(); sign(d, 'ca', None); sign(d, 'good', 'DNS:localhost'); good = f'https://localhost:{secure(d, "good")}'
+    certs, bundle = Path('/etc/ssl/certs'), Path('/etc/ssl/certs/ca-certificates.crt'); dns = Dns(); old = Path('/etc/resolv.conf').read_text(); hosts = Path('/etc/hosts').read_text()
+    Path('/etc/resolv.conf').write_text('nameserver 127.0.0.1\nsearch nothing.test lan.test\n'); Path('/etc/hosts').write_text(hosts + '127.0.0.1 only-in-hosts\n')
+    for name in 'plain.test', 'only-in-hosts', 'short', 'many.test':
+        b = run(FETCH, [f'http://{name}:{port}/text']); check(b.returncode == 0 and b.stdout == TEXT, 'finds', name, b, dns.asked[-6:])
+    check(('many.test', 1, 'tcp') in dns.asked, 'a large answer comes over TCP', dns.asked)
+    with contextlib.suppress(OSError):
+        six = serve(kind=Quiet6, at='::1'); b = run(FETCH, [f'http://six.test:{six}/text']); check(b.returncode == 0 and b.stdout == TEXT, 'a name with only an IPv6 address', b)
+    b = run(FETCH, [f'http://missing.test:{port}/']); check(b.returncode == 6, 'a name that nobody has', b)
+    t = time.time(); b = run(FETCH, ['-m', '1', f'http://silent.test:{port}/']); took = time.time() - t; check(b.returncode == 28 and .9 < took < 2, 'stops in time for a DNS server that says nothing', b, took)
+    Path('/etc/resolv.conf').write_text(old); Path('/etc/hosts').write_text(hosts)
+    if not bundle.exists() or not BUILT_IN: return
+    whole = bundle.read_bytes(); b = run(FETCH, [good + '/text']); check(b.returncode == 60 and b.stdout == b'', 'an authority of ours is unknown', b)
+    bundle.write_bytes(whole + (d/'ca.pem').read_bytes())
+    for args, sent in (['-d', 'a=b', '-L', good + '/echo'], b'"a=b"'), (['-i', good + '/text'], TEXT), (['-L', '-i', f'{H}/to?302,{good}/text'], TEXT), (['-m', '9', good + '/text'], TEXT):
+        b = run(FETCH, args); check(b.returncode == 0 and b.stdout.count(sent) == 1, 'an authority that is only in the file', args, b)
+    b = run(FETCH, [f'{good}/to?302,{H}/text']); check(b.returncode == 1 and TEXT not in b.stdout, 'no way back to http', b)
+    bundle.write_bytes(whole); name = subprocess.run(['openssl', 'x509', '-hash', '-noout', '-in', d/'ca.pem'], check=True, capture_output=True, text=True).stdout.strip()
+    (certs/f'{name}.0').write_bytes((d/'ca.pem').read_bytes()); b = run(FETCH, [good + '/text']); check(b.returncode == 0 and b.stdout == TEXT, 'an authority in the folder', b); (certs/f'{name}.0').unlink()
+    away = '/etc/ssl/away'; shutil.move(certs, away)
+    b = run(FETCH, [good + '/text']); check(b.returncode == 77 and b.stdout == b'' and b'SSL_CERT_FILE' in b.stderr, 'no list, no connection', b)
+    b = run(FETCH, ['-L', f'{H}/to?302,{good}/text']); check(b.returncode == 60 and b.stdout == b'', 'no list, and a redirect to https', b)
+    check(run(FETCH, [H + '/text']).stdout == TEXT, 'http without a list'); check(run(FETCH, ['-k', good + '/text']).stdout == TEXT, '-k without a list'); shutil.move(away, certs)
+
+
 def usage(H, S, closed, root):
     for a in ([], ['--nope', H], ['-Z', H], ['--proxy', 'x', H], [H, H], ['file:///etc/passwd'], ['ftp://127.0.0.1'], ['localhost'], ['-X', 'BREW', H], ['-X'], ['-m', 'soon', H], ['-m', '-1', H], ['-H', 'bad', H], ['-H', 'a: b\nc: d', H], ['-I', '-d', 'x', H], ['-s', '-m', 'x', H]):
         b = run(FETCH, a); check(b.returncode == 2 and b.stdout == b'' and b.stderr, 'refuses', a, b)
@@ -188,7 +346,7 @@ def usage(H, S, closed, root):
 
 def public(H, S, closed, root):
     b = both('https://example.com'); check(b.returncode == 0 and b'Example Domain' in b.stdout, 'a real server', b)
-    a, b = (run(t, ['-sI', 'https://example.com']).stdout.split(b'\r\n')[0] for t in (CURL, FETCH)); check(a == b and b'200' in b, 'the version of HTTP', a, b)
+    b = run(FETCH, ['-sI', 'https://example.com']).stdout.split(b'\r\n')[0]; check(b.split()[:2] == [b'HTTP/2' if b'nghttp2' in run(FETCH, ['--version']).stdout else b'HTTP/1.1', b'200'], 'the version of HTTP', b)
     for name in 'expired', 'wrong.host', 'self-signed', 'untrusted-root':
         b = run(FETCH, ['-m', '20', f'https://{name}.badssl.com/']); check(b.returncode == 60 and b.stdout == b'', 'refuses', name, b)
 

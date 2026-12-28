@@ -1,7 +1,7 @@
 /// `fetch`: gets a page or file over http or https, with curl's everyday options.
 ///
-/// The system's libcurl does the talking, so the encryption is LibreSSL's on macOS and mostly OpenSSL's on Linux, and
-/// certificates are checked against the system's list.
+/// libcurl does the talking: on macOS the system's, with LibreSSL, and on Linux one that `linux/fetch` builds in, with
+/// AWS-LC. Certificates are checked against the system's list.
 namespace fetch
 
 @derive(cli.Command)
@@ -41,10 +41,14 @@ pub struct Args {
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let quiet = false
     try {
-        let args = cli.parse_versioned<Args>("fetch", "fetch 0.2.0", std.os.args())?
+        let line = std.os.args()
+        // The libraries have security fixes of their own, so their versions belong here.
+        let version = if line.contains("--version") || line.contains("-V") { provide { Curl } { "fetch 0.3.0\n${libraries()}" } } else { "fetch 0.3.0" }
+        let args = cli.parse_versioned<Args>("fetch", version, line)?
         quiet = args.silent && !args.show_error
         let request = plan(args)?
-        provide { Curl, std.os.Libc } { run(request, args.output)? }
+        let trusted = roots(request, std.os.linux())?
+        provide { Curl, std.os.Libc } { run(request, args.output, trusted)? }
         0
     } catch {
         Refused { why, status } => {

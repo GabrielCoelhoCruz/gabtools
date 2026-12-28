@@ -1,4 +1,4 @@
-/// The request itself, by the system's libcurl.
+/// The request itself, by libcurl: the system's, or on Linux the one that `linux/fetch` builds in.
 namespace fetch
 
 /// Addresses in C's memory are plain numbers here: of the transfer, a list of headers, a `FILE`.
@@ -11,10 +11,14 @@ pub extern service Curl {
     fn set_text(transfer: u64, option: i32, ...@ptr value: [u8]) -> i32 = "curl_easy_setopt";
     fn set_address(transfer: u64, option: i32, ...value: u64) -> i32 = "curl_easy_setopt";
     fn ask(transfer: u64, what: i32, ...mut value: i64) -> i32 = "curl_easy_getinfo";
+    /// The versions of libcurl and of what it was built with, in C's memory for good.
+    fn version() -> u64 = "curl_version";
+    fn length(text: u64) -> u64 = "strlen";
     fn append(list: u64, @ptr line: [u8]) -> u64 = "curl_slist_append";
     fn free_list(list: u64) = "curl_slist_free_all";
 
     fn stream(fd: i32, @ptr mode: [u8]) -> u64 = "fdopen";
+    fn buffer(stream: u64, room: u64, mode: i32, size: u64) -> i32 = "setvbuf";
     fn flush(stream: u64) -> i32 = "fflush";
     fn allocate(count: u64, size: u64) -> u64 = "calloc";
     fn free(address: u64) = "free";
@@ -30,35 +34,48 @@ const ERROR_BUFFER: i32 = 10_010
 const USER_AGENT: i32 = 10_018
 const HTTP_HEADER: i32 = 10_023
 const CUSTOM_REQUEST: i32 = 10_036
+const SSL_VERSION: i32 = 32
 const HEADER: i32 = 42
 const NO_BODY: i32 = 44
 const FAIL_ON_ERROR: i32 = 45
 const FOLLOW_LOCATION: i32 = 52
 const VERIFY_PEER: i32 = 64
 const MAX_REDIRECTS: i32 = 68
+const BUFFER_SIZE: i32 = 98
 const VERIFY_HOST: i32 = 81
+const CA_FILE: i32 = 10_065
+const CA_FOLDER: i32 = 10_097
 const ACCEPT_ENCODING: i32 = 10_102
 const POST_FIELD_SIZE: i32 = 30_120
 const TIMEOUT_MS: i32 = 155
+const QUICK_EXIT: i32 = 322
 const COPY_POST_FIELDS: i32 = 10_165
 const PROTOCOLS: i32 = 181
 const REDIRECT_PROTOCOLS: i32 = 182
 const RESPONSE_CODE: i32 = 0x20_0002
+const VERIFY_RESULT: i32 = 0x20_000D
+const TOTAL_TIME: i32 = 0x60_0032
 
 const HTTP: i64 = 1
 const HTTPS: i64 = 2
+const TLS_1_2: i64 = 6
+/// How much libcurl reads at a time, and how much of a reply gathers before it's written to a file. libcurl's 16 KB and
+/// C's 1 to 8 KB make thousands of calls of a large reply.
+const PIECE: i64 = 262_144
+const STORE: u64 = 262_144
 
 const UNSUPPORTED_PROTOCOL: i32 = 1
 const WRITE_ERROR: i32 = 23
+const BAD_CERTIFICATE: i32 = 60
 const ERROR_SIZE: u64 = 256
 
 const IGNORE: u64 = 1
 
 /// Sends the request and puts the reply where it belongs.
-pub fn run(r: Request, output: str) needs { Curl, std.sys.Fs, std.os.Libc } fails { Refused, Quiet, std.sys.IoError } {
+pub fn run(r: Request, output: str, roots: Option<Roots>) needs { Curl, std.sys.Fs, std.os.Libc } fails { Refused, Quiet, std.sys.IoError } {
     // A reader that leaves early is then an error to end with, as in curl, whoever writes at that moment.
     let _ = Curl.on_signal(std.os.SIGPIPE, IGNORE)
-    if output == "-" { return checked(transfer(r, 1)?, "")? }
+    if output == "-" { return checked(transfer(r, 1, false, roots)?, "")? }
     // A link stays a link, and what it leads to is replaced.
     let path = std.sys.Fs.resolve(output)?
     let old: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { kind, path: p } => if kind is .NotFound { .None } else { fail std.sys.IoError { kind, path: p.clone() } } }
@@ -68,11 +85,11 @@ pub fn run(r: Request, output: str) needs { Curl, std.sys.Fs, std.os.Libc } fail
         if !(s.kind is .File) {
             let fd = std.sys.Fs.open(path, .WriteOnly)?
             defer std.sys.Fs.close_quiet(move fd)
-            return checked(transfer(r, fd.borrow().raw_fd())?, "")?
+            return checked(transfer(r, fd.borrow().raw_fd(), false, roots)?, "")?
         }
     }
     let file = std.sys.AtomicFile.create(path, 0o666)?
-    try { fill(r, file.borrow_fd().raw_fd(), old, output)? } catch {
+    try { fill(r, file.borrow_fd().raw_fd(), old, output, roots)? } catch {
         e => {
             file.abort()
             fail e
@@ -82,20 +99,25 @@ pub fn run(r: Request, output: str) needs { Curl, std.sys.Fs, std.os.Libc } fail
 }
 
 /// Writes the reply to the new file that is to take the place of the old one, if there is one.
-priv fn fill(r: Request, fd: i32, old: Option<std.sys.Stat>, output: str) needs { Curl, std.os.Libc } fails { Refused, Quiet } {
+priv fn fill(r: Request, fd: i32, old: Option<std.sys.Stat>, output: str, roots: Option<Roots>) needs { Curl, std.os.Libc } fails { Refused, Quiet } {
     if old is .Some(s) { std.os.fchmod(fd, s.mode.to_u32() & 0o777) catch { std.os.Errno { .. } => { fail Refused { why: "cannot give the new ${output} the permissions of the old", status: 1 } } } }
-    checked(transfer(r, fd)?, if old is .Some(_) { ". ${output} is as it was" } else { ". ${output} wasn't written" })?
+    checked(transfer(r, fd, true, roots)?, if old is .Some(_) { ". ${output} is as it was" } else { ". ${output} wasn't written" })?
 }
 
 /// Fails for a status that means there is no answer to what was asked.
 pub fn checked(status: i64, but: str) fails { Refused } { if status >= 400 { fail Refused { why: "the server answered ${status}${but}", status: 1 } } }
 
 /// Writes the reply to an open file as it comes. Returns the status of the last answer.
-priv fn transfer(r: Request, fd: i32) -> i64 needs { Curl } fails { Refused, Quiet } {
+priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64 needs { Curl } fails { Refused, Quiet } {
     let t = Curl.start()
     let out = Curl.stream(fd, "w\0")
     let error = Curl.allocate(ERROR_SIZE, 1)
     if t == 0 || out == 0 || error == 0 { fail Refused { why: "libcurl doesn't start", status: 1 } }
+    // Only for a file. What goes to a program or a screen should be there soon.
+    if gather {
+        let room = Curl.allocate(STORE, 1)
+        if room != 0 { let _ = Curl.buffer(out, room, 0, STORE) }
+    }
     let headers: u64 = 0
     defer {
         Curl.finish(t)
@@ -115,7 +137,12 @@ priv fn transfer(r: Request, fd: i32) -> i64 needs { Curl } fails { Refused, Qui
     // libcurl checks both by itself. 2 is the strict way to compare the server's name.
     good = good && Curl.set(t, VERIFY_PEER, if r.insecure { 0 } else { 1 }) == 0
     good = good && Curl.set(t, VERIFY_HOST, if r.insecure { 0 } else { 2 }) == 0
-    good = good && Curl.set_text(t, USER_AGENT, "fetch/0.2.0\0") == 0
+    good = good && Curl.set_text(t, USER_AGENT, "fetch/0.3.0\0") == 0
+    // Out of time means out of time, even while a DNS server still owes an answer. A libcurl from before 2023 waits for it.
+    let _ = Curl.set(t, QUICK_EXIT, 1)
+    good = good && Curl.set(t, SSL_VERSION, TLS_1_2) == 0
+    good = good && Curl.set(t, BUFFER_SIZE, PIECE) == 0
+    if roots is .Some(c) { good = good && trust(t, c.folder, c.file) }
     // Nothing between the quotes stands for all that libcurl can unpack.
     if r.compressed { good = good && Curl.set_text(t, ACCEPT_ENCODING, "\0") == 0 }
     if r.body is .Some(b) {
@@ -134,6 +161,10 @@ priv fn transfer(r: Request, fd: i32) -> i64 needs { Curl } fails { Refused, Qui
     if !good { fail Refused { why: "this libcurl doesn't know an option that fetch needs", status: 1 } }
 
     let code = Curl.perform(t)
+    if code == BAD_CERTIFICATE && roots is .Some(c) {
+        // Nothing was sent to that server. A certificate that is wrong in another way stays refused.
+        if c.spare != "" && unknown_issuer(t) && time_left(t, r.limit) && trust(t, "", c.spare) { code = Curl.perform(t) }
+    }
     let flushed = Curl.flush(out) == 0
     if code == WRITE_ERROR || (code == 0 && !flushed) {
         if reader_left(fd) { fail Quiet { status: WRITE_ERROR.to_u8() } }
@@ -144,6 +175,36 @@ priv fn transfer(r: Request, fd: i32) -> i64 needs { Curl } fails { Refused, Qui
     let status: i64 = 0
     let _ = Curl.ask(t, RESPONSE_CODE, mut status)
     status
+}
+
+/// Sets the list of authorities to check against, and no other.
+priv fn trust(t: u64, folder: str, file: str) -> bool needs { Curl } {
+    (if file == "" { Curl.set_address(t, CA_FILE, 0) } else { Curl.set_text(t, CA_FILE, "${file}\0") }) == 0
+        && (if folder == "" { Curl.set_address(t, CA_FOLDER, 0) } else { Curl.set_text(t, CA_FOLDER, "${folder}\0") }) == 0
+}
+
+/// Whether the certificate was refused only because nobody on the list signed it. The numbers are OpenSSL's.
+priv fn unknown_issuer(t: u64) -> bool needs { Curl } {
+    let why: i64 = 0
+    Curl.ask(t, VERIFY_RESULT, mut why) == 0 && why >= 18 && why <= 21
+}
+
+/// Takes the time that is gone from the limit. False if none is left.
+priv fn time_left(t: u64, limit: i64) -> bool needs { Curl } {
+    if limit == 0 { return true }
+    let gone: i64 = 0
+    if Curl.ask(t, TOTAL_TIME, mut gone) != 0 { return false }
+    let left = limit - gone / 1000
+    left > 0 && Curl.set(t, TIMEOUT_MS, left) == 0
+}
+
+/// The versions of libcurl and of the libraries in it, as `libcurl/8.24.0 AWS-LC/5.19.0 zlib/1.4`.
+pub fn libraries() -> str needs { Curl } {
+    let n = Curl.length(Curl.version())
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..n { text.push_byte(0) }
+    let _ = Curl.copy(mut text.slice_mut(0, n), Curl.version(), n)
+    std.text.from_utf8_lossy(text.view_of())
 }
 
 /// What libcurl wrote about the error.
