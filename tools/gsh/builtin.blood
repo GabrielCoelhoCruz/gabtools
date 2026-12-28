@@ -956,11 +956,11 @@ priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec
             while end > at && is_blank(d[end - 1..end]) && parts_at(sh, d, plain, end - 1) { end -= 1 }
         }
         // Those in front of one that is no name have their values by then.
-        if !is_target(argv[k]) {
+        if k > from && !is_simple(argv[k]) && !is_target(argv[k]) {
             complain(mut sh, fds, "read: `${argv[k]}` is no name")
             return false
         }
-        if argv[k].ends_with("]") { let _ = put_named(mut sh, code, argv[k], text_of(d[at..end]), fds)? } else {
+        if argv[k].byte(argv[k].len() - 1) == ']' { let _ = put_named(mut sh, code, argv[k], text_of(d[at..end]), fds)? } else {
             let slot = slot_now(mut sh, argv[k])
             put_text(mut sh, slot, text_of(d[at..end]), fds)?
         }

@@ -94,6 +94,14 @@ priv fn put_ref(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { Worl
     sh.vars[at].text = text
 }
 
+/// Whether it is a plain name, told quickly.
+@inline
+priv fn is_simple(d: [u8]) -> bool {
+    if d.is_empty() || is_digit(d[0]) { return false }
+    for c in d { if !is_in(NAMES, c) { return false } }
+    true
+}
+
 priv fn is_target(text: str) -> bool {
     let end = std.bytes.find_byte(text, 0, text.len(), '[')
     is_whole_name(text[0..end]) && (end == text.len() || (text.ends_with("]") && end + 2 < text.len()))
