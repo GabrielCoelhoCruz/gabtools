@@ -262,6 +262,14 @@ pub fn Walk.run<T: std.Portable>(w: Walk, work: |u64| -> T from {}) -> Vec<T> ne
 pub fn Walk.worker(w: Walk) -> Worker {
     let me = Worker.new()
     me.alone = !w.helped.load(.Acquire)
+    if !me.alone {
+        // Lists that grow leave their old places behind, and each new page of memory costs as much as several system
+        // calls. Room that isn't used costs nothing.
+        me.raw.reserve(1_024)
+        me.files.reserve(1_024)
+        me.names.reserve(32_768)
+        me.mine.reserve(256)
+    }
     me
 }
 
@@ -425,7 +433,7 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
 }
 
 /// How much the system is asked for at once of what a folder holds. Few hold more.
-priv const LISTED: u64 = 32_768
+priv const LISTED: u64 = 16_384
 
 /// The files and folders in `dir`, and which ignore files are among them if it is asked for.
 priv fn list(dir: std.os.DirFd, mut me: Worker, dots: bool, sizes: bool) -> walk.DirMeta needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {

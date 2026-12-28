@@ -118,8 +118,9 @@ pub fn names(roots: Vec<str>, pattern: str, all: bool) -> Option<(Vec<std.bytes.
     let w = tree.Walk.new(roots, tree.Options { all })
     let shares = w.run() { _i =>
         let me = w.worker()
-        let mine = Share { text: std.bytes.Bytes.new(), count: 0, runs: [], folders: [] }
-        let entries: Vec<Entry> = []
+        // As much as a worker finds in a middling tree. What isn't used costs nothing, growing does.
+        let mine = Share { text: std.bytes.Bytes.with_capacity(65_536), count: 0, runs: Vec.with_capacity<Run>(512), folders: Vec.with_capacity<Place>(256) }
+        let entries: Vec<Entry> = Vec.with_capacity<Entry>(1_024)
         while w.next(mut me) { mine.add(me, pattern, mut entries) }
         mine
     }
