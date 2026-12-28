@@ -41,6 +41,8 @@ priv fn said(script: str) -> str needs { std.sys.Env, World } {
     fit(mut sh)
     let .Ok(list) = read else { return "refused" }
     let text = try capture(mut sh, p.code, list, TERMINAL)
+    // A shell keeps this pipe until it ends.
+    no_peek(mut sh)
     if text is .Ok(t) { t } else { "stopped" }
 }
 

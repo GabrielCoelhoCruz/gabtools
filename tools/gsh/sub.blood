@@ -20,10 +20,11 @@ priv fn start_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, outer: 
         if !holds && sh.alive.write >= 0 { let _ = Os.close(sh.alive.write) }
         let _ = Os.close(if out { ends.write } else { ends.read })
         become_child(mut sh)
+        for h in mut sh.open { h.apart += 1 }
         sh.alone = false
         let looked = sh.looked || sh.quiet
         sh.looked = false
-        for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
+        deafen(mut sh, true)
         if out { fds.read = ends.read } else { fds.write = ends.write }
         let done: Result<(), Stop> = if !out && only_file(list) { try copy_file(mut sh, code, list, fds) } else { try run_list(mut sh, code, list, fds, looked) }
         end_child(mut sh, code, done, fds)

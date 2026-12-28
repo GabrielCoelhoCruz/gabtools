@@ -21,7 +21,7 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
             !answer(mut sh, code, of[0], fds)?
         }
         .One { op, word } => {
-            let text = expand_one(mut sh, code, word, fds)?
+            let text = expand_asked(mut sh, code, word, fds)?
             if sh.traced { trace_test(mut sh, "${op} ${if text == "" { "''" } else { text.clone() }}", fds) }
             if op == "-v" { return is_set(mut sh, code, text, fds)? }
             if op == "-o" { return option_on(sh, text) }
@@ -29,7 +29,7 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
             about(sh, op, own_file(sh, op, text, fds))
         }
         .Two { left, op, right, grouped } => {
-            let x = expand_one(mut sh, code, left, fds)?
+            let x = expand_asked(mut sh, code, left, fds)?
             if op == "=~" {
                 let pattern = expand_regex(mut sh, code, right, fds)?
                 if sh.traced { trace_test(mut sh, "${if x == "" { "''" } else { x.clone() }} =~ ${if pattern == "" { "''" } else { pattern.clone() }}", fds) }
@@ -40,7 +40,7 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
                 let hit = fits(mut sh, code, right, x, grouped, fds)?
                 return hit == (op != "!=")
             }
-            let y = expand_one(mut sh, code, right, fds)?
+            let y = expand_asked(mut sh, code, right, fds)?
             if sh.traced { trace_test(mut sh, "${if x == "" { "''" } else { x.clone() }} ${op} ${if y == "" { "''" } else { y.clone() }}", fds) }
             if number_test(op) is .Some(c) {
                 sh.lacking = true
@@ -84,7 +84,7 @@ priv fn trace_pattern(mut sh: Shell, code: Code, x: str, op: str, right: Word, f
             .Run { quoted, .. } => quoted
             _ => false
         }
-        let f = Fields { done: [], plain: "", pattern: "", special: true, open: false, split: false, patterns: true, spaced: false, inner: false, loose: 0 }
+        let f = Fields { done: [], plain: "", pattern: "", special: true, open: false, split: false, patterns: true, spaced: false, inner: false, asked: true, loose: 0 }
         expand_part(mut sh, code, part, mut f, fds)?
         pattern.push(f.pattern)
         if quoted { for c in f.plain.chars() {
@@ -111,16 +111,15 @@ priv fn between(x: str, op: str, y: str) -> bool needs { World } {
 
 /// The name under which the process has the shell's own files, such as /dev/stdin. What the shell keeps in memory looks like a
 /// pipe, which `about` knows by this name.
-priv fn own_file(sh: Shell, op: str, text: str, fds: Fds) -> str {
+priv fn own_file(sh: Shell, op: str, text: str, fds: Fds) -> str needs { World } {
     if op == "-t" {
         let n = whole(text) ?? -1
         for h in sh.open { if h.n.to_i64() == n { return "${h.fd}" } }
-        return if n < 0 || n > 2 { text.clone() } else { "${if n == 0 { fds.read } else if n == 1 { fds.write } else { fds.errors }}" }
+        return if n < 0 || n > 2 { text.clone() } else { "${file_of(sh, fds, n.to_i32())}" }
     }
-    if !text.starts_with("/dev/") || op == "-n" || op == "-z" || op == "<" || op == ">" { return text.clone() }
+    if !(text.starts_with("/dev/") || text.starts_with("/proc/self/")) || op == "-n" || op == "-z" || op == "<" || op == ">" { return text.clone() }
     let .Some(n) = sub_number(text) else { return text.clone() }
-    if n > 2 { return text.clone() }
-    let fd = if n == 0 { fds.read } else if n == 1 { fds.write } else { fds.errors }
+    let fd = file_of(sh, fds, n)
     if fd == MEMORY || fd == HERE || (fd >= 0 && fd == sh.spill) { "gsh:pipe" } else { "/dev/fd/${fd}" }
 }
 
@@ -190,13 +189,17 @@ priv fn owned(path: str, op: str) -> bool needs { World } {
 /// `-v name` or `-v name[x]`.
 priv fn is_set(mut sh: Shell, code: Code, text: str, fds: Fds) -> bool needs { World } fails { Stop } {
     let end = std.bytes.find_byte(text, 0, text.len(), '[')
+    if text != "" && is_digit(text.byte(0)) && whole(text) is .Some(n) { return n.to_u64() < sh.args.len() }
     if !is_whole_name(text[0..end]) || (end < text.len() && !text.ends_with("]")) { return false }
     let named = slot_now(mut sh, text[0..end])
     wake(mut sh, named)
     let slot = real(mut sh, named)
+    // A reference to one element doesn't count.
+    if sh.vars[slot].kind == .Ref { return false }
     if end == text.len() { return read_now(mut sh, slot, fds)? is .Some(_) }
-    if text.ends_with("[@]") || text.ends_with("[*]") { return elements(sh, slot, false).len() > 0 }
-    let spot = spot_seen(mut sh, code, slot, late_subscript(mut sh, text[end + 1..text.len() - 1]), fds)?
+    // In a table @ is a key like any other.
+    if (text.ends_with("[@]") || text.ends_with("[*]")) && sh.vars[slot].kind != .Table { return elements(sh, slot, false).len() > 0 }
+    let spot = spot_seen(mut sh, code, slot, late_sub(mut sh, text[0..end], text[end + 1..text.len() - 1]), fds)?
     if spot is .Some(at) { read_spot(sh, slot, at) is .Some(_) } else { false }
 }
 
@@ -210,6 +213,12 @@ priv fn late_subscript(mut sh: Shell, text: str) -> Subscript {
     let sub = subscript_of(g, mut sh.names)
     fit(mut sh)
     sub
+}
+
+/// The same for the element of a named variable, where signs such as $$ mean something too.
+priv fn late_sub(mut sh: Shell, name: str, text: str) -> Subscript {
+    if text.contains("$$") || text.contains("\"") || text.contains("'") || text.contains("`") || text.contains("\\") { if (try late_set(mut sh, "${name}[${text}]=")) is .Ok(.Some(s)) && s.sub.len() > 0 { return s.sub[0].clone() } }
+    late_subscript(mut sh, text)
 }
 
 /// A pattern behind =~ as C keeps it.

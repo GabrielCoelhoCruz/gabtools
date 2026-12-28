@@ -10,7 +10,7 @@ gsh FILE [ARGUMENT]...
 gsh -n FILE                only say whether it could run this
 gsh                        commands from standard input, one line at a time in a terminal
 
-Knows: programs, pipes and |&, && || ! ; &  > >> >| < <> 2> 2>&1 &> &>> << <<- <<<, files 0 to 99 and {name}>
+Knows: programs, pipes and |&, && || ! ; &  > >> >| < <> 2> 2>&1 &> &>> << <<- <<<, files with numbers and {name}>
        'quotes' "quotes" $'quotes' \ ` `  functions, if, case, while, until, for, for (( )), select, time, coproc
        { }, ( ), (( )), [[ ]] with patterns and =~, $NAME, lists and tables, $(commands), $((sums)), {a,b} {1..9}
        ${NAME} with :- - := = :? ? :+ + # ## % %% / // ^ ^^ , ,, :from:count @Q and the like, ${#NAME}, ${!NAME}, ${!NAM*}
@@ -21,7 +21,7 @@ Knows: programs, pipes and |&, && || ! ; &  > >> >| < <> 2> 2>&1 &> &>> << <<- <
        traps for signals, EXIT, ERR, DEBUG and RETURN, set -x and the other letters but k, t and v
        $RANDOM, $SECONDS, $BASHPID, $FUNCNAME, $BASH_SOURCE, $BASH_LINENO, $BASH_COMMAND, $PIPESTATUS and the like
 Refuses before it runs anything: expanding aliases, compgen -F -C -G -o, complete, bind, enable, history, fc, help, suspend, logout,
-       /dev/tcp, /dev/udp, files from 100 on, set -k -t -v, declare -t -I
+       /dev/tcp, /dev/udp, set -k -t -v, declare -t -I
        What eval and source run is read at that moment: if there is something in it that gsh doesn't know, none of it runs
        and the script ends with 2
 "#
@@ -46,11 +46,17 @@ priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, World } {
             continue
         }
         if k == "LC_ALL" && (v == "C" || v == "POSIX") { sh.bytewise = true }
-        if k == "SHELLOPTS" || k == "BASHOPTS" { continue }
+        if k == "SHELLOPTS" || k == "BASHOPTS" {
+            // `main` turns them on. They are passed on as well.
+            sh.vars[slot_now(mut sh, k)].exported = true
+            continue
+        }
         preset(mut sh, slot_now(mut sh, k), v)
         sh.vars[sh.names.index_of_str_opt(k) ?? 0].exported = true
     }
     preset(mut sh, IFS, " \t\n")
+    if sh.vars[PATH].kind == .Unset { preset(mut sh, PATH, "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") }
+    sh.vars[PATH].marks |= WATCHED
     preset(mut sh, OPTIND, "1")
     // The way here through links stays, if it leads here.
     if read_slot(sh, PWD) is .Some(way) && way.starts_with("/") && way != sh.folder && !way.contains("/.") && same_file(way, sh.folder) { sh.folder = way }
@@ -61,7 +67,14 @@ priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, World } {
     sh.vars[level].exported = true
     preset(mut sh, slot_now(mut sh, "PS4"), "+ ")
     sh.vars[OLDPWD].exported = true
-    if !std.os.linux() { for a in sh.args { if sub_number(a) is .Some(n) && n > 2 && n < 200 && !sh.kept.contains(n) && Os.dup2(n, n) >= 0 { sh.kept.push(n) } } }
+    // The shell itself has to hear of its processes, whoever started it.
+    let child: i32 = if std.os.linux() { 17 } else { 20 }
+    if std.sys.ProcSys.signal(child, 0) == 1 {
+        sh.childless = true
+        sh.asked |= bit(child)
+        sh.deaf |= bit(child)
+    }
+    if !std.os.linux() { for a in sh.args { if sub_number(a) is .Some(n) && n > 2 && n < 1024 && !sh.kept.contains(n) && Os.dup2(n, n) >= 0 { sh.kept.push(n) } } }
     sh
 }
 
@@ -95,6 +108,17 @@ priv fn run_script(mut sh: Shell, from: u64) -> bool needs { World } {
     let .Err(.Exit { code }) = done else { return false }
     sh.status = code
     true
+}
+
+/// The name this program was started under.
+priv fn own_name() -> str needs { World } {
+    if !std.os.linux() { return "gsh" }
+    let fd = std.os.Libc.open("/proc/self/cmdline", std.os.O_CLOEXEC, 0) ?? -1
+    if fd < 0 { return "gsh" }
+    let b = std.bytes.Bytes.zeroed(4096)
+    let n = std.num.max(Os.read(fd, mut b.slice_mut(0, 4096)), 0).to_u64()
+    let _ = Os.close(fd)
+    text_of(b.view_range(0, std.bytes.find_byte(b.view_of(), 0, n, 0)))
 }
 
 /// The last things a shell does. It leaves at once: nobody needs its memory piece by piece.
@@ -158,6 +182,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         return 0
     }
     let s = start_words(words)
+    // What the shell that started this one had turned on, if it exported that.
+    let given = std.mem.replace(mut s.set, ["set"])
+    for name in (std.sys.Env.var("SHELLOPTS") ?? "").split(":") { if long_letter(name) is .Some(c) && c > 1 {
+        s.set.push("-o")
+        s.set.push(name.clone())
+    } }
+    for x in given[1..] { s.set.push(x.clone()) }
+    for name in (std.sys.Env.var("BASHOPTS") ?? "").split(":") { if shopt_place(name) is .Some(_) { s.shopts.push((true, name.clone())) } }
     let rest: Vec<str> = words[s.from..].to_vec()
     let sets = set_words(s.set)
     let wrong: Option<str> = if s.wrong is .Some(w) { .Some("${w}: no such option, see gsh --help") } else if sets.wrong is .Some(w) { .Some(w) } else if sets.unknown is .Some(w) { .Some(w) } else if s.command && rest.is_empty() { .Some("-c needs a text to run") } else { .None }
@@ -174,7 +206,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         let args: Vec<str> = ["gsh"]
         if s.command {
             script = std.bytes.of_str(rest[0])
-            if rest.len() > 1 { args = rest[1..].to_vec() }
+            args = if rest.len() > 1 { rest[1..].to_vec() } else { [own_name()] }
         } else {
             let text = std.bytes.Bytes.new()
             let done: Option<bool> = try {
@@ -216,14 +248,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             return 2
         }
         // Under the name sh it is a POSIX shell.
-        let own = std.sys.Env.arg(0) ?? ""
+        let own = own_name()
         if own == "sh" || own.ends_with("/sh") || own == "-sh" { turn(mut sh, 'o', true) }
         sh.inline = s.command
+        if s.command { aim_whole(mut sh, TERMINAL) }
         sh.from_input = from_input
         if from_input { sh.files = ["main"] } else if !s.command {
             sh.files = [rest[0].clone()]
             sh.rooted = true
         }
+        sh.inline_end = sh.src.len()
         let from: u64 = 0
         if sh.visited {
             // Their text stays in front of the script's.

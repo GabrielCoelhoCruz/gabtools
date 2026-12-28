@@ -65,9 +65,9 @@ priv fn tell(mut sh: Shell) {
         lines.push("${sh.running[i].line}")
     }
     // Outside of functions there are no names, not even of a file for `source`.
-    if sh.calls == 0 { names = [] }
+    if sh.calls == 0 && !sh.named { names = [] }
     if sh.rooted {
-        if names.len() > 0 { names.push("main") }
+        if names.len() > 0 || sh.named { names.push("main") }
         files.push(sh.files[0].clone())
         lines.push("0")
     }
@@ -145,7 +145,8 @@ priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, 
                 _ => done?
             }
             if over {
-                sh.status = 1
+                sh.status = if sh.line_status > 0 { sh.line_status } else { 1 }
+                sh.line_status = 0
                 sh.atoms.clear()
                 sh.deep = 0
                 sh.looked = false
@@ -171,6 +172,7 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
         fit(mut sh)
         complain(mut sh, fds, "${name}: line ${e.line}: ${e.why}. None of it was run")
         sh.status = 2
+        sh.fault = 2
         // Without a part that bash has, what comes next can't be trusted.
         if !e.wrong { fail Stop.Exit { code: 2 } }
         return ()
@@ -178,6 +180,12 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
     supply(mut sh, from)
     sh.nest += LATE_NEST
     if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
+    let aims = sh.aims
+    if name != "trap" {
+        if aims.text is .None { sh.aims.text = .Some(fds) }
+        if aims.first is .None { sh.aims.first = .Some(fds) }
+        sh.aims.behind = if name != "eval" { .None } else if aims.inner is .Some(x) && x == fds { aims.around } else { .Some(fds) }
+    }
     let quiet = sh.quiet
     sh.quiet = quiet || tested
     let nest = sh.nest
@@ -195,6 +203,7 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
         sh.apart += 1
     }
     let done = try run_rest(mut sh, from, line, functions, fds, tested, false)
+    sh.aims = aims
     sh.tail = tail
     sh.own_from = own_from
     if outside {
@@ -251,6 +260,7 @@ priv fn run_looked_at(mut sh: Shell, text: [u8], name: str, line: u64, file: u64
 priv fn has_option(mut sh: Shell, argv: Vec<str>, fds: Fds) -> bool needs { World } {
     if argv.len() < 2 || !argv[1].starts_with("-") || argv[1] == "-" || argv[1] == "--" { return false }
     complain(mut sh, fds, "${argv[0]}: ${argv[1]}: no such option")
+    sh.fault = 1
     sh.status = 2
     true
 }
@@ -336,6 +346,7 @@ priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Wo
     if sh.tells { tell(mut sh) }
     sh.at_line = called
     if own {
+        std.mem.swap(mut args[0], mut sh.args[0])
         if !sh.replaced || sh.calls > 0 { sh.args = move args }
         sh.replaced = false
     }
@@ -351,7 +362,8 @@ priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Wo
 /// The file that `source` means: a name without / is looked for in PATH first.
 priv fn find_text(sh: Shell, name: str) -> str needs { World } {
     if name.contains("/") { return name.clone() }
-    for dir in (read_slot(sh, PATH) ?? "/usr/bin:/bin").split(":") {
+    if !shopt_on(sh, "sourcepath") { return name.clone() }
+    for dir in (read_slot(sh, PATH) ?? "").split(":") {
         let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
         if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && !(s.kind is .Dir) && about(sh, "-r", full) { return full }
     }
@@ -360,6 +372,7 @@ priv fn find_text(sh: Shell, name: str) -> str needs { World } {
 
 /// The number of the open file in /dev/fd/N, /dev/stdin and the like.
 priv fn sub_number(path: str) -> Option<i32> {
+    if path.starts_with("/proc/self/fd/") { return sub_number("/dev/fd/${path[14..]}") }
     if !path.starts_with("/dev/") { return .None }
     if path == "/dev/stdin" { return .Some(0) }
     if path == "/dev/stdout" { return .Some(1) }
@@ -374,9 +387,11 @@ priv fn read_text(mut sh: Shell, path: str, fds: Fds) -> Result<Vec<u8>, str> ne
     // The shell's own input may be another one than the process has.
     let open = sub_number(path) ?? -1
     let fd = open
-    if open == 0 {
+    if open >= 0 {
         settle(mut sh)
-        fd = fds.read
+        fd = file_of(sh, fds, open)
+        if fd == HERE { return .Ok(std.bytes.Bytes.into_vec(rest_of(mut sh, fd))) }
+        if fd < 0 { return .Err(not_opened(2)) }
     } else if open < 0 {
         fd = try { std.os.Libc.open(path, std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { code } => return .Err(not_opened(code)) }
     }

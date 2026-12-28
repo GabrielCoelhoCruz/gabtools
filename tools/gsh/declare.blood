@@ -35,13 +35,17 @@ priv fn shaped_more(mut sh: Shell, slot: u64, old: str, more: str, fds: Fds) -> 
 
 // Names that stand for others: declare -n. Their kind is .Ref and their text the other name, which can have a [ ] behind it.
 
+/// How many references are followed before they count as leading back to each other.
+const MOST_REFS: u64 = 64
+
 /// The variable a name means in the end. One that leads back to itself means itself.
 priv fn meant(mut sh: Shell, slot: u64) -> u64 {
     let at = slot
-    for _i in 0..8 {
+    for _i in 0..MOST_REFS {
         if sh.vars[at].kind != .Ref || sh.vars[at].text == "" { return at }
         let end = std.bytes.find_byte(sh.vars[at].text, 0, sh.vars[at].text.len(), '[')
-        if !is_whole_name(sh.vars[at].text[0..end]) { return at }
+        let plain = open_name(sh.vars[at].text[0..end].clone())
+        if !is_whole_name(plain) { return at }
         let name = sh.vars[at].text[0..end].clone()
         let next = slot_now(mut sh, name)
         if end < sh.vars[at].text.len() || next == at { return at }
@@ -72,6 +76,7 @@ priv fn read_ref(mut sh: Shell, slot: u64, fds: Fds) -> Option<str> needs { Worl
     if sh.vars[at].kind != .Ref {
         if sh.vars[at].kind == .Unset { wake(mut sh, at) }
         if sh.vars[at].kind == .Live {
+            if LIVE[sh.vars[at].n.to_u64()] == "BASHPID" { part(mut sh, fds)? }
             refresh(mut sh, at)
             sh.vars[at].said = true
         }
@@ -85,6 +90,10 @@ priv fn put_ref(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { Worl
     let at = meant(mut sh, slot)
     if sh.vars[at].kind != .Ref { return put_text(mut sh, at, text, fds)? }
     if meant_place(mut sh, slot, fds)? is .Some((to, spot)) { return put_spot(mut sh, to, spot, text, false, fds)? }
+    if sh.vars[at].text != "" {
+        complain(mut sh, fds, "${name_of(sh, slot)}: a reference that leads back to itself")
+        fail .Denied
+    }
     // One without a target takes its first value for it.
     if !is_target(text) {
         complain(mut sh, fds, "`${text}` is no name for a reference")
@@ -197,7 +206,7 @@ priv fn shown_var(sh: Shell, slot: u64) -> str {
         .Unset => "${head}\n"
         .List => if v.bare && v.items.cells.is_empty() { "${head}\n" } else { "${head}=${shown_list(sh, slot)}\n" }
         .Table => if v.bare && v.table[0].len() == 0 { "${head}\n" } else { "${head}=${shown_list(sh, slot)}\n" }
-        .Ref => if v.text == "" { "${head}\n" } else { "${head}=${double_quoted(v.text)}\n" }
+        .Ref => if v.text == "" { "${head}\n" } else { "${head}=${double_quoted(open_name(v.text))}\n" }
         _ => "${head}=${double_quoted(read_slot(sh, slot) ?? "")}\n"
     }
 }
@@ -219,7 +228,7 @@ priv fn all_vars(sh: Shell) -> str {
         let kind = sh.vars[i].kind
         if kind == .Unset || (kind == .Live && !sh.vars[i].said && known(HIDDEN, sh.names.keys_view()[i])) { continue }
         if kind == .Ref {
-            if sh.vars[i].text != "" { out.push("${name_of(sh, i)}=${plain_quoted(sh.vars[i].text)}\n") }
+            if sh.vars[i].text != "" { out.push("${name_of(sh, i)}=${plain_quoted(open_name(sh.vars[i].text))}\n") }
             continue
         }
         out.push("${name_of(sh, i)}=${if kind == .List || kind == .Table { shown_list(sh, i) } else if read_slot(sh, i) == .Some("") { "" } else { plain_quoted(read_slot(sh, i) ?? "") }}\n")
@@ -301,6 +310,7 @@ priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<
                 if leading {
                     let w = wants(how, texts)
                     if w.wrong is .Some(why) {
+                        sh.fault = 1
                         complain(mut sh, fds, "${named(how)}: ${why}")
                         sh.status = 2
                         return ()
@@ -472,6 +482,7 @@ priv fn declare_functions(mut sh: Shell, how: Builtin, on: str, ready: Vec<(Opti
     let names: Vec<str> = []
     for (_set, name) in ready { names.push(name.clone()) }
     let all = names.is_empty()
+    if !all && (how == .Export || how == .Readonly || on.contains("x") || on.contains("r")) { part(mut sh, fds)? }
     if all { names = sorted_functions(sh) }
     for name in names {
         let slot = slot_now(mut sh, name)
@@ -561,9 +572,12 @@ priv fn declare_one(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
             let outer = sh.locals[i].var.clone()
             outer.function = mine.function
             sh.vars[slot] = outer
+            let journal = sh.journal.len()
             let done = try declare_now(mut sh, code, how, on, off, slot, set, value, add, fds)
             if sh.level > sh.base { sh.redone.push((i, sh.locals[i].var.clone())) }
             sh.locals[i].var = sh.vars[slot].clone()
+            // What the subshell puts back is in `redone`.
+            sh.journal.truncate(journal)
             sh.vars[slot] = mine
             return done?
         }
@@ -579,7 +593,10 @@ priv fn declare_now(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
     let hides = local && !is_local(sh, slot)
     if sh.vars[slot].fixed && ((changes && !hides) || (hides && sh.locals.len() == 0) || (hides && !fixed_outside(sh, slot))) {
         if off.contains("r") || gives || changes || hides {
-            if how == .Declare || how == .Local { complain(mut sh, fds, "${name_of(sh, slot)} is read-only") } else { report(mut sh, fds, "${name_of(sh, slot)} is read-only")? }
+            if how == .Declare || how == .Local { complain(mut sh, fds, "${name_of(sh, slot)} is read-only") } else {
+                sh.fault = 2
+                report(mut sh, fds, "${name_of(sh, slot)} is read-only")?
+            }
             return false
         }
     }
@@ -618,8 +635,9 @@ priv fn declare_now(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
     }
     if sh.vars[slot].temp && !(sh.vars[slot].said && is_local(sh, slot)) && (sh.calls > 0 || sh.locals.len() > sh.own_from) && (how == .Export || how == .Readonly || on.contains("x") || on.contains("r")) { keep(mut sh, slot) }
     touch(mut sh, slot)
+    if how == .Export && sh.vars[slot].kind == .Unset && is_live(name_of(sh, slot)) { wake(mut sh, slot) }
     sh.vars[slot].said = true
-    if sh.exports && !on.contains("a") && !on.contains("A") && !(whole_list is .Some(_)) && sh.vars[slot].kind != .List && sh.vars[slot].kind != .Table {
+    if sh.exports && (gives || !local) && !on.contains("a") && !on.contains("A") && !(whole_list is .Some(_)) && sh.vars[slot].kind != .List && sh.vars[slot].kind != .Table {
         sh.vars[slot].exported = true
         sh.env_old = true
     }
@@ -652,9 +670,10 @@ priv fn declare_now(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
             }
         }
         open_var(mut sh, slot, fds)?
+        let empty = kind != .Unset && local && !hides
         sh.vars[slot].kind = .Table
         sh.vars[slot].table = [Map.new()]
-        sh.vars[slot].bare = !gives
+        sh.vars[slot].bare = !gives && !empty
     } else if on.contains("a") && kind != .List && (gives || how != .Readonly) {
         if kind == .Table {
             complain(mut sh, fds, "${name_of(sh, slot)}: a table can't become a list")
@@ -662,7 +681,11 @@ priv fn declare_now(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
         }
         open_var(mut sh, slot, fds)?
         sh.vars[slot].bare = !gives && kind == .Unset
-        make_list(mut sh, slot)
+        // As in bash, a text in a function's own variable is gone then.
+        if local && !hides && !gives && (kind == .Text || kind == .Number) {
+            sh.vars[slot].kind = .List
+            sh.vars[slot].items = new_list()
+        } else { make_list(mut sh, slot) }
     }
     if texts is .Some(items) { assign_list(mut sh, code, slot, false, items, fds)? } else if whole_list is .Some(s) {
         s.slot = slot
@@ -717,10 +740,25 @@ priv fn declare_ref(mut sh: Shell, slot: u64, value: Option<str>, on: str, fds: 
         complain(mut sh, fds, "${name}: a reference to itself")
         return false
     }
-    // In a function it means the variable of that name further out, which this shell can't tell apart.
+    // In a function it means the variable of that name outside of all functions. That one gets a place of its own until the function ends.
     if target == name || target.starts_with("${name}[") {
-        complain(mut sh, fds, "a reference `${name}` to another `${name}` isn't supported")
-        fail Stop.Exit { code: 2 }
+        let i: u64 = 1
+        while i <= sh.locals.len() && sh.locals[i - 1].slot != slot { i += 1 }
+        if i > sh.locals.len() {
+            complain(mut sh, fds, "${name}: a reference to itself")
+            return false
+        }
+        let hidden = if sh.locals[i - 1].moved > 0 { sh.names.keys_view()[sh.locals[i - 1].moved - 1].clone() } else { "${name}\u{1}${i}" }
+        let place = slot_now(mut sh, hidden)
+        if sh.locals[i - 1].moved == 0 {
+            if sh.locals[i - 1].var.level != sh.level {
+                sh.journal.push(Aside { slot, var: sh.locals[i - 1].var.clone() })
+                sh.locals[i - 1].var.level = sh.level
+            }
+            sh.vars[place] = std.mem.replace(mut sh.locals[i - 1].var, new_var())
+            sh.locals[i - 1].moved = place + 1
+        }
+        target = "${hidden}${target[name.len()..]}"
     }
     open_var(mut sh, slot, fds)?
     sh.vars[slot].kind = .Ref

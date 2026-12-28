@@ -72,13 +72,12 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "
 - `look` counts matching lines, leaves out binary files, and follows `.gitignore`. `-a` searches everything but binary files.
 - `tally` compares whole lines. `uniq` stops at a zero byte.
 - `core` refuses options it doesn't know. `bench/core_check.py` makes random calls beside the macOS tools. `cut` and `uniq` end a last line that the file leaves open, as GNU's do.
-- `gsh` runs scripts for bash 5.2. It refuses what it doesn't know before it runs anything: expanding aliases, `compgen` with `-F`, `-C`, `-G` or `-o`, `complete`, `bind`, `enable`, `history`, `/dev/tcp`, files from number 100 on, `set -k`, `-t` and `-v`. Text that only exists while the script runs, for `eval` or in a file for `source`, is checked at that moment: if something in it isn't known, none of it runs and the script ends with status 2. `bench/gsh_check.py` compares it with bash. Where it isn't like bash:
+- `gsh` runs scripts for bash 5.2. It refuses what it doesn't know before it runs anything: expanding aliases, `compgen` with `-F`, `-C`, `-G` or `-o`, `complete`, `bind`, `enable`, `history`, `/dev/tcp`, `set -k`, `-t` and `-v`. Text that only exists while the script runs, for `eval` or in a file for `source`, is checked at that moment: if something in it isn't known, none of it runs and the script ends with status 2. `bench/gsh_check.py` compares it with bash. Where it isn't like bash:
   - Complaints have their own words, and don't name the script and the line.
   - A script from standard input is read to its end first, so its commands can't read lines of it.
   - bash keeps files of its own from number 10 on, and a script can write to them by accident. In `gsh` they aren't there.
   - `=~` uses the C library's patterns. In the Linux build a count such as `{300}` is too large, and `[[.a.]]` is an error.
   - A wrong sum such as `n++ + )` is found before any of it is worked out, so `n` stays as it was.
-  - `local -n x=x`, a reference to a variable of the same name further out, ends the script with status 2.
   - `set -o posix` changes the main things only. Ctrl+C while a `( )` runs in the shell itself, and what a trap for CHLD counts, can differ, and so can `$?` in an EXIT trap when a program that the script runs kills it.
   - `x=1 command` for an `x` that is a list or was declared with `-i`, `-l` or `-u` gives the command the plain text.
   - `declare -p` and `set` leave out `BASH_ALIASES`, `BASH_ARGC`, `BASH_ARGV`, `BASH_CMDS`, `BASH_LOADABLES_PATH`, `COMP_WORDBREAKS`, `HISTCMD` and, unless the script asks for it, `$_`. `compgen` gives files and commands sorted.

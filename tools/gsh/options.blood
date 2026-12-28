@@ -8,10 +8,10 @@ const LONG: [(str, u8); 27] = [("allexport", 'a'), ("braceexpand", 'B'), ("emacs
 const SHOWN: str = "abefhkmntuvxBCEHPT"
 
 /// The options of `shopt`, and whether each is on from the start.
-const SHOPTS: [(str, bool); 53] = [("autocd", false), ("assoc_expand_once", false), ("cdable_vars", false), ("cdspell", false), ("checkhash", false), ("checkjobs", false), ("checkwinsize", true), ("cmdhist", true), ("compat31", false), ("compat32", false), ("compat40", false), ("compat41", false), ("compat42", false), ("compat43", false), ("compat44", false), ("complete_fullquote", true), ("direxpand", false), ("dirspell", false), ("dotglob", false), ("execfail", false), ("expand_aliases", false), ("extdebug", false), ("extglob", false), ("extquote", true), ("failglob", false), ("force_fignore", true), ("globasciiranges", true), ("globskipdots", true), ("globstar", false), ("gnu_errfmt", false), ("histappend", false), ("histreedit", false), ("histverify", false), ("hostcomplete", true), ("huponexit", false), ("inherit_errexit", false), ("interactive_comments", true), ("lastpipe", false), ("lithist", false), ("localvar_inherit", false), ("localvar_unset", false), ("login_shell", false), ("mailwarn", false), ("no_empty_cmd_completion", false), ("nocaseglob", false), ("nocasematch", false), ("noexpand_translation", false), ("nullglob", false), ("patsub_replacement", true), ("progcomp", true), ("progcomp_alias", false), ("promptvars", true), ("sourcepath", true)]
+const SHOPTS: [(str, bool); 57] = [("autocd", false), ("assoc_expand_once", false), ("cdable_vars", false), ("cdspell", false), ("checkhash", false), ("checkjobs", false), ("checkwinsize", true), ("cmdhist", true), ("compat31", false), ("compat32", false), ("compat40", false), ("compat41", false), ("compat42", false), ("compat43", false), ("compat44", false), ("complete_fullquote", true), ("direxpand", false), ("dirspell", false), ("dotglob", false), ("execfail", false), ("expand_aliases", false), ("extdebug", false), ("extglob", false), ("extquote", true), ("failglob", false), ("force_fignore", true), ("globasciiranges", true), ("globskipdots", true), ("globstar", false), ("gnu_errfmt", false), ("histappend", false), ("histreedit", false), ("histverify", false), ("hostcomplete", true), ("huponexit", false), ("inherit_errexit", false), ("interactive_comments", true), ("lastpipe", false), ("lithist", false), ("localvar_inherit", false), ("localvar_unset", false), ("login_shell", false), ("mailwarn", false), ("no_empty_cmd_completion", false), ("nocaseglob", false), ("nocasematch", false), ("noexpand_translation", false), ("nullglob", false), ("patsub_replacement", true), ("progcomp", true), ("progcomp_alias", false), ("promptvars", true), ("restricted_shell", false), ("shift_verbose", false), ("sourcepath", true), ("varredir_close", false), ("xpg_echo", false)]
 
 /// Those that would change what this shell does in a way it can't.
-const UNKNOWN: [str; 14] = ["autocd", "cdable_vars", "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44", "expand_aliases", "extdebug", "localvar_unset", "restricted_shell", "gnu_errfmt"]
+const UNKNOWN: [str; 15] = ["varredir_close", "autocd", "cdable_vars", "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44", "expand_aliases", "extdebug", "localvar_unset", "restricted_shell", "gnu_errfmt"]
 
 /// Variables that change by themselves or tell about the shell.
 const LIVE: [str; 21] = ["RANDOM", "SRANDOM", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME", "BASHPID", "BASH_SUBSHELL", "LINENO", "BASH_COMMAND", "SHELLOPTS", "BASHOPTS", "BASH", "BASH_VERSION", "PPID", "HOSTNAME", "HOSTTYPE", "MACHTYPE", "OSTYPE", "_", "BASH_ARGV0", "BASH_EXECUTION_STRING"]
@@ -80,6 +80,7 @@ priv fn set_words(a: [str]) -> Sets {
 
 priv fn turn(mut sh: Shell, c: u8, on: bool) {
     if on { sh.flags |= flag(c) } else { sh.flags &= ~flag(c) }
+    sh.env_old = true
     match c {
         'e' => {
             sh.careful = on
@@ -148,6 +149,7 @@ priv fn set(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     }
     let s = set_words(argv)
     if s.wrong is .Some(why) {
+        sh.fault = 1
         complain(mut sh, fds, why)
         return 2
     }
@@ -194,6 +196,9 @@ priv fn note_shopts(mut sh: Shell) {
     sh.inherits = shopt_on(sh, "inherit_errexit") || has_flag(sh, 'o')
     sh.hands_down = shopt_on(sh, "localvar_inherit")
     sh.ampersand = shopt_on(sh, "patsub_replacement")
+    sh.escapes = shopt_on(sh, "xpg_echo")
+    // They may be in the environment.
+    sh.env_old = true
 }
 
 priv fn shopt_on(sh: Shell, name: str) -> bool { if shopt_place(name) is .Some(i) { (sh.shopts >> i) & 1 == 1 } else { false } }
@@ -360,7 +365,7 @@ priv fn groups() -> Vec<str> needs { World } {
 priv fn live(sh: Shell, slot: u64) -> str {
     match LIVE[sh.vars[slot].n.to_u64()] {
         "SECONDS" => "${sh.vars[slot].text}"
-        "BASH_SUBSHELL" => "${sh.apart}"
+        "BASH_SUBSHELL" => "${sh.apart.to_i64() + sh.told_apart}"
         "LINENO" => "${sh.at_line}"
         "BASH_COMMAND" => if sh.trapped > 0 { sh.command_kept.clone() } else { sh.command.clone() }
         "SHELLOPTS" => {
@@ -379,7 +384,7 @@ priv fn live(sh: Shell, slot: u64) -> str {
         "OSTYPE" => if std.os.linux() { "linux-gnu" } else { "darwin" }
         "_" => sh.last_word.clone()
         "BASH_ARGV0" => sh.args[0].clone()
-        "BASH_EXECUTION_STRING" => text_of(sh.src)
+        "BASH_EXECUTION_STRING" => text_of(sh.src[0..sh.inline_end])
         _ => sh.vars[slot].text.clone()
     }
 }
@@ -455,6 +460,7 @@ priv fn put_live(mut sh: Shell, slot: u64, text: str, fds: Fds) needs { World } 
         "RANDOM" => {
             sh.seed = (whole(text) ?? 0) & 0xffff_ffff
             sh.rolled = -1
+            sh.vars[slot].text = text.clone()
         }
         "SECONDS" => sh.born = now_micros() / 1_000_000 - (whole(text) ?? 0)
         "BASH_ARGV0" => {
@@ -465,7 +471,7 @@ priv fn put_live(mut sh: Shell, slot: u64, text: str, fds: Fds) needs { World } 
         "EPOCHSECONDS" => ()
         "EPOCHREALTIME" => ()
         "BASHPID" => ()
-        "BASH_SUBSHELL" => ()
+        "BASH_SUBSHELL" => sh.told_apart = (whole(text) ?? 0) - sh.apart.to_i64()
         "BASH_COMMAND" => ()
         "LINENO" => sh.at_line = (whole(text) ?? 0).to_u64()
         "_" => sh.last_word = text.clone()

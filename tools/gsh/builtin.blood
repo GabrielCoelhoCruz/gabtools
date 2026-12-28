@@ -80,7 +80,11 @@ priv fn misused(b: Builtin, a: [str]) -> Option<str> {
         .Set => if a.len() > 1 && a[1] == "--" { .None } else { set_words(a).unknown }
         .Shopt => {
             let (letters, from) = shopt_words(a)
-            if !letters.contains("s") || letters.contains("o") { return .None }
+            if !letters.contains("s") { return .None }
+            if letters.contains("o") {
+                for x in a[from..a.len()] { if long_letter(x) is .Some(c) && (c == 'k' || c == 't' || c == 'v' || c == 2) { return .Some("shopt -so ${x} isn't supported") } }
+                return .None
+            }
             for x in a[from..a.len()] { if known(UNKNOWN, x) { return .Some("shopt -s ${x} isn't supported") } }
             .None
         }
@@ -221,7 +225,7 @@ pub fn unescape(text: [u8], style: Style) -> (std.bytes.Bytes, bool) {
 priv fn echo(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     let i: u64 = 1
     let line_end = true
-    let escapes = false
+    let escapes = sh.escapes
     while i < argv.len() && argv[i].len() > 1 && argv[i].byte(0) == '-' {
         let fine = true
         for k in 1..argv[i].len() {
@@ -276,6 +280,7 @@ priv fn status_word(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World
     if argv.len() < 2 { return sh.status }
     let .Some(n) = whole(argv[1]) else {
         complain(mut sh, fds, "${argv[0]} takes a number")
+        sh.fault = 1
         return 2
     }
     (n & 255).to_u8()
@@ -318,7 +323,7 @@ priv fn change_folder(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { Wor
         if read_slot(sh, slot_now(mut sh, "CDPATH")) is .Some(places) && places != "" { for dir in places.split(":") {
             let full = if dir == "" { to.clone() } else { "${dir}/${to}" }
             if !about_folder(full) { continue }
-            shows = dir != "" && dir != "."
+            shows = dir != ""
             to = full
             break
         } }
@@ -357,7 +362,7 @@ priv fn put_named(mut sh: Shell, code: Code, name: str, move text: str, fds: Fds
     let slot = slot_now(mut sh, name[0..end])
     if end == name.len() { put_text(mut sh, slot, text, fds)? } else {
         slot = real(mut sh, slot)
-        let spot = spot_set(mut sh, code, slot, late_subscript(mut sh, name[end + 1..name.len() - 1]), fds)?
+        let spot = spot_set(mut sh, code, slot, late_sub(mut sh, name[0..end], name[end + 1..name.len() - 1]), fds)?
         put_spot(mut sh, slot, spot, text, false, fds)?
     }
     true
@@ -373,7 +378,7 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
         let end = std.bytes.find_byte(a, 0, a.len(), '[')
         let slot = slot_now(mut sh, a[0..end])
         if g.has("n") && sh.vars[slot].kind != .Ref { continue }
-        if !functions && !g.has("n") && sh.vars[slot].kind == .Ref {
+        if !functions && !g.has("n") && sh.vars[slot].kind == .Ref && !(sh.vars[slot].text.contains("\u{1}") && end == a.len()) {
             if meant_place(mut sh, slot, fds)? is .Some((to, spot)) {
                 drop_spot(mut sh, to, spot, fds)?
                 continue
@@ -394,7 +399,7 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
                 }
                 continue
             }
-            let spot = spot_of(mut sh, code, slot, late_subscript(mut sh, inner), fds)?
+            let spot = spot_of(mut sh, code, slot, late_sub(mut sh, a[0..end], inner), fds)?
             if spot is .At { n } && (n < 0 || (n > 0 && sh.vars[slot].kind != .List)) {
                 complain(mut sh, fds, "unset: ${a}: there is no such element")
                 status = 1
@@ -453,7 +458,8 @@ priv fn signal_text(signal: i32) -> str {
 }
 
 /// What `trap -l` and `kill -l` write.
-priv fn signal_list() -> str {
+priv fn signal_list(sh: Shell) -> str {
+    let short = has_flag(sh, 'o')
     let out = ""
     let k: u64 = 0
     let most: i32 = if std.os.linux() { 64 } else { 31 }
@@ -461,26 +467,28 @@ priv fn signal_list() -> str {
         if n == 32 || n == 33 { continue }
         let name = if n < 32 { signal_text(n) } else if n == 34 { "SIGRTMIN" } else if n == 64 { "SIGRTMAX" } else if n < 50 { "SIGRTMIN+${n - 34}" } else { "SIGRTMAX-${64 - n}" }
         k += 1
+        if short {
+            out.push("${name[3..]}${if n == most { "\n" } else { " " }}")
+            continue
+        }
         out.push("${if n < 10 { " " } else { "" }}${n}) ${name}${if k % 5 == 0 { "\n" } else { "\t" }}")
     }
-    if k % 5 != 0 { out.push("\n") }
+    if k % 5 != 0 && !short { out.push("\n") }
     out
 }
 
 @inline(never)
-priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
+priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     let g = given_options(argv, "lp", "")
     if g.wrong != "" && argv[1] != "-" { return misused_option(mut sh, argv, g, fds) }
     if g.has("l") {
-        let _ = emit(mut sh, fds.write, signal_list())
+        let _ = emit(mut sh, fds.write, signal_list(sh))
         return 0
     }
     if g.has("p") || g.from >= argv.len() {
-        let all = has_flag(sh, 'E')
-        let calls = has_flag(sh, 'T')
         let depth = sh.calls
         let list: Vec<Trap> = if sh.outer_traps.len() > 0 { sh.outer_traps.clone() } else { sh.traps.clone() }
-        list.retain { t => t.signal < ON_ERR || (if t.signal == ON_ERR { all } else { calls }) || t.home == depth }
+        list.retain { t => t.signal < ON_ERR || t.home == depth }
         // Those that were ignored when the shell started show as if a trap had done it.
         for s: i32 in 1..32 { if !list.any({ t => t.signal == s }) && sh.deaf_to(s) { list.push(Trap { signal: s, action: "" }) } }
         // bash has the one for DEBUG in front of the one for ERR.
@@ -509,6 +517,8 @@ priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } 
         from = g.from
     }
     let status: u8 = 0
+    // A signal goes to a process.
+    if argv[from..].any({ x => signal_named(x) is .Some(n) && n > 0 && n < ON_ERR }) { part(mut sh, fds)? }
     for x in argv[from..] {
         let .Some(signal) = signal_named(x) else {
             complain(mut sh, fds, "trap: ${x}: no such signal")
@@ -516,12 +526,23 @@ priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } 
             continue
         }
         if signal > 0 && signal < 32 && sh.deaf_to(signal) {
+            if signal == 2 && action == "-" {
+                // Only Ctrl+C can be had back, and only for the shell itself.
+                sh.mortal = true
+                sh.traps.retain { t => t.signal != signal }
+                let _ = std.sys.ProcSys.signal(signal, 0)
+                continue
+            }
             // It was ignored when the shell started, as behind `nohup`, and stays so.
+            if signal == 2 && sh.mortal {
+                sh.mortal = false
+                let _ = std.sys.ProcSys.signal(signal, 1)
+            }
             sh.traps.retain { t => t.signal != signal }
             sh.traps.push(Trap { signal, action: "" })
             continue
         }
-        if signal >= ON_ERR && action == "-" && !has_flag(sh, if signal == ON_ERR { 'E' } else { 'T' }) {
+        if signal >= ON_ERR && action == "-" {
             // One from further out goes on when the function ends.
             let calls = sh.calls
             sh.traps.retain { t => t.signal != signal || t.home != calls }
@@ -533,6 +554,9 @@ priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } 
                 sh.leaves = true
                 sh.bare = 0
                 for t in sh.traps { if t.signal > 0 && t.signal < ON_ERR { sh.bare |= bit(t.signal) } }
+                // Ctrl+C always runs it.
+                sh.bare &= ~bit(2)
+                for s: i32 in 1..32 { let _ = sh.deaf_to(s) }
             }
         }
         sh.traps.retain { t => t.signal != signal }
@@ -552,7 +576,7 @@ priv fn kill(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
         return 2
     }
     if argv[1] == "-l" || argv[1] == "-L" {
-        if argv.len() == 2 { let _ = emit(mut sh, fds.write, signal_list()) }
+        if argv.len() == 2 { let _ = emit(mut sh, fds.write, signal_list(sh)) }
         for x in argv[2..] {
             let n = whole(x) ?? -1
             if n > 128 { n -= 128 }
@@ -679,6 +703,7 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         .Cd => status = change_folder(mut sh, argv, fds)?
         .Exit => {
             one_word(mut sh, argv, fds)?
+            aim_at(mut sh, sh.aims.text, fds)
             if argv.len() < 2 && sh.leaving >= 0 { fail Stop.Exit { code: sh.leaving.to_u8() } }
             fail Stop.Exit { code: status_word(mut sh, argv, fds) }
         }
@@ -698,11 +723,11 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             }
         }
         .Read => status = read(mut sh, code, argv, fds)?
-        .Break => if sh.loops > 0 {
+        .Break => if sh.loops == 0 && sh.looped == sh.calls + 1 { fail Stop.Exit { code: 0 } } else if sh.loops > 0 {
             let n = levels(mut sh, argv, fds)?
             fail Stop.Break { levels: n }
         }
-        .Continue => if sh.loops > 0 {
+        .Continue => if sh.loops == 0 && sh.looped == sh.calls + 1 { fail Stop.Exit { code: 0 } } else if sh.loops > 0 {
             let n = levels(mut sh, argv, fds)?
             if sh.status == 1 { fail Stop.Break { levels: n } }
             fail Stop.Continue { levels: n }
@@ -725,16 +750,23 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
                 fail Stop.Exit { code: 2 }
             }
             settle(mut sh)
+            // Its trap for EXIT only runs if the program can't.
+            let traps = sh.traps.clone()
             sh.traps.retain { t => t.signal != 0 }
             let own = argv[e.from].clone()
             let words = argv[e.from..].to_vec()
             if e.name is .Some(name) { words[0] = name }
-            let code = become_program(mut sh, own, words, e.clear, fds)
+            let code = become_program(mut sh, own, words, e.clear, fds)?
+            // As in bash, only if there is no such program.
+            if code == 127 { sh.traps = traps }
             if shopt_on(sh, "execfail") { status = code } else { fail Stop.Exit { code } }
         }
         .Wait => status = wait(mut sh, argv, fds)?
-        .Kill => status = kill(mut sh, argv, fds)
-        .Trap => status = set_trap(mut sh, argv, fds)
+        .Kill => {
+            part(mut sh, fds)?
+            status = kill(mut sh, argv, fds)
+        }
+        .Trap => status = set_trap(mut sh, argv, fds)?
         .Getopts => status = getopts(mut sh, argv, fds)?
         .Command => status = command(mut sh, code, argv, fds, tested)?
         .Eval => return eval(mut sh, argv, fds, tested)?
@@ -748,14 +780,26 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         }
         .Builtin => status = only_builtin(mut sh, code, argv, fds, tested)?
         .Type => status = type_of(mut sh, argv, fds)
-        .Hash => status = hash(mut sh, argv, fds)
+        .Hash => {
+            if argv.len() > 1 { part(mut sh, fds)? }
+            status = hash(mut sh, argv, fds)
+        }
         .Shopt => status = shopt(mut sh, argv, fds)
-        .Umask => status = umask(mut sh, argv, fds)
-        .Ulimit => status = ulimit(mut sh, argv, fds)
+        .Umask => {
+            if argv.len() > 1 { part(mut sh, fds)? }
+            status = umask(mut sh, argv, fds)
+        }
+        .Ulimit => {
+            if argv.len() > 1 { part(mut sh, fds)? }
+            status = ulimit(mut sh, argv, fds)
+        }
         .Let => status = let_sums(mut sh, argv, fds)?
         .Mapfile => status = mapfile(mut sh, argv, fds)?
         .Caller => status = caller(mut sh, argv, fds)
-        .Folders => status = folders(mut sh, argv, fds)?
+        .Folders => {
+            if argv[0] != "dirs" || argv.len() > 1 { part(mut sh, fds)? }
+            status = folders(mut sh, argv, fds)?
+        }
         .Jobs => status = jobs(mut sh, argv, fds)
         .JobControl => status = job_control(mut sh, argv, fds)
         .Times => status = times(mut sh, fds)
@@ -822,6 +866,7 @@ priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: boo
 /// `builtin NAME` passes by functions and programs.
 priv fn only_builtin(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: bool) -> u8 needs { World } fails { Stop } {
     let from: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
+    if from == 1 && has_option(mut sh, argv, fds) { return 2 }
     if from >= argv.len() { return 0 }
     let .Some(b) = builtin_named(argv[from]) else {
         complain(mut sh, fds, "builtin: ${argv[from]}: this is no builtin")

@@ -1,10 +1,10 @@
 namespace gsh
 
 test "what a script asks for is seen while it is read, wherever it is" {
-    for x in ["declare -t x", "echo a > /dev/tcp/h/1", "f() { cat < /dev/udp/$$h/1; }", "echo a 100> f", "set -k", "set -t", "shopt -s extdebug", "trap a RTMIN", "x=$$(history)", "command -- complete a"] {
-        assert why(x).contains("supported") || why(x).contains("up to number 99") || why(x).contains("set -")
+    for x in ["declare -t x", "echo a > /dev/tcp/h/1", "f() { cat < /dev/udp/$$h/1; }", "echo a 70000> f", "set -k", "set -t", "shopt -s extdebug", "trap a RTMIN", "x=$$(history)", "command -- complete a"] {
+        assert why(x).contains("supported") || why(x).contains("set -")
     }
-    for x in ["shopt -s nullglob", "exec 3< f; cat <&3-", "exec {fd}> f", "read -t 1 -d : x", "declare -niu x", "trap a ERR DEBUG RETURN", "coproc N { cat; }", "time -p ls", "a |& b", "echo $${x@Q} $${!x*}", "shopt -s extglob\n[ !(a|b) ]", "set -Eeuxo pipefail", "ulimit -n 5; umask -S; let x=1; pushd /; hash -r; type a; times"] { assert why(x) == "" }
+    for x in ["shopt -s nullglob", "exec 3< f; cat <&3-", "exec {fd}> f", "exec 200> f; flock 200", "echo a 255> f", "read -t 1 -d : x", "declare -niu x", "trap a ERR DEBUG RETURN", "coproc N { cat; }", "time -p ls", "a |& b", "echo $${x@Q} $${!x*}", "shopt -s extglob\n[ !(a|b) ]", "set -Eeuxo pipefail", "ulimit -n 5; umask -S; let x=1; pushd /; hash -r; type a; times"] { assert why(x) == "" }
 }
 
 test "marks of variables, references and lists out of lines" {

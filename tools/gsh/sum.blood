@@ -24,15 +24,22 @@ struct Reader { d: Vec<u8>, at: u64, atom: u64, sum: Sum, depth: u64 }
 const LONGEST: u64 = 100
 
 priv fn compile(g: Gathered, mut names: Map<str, u64>) -> Sum fails { BadMath } {
+    let (s, rest) = compile_front(g, mut names)?
+    if rest != "" { fail BadMath { why: rest } }
+    move s
+}
+
+/// The same for a text of which only the front may be a sum. bash works that out before it complains about the rest.
+priv fn compile_front(g: Gathered, mut names: Map<str, u64>) -> (Sum, str) fails { BadMath } {
     let r = Reader { d: g.text.view_of().to_vec(), at: 0, atom: 0, sum: Sum { nodes: [], root: 0, atoms: [], subs: [], text: std.text.from_utf8_lossy(g.text), pasted: false }, depth: 0 }
     for w in g.atoms { r.sum.atoms.push(Atom { word: w.clone(), inside: false }) }
     for i in 0..r.d.len() {
         if r.d[i] == 1 && ((i > 0 && (is_name(r.d[i - 1], false) || r.d[i - 1] == '#' || r.d[i - 1] == 1)) || (i + 1 < r.d.len() && (is_name(r.d[i + 1], false) || r.d[i + 1] == '#' || r.d[i + 1] == '['))) { r.sum.pasted = true }
     }
-    if r.sum.pasted { return move r.sum }
+    if r.sum.pasted { return (move r.sum, "") }
     if sign(mut r) == 0 { r.sum.root = add_node(mut r, .Number, 0, 0, 0) } else { r.sum.root = comma(mut r, mut names)? }
-    if sign(mut r) != 0 { fail BadMath { why: "`${shown(r.d)}` is no sum" } }
-    move r.sum
+    let rest = if sign(mut r) != 0 { "`${shown(r.d)}` is no sum" } else { "" }
+    (move r.sum, rest)
 }
 
 priv fn shown(d: [u8]) -> str { std.text.from_utf8_lossy(d).replace("\u{1}", "$$..").trim() }
@@ -358,13 +365,14 @@ priv fn work_text(mut sh: Shell, code: Code, text: str, fds: Fds) -> i64 needs {
     let g = Gathered { text: std.bytes.Bytes.new(), atoms: [] }
     for c in std.bytes.of_str(text) { if c != '"' { g.text.push_byte(c) } }
     if text.contains("$$") || text.contains("`") || text.contains("\u{1}") { wrong(mut sh, fds, "`${text}` is no sum")? }
-    let made = try compile(g, mut sh.names)
+    let made = try compile_front(g, mut sh.names)
     fit(mut sh)
     match made {
-        .Ok(s) => {
+        .Ok((s, rest)) => {
             sh.deep += 1
             let n = work(mut sh, code, s, s.root, 0, fds)?
             sh.deep -= 1
+            if rest != "" { wrong(mut sh, fds, rest)? }
             n
         }
         .Err(e) => {

@@ -52,6 +52,7 @@ pub fn Given.value(g: Given, c: str) -> Option<str> {
 
 priv fn misused_option(mut sh: Shell, argv: Vec<str>, g: Given, fds: Fds) -> u8 needs { Os } {
     complain(mut sh, fds, "${argv[0]}: -${g.wrong}: no such option, or it needs a word")
+    sh.fault = 1
     2
 }
 
@@ -193,7 +194,7 @@ priv fn type_of(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
 priv fn all_programs(sh: Shell, name: str) -> Vec<str> needs { World } {
     let out: Vec<str> = []
     if name.contains("/") { return if about(sh, "-x", name) { [name.clone()] } else { out } }
-    for dir in (read_slot(sh, PATH) ?? "/usr/bin:/bin").split(":") {
+    for dir in (read_slot(sh, PATH) ?? "").split(":") {
         let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
         if about(sh, "-x", full) && about(sh, "-f", full) { out.push(full) }
     }
@@ -218,7 +219,7 @@ priv fn tell_type(mut sh: Shell, by: str, name: str, g: Given, fds: Fds) -> bool
         }
         if (!some || g.has("a")) && is_builtin(name) {
             some = true
-            if !paths { out.push(if short { "builtin\n" } else { "${name} is a shell builtin\n" }) }
+            if !paths { out.push(if short { "builtin\n" } else { "${name} is a ${if has_flag(sh, 'o') && builtin_named(name) is .Some(b) && is_special(b) { "special " } else { "" }}shell builtin\n" }) }
         }
     }
     if !some || g.has("a") {
@@ -276,13 +277,14 @@ priv fn hash(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
                 status = 1
             }
             sh.used.retain { u => u.name != name }
-            sh.found = Map.new()
+            let _ = sh.found.remove("${read_slot(sh, PATH) ?? ""}\n${name}")
             continue
         }
         if g.value("p") is .Some(path) {
             sh.used.retain { u => u.name != name }
             sh.used.push(Used { name: name.clone(), path: path.clone(), times: 0 })
-            sh.found.insert("${read_slot(sh, PATH) ?? "/usr/bin:/bin"}\n${name}", path)
+            sh.found.insert("${read_slot(sh, PATH) ?? ""}\n${name}", path)
+            sh.pinned = true
             continue
         }
         if g.has("t") {
@@ -458,7 +460,10 @@ priv fn mapfile(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } f
             complain(mut sh, fds, "mapfile: ${text}: no such ${name}")
             return 1
         }
-        if c == "n" { most = n.to_u64() } else if c == "s" { skip = n.to_u64() } else if c == "O" { first = .Some(n.to_u64()) } else { every = std.num.max(n.to_u64(), 1) }
+        if c == "n" { most = n.to_u64() } else if c == "s" { skip = n.to_u64() } else if c == "O" { first = .Some(n.to_u64()) } else if n == 0 {
+            complain(mut sh, fds, "mapfile: ${text}: no such count")
+            return 1
+        } else { every = n.to_u64() }
     }
     let from = fds.read
     if g.value("u") is .Some(text) {
@@ -493,13 +498,13 @@ priv fn mapfile(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } f
     loop {
         if most > 0 && seen == skip + most { break }
         let line = std.bytes.Bytes.new()
-        let how = Reading { fd: from, raw: true, end, most: std.u64.MAX, exact: false, until: -1 }
+        let how = Reading { fd: from, raw: true, end, most: std.u64.MAX, exact: false, until: -1, zeros: true }
         let ended = next_line(mut sh, how, mut line, mut []) == .Line
         if !ended && line.is_empty() { break }
         seen += 1
         if seen <= skip { continue }
         if ended && !g.has("t") { line.push_byte(end) }
-        let text = text_of(line)
+        let text = text_of(before_zero(line))
         if g.value("C") is .Some(call) && (seen - skip) % every == 0 {
             run_text(mut sh, "${call} ${at} ${single_quoted(text)}", sh.at_line, fds)?
         }
@@ -803,7 +808,7 @@ priv fn job_control(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World
 /// A moment as C's `strftime` writes it, in the time zone of TZ.
 priv fn time_text(mut sh: Shell, format: str, seconds: i64) -> str needs { World } {
     let tz = slot_now(mut sh, "TZ")
-    if read_slot(sh, tz) is .Some(zone) { let _ = Os.setenv("TZ\u{0}", "${zone}\u{0}", 1) } else { let _ = Os.unsetenv("TZ\u{0}") }
+    if sh.vars[tz].exported && read_slot(sh, tz) is .Some(zone) { let _ = Os.setenv("TZ\u{0}", "${zone}\u{0}", 1) } else { let _ = Os.unsetenv("TZ\u{0}") }
     clock_at(if format == "" { "%X" } else { format }, seconds)
 }
 
@@ -988,23 +993,28 @@ priv fn run_coproc(mut sh: Shell, code: Code, slot: u64, body: Vec<Item>, fds: F
     add_job(mut sh, pid, fds)
     // The script sees them under the numbers bash usually gives: 63 to read from and 60 to write to.
     let numbers: Vec<str> = []
+    let ends: Vec<i32> = []
+    part(mut sh, fds)?
     for i: u64 in 0..2 {
         let fd = if i == 0 { out.read } else { into.write }
         let n: i32 = if i == 0 { 63 } else { 60 }
         while n > 10 && sh.open.any({ h => h.n == n && h.fd >= 0 }) { n -= 1 }
         let copy = high(fd)
         let _ = Os.close(fd)
+        if copy < 0 { complain(mut sh, fds, "too many files are open") }
         let _ = set_file(mut sh, n, copy)
+        for h in mut sh.open { if h.n == n { h = Held { n, fd: copy, own: true, apart: sh.apart } } }
         numbers.push("${n}")
+        ends.push(n)
     }
     put_list(mut sh, slot, numbers, fds)?
     let name = name_of(sh, slot)
     put_number(mut sh, slot_now(mut sh, "${name}_PID"), pid.to_i64(), fds)?
-    sh.coprocs.push(Pair { slot, pid })
+    sh.coprocs.push(Pair { slot, pid, ends })
     sh.status = 0
 }
 
-struct Pair { slot: u64, pid: i32 }
+struct Pair { slot: u64, pid: i32, ends: Vec<i32> }
 
 /// Forgets the pipes of a coprocess that has ended.
 @inline(never)
@@ -1018,8 +1028,8 @@ priv fn end_coprocs(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
             i += 1
             continue
         }
-        for text in elements(sh, c.slot, false) { if whole(text) is .Some(n) {
-            let fd = set_file(mut sh, n.to_i32(), NONE)
+        for n in c.ends { if sh.open.any({ h => h.n == n && h.own }) {
+            let fd = set_file(mut sh, n, NONE)
             if fd >= 0 { let _ = Os.close(fd) }
         } }
         drop_var(mut sh, c.slot, fds)?
@@ -1031,8 +1041,9 @@ priv fn end_coprocs(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
 
 // read
 
-/// How a line is read: until which byte, how many characters at most, and until which moment, in microseconds, or -1.
-struct Reading { fd: i32, raw: bool, end: u8, most: u64, exact: bool, until: i64 }
+/// How a line is read: until which byte, how many characters at most, and until which moment, in microseconds, or -1. `zeros`: with
+/// the zero bytes in it.
+struct Reading { fd: i32, raw: bool, end: u8, most: u64, exact: bool, until: i64, zeros: bool = false }
 
 @derive(Copy, Eq)
 enum Got { Line, End, Late, Wrong }
@@ -1050,13 +1061,15 @@ priv fn read_words_of(a: [str]) -> Reads {
     if g.value("d") is .Some(d) { r.how.end = if d == "" { 0 } else { d.byte(0) } }
     for c in ["n", "N"] { if g.value(c) is .Some(text) {
         let n = whole(text) ?? -1
-        if n < 0 { r.wrong = .Some("read: ${text}: no such number") } else {
+        if n < 0 || n > 0x7fff_ffff { r.wrong = .Some("read: ${text}: no such number") } else {
             r.how.most = n.to_u64()
             r.how.exact = c == "N"
         }
     } }
     if g.value("t") is .Some(text) {
-        let n: Option<f64> = try std.num.parse_f64(text)
+        // Nobody waits longer than this.
+        let n: Option<f64> = if text == "" { .Some(0.0) } else { try std.num.parse_f64(text) }
+        if n is .Some(x) && x > 1_000_000_000.0 { n = .Some(1_000_000_000.0) }
         if n is .Some(x) && x >= 0.0 {
             r.wait = (x * 1_000_000.0).to_i64()
             r.probe = r.wait == 0
@@ -1068,7 +1081,8 @@ priv fn read_words_of(a: [str]) -> Reads {
 /// Whether something can be read within some microseconds.
 priv fn waits_for(fd: i32, micros: i64) -> bool needs { Os } {
     let one: [i32; 2] = [fd, 1]
-    Os.poll(mut one, 1, ((micros + 999) / 1000).to_i32()) > 0
+    // A day at a time, which is more than anybody waits.
+    Os.poll(mut one, 1, std.num.min((micros + 999) / 1000, 86_400_000).to_i32()) > 0
 }
 
 @inline(never)
@@ -1136,7 +1150,7 @@ priv fn read(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { 
     if keys { let helper = start(mut sh, ["stty", before], [], Fds { read: r.how.fd, write: fds.write, errors: fds.errors })
         let _ = reap(mut sh, helper) }
     let status: u8 = if got == .Line { 0 } else if got == .Late { 142 } else { 1 }
-    if r.how.exact {
+    if r.how.exact && r.list is .None {
         // Nothing is cut, and all goes to the first name.
         let name = if i < argv.len() { argv[i].clone() } else { "REPLY" }
         let _ = put_named(mut sh, code, name, text_of(line), fds)?
@@ -1154,7 +1168,8 @@ priv fn read(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { 
             return 1
         }
         let out: Vec<str> = []
-        let at = skip_space(sh, line, plain, 0)
+        let at = if r.how.exact { line.len() } else { skip_space(sh, line, plain, 0) }
+        if r.how.exact { out.push(text_of(line)) }
         while at < line.len() {
             let (end, next) = field(sh, line, plain, at)
             out.push(text_of(line.view_range(at, end)))
@@ -1223,7 +1238,8 @@ priv fn next_line(mut sh: Shell, how: Reading, mut line: std.bytes.Bytes, mut pl
             continue
         }
         if c == how.end && !how.exact { return .Line }
-        if c != 0 { line.push_byte(c) }
+        if c == 0 && !how.zeros { continue }
+        line.push_byte(c)
         if how.most == std.u64.MAX { continue }
         // Characters count, not bytes.
         if more_of > 0 { more_of -= 1 } else {
