@@ -328,6 +328,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
             set = list.len() > 0
         }
         .Names { start, join: j } => {
+            wake_all(mut sh)
             for i in sorted_vars(sh) { if name_of(sh, i).starts_with(start) { list.push(name_of(sh, i)) } }
             many = true
             join = j
@@ -545,13 +546,19 @@ priv fn home_of(mut sh: Shell, of: str) -> str needs { World } {
 
 /// The home folder of a user, or of whoever runs this.
 priv fn user_folder(name: str) -> Option<str> needs { World } {
+    if user_field(name, 5) is .Some(x) { return .Some(x) }
+    if !std.os.linux() && name != "" && about_folder("/Users/${name}") { return .Some("/Users/${name}") }
+    .None
+}
+
+/// One of the fields that the list of users has for a user, or for whoever runs this.
+priv fn user_field(name: str, field: u64) -> Option<str> needs { World } {
     let read: Option<str> = try std.sys.Fs.read_text("/etc/passwd")
     let own = "${Os.getuid()}"
     if read is .Some(text) { for line in text.lines() {
         let parts = line.split(":")
-        if parts.len() > 5 && (if name == "" { parts[2] == own } else { parts[0] == name }) { return .Some(parts[5].clone()) }
+        if parts.len() > field && (if name == "" { parts[2] == own } else { parts[0] == name }) { return .Some(parts[field].clone()) }
     } }
-    if !std.os.linux() && name != "" && about_folder("/Users/${name}") { return .Some("/Users/${name}") }
     .None
 }
 

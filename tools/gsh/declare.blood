@@ -71,7 +71,10 @@ priv fn read_ref(mut sh: Shell, slot: u64, fds: Fds) -> Option<str> needs { Worl
     let at = meant(mut sh, slot)
     if sh.vars[at].kind != .Ref {
         if sh.vars[at].kind == .Unset { wake(mut sh, at) }
-        if sh.vars[at].kind == .Live { refresh(mut sh, at) }
+        if sh.vars[at].kind == .Live {
+            refresh(mut sh, at)
+            sh.vars[at].said = true
+        }
         return read_slot(sh, at)
     }
     if meant_place(mut sh, slot, fds)? is .Some((to, spot)) { read_spot(sh, to, spot) } else { .None }
@@ -156,12 +159,14 @@ priv fn shown_list(sh: Shell, slot: u64) -> str {
 }
 
 /// The letters of what is said about a variable.
+const COUNTED: [str; 7] = ["RANDOM", "SRANDOM", "BASHPID", "PPID", "UID", "EUID", "OPTIND"]
+
 priv fn traits(sh: Shell, slot: u64) -> str {
     let v: view Var = sh.vars[slot]
     let out = ""
     if v.kind == .List { out.push("a") }
     if v.kind == .Table { out.push("A") }
-    if v.marks & WHOLE != 0 { out.push("i") }
+    if v.marks & WHOLE != 0 || ((v.kind == .Live || v.fixed || slot == OPTIND) && known(COUNTED, sh.names.keys_view()[slot])) { out.push("i") }
     if v.kind == .Ref { out.push("n") }
     if v.fixed { out.push("r") }
     if v.exported { out.push("x") }
@@ -204,7 +209,7 @@ priv fn all_vars(sh: Shell) -> str {
     let out = ""
     for i in sorted_vars(sh) {
         let kind = sh.vars[i].kind
-        if kind == .Unset { continue }
+        if kind == .Unset || (kind == .Live && !sh.vars[i].said && known(HIDDEN, sh.names.keys_view()[i])) { continue }
         if kind == .Ref {
             if sh.vars[i].text != "" { out.push("${name_of(sh, i)}=${plain_quoted(sh.vars[i].text)}\n") }
             continue
@@ -323,6 +328,7 @@ priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<
 
 /// Whether these are only names and `name=text` for variables that nothing special is known about.
 priv fn are_plain(sh: Shell, items: Vec<Named>) -> bool {
+    if sh.hands_down { return false }
     for x in items {
         let .Set { set } = x else {
             if x is .Word { word: .Text { text, plain: true, .. } } && is_whole_name(text) && sh.names.index_of_str_opt(text) is .Some(slot) && slot < sh.vars.len() && is_ordinary(sh, slot) { continue }
@@ -337,7 +343,7 @@ priv fn are_plain(sh: Shell, items: Vec<Named>) -> bool {
 priv fn is_ordinary(sh: Shell, slot: u64) -> bool {
     let kind = sh.vars[slot].kind
     // What a list further out is doesn't matter to a new one.
-    !sh.vars[slot].fixed && sh.vars[slot].marks == 0 && (kind == .Text || kind == .Unset || kind == .Number || ((kind == .List || kind == .Table) && !shopt_on(sh, "localvar_inherit") && !is_local(sh, slot)))
+    !sh.vars[slot].fixed && sh.vars[slot].marks == 0 && (kind == .Text || kind == .Unset || kind == .Number || ((kind == .List || kind == .Table) && !is_local(sh, slot)))
 }
 
 /// `local a=$1 b=2`, which nearly all functions start with. All values are read before a name means something new.
@@ -420,6 +426,7 @@ priv fn show_vars(mut sh: Shell, how: Builtin, on: str, ready: Vec<(Option<Set>,
     let out = ""
     let status: u8 = 0
     for (_set, name) in ready {
+        if is_live(name) { let _ = slot_now(mut sh, name) }
         let slot = if sh.names.index_of_str_opt(name) is .Some(i) { i } else { std.u64.MAX }
         if slot < sh.vars.len() {
             wake(mut sh, slot)
@@ -433,6 +440,8 @@ priv fn show_vars(mut sh: Shell, how: Builtin, on: str, ready: Vec<(Option<Set>,
         out.push(shown_var(sh, slot))
     }
     if ready.is_empty() {
+        wake_all(mut sh)
+        for i in 0..sh.vars.len() { if sh.vars[i].kind == .Live { refresh(mut sh, i) } }
         let only = on.replace("p", "").replace("g", "")
         if how == .Declare && only == "" && !on.contains("p") { out = all_vars(sh) } else { for i in sorted_vars(sh) {
             if how == .Local && !is_local(sh, i) { continue }
@@ -589,7 +598,7 @@ priv fn declare_now(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
     let texts: Option<Vec<Entry>> = .None
     if whole_list is .Some(s) && hides && s.value is .Many { items } { texts = .Some(read_entries(mut sh, code, items, on.contains("A"), fds)?) }
     if hides {
-        let inherits = sh.vars[slot].kind != .Unset && shopt_on(sh, "localvar_inherit") && how == .Local
+        let inherits = sh.vars[slot].kind != .Unset && sh.hands_down && how == .Local
         let before = sh.vars[slot].clone()
         make_local(mut sh, slot)
         if inherits {

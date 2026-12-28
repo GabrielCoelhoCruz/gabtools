@@ -71,7 +71,7 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "
 - `look` counts matching lines, leaves out binary files, and follows `.gitignore`. `-a` searches everything but binary files.
 - `tally` compares whole lines. `uniq` stops at a zero byte.
 - `core` refuses options it doesn't know. `bench/core_check.py` makes random calls beside the macOS tools. `cut` and `uniq` end a last line that the file leaves open, as GNU's do.
-- `gsh` runs scripts for bash 5.2. It refuses what it doesn't know before it runs anything: expanding aliases, `compgen`, `complete`, `bind`, `enable`, `history`, `/dev/tcp`, files from number 100 on, `set -k`, `-t` and `-v`. Text that only exists while the script runs, for `eval` or in a file for `source`, is checked at that moment: if something in it isn't known, none of it runs and the script ends with status 2. `bench/gsh_check.py` compares it with bash. Where it isn't like bash:
+- `gsh` runs scripts for bash 5.2. It refuses what it doesn't know before it runs anything: expanding aliases, `compgen` with `-F`, `-C`, `-G` or `-o`, `complete`, `bind`, `enable`, `history`, `/dev/tcp`, files from number 100 on, `set -k`, `-t` and `-v`. Text that only exists while the script runs, for `eval` or in a file for `source`, is checked at that moment: if something in it isn't known, none of it runs and the script ends with status 2. `bench/gsh_check.py` compares it with bash. Where it isn't like bash:
   - Complaints have their own words, and don't name the script and the line.
   - A script from standard input is read to its end first, so its commands can't read lines of it.
   - bash keeps files of its own from number 10 on, and a script can write to them by accident. In `gsh` they aren't there.

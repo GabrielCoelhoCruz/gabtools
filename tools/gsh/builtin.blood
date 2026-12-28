@@ -2,9 +2,9 @@
 namespace gsh
 
 @derive(Copy, Eq)
-pub enum Builtin { Colon, True, False, Echo, Printf, Pwd, Cd, Exit, Export, Local, Readonly, Declare, Unset, Set, Read, Break, Continue, Return, Shift, Exec, Test, Bracket, Wait, Kill, Trap, Getopts, Command, Eval, Source, Builtin, Type, Hash, Shopt, Umask, Ulimit, Let, Mapfile, Caller, Folders, Jobs, JobControl, Times, Alias, Refused }
+pub enum Builtin { Colon, True, False, Echo, Printf, Pwd, Cd, Exit, Export, Local, Readonly, Declare, Unset, Set, Read, Break, Continue, Return, Shift, Exec, Test, Bracket, Wait, Kill, Trap, Getopts, Command, Eval, Source, Builtin, Type, Hash, Shopt, Umask, Ulimit, Let, Mapfile, Caller, Folders, Jobs, JobControl, Times, Alias, Compgen, Refused }
 
-const REFUSED: [str; 10] = ["suspend", "enable", "bind", "compgen", "complete", "compopt", "history", "fc", "logout", "help"]
+const REFUSED: [str; 9] = ["suspend", "enable", "bind", "complete", "compopt", "history", "fc", "logout", "help"]
 
 priv fn builtin_named(name: str) -> Option<Builtin> {
     match name {
@@ -59,6 +59,7 @@ priv fn builtin_named(name: str) -> Option<Builtin> {
         "times" => .Some(.Times)
         "alias" => .Some(.Alias)
         "unalias" => .Some(.Alias)
+        "compgen" => .Some(.Compgen)
         _ => if known(REFUSED, name) { .Some(.Refused) } else { .None }
     }
 }
@@ -70,6 +71,12 @@ priv fn is_builtin(name: str) -> bool { builtin_named(name) is .Some(_) }
 priv fn misused(b: Builtin, a: [str]) -> Option<str> {
     match b {
         .Refused => .Some("`${a[0]}` isn't supported")
+        .Compgen => {
+            let g = given_options(a, COMPGEN, "AFCGoPSWX")
+            for c in ["F", "C", "G", "o", "j", "s"] { if g.has(c) { return .Some("compgen -${c} isn't supported") } }
+            for i in 0..g.letters.len() { if g.letters[i..i + 1] == "A" && known(UNLISTED, g.values[i]) { return .Some("compgen -A ${g.values[i]} isn't supported") } }
+            .None
+        }
         .Set => if a.len() > 1 && a[1] == "--" { .None } else { set_words(a).unknown }
         .Shopt => {
             let (letters, from) = shopt_words(a)
@@ -753,6 +760,7 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         .JobControl => status = job_control(mut sh, argv, fds)
         .Times => status = times(mut sh, fds)
         .Alias => status = alias(mut sh, argv, fds)
+        .Compgen => status = compgen(mut sh, argv, fds)?
         .Refused => ()
         // These are read as commands of their own; here their name came out of a variable, or behind `command`.
         _ => {
@@ -939,7 +947,7 @@ priv fn field(sh: Shell, d: [u8], plain: Vec<u64>, at: u64) -> (u64, u64) {
 }
 
 /// Gives each name a field and the last one the rest.
-priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) needs { World } fails { Stop } {
+priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {
     let at = skip_space(sh, d, plain, 0)
     for k in from..argv.len() {
         let (end, next) = field(sh, d, plain, at)
@@ -947,10 +955,16 @@ priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec
             end = d.len()
             while end > at && is_blank(d[end - 1..end]) && parts_at(sh, d, plain, end - 1) { end -= 1 }
         }
+        // Those in front of one that is no name have their values by then.
+        if !is_target(argv[k]) {
+            complain(mut sh, fds, "read: `${argv[k]}` is no name")
+            return false
+        }
         if argv[k].ends_with("]") { let _ = put_named(mut sh, code, argv[k], text_of(d[at..end]), fds)? } else {
             let slot = slot_now(mut sh, argv[k])
             put_text(mut sh, slot, text_of(d[at..end]), fds)?
         }
         at = next
     }
+    true
 }

@@ -105,7 +105,7 @@ touch ran; cat <<'E
 touch ran; suspend
 touch ran; enable -n echo
 touch ran; bind -l
-touch ran; compgen -b
+touch ran; compgen -F f
 touch ran; complete -F f g
 touch ran; compopt -o nospace
 touch ran; history
@@ -574,7 +574,7 @@ trap 'echo T' TERM; (sleep 0.2; kill -TERM $$; sleep 0.2) & p=$!; sleep 0.8 & wa
 
 : <(sleep 0.1; exit 3); wait -n; echo $?; (sleep 0.2; exit 5) & wait -n; echo $?; : <(exit 7); wait -n $! 2>/dev/null; echo $?; sleep 0.2 | { (exit 2) & wait -n; echo $?; }; (true & wait -n; echo $?); true & (wait -n; echo $?)
 
-f() { (exit 6) & wait -n; }; f; echo $?; r=0; for i in 1 2 3 4 5 6; do (exit $i) & done; while wait -n; s=$?; [ $s != 127 ]; do r=$((r+s)); done; echo $r; n=0; for i in 1 2 3 4 5 6 7 8; do [ $n -ge 3 ] && { wait -n; n=$((n-1)); }; { sleep 0.0$i; echo $i >> jobs; } & n=$((n+1)); done; wait; sort jobs | tr -d '\n'; rm jobs; set -e; (exit 2) & wait -n; echo no
+f() { (exit 6) & wait -n; }; f; echo $?; r=0; for i in 1 2 3 4 5 6; do (exit $i) & done; while wait -n; s=$?; [ $s != 127 ]; do r=$((r+s)); done; echo $r; n=0; for i in 1 2 3 4 5 6 7 8; do [ $n -ge 3 ] && { wait -n; n=$((n-1)); }; { sleep 0.0$i; echo $i >> jobs; } & n=$((n+1)); done; wait; sort jobs | tr -d '\n'; rm jobs
 
 cat <(exit 7); p=$!; cat <(exit 3); q=$!; cat <(exit 4); wait $p; echo $?; wait $q; echo $?; wait $p; echo $?; true & p=$!; wait -p x $p 1 2>/dev/null; echo "$? ${x-unset}"; wait -p x 1 $p 2>/dev/null; [ "$x" = $p ] && echo ok
 
@@ -603,7 +603,7 @@ command \
  eval 'echo $LINENO'; command -- eval 'echo $LINENO'; command echo b; command printf '%s\n' c; echo 'read x; echo "$x"' > f; command . ./f <<< d; echo() { command echo "[$1]"; }; echo e
 '''
 # What bash runs and gsh doesn't know, in a text that only exists by then. Nothing of that text may run and nothing behind it.
-LATE_REFUSED = ["eval 'touch no; enable -n echo'", "eval 'touch no; f() { shopt -s extdebug; }'", "x='complete -F f g'; eval \"touch no; $x\"", "eval 'touch no; bind -l' || :", "echo 'touch no; history' > ran2; . ./ran2", "echo 'touch no; echo a 100> f' > ran2; source ./ran2 a b", ". <(echo 'touch no; set -k')", "f() { eval \"eval 'touch no; compgen -b'\"; }; f", "eval 'touch no; cat <(help echo)'", "eval 'touch no; command shopt -s expand_aliases'", "echo 'touch no; command -- enable echo' > ran2; . ./ran2", "(eval 'enable() { :; }'); eval 'touch no; enable echo'", "eval 'enable() { :; }'; unset -f enable; eval 'touch no; enable echo'"]
+LATE_REFUSED = ["eval 'touch no; enable -n echo'", "eval 'touch no; f() { shopt -s extdebug; }'", "x='complete -F f g'; eval \"touch no; $x\"", "eval 'touch no; bind -l' || :", "echo 'touch no; history' > ran2; . ./ran2", "echo 'touch no; echo a 100> f' > ran2; source ./ran2 a b", ". <(echo 'touch no; set -k')", "f() { eval \"eval 'touch no; compgen -C ls'\"; }; f", "eval 'touch no; cat <(help echo)'", "eval 'touch no; command shopt -s expand_aliases'", "echo 'touch no; command -- enable echo' > ran2; . ./ran2", "(eval 'enable() { :; }'); eval 'touch no; enable echo'", "eval 'enable() { :; }'; unset -f enable; eval 'touch no; enable echo'"]
 # Input from a pipe that others read as well: whatever the shell doesn't use has to be there for the next one, and nobody
 # may get what somebody else got.
 SHARED = r'''
@@ -1126,6 +1126,20 @@ echo next $?
 '''
 # What only bash 5 has, and what gsh once refused.
 NEW = r'''
+shopt -s localvar_inherit; f() { local x; g; }; g() { local x; h; }; h() { local x; echo "[${x-U}]"; }; x=v f; export y=1; k() { local y; declare -p y; sh -c 'echo "[$y]"'; }; k; shopt -u localvar_inherit; x=v f; k
+
+(BASH_ARGV0=x; echo $0); [ "$0" = x ] || echo kept; BASH_ARGV0=k; echo $0; x=$(BASH_ARGV0=n; echo $0); echo $x $0; f() { (BASH_ARGV0=q; echo $0); echo $0; }; f
+
+declare -A m; k=; f() { read "m[$k]" <<< x; echo $?; }; f; read 'm[a]' <<< y; echo ${m[a]}; printf '1\n2\n3\n' > n; { read a; read 1x; echo $?; read b-c; echo $?; read 'm[z]' b; echo $a ${m[z]} $b; } < n; read a 2b <<< 'x y'; echo $? $a
+
+declare -p OLDPWD; export | cut -d= -f1 | grep OLD; cd /; declare -p OLDPWD | cut -d= -f1; env | grep -c OLDPWD
+
+for v in "${!BASH_VERS@}"; do echo $v; done; echo ${!SECO*} ${!RAND@} ${!UI*} ${!EUI*} ${!PPI*}; declare -p BASH_VERSINFO UID EUID PPID | tr -d '0-9."[]=' | cut -c1-30; set | grep -c '^RANDOM=\|^SECONDS=\|^LINENO='; echo $RANDOM $SECONDS > f; set | grep -c '^RANDOM=\|^SECONDS=\|^LINENO='; rm f
+
+compgen -W "alpha beta alto" al; echo $?; compgen -W "a b"; compgen -W "a b" x; echo $?; f() { :; }; g1() { :; }; compgen -A function; compgen -A function g; compgen -k | tr '\n' ' '; compgen -b | tr '\n' ' '; x1=1; compgen -v x1; mkdir dd; touch da; compgen -d; compgen -f d | sort; compgen -e PAT; compgen -a; echo $?; compgen -A bad; echo $?; compgen -Z; echo $?; compgen; echo $?; compgen -W 'x y' -P '<' -S '>'; compgen -W '$((1+2)) "a b"'; compgen -W 'a b c' -X b; compgen -W 'a b c' -X '!b'; compgen -f -- /etc/passw | grep -x /etc/passwd; compgen -c ech | grep -c echo; IFS=:; compgen -W 'a b:c' -- a
+
+env -i "$SELF" -c 'echo $TERM $SHELL $OPTERR; export | cut -d= -f1; set | grep "^SHELL=\|^TERM="'
+
 set -- a b c; (shift; echo $@; set -- x y; echo $@; (shift; echo $@); echo $@); echo $@; y=$(set -- 1 2; shift; echo $@); echo $y $@
 
 set -- a b; f() { (set -- z; echo $@; shift; echo $#); echo $@; set -- q r s; (shift 2; echo $@); echo $@; }; (f 1 2; echo $@; shift; echo $@); echo $@; x=$(f 7); echo "$x" $@

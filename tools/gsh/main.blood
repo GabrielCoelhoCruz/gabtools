@@ -20,7 +20,7 @@ Knows: programs, pipes and |&, && || ! ; &  > >> >| < <> 2> 2>&1 &> &>> << <<- <
        umask ulimit caller times eval source .
        traps for signals, EXIT, ERR, DEBUG and RETURN, set -x and the other letters but k, t and v
        $RANDOM, $SECONDS, $BASHPID, $FUNCNAME, $BASH_SOURCE, $BASH_LINENO, $BASH_COMMAND, $PIPESTATUS and the like
-Refuses before it runs anything: expanding aliases, compgen, complete, bind, enable, history, fc, help, suspend, logout,
+Refuses before it runs anything: expanding aliases, compgen -F -C -G -o, complete, bind, enable, history, fc, help, suspend, logout,
        /dev/tcp, /dev/udp, files from 100 on, set -k -t -v, declare -t -I
        What eval and source run is read at that moment: if there is something in it that gsh doesn't know, none of it runs
        and the script ends with 2
@@ -60,6 +60,7 @@ priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, World } {
     preset(mut sh, level, "${std.num.max(whole(read_slot(sh, level) ?? "0") ?? 0, 0) + 1}")
     sh.vars[level].exported = true
     preset(mut sh, slot_now(mut sh, "PS4"), "+ ")
+    sh.vars[OLDPWD].exported = true
     if !std.os.linux() { for a in sh.args { if sub_number(a) is .Some(n) && n > 2 && n < 200 && !sh.kept.contains(n) && Os.dup2(n, n) >= 0 { sh.kept.push(n) } } }
     sh
 }

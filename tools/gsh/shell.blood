@@ -274,6 +274,8 @@ pub struct Shell {
     last_here: bool = false
     inherits: bool = false
     ampersand: bool = true
+    /// Whether a new local starts as what it hides.
+    hands_down: bool = false
     keeps: bool = false
     exports: bool = false
     physical: bool = false

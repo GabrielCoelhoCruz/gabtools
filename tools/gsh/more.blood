@@ -55,6 +55,120 @@ priv fn misused_option(mut sh: Shell, argv: Vec<str>, g: Given, fds: Fds) -> u8 
     2
 }
 
+// compgen
+
+const COMPGEN: str = "abcdefgjksuv"
+/// What `-A` knows and this shell doesn't.
+const UNLISTED: [str; 9] = ["binding", "disabled", "helptopic", "hostname", "job", "running", "service", "signal", "stopped"]
+/// All kinds in the order they are written, with their letters.
+const LISTED: [(str, str); 15] = [("a", "alias"), ("", "arrayvar"), ("b", "builtin"), ("c", "command"), ("d", "directory"), ("", "enabled"), ("e", "export"), ("f", "file"), ("", "function"), ("g", "group"), ("k", "keyword"), ("", "setopt"), ("", "shopt"), ("u", "user"), ("v", "variable")]
+const WORDS: [str; 22] = ["if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while", "until", "do", "done", "in", "function", "time", "{", "}", "!", "[[", "]]", "coproc"]
+const BUILTINS: [str; 61] = [".", ":", "[", "alias", "bg", "bind", "break", "builtin", "caller", "cd", "command", "compgen", "complete", "compopt", "continue", "declare", "dirs", "disown", "echo", "enable", "eval", "exec", "exit", "export", "false", "fc", "fg", "getopts", "hash", "help", "history", "jobs", "kill", "let", "local", "logout", "mapfile", "popd", "printf", "pushd", "pwd", "read", "readarray", "readonly", "return", "set", "shift", "shopt", "source", "suspend", "test", "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "wait"]
+
+/// Lists what a word could go on to be.
+@inline(never)
+priv fn compgen(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
+    let g = given_options(argv, COMPGEN, "APSWX")
+    if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
+    if g.letters == "" { return 0 }
+    let word = if g.from < argv.len() { argv[g.from].clone() } else { "" }
+    let kinds: Vec<str> = []
+    for i in 0..g.letters.len() { if g.letters[i..i + 1] == "A" {
+        let known = false
+        for (_l, kind) in LISTED { if kind == g.values[i] { known = true } }
+        if !known {
+            complain(mut sh, fds, "compgen: ${g.values[i]}: there is no such kind")
+            return 2
+        }
+        kinds.push(g.values[i].clone())
+    } }
+    let found: Vec<str> = []
+    for (letter, kind) in LISTED { if kinds.contains(kind) || (letter != "" && g.has(letter)) { for x in of_kind(mut sh, kind, word) { if x.starts_with(word) { found.push(x.clone()) } } } }
+    if g.value("W") is .Some(text) { for x in words_in(mut sh, text, fds)? { if x.starts_with(word) { found.push(x.clone()) } } }
+    if g.value("X") is .Some(pattern) {
+        // Those that fit go, or with a ! all others.
+        let only = pattern.starts_with("!")
+        let p: str = if only { pattern[1..].clone() } else { pattern }
+        p = p.replace("&", word)
+        let groups = sh.glob.extended
+        found.retain { x => matches_as(p, x, groups, false) == only }
+    }
+    let out = ""
+    let head = g.value("P") ?? ""
+    let tail = g.value("S") ?? ""
+    for x in found { out.push("${head}${x}${tail}\n") }
+    if out == "" { return 1 }
+    if emit(mut sh, fds.write, out) { 0 } else { 1 }
+}
+
+priv fn of_kind(mut sh: Shell, kind: str, word: str) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    match kind {
+        "alias" => for (name, _text) in sh.aliases { out.push(name.clone()) }
+        "builtin" => for x in BUILTINS { out.push(x.clone()) }
+        "enabled" => for x in BUILTINS { out.push(x.clone()) }
+        "keyword" => for x in WORDS { out.push(x.clone()) }
+        "function" => out = sorted_functions(sh)
+        "command" => {
+            for (name, _text) in sh.aliases { out.push(name.clone()) }
+            for x in WORDS { out.push(x.clone()) }
+            for x in sorted_functions(sh) { out.push(x.clone()) }
+            for x in BUILTINS { out.push(x.clone()) }
+            for dir in (read_slot(sh, PATH) ?? "").split(":") { for e in std.sys.Fs.list(if dir == "" { "." } else { dir }) ?? [] { if e.name.starts_with(word) && about(sh, "-x", "${dir}/${e.name}") && !about(sh, "-d", "${dir}/${e.name}") { out.push(e.name.clone()) } } }
+        }
+        "setopt" => for (name, _c) in LONG { out.push(name.clone()) }
+        "shopt" => for (name, _on) in SHOPTS { out.push(name.clone()) }
+        "user" => out = first_fields("/etc/passwd")
+        "group" => out = first_fields("/etc/group")
+        "file" => out = files_from(sh, word, false)
+        "directory" => out = files_from(sh, word, true)
+        _ => {
+            wake_all(mut sh)
+            for i in sorted_vars(sh) { if kind == "variable" || (kind == "export" && sh.vars[i].exported) || (kind == "arrayvar" && (sh.vars[i].kind == .List || sh.vars[i].kind == .Table)) { out.push(name_of(sh, i)) } }
+        }
+    }
+    out
+}
+
+priv fn first_fields(file: str) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    for line in (text ?? "").lines() { if line != "" && !line.starts_with("#") { out.push(line[0..std.bytes.find_byte(line, 0, line.len(), ':')].clone()) } }
+    out
+}
+
+/// The files or folders that start like a path.
+priv fn files_from(sh: Shell, word: str, folders: bool) -> Vec<str> needs { World } {
+    let end = word.len()
+    while end > 0 && word.byte(end - 1) != '/' { end -= 1 }
+    let base = word[0..end].clone()
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(if base == "" { "." } else { base }) ?? [] {
+        let path = "${base}${e.name}"
+        if path.starts_with(word) && (!folders || about(sh, "-d", path)) { out.push(path) }
+    }
+    out
+}
+
+/// The words of `compgen -W`, in which quotes and $ mean what they do elsewhere.
+priv fn words_in(mut sh: Shell, text: str, fds: Fds) -> Vec<str> needs { World } fails { Stop } {
+    let out: Vec<str> = []
+    if !text.contains("$$") && !text.contains("'") && !text.contains("\"") && !text.contains("\\") && !text.contains("`") {
+        let from: u64 = 0
+        for i in 0..text.len() + 1 { if i == text.len() || parts_words(sh, text.byte(i)) {
+            if i > from { out.push(text[from..i].clone()) }
+            from = i + 1
+        } }
+        return out
+    }
+    let read = try late_set(mut sh, "x=(${text})")
+    let literal = sh.literal
+    sh.literal = true
+    defer { sh.literal = literal }
+    if read is .Ok(.Some(set)) && set.value is .Many { items } { for e in items { for x in expand(mut sh, Code { heres: [] }, [e.word.clone()], fds)? { out.push(x.clone()) } } }
+    out
+}
+
 // type, hash
 
 /// What a name is: "function", "keyword", "builtin", "file" or "", and where the file is.
@@ -960,31 +1074,30 @@ priv fn waits_for(fd: i32, micros: i64) -> bool needs { Os } {
 priv fn read(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     // Usually the whole line was read ahead already and nothing in it is special.
     let quick: u64 = if argv.len() > 1 && argv[1] == "-r" { 2 } else { 1 }
-    if fds.read == HERE && quick < argv.len() && !argv[quick].starts_with("-") {
+    if quick < argv.len() && !is_target(argv[quick]) { quick = std.u64.MAX }
+    if fds.read == HERE && quick < argv.len() {
         let text = std.mem.replace(mut sh.here.text, std.bytes.Bytes.new())
         let end = std.bytes.find_byte(text.view_of(), sh.here.at, text.len(), '\n')
         let line = text.view_range(sh.here.at, end)
         let simple = end < text.len() && (quick == 2 || std.bytes.find_byte(line, 0, line.len(), '\\') == line.len()) && std.bytes.find_byte(line, 0, line.len(), 0) == line.len()
-        let done: Result<(), Stop> = if simple { try share_out(mut sh, code, line, [], argv, quick, fds) } else { .Ok(()) }
+        let done: Result<bool, Stop> = if simple { try share_out(mut sh, code, line, [], argv, quick, fds) } else { .Ok(true) }
         sh.here.text = move text
         if simple {
             sh.here.at = end + 1
-            done?
-            return 0
+            return if done? { 0 } else { 1 }
         }
     }
-    if quick < argv.len() && sh.ahead.fd == fds.read && sh.ahead.fd >= 0 && !argv[quick].starts_with("-") {
+    if quick < argv.len() && sh.ahead.fd == fds.read && sh.ahead.fd >= 0 {
         let raw = quick == 2
         let text = std.mem.replace(mut sh.ahead.text, std.bytes.Bytes.new())
         let end = std.bytes.find_byte(text.view_of(), sh.ahead.at, text.len(), '\n')
         let line = text.view_range(sh.ahead.at, end)
         let simple = end < text.len() && (raw || std.bytes.find_byte(line, 0, line.len(), '\\') == line.len()) && std.bytes.find_byte(line, 0, line.len(), 0) == line.len()
-        let done: Result<(), Stop> = if simple { try share_out(mut sh, code, line, [], argv, quick, fds) } else { .Ok(()) }
+        let done: Result<bool, Stop> = if simple { try share_out(mut sh, code, line, [], argv, quick, fds) } else { .Ok(true) }
         sh.ahead.text = move text
         if simple {
             sh.ahead.at = end + 1
-            done?
-            return 0
+            return if done? { 0 } else { 1 }
         }
     }
     let r = read_words_of(argv)
@@ -993,10 +1106,10 @@ priv fn read(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { 
         return if why.contains("no such option") { 2 } else { 1 }
     }
     let i = r.from
-    for x in argv[i..] { if !is_target(x) {
-        complain(mut sh, fds, "read: `${x}` is no name")
+    if i < argv.len() && !is_target(argv[i]) {
+        complain(mut sh, fds, "read: `${argv[i]}` is no name")
         return 1
-    } }
+    }
     r.how.fd = fds.read
     if r.number is .Some(text) {
         let n = whole(text) ?? -1
@@ -1047,7 +1160,7 @@ priv fn read(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { 
             at = next
         }
         put_list(mut sh, slot, out, fds)?
-    } else if i >= argv.len() { put_text(mut sh, REPLY, text_of(line), fds)? } else { share_out(mut sh, code, line, plain, argv, i, fds)? }
+    } else if i >= argv.len() { put_text(mut sh, REPLY, text_of(line), fds)? } else if !share_out(mut sh, code, line, plain, argv, i, fds)? { return 1 }
     status
 }
 

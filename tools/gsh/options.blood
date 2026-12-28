@@ -140,6 +140,7 @@ priv fn padded(text: str, n: u64) -> str { if text.len() >= n { text.clone() } e
 
 @inline(never)
 priv fn set(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
+    if argv.len() < 2 { wake_all(mut sh) }
     if argv.len() < 2 { return if emit(mut sh, fds.write, all_vars(sh)) { 0 } else { 1 } }
     if argv[1] == "--" {
         new_args(mut sh, argv, 2)
@@ -191,6 +192,7 @@ priv fn note_shopts(mut sh: Shell) {
     sh.any_case = shopt_on(sh, "nocasematch")
     sh.last_here = shopt_on(sh, "lastpipe")
     sh.inherits = shopt_on(sh, "inherit_errexit") || has_flag(sh, 'o')
+    sh.hands_down = shopt_on(sh, "localvar_inherit")
     sh.ampersand = shopt_on(sh, "patsub_replacement")
 }
 
@@ -274,7 +276,7 @@ priv fn option_on(sh: Shell, name: str) -> bool { if long_letter(name) is .Some(
 const HEEDED: [str; 4] = ["GLOBIGNORE", "LC_ALL", "LC_CTYPE", "LANG"]
 
 /// Whether the shell knows something about a name without being told.
-priv fn is_live(name: str) -> bool { known(LIVE, name) || name == "UID" || name == "EUID" || name == "GROUPS" || known(HEEDED, name) || name == "BASH_VERSINFO" || name == "DIRSTACK" }
+priv fn is_live(name: str) -> bool { known(LIVE, name) || name == "UID" || name == "EUID" || name == "GROUPS" || known(HEEDED, name) || name == "BASH_VERSINFO" || name == "DIRSTACK" || name == "TERM" || name == "SHELL" || name == "OPTERR" }
 
 // Variables that change by themselves. Their kind is .Live, and `n` says which one it is.
 
@@ -305,6 +307,9 @@ priv fn wake(mut sh: Shell, slot: u64) needs { World } {
         sh.vars[slot].fixed = true
         return
     }
+    if name == "TERM" { return preset(mut sh, slot, "dumb") }
+    if name == "OPTERR" { return preset(mut sh, slot, "1") }
+    if name == "SHELL" { return preset(mut sh, slot, user_field("", 6) ?? "/bin/sh") }
     if name == "DIRSTACK" {
         sh.stack_slot = slot + 1
         show_stack(mut sh)
@@ -324,6 +329,20 @@ priv fn wake(mut sh: Shell, slot: u64) needs { World } {
         }
         if name == "SHELLOPTS" || name == "PPID" || name == "BASHOPTS" { sh.vars[slot].fixed = true }
     } }
+}
+
+/// What bash only shows among all variables once something read it.
+const HIDDEN: [str; 10] = ["RANDOM", "SRANDOM", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME", "BASHPID", "BASH_SUBSHELL", "LINENO", "BASH_COMMAND", "BASH_ARGV0"]
+
+/// The same for all such names, for whoever lists variables. BASHPID only tells of copies of the shell if the script has its name.
+@inline(never)
+priv fn wake_all(mut sh: Shell) needs { World } {
+    let pids = sh.pids
+    let copies = sh.copies
+    for n in LIVE { if n != "_" { wake(mut sh, slot_now(mut sh, n)) } }
+    for n in ["UID", "EUID", "GROUPS", "BASH_VERSINFO", "DIRSTACK", "TERM", "SHELL", "OPTERR"] { wake(mut sh, slot_now(mut sh, n)) }
+    sh.pids = pids
+    sh.copies = copies
 }
 
 priv fn machine() -> str { if std.os.linux() { "x86_64-pc-linux-gnu" } else { "arm64-apple-darwin" } }
@@ -438,7 +457,10 @@ priv fn put_live(mut sh: Shell, slot: u64, text: str, fds: Fds) needs { World } 
             sh.rolled = -1
         }
         "SECONDS" => sh.born = now_micros() / 1_000_000 - (whole(text) ?? 0)
-        "BASH_ARGV0" => sh.args[0] = text.clone()
+        "BASH_ARGV0" => {
+            keep_args(mut sh)
+            sh.args[0] = text.clone()
+        }
         "SRANDOM" => ()
         "EPOCHSECONDS" => ()
         "EPOCHREALTIME" => ()
