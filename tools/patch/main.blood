@@ -1,0 +1,43 @@
+/// `patch`: applies unified diffs, as `dif`, `diff -u` and `git diff` write them.
+///
+/// Every line has to be where the patch says. All files are worked out in memory first, so a patch that doesn't fit
+/// changes nothing at all. It ends with 0 if everything fitted, 1 if a hunk didn't, and 2 for anything else.
+namespace patch
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "p", help: "Folders cut from the front of the names [default: 1 for a Git diff, else 0]")
+    strip: Option<u64>,
+    @cli.Command(short: "i", help: "Read the patch from this file instead of the input", default: "-")
+    input: str,
+    @cli.Command(short: "R", help: "Take the patch back")
+    reverse: bool,
+    @cli.Command(help: "Only say what would change")
+    dry_run: bool,
+    @cli.Command(positional: true, help: "The file to change, whatever name the patch gives it")
+    file: Option<str>,
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("patch", "patch 0.1.0", std.os.args())?
+        provide { std.os.Libc } {
+            let text = if args.input == "-" { lines.input()? } else { lines.open(args.input)? }
+            defer lines.close(move text)
+            let changes = plan(read_sections(text.view_of())?, Way { strip: args.strip, reverse: args.reverse, file: args.file.clone() })?
+            if !args.dry_run { commit(mut changes)? }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(told(changes, args.dry_run))?
+        }
+        0
+    } catch {
+        Refused { why, status } => {
+            std.sys.Stdio.eprintln("patch: ${why}")
+            status
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("patch: cannot read or write ${path}")
+            2
+        }
+        u => cli.report(u),
+    }
+}

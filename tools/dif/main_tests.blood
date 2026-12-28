@@ -4,3 +4,12 @@ test "changed lines are counted" {
     assert count("a\nb\nc\n", "a\nx\nc\nd\n") == "+2 -1\n"
     assert count("a\n", "a\n") == "+0 -0\n"
 }
+
+test "unchanged empty lines lose their blank, and nothing else does" {
+    let (old, new) = ("a\n\n \nb\n\nc\n", "a\n\n \nx\n\nc\n\n")
+    let plain = diff.format_unified(old, new, "o", "n", 3)
+    let bare = without_blanks(plain.view_of())
+    assert plain.to_str()? == "--- o\n+++ n\n@@ -1,6 +1,7 @@\n a\n \n  \n-b\n+x\n \n c\n+\n"
+    assert bare.to_str()? == "--- o\n+++ n\n@@ -1,6 +1,7 @@\n a\n\n  \n-b\n+x\n\n c\n+\n"
+    assert diff.apply_unified(old, bare.view_of())?.to_str()? == new
+}
