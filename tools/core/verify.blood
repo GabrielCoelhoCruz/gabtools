@@ -1,4 +1,4 @@
-/// `sha256sum` and the others that are called as GNU's, and their `-c`, which checks files against a list of sums.
+/// `sha256sum` and the others that are called as GNU's, `shasum` as Perl's, and their `-c`, which checks files against a list of sums.
 namespace core
 
 /// A file and the sum it should have, in small letters.
@@ -153,4 +153,137 @@ priv fn put_checked_name(mut out: std.bytes.Bytes, name: [u8]) {
     let shown = escaped(name)
     if shown is .Some(_) { out.push_byte('\\') }
     out.push_bytes((shown ?? own(name)).view_of())
+}
+
+/// The sums that `shasum` knows, by the number after `-a`: how many digits they have and their name in a list.
+priv const SHA: [(str, Sum, u64, str); 4] = [("1", .Sha1, 40, "SHA1"), ("256", .Sha256, 64, "SHA256"), ("384", .Sha384, 96, "SHA384"), ("512", .Sha512, 128, "SHA512")]
+
+/// Puts the options in front: `shasum` also takes them behind files.
+priv fn options_first(words: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
+    let (front, files): (Vec<std.bytes.Bytes>, Vec<std.bytes.Bytes>) = ([], [])
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].view_of()
+        i += 1
+        if std.bytes.eq(w, "--") { break }
+        if w.len() < 2 || w[0] != '-' { files.push(own(w)); continue }
+        front.push(own(w))
+        // The number that belongs to `-a`.
+        if (std.bytes.eq(w, "--algorithm") || (w[1] != '-' && w[w.len() - 1] == 'a')) && i < words.len() {
+            front.push(words[i].clone())
+            i += 1
+        }
+    }
+    front.push(own("--"))
+    front.append_cloned(files)
+    for k in i..words.len() { front.push(words[k].clone()) }
+    front
+}
+
+/// `shasum` as Perl's prints it, for 1, 256, 384 and 512.
+fn shasum(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let g = given(options_first(words).view_of(), "bctqsw", "a", [("algorithm", 'a'), ("binary", 'b'), ("check", 'c'), ("text", 't'), ("tag", 'T'), ("quiet", 'q'), ("status", 's'), ("warn", 'w'), ("strict", 'S'), ("ignore-missing", 'M')])?
+    let which = if value(g, 'a') is .Some(a) { show(a.view_of()) } else { "1" }
+    let found: Option<u64> = .None
+    for i in 0..SHA.len() { if SHA[i].0 == which { found = .Some(i) } }
+    let .Some(k) = found else { fail Refused { why: "-a takes 1, 256, 384 or 512" } }
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    if has(g, 'c') {
+        // Perl's calls a list that it can't read a mistake, and a file in one a wrong sum.
+        let missing = false
+        for list in g.rest {
+            try {
+                let d = contents(list.view_of())?
+                defer lines.close(move d)
+                check_mixed(mut c, d.view_of(), list.view_of(), g)?
+            } catch {
+                std.os.Errno { code } => {
+                    complain(mut c, list.view_of(), reason(code))
+                    missing = true
+                }
+                _ => ?
+            }
+        }
+        if missing { c.status = 2 }
+        return
+    }
+    if last_of(g, "qswSM") != 0 { fail Refused { why: "--quiet, --status, --warn, --strict and --ignore-missing go with -c" } }
+    let (tag, mark): (bool, u8) = (has(g, 'T'), if last_of(g, "bt") == 'b' { '*' } else { ' ' })
+    for name in g.rest {
+        try {
+            let d = contents(name.view_of())?
+            defer lines.close(move d)
+            let shown = escaped(name.view_of())
+            if shown is .Some(_) { c.out.push_byte('\\') }
+            let sum = sum_of(d.view_of(), SHA[k].1)
+            let text = shown ?? name.clone()
+            if tag {
+                c.out.push_str("${SHA[k].3} (")
+                c.out.push_bytes(text.view_of())
+                c.out.push_str(") = ${sum}\n")
+                continue
+            }
+            c.out.push_str("${sum} ")
+            c.out.push_byte(mark)
+            c.out.push_bytes(text.view_of())
+            c.out.push_byte('\n')
+        } catch { std.os.Errno { code } => complain(mut c, name.view_of(), reason(code)) }
+    }
+}
+
+/// Checks the files in a list whose sums may be of several kinds: how long one is says which.
+priv fn check_mixed(mut c: Call, d: [u8], list: [u8], g: Given) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let (quiet, silent, skips) = (has(g, 'q'), has(g, 's'), has(g, 'M'))
+    let (read, odd, wrong, lost, done) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let (at, row) = (0u64, 0u64)
+    let warnings = ""
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..if end > at && d[end - 1] == '\r' { end - 1 } else { end }]
+        at = end + 1
+        row += 1
+        if line.len() > 0 && line[0] == '#' { continue }
+        let found: Option<(Wanted, Sum)> = .None
+        for (_n, kind, size, label) in SHA {
+            // Two bytes stand between sum and name, never one.
+            let gap: Gap = .Wide
+            if read_wanted(line, size, label, mut gap) is .Some(w) { found = .Some((w, kind)) }
+        }
+        let .Some((w, kind)) = found else {
+            odd += 1
+            if has(g, 'w') { warnings.push("core shasum: ${show(list)}: ${row}: improperly formatted SHA checksum line\n") }
+            continue
+        }
+        read += 1
+        let verdict = "OK"
+        try {
+            let file = contents(w.name.view_of())?
+            defer lines.close(move file)
+            if sum_of(file.view_of(), kind) == w.sum { done += 1 } else {
+                wrong += 1
+                verdict = "FAILED"
+            }
+        } catch { std.os.Errno { code } => {
+            if skips && code == std.os.ENOENT { continue }
+            complain(mut c, w.name.view_of(), reason(code))
+            lost += 1
+            verdict = "FAILED open or read"
+        } }
+        if silent || (quiet && verdict == "OK") { continue }
+        c.out.push_bytes(w.name.view_of())
+        c.out.push_str(": ${verdict}\n")
+        flush(mut c)?
+    }
+    if read == 0 {
+        let _ = try put(2, warnings)
+        return complain(mut c, list, "no properly formatted SHA checksum lines found")
+    }
+    if wrong + lost > 0 || (odd > 0 && has(g, 'S')) { c.status = 1 }
+    if skips && done == 0 { c.status = 1 }
+    if silent { return }
+    if odd > 0 { warnings.push("core shasum: WARNING: ${odd} ${if odd == 1 { "line is" } else { "lines are" }} improperly formatted\n") }
+    if lost > 0 { warnings.push("core shasum: WARNING: ${lost} listed ${if lost == 1 { "file" } else { "files" }} could not be read\n") }
+    if wrong > 0 { warnings.push("core shasum: WARNING: ${wrong} computed ${if wrong == 1 { "checksum" } else { "checksums" }} did NOT match\n") }
+    let _ = try put(2, warnings)
+    if skips && done == 0 { complain(mut c, list, "no file was verified") }
 }

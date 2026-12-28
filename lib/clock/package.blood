@@ -1,0 +1,5 @@
+/// Dates and times as C's `strftime` and `strptime` write and read them in English, the same on every system. `gabawk` and `gabjq` use it.
+Package {
+    name: "clock"
+    version: "0.1.0"
+}

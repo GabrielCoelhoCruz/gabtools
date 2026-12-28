@@ -20,7 +20,7 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `loc` | Lines of code, comments and blanks by language | `cloc`, `tokei` |
 | `pick` | A fuzzy filter from input to output, the best first | `fzf --filter` |
 | `race` | Times commands in turns, and says when a difference is only noise | `hyperfine` |
-| `dif` | Differences between two files | `diff -u` |
+| `dif` | What changed between two files or two folders, as a unified diff or in the other styles of `diff` | `diff`, `diff -ruN` |
 | `gabpatch` | Applies a unified or Git diff to all of its files, or to none if a line doesn't fit | `patch`, `git apply` |
 | `gitlook` | Branch, commits ahead of and behind `origin`, changes and last commits in one answer | `git status`, `git diff --stat`, `git log` |
 | `ghlook` | A pull request in one answer: failed checks, reviews, open threads, comments | `gh pr view`, `gh pr checks` |
@@ -31,7 +31,7 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `shrink` | Packs and unpacks gzip files, keeps the original | `gzip` |
 | `img` | Size of an image, or a smaller copy | `sips` |
 | `fetch` | Gets or sends over http and https, with curl's everyday options, and replaces a file only once all of the new one is there | `curl` |
-| `core` | 62 everyday commands, such as `sort`, `ls`, `cp`, `du`, `xargs`, `stat`, `date` and `b3`: see `core --help` | the macOS ones |
+| `core` | 63 everyday commands, such as `sort`, `ls`, `cp`, `du`, `xargs`, `stat`, `date` and `b3`: see `core --help` | the macOS ones |
 | `gsh` | A shell for bash scripts that reads the whole script before it runs any of it | `sh` |
 | `agentstat` | Counts tool calls, errors and skills in Claude Code history, and how long agents waited | a script |
 | `web/webcount` | A WebAssembly module of 4 KB that counts lines, words and bytes | |
@@ -44,6 +44,7 @@ look -g '*.ts' -C2 useState src # only in these files, with two lines around
 ghlook 42                       # or a link; -R owner/repo
 procs :3000                     # who listens there, and how it was started; procs 4711 for one process
 procs -p -f 'node .*vite'       # by a pattern in the command line, with parents; -q only tells by its status
+dif -rq old new                 # which files differ; -N -x '*.o' -w -B -y as in diff
 git diff | gabpatch -R --dry-run   # what taking it back would change; -p N, -i FILE
 waitfor 'passed|FAIL' test.log -p vitest  # or until vitest ends without saying either
 onbox myserver -b dist -- make release
@@ -73,6 +74,9 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "
 - `core` refuses options it doesn't know. `bench/core_check.py` makes random calls beside the macOS tools. `cut` and `uniq` end a last line that the file leaves open, as GNU's do.
 - `gsh` refuses what it doesn't know, such as `select`, `alias`, `mapfile` and `exec` with only a redirection, before it runs anything. Text that only exists while the script runs, for `eval` or in a file for `source`, is checked at that moment: if something in it isn't known, none of it runs and the script ends with status 2. A mistake in such a text, such as a wrong sum, also stops all of it, where bash runs the rest. `bench/gsh_check.py` compares it with bash. It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces, since it leaves nothing for others anyway. Other loops, such as one with `break` or `echo` in it, are slower there than in Maria's shell. Don't use it as `/bin/sh`.
 - `gabsed`, `gabawk` and `gabjq` refuse what they don't know in the same way. In a group with `|`, `gabsed` takes the longest choice, as POSIX and macOS do, and GNU's the first. `gabawk` counts bytes, not letters.
+- `dif` takes the options of GNU diff 3.10 for its styles, for what doesn't count and for folders, and answers as it does, but writes a unified diff without being asked. `--normal` is what `diff` does then. Its `-s` counts lines, so GNU's `-s` is `--report-identical-files` here. Its headers have no times, except the one of 1970 by which `patch` knows a file that `-N` makes up. Letters beyond ASCII stay as they are in names. Where several diffs are equally short it can pick another one. `-E` also counts beside `-Z`, where GNU's forgets it. A file that isn't text needs `-a`. It refuses what it doesn't know, such as `-D`, `-l`, `-t`, `-T`, `--from-file` and two styles at once. Names in a folder go by their bytes.
+- `strftime` in `gabawk` writes the same on every system and refuses years that C can't hold, where mawk crashes. Without a format it is `%c`, as mawk's. `core shasum` has no 224, 512224, 512256, `-U` and `-0`.
+- `gabjq` has jq 1.7.1's functions for dates. `date`, `dateadd` and `datesub` are in neither. `strflocaltime` gives the zone's name and offset of that day, as jq 1.8.1 does, where 1.7.1 always gives those of winter. In `{a: ...}` it takes operators, `if`, `reduce` and `{b}?` without brackets, as jq 1.8.1 does; for 1.7.1 those are syntax errors.
 - `gabsql` reads one `SELECT`. It refuses window functions, JSON functions, UTF-16 databases and a few more. A sum of decimals over a join can differ from SQLite's in the last digits.
 - `gabtoml` writes dates, `inf` and `nan` as text in JSON. `fmt` ends lines with `\n`.
 - `gabmd` leaves out raw HTML and links such as `javascript:` unless `--unsafe-html` is given. It has no footnotes.
@@ -88,7 +92,7 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "
 
 ## Work on it
 
-`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), the other `bench/*_check.py` (`tree_check.py` needs a folder, and `agentstat_check.py` only prints the reference that `bench/bench.py` compares with). `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` walks folders, with every worker working as it goes. `linux/memory.c` is the memory for the static build, and `linux/steps.c` finds the functions that a start needs, which `linux.sh` puts next to each other. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.
+`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), the other `bench/*_check.py` (`tree_check.py` needs a folder, and `agentstat_check.py` only prints the reference that `bench/bench.py` compares with). `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` walks folders, with every worker working as it goes. `lib/clock` writes and reads dates. `bench/dif_check.py` needs GNU diff; for a machine without it, `RECORD=FILE` on one that has it writes down the answers and `ANSWERS=FILE` compares with them. `linux/memory.c` is the memory for the static build, and `linux/steps.c` finds the functions that a start needs, which `linux.sh` puts next to each other. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.
 
 ## Licence
 

@@ -8,7 +8,7 @@ pub enum Native {
     Sort, SortBy, GroupBy, UniqueBy, Unique, Min, Max, MinBy, MaxBy, Flatten, FlattenTo, Reverse, ToEntries, FromEntries, Explode, Implode, Lower, Upper,
     ToJson, FromJson, CutStart, CutEnd, StartsWith, EndsWith, Split, Join, Contains, Has, Indices, First, Last, Limit, Until, While, Repeat, Recurse, Below,
     Range, IsEmpty, Path, GetPath, SetPath, DelPaths, Infinite, Nan, IsInfinite, IsNan, IsNormal, Now, Input, Inputs, Halt, HaltError, Debug, Stderr,
-    Match, Test, Replace,
+    Match, Test, Replace, GmTime, LocalTime, MkTime, WriteTime, WriteLocal, ReadTime,
 }
 
 pub fn native_of(name: str) -> Option<Native> {
@@ -27,6 +27,7 @@ pub fn native_of(name: str) -> Option<Native> {
         "infinite/0" => .Infinite, "nan/0" => .Nan, "isinfinite/0" => .IsInfinite, "isnan/0" => .IsNan, "isnormal/0" => .IsNormal, "now/0" => .Now
         "input/0" => .Input, "inputs/0" => .Inputs, "halt/0" => .Halt, "halt_error/0" | "halt_error/1" => .HaltError, "debug/0" => .Debug, "stderr/0" => .Stderr
         "_match/2" => .Match, "_test/2" => .Test, "sub/3" => .Replace
+        "gmtime/0" => .GmTime, "localtime/0" => .LocalTime, "mktime/0" => .MkTime, "strftime/1" => .WriteTime, "strflocaltime/1" => .WriteLocal, "strptime/1" => .ReadTime
         _ => return .None
     }
     .Some(n)
@@ -39,7 +40,7 @@ pub fn gives_one(n: Native) -> bool { !(n is .Empty | .First | .Limit | .Until |
 pub fn takes_filter(n: Native) -> bool { n is .Last | .SortBy | .GroupBy | .UniqueBy | .MinBy | .MaxBy | .IsEmpty | .Replace }
 
 /// Functions written in jq's language, as jq 1.7.1 has them.
-pub const LIBRARY: [(str, str); 57] = [
+pub const LIBRARY: [(str, str); 61] = [
     ("values/0", r"def values: select(. != null);"),
     ("nulls/0", r"def nulls: select(. == null);"),
     ("booleans/0", r#"def booleans: select(type == "boolean");"#),
@@ -96,5 +97,9 @@ pub const LIBRARY: [(str, str); 57] = [
     ("INDEX/2", r"def INDEX(stream; idx_expr): reduce stream as $row ({}; .[$row | idx_expr | tostring] |= $row);"),
     ("INDEX/1", r"def INDEX(idx_expr): INDEX(.[]; idx_expr);"),
     ("IN/1", r"def IN(s): any(s == .; .);"),
+    ("todateiso8601/0", r#"def todateiso8601: strftime("%Y-%m-%dT%H:%M:%SZ");"#),
+    ("fromdateiso8601/0", r#"def fromdateiso8601: strptime("%Y-%m-%dT%H:%M:%SZ") | mktime;"#),
+    ("todate/0", r"def todate: todateiso8601;"),
+    ("fromdate/0", r"def fromdate: fromdateiso8601;"),
     ("IN/2", r"def IN(src; s): any(src == s; .);"),
 ]

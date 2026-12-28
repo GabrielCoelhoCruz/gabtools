@@ -442,6 +442,25 @@ for x in (f"BLAKE2b-256 (c2) = {'0' * 64}", f" {'0' * 64}  c2", f"\\{'0' * 64}  
     (K/'list').write_text(f"{digest('b2sum', b'one')}  c1\n{x}\n"); p = go([CORE, 'b2sum', '-c', '--status', 'list'], b'', K); note('b2sum', p.returncode == 2 and b'512' in p.stderr, x, p)
 if B2SUM := shutil.which('b2sum') or shutil.which('gb2sum'): beside(['b2sum', 'b2 3', 'b2\nx\\y', '-', 'missing'], K, data=b'abc', b=[B2SUM, 'b2 3', 'b2\nx\\y', '-', 'missing'], err=True)
 
+# shasum is Perl's on both systems. A line end of Windows in a list is no part of a name here, and 224 is refused.
+SHASUM = shutil.which('shasum'); sha = lambda a, n: getattr(hashlib, 'sha' + a)((K/n).read_bytes()).hexdigest()
+if SHASUM:
+    said = lambda e: e.replace(b'core shasum: ', b'shasum: ')
+    def perl(a, d=b''):
+        def go_both():
+            p, q = go([CORE, 'shasum', *a], d, K), go([SHASUM, *a], d, K); return (['shasum'], a, p.stdout == q.stdout and p.returncode == q.returncode and sorted(said(p.stderr).split(b'\n')) == sorted(q.stderr.split(b'\n')), p, q, '')
+        jobs.append(go_both)
+    for a in ([], ['-a', '1'], ['-a256'], ['-a', '384'], ['-ba', '512'], ['--algorithm', '256'], ['--algorithm=512'], ['-b'], ['-t'], ['--binary'], ['--tag'], ['--tag', '-a', '256'], ['-a', '256', '-a', '1']):
+        for f in (['c1'], ['c1', 'c2', 'c\n4', ' c3', 'gone', 'c)5'], ['-'], []): perl([*a, *f], b'from a pipe'); perl([*f, *a], b'from a pipe')
+    perl(['--', 'c1']); perl(['.']); kinds = {'1': 'SHA1', '256': 'SHA256', '384': 'SHA384', '512': 'SHA512'}
+    rows = ['', '  ', 'junk', '# a remark', '0' * 41 + '  c1', '0' * 40 + '  c1', '0' * 64 + '  gone', sha('1', 'c1') + ' c1', sha('1', 'c1')]
+    for a, label in kinds.items(): h = sha(a, 'c1'); rows += [h + '  c1', h + ' *c1', h.upper() + '  c1', f'{label} (c1) = {h}', sha(a, 'c2') + '  c2', '\\' + sha(a, 'c\n4') + '  c\\n4', sha(a, ' c3') + '   c3', h + '  c2', h + '  gone']
+    for k in range(260):
+        x = [rows[k]] if k < len(rows) else r.choices(rows, k=r.randint(2, 6)); name = f'sha-{k}'; (K/name).write_text('\n'.join(x) + ('' if k % 5 == 0 else '\n'))
+        perl(['-c', *r.choice([[], [], ['-q'], ['--quiet'], ['-s'], ['--status'], ['-w'], ['--warn'], ['--strict'], ['--ignore-missing'], ['-a', '256'], ['--strict', '-w'], ['--ignore-missing', '-q']]), name])
+    perl(['-c'], (sha('256', 'c1') + '  c1\n').encode()); perl(['-c', 'gone']); perl(['-c', 'sha-10', 'sha-11'])
+    for a in (['-a', '224', 'c1'], ['-a', '5', 'c1'], ['-q', 'c1'], ['--status', 'c1'], ['-U', 'c1'], ['-a', 'c1'], ['-x', 'c1']): p = go([CORE, 'shasum', *a], b'', K); note('shasum', p.returncode == 2 and p.stdout == b'' and b'core shasum: ' in p.stderr, a, p)
+
 with ThreadPoolExecutor(6) as ex:
     for a, b, ok, p, q, diff in ex.map(lambda j: j(), jobs[PART::PARTS_IN_ALL]): note(a[0], ok, a, b, p, q, diff)
 

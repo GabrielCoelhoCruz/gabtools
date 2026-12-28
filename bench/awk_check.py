@@ -130,8 +130,18 @@ FIXED += [([a], KEYS, False) for a in ('FNR==NR{a[$1];next}($1 in a)', '!($1 in 
 FIXED += [(['function f(){return "k1" in a} {a[$1]} END{exit f() + 2}'], KEYS[:1], False)]
 APART = {'macOS': [], 'gawk': ['{print|"sort"}END{print "end"}', '-Ft'], 'mawk': ['{print|"sort"}END{print "end"}', '-Ft', 'BEGIN{print 1/0}', 'BEGIN{print 1%0}', '1e20', '2**3', 'd\\/e']}[KIND]
 FIXED = [c for c in FIXED if not any(x in a for x in APART for a in c[0])]
+# strftime, systime and mktime are mawk's and gawk's. The awk of macOS has none of them, so there Python says what is right.
+def times():
+    marks = ['', '', '', '-', '_', '0', '^', '05'] if KIND == 'gawk' or sys.platform != 'darwin' else ['']; out = []
+    shape = lambda: ''.join(pick('', ' ', '/', 'T') + '%' + pick(*marks) + r.choice('aAbBcCdDeFgGHIjklmMpPrRsSTuUVwWxXyYzZ%') for _ in range(r.randint(1, 6)))
+    when = lambda: pick(0, -1, 1425599621, 951782400, 1720000000.9, r.randrange(2 * 10**9), r.randrange(2 * 10**9), r.randrange(-10**9, 10**11))
+    for _ in range(max(60, N // 10)):
+        t = when(); utc = pick('', '', ', 0', ', 1' if KIND == 'mawk' else ', 0'); out.append(f'BEGIN{{print strftime("{shape()}", {t}{utc})}}')
+        y, mo, d, h, mi, se = r.randrange(1950, 2100), pick(r.randint(1, 12), r.randint(-3, 15)), pick(r.randint(1, 28), r.randint(-9, 40)), r.randrange(24), r.randrange(60), r.randrange(60); out.append(f'BEGIN{{t = mktime("{y} {mo} {d} {h} {mi} {se}{pick("", "", " -1")}"); print t, strftime("%F %T", t)}}')
+    return out + ['BEGIN{print systime() == int(systime()), systime() > 1700000000 ? "now" : "then"}', 'BEGIN{print length(strftime("%F")), strftime("%Y") > 2020 ? "now" : "then"}', 'BEGIN{print mktime("2015 03"), mktime("x"), mktime("")}', 'BEGIN{print strftime("%Y", "x")}', 'BEGIN{print strftime("%F", 5) + 1, 1 + strftime("%Y", 5)}', '{print strftime("%F", $2 * 86400)}', '{n[strftime("%Y", NR * 40000000)]++} END{for (k in n) if (k in n) print k, n[k]}', 'BEGIN{print systime(1)}', 'BEGIN{print strftime(1, 2, 3, 4)}', 'BEGIN{print strftime("%Q|%")}' if KIND == 'mawk' else '1'] + (['BEGIN{print length(strftime()), strftime("", 0)}'] if KIND == 'mawk' else [])
+if KIND != 'macOS': FIXED += [([a], [DATA], False) for a in times()]
 CASES = FIXED + [random_case(i) for i in range(N)]
-ENV = {**os.environ, 'LC_ALL': 'C.UTF-8'}
+ENV = {**os.environ, 'LC_ALL': 'C.UTF-8', 'TZ': 'America/New_York'}
 def call(tool, i):
     a, data, piped = CASES[i]; names = []
     if not piped:
@@ -146,6 +156,13 @@ def call(tool, i):
 def ask(tool):
     with ThreadPoolExecutor(6) as ex: return list(ex.map(lambda i: call(tool, i), range(len(CASES))))
 usual = ask(AWK); mine = ask(TOOL)
+if KIND == 'macOS':
+    import time; os.environ['TZ'] = 'America/New_York'; time.tzset(); wrong = 0
+    for _ in range(200):
+        t = r.randrange(2 * 10**9); shape = ' '.join('%' + r.choice('aAbBcCdDeFgGHIjklmMprRsSTuUVwWxXyYzZ') for _ in range(5)); p = subprocess.run([TOOL, f'BEGIN{{print strftime("{shape}", {t}); print strftime("{shape.replace("%Z", "").replace("%s", "")}", {t}, 1); print mktime(strftime("%Y %m %d %H %M %S", {t}, 1), 1)}}'], capture_output=True, env=ENV).stdout.decode()
+        want = time.strftime(shape, time.localtime(t)) + '\n' + time.strftime(shape.replace('%Z', '').replace('%s', ''), time.gmtime(t)).replace('-0500', '+0000').replace('-0400', '+0000') + f'\n{t}\n'
+        if p != want: wrong += 1; print('strftime', shape, t, repr(p), 'and Python', repr(want))
+    print(f'600 times, {wrong} different from Python'); wrong and sys.exit(1)
 # The awk of macOS stops at a character that it cut in two itself, with a message about towc or an illegal byte.
 # mawk has room for no more than 8192 bytes in sprintf.
 # When a program stops with an error, how much it had printed by then is nobody's promise.
