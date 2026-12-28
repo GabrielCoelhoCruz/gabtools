@@ -1,4 +1,4 @@
-/// `tr`, `nl`, `base64` and `tee`.
+/// `head`, `tr`, `nl`, `base64` and `tee`.
 namespace core
 
 /// Bytes that follow each other and change by the same amount.
@@ -241,6 +241,52 @@ pub fn read_change(g: Given) -> Change fails { Refused } {
 }
 
 priv fn plain_case(t: [u8]) -> bool { std.bytes.eq(t, "[:upper:]") || std.bytes.eq(t, "[:lower:]") }
+
+/// `-5` is short for `-n5`.
+pub fn spell_out(words: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let options = true
+    for i in 0..words.len() {
+        let w = words[i].view_of()
+        let is_value = i > 0 && std.bytes.eq(words[i - 1].view_of(), "-n")
+        if !is_value && (w.len() < 2 || w[0] != '-' || w[1] == '-') { options = false }
+        if options && !is_value && w[1] >= '0' && w[1] <= '9' {
+            let b = own("-n")
+            b.push_bytes(w[1..w.len()])
+            out.push(b)
+        } else { out.push(own(w)) }
+    }
+    out
+}
+
+/// Reads only as far as it has to, so it can end a long pipe early.
+fn head(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(spell_out(words).view_of(), "", "n", [])?
+    let n = if value(g, 'n') is .Some(text) { whole(text.view_of())? } else { 10 }
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    let titled = false
+    for name in g.rest {
+        try {
+            let fd = open_in(name.view_of())?
+            defer close(fd)
+            if g.rest.len() > 1 {
+                c.out.push_str(if titled { "\n==> " } else { "==> " })
+                c.out.push_bytes(if std.bytes.eq(name.view_of(), "-") { "standard input" } else { name.view_of() })
+                c.out.push_str(" <==\n")
+                titled = true
+            }
+            let text = std.bytes.Bytes.new()
+            let lines: u64 = 0
+            while lines < n {
+                let from = text.len()
+                if take(fd, mut text, std.num.max<u64>(4_096, from))? == 0 { break }
+                lines += std.bytes.count_byte(text.view_range(from, text.len()), '\n')
+            }
+            c.out.push_bytes(text.view_range(0, head_end(text.view_of(), n)))
+        } catch { e => complain(mut c, name.view_of(), e.message()) }
+        flush(mut c)?
+    }
+}
 
 fn tr(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
     let change = read_change(given(words, "Ccdsu", "", [])?)?

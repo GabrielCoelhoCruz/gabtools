@@ -80,3 +80,35 @@ test "BLAKE3 in branches equals BLAKE3 in one go" {
         for n in [4_097u64, 8_192, 12_289] { assert in_branches(d.view_range(0, n), 2) == std.hash.blake3(d.view_range(0, n)) }
     }
 }
+
+test "a number alone is short for -n" {
+    assert std.text.join([show(w.view_of()) for w in spell_out(bytes(["-5", "a", "-6"]).view_of())], " ") == "-n5 a -6"
+    assert std.text.join([show(w.view_of()) for w in spell_out(bytes(["-n", "-5", "-7", "--", "-8"]).view_of())], " ") == "-n -5 -n7 -- -8"
+    assert std.text.join([show(w.view_of()) for w in spell_out(bytes(["-", "-5"]).view_of())], " ") == "- -5"
+}
+
+test "a sum with a worker that goes ahead is the same sum" {
+    let d = std.bytes.Bytes.zeroed(2_100_000)
+    let out = d.slice_mut(0, 2_100_000)
+    for i in 0..out.len() { out[i] = (i % 251).to_u8() }
+    provide { std.tasks.PoolTasks } { for kind in [Sum.Md5, .Sha1, .Sha256, .Sha384, .Sha512] { assert sum_of(d.view_of(), kind) == one_sum(d.view_of(), kind) } }
+}
+
+test "the system copies from file to file on Linux, and leaves the rest where it can't" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let folder = std.r#test.TempDir.with_prefix("core")?
+        defer folder.close_quiet()
+        let (from, to) = ("${folder.path()}/from", "${folder.path()}/to")
+        std.sys.write_text(from, "one\ntwo\n")?
+        let src = open(HERE, from, 0, 0)?
+        let dst = open(HERE, to, O_WRITE | O_CREATE, 0x180)?
+        let _ = Sys.sys_seek(src, 4, 0)?
+        assert copy_inside(src, dst) == std.os.linux()
+        // Nothing is left to read then, or all of it.
+        let rest = std.bytes.Bytes.new()
+        assert take(src, mut rest, 64)? == (if std.os.linux() { 0 } else { 4 })
+        close(src)
+        close(dst)
+        assert std.sys.Fs.read_text(to)? == (if std.os.linux() { "two\n" } else { "" })
+    }
+}

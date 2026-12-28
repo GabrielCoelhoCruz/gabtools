@@ -40,6 +40,7 @@ shareable extern service Sys {
     fn sys_isatty(fd: i32) -> i32 = "isatty";
     @target(os: "macos") fn sys_copy(from: i32, to: i32, state: u64, flags: u32) -> i32 fails { std.os.Errno } = "fcopyfile";
     @target(os: "linux") fn sys_copy_range(from: i32, a: u64, to: i32, b: u64, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
+    @target(os: "linux") fn sys_send_file(to: i32, from: i32, at: u64, n: u64) -> i64 fails { std.os.Errno } = "sendfile";
 
     fn sys_clock(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
     fn sys_nanosleep(want: std.os.Timespec, mut left: std.os.Timespec) -> i32 = "nanosleep";
@@ -106,6 +107,25 @@ fn take(fd: i32, mut b: std.bytes.Bytes, max: u64) -> u64 needs { Sys, std.os.Li
     let file = std.os.from_raw(fd)
     defer { let _ = std.os.into_raw(move file) }
     b.read_from_fd_upto(file, max)?
+}
+
+/// Lets the system copy from file to file, so that the data doesn't pass through this program. Answers whether it came to
+/// the end. Where not, reading and writing go on from there, and meet the error if there is one.
+fn copy_inside(from: i32, to: i32) -> bool needs { Sys, std.os.Libc } {
+    if std.os.target() is .Linux {
+        let any = false
+        // The first way can share the blocks on the disk, but only within one file system.
+        for sharing in [true, false] {
+            loop {
+                let n: i64 = try { if sharing { Sys.sys_copy_range(from, 0, to, 0, 1 << 30, 0)? } else { Sys.sys_send_file(to, from, 0, 1 << 30)? } } catch { std.os.Errno { .. } => -1 }
+                // Files in `/proc` say 0 at once, though there is something to read.
+                if n == 0 && any { return true }
+                if n <= 0 { break }
+                any = true
+            }
+        }
+    }
+    false
 }
 
 /// Prints what was gathered. Nobody left to read it isn't worth a message.
@@ -335,6 +355,7 @@ pub fn run_more(words: [std.bytes.Bytes]) -> Option<u8> needs { Sys, std.os.Libc
     try {
         let rest = words[1..words.len()]
         match tool {
+            "head" => head(mut c, rest)?
             "tr" => tr(mut c, rest)?
             "nl" => nl(mut c, rest)?
             "base64" => base64(mut c, rest)?

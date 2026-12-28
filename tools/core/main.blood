@@ -342,34 +342,6 @@ priv fn or_input(files: Vec<str>) -> Vec<str> { if files.is_empty() { ["-"] } el
 
 priv fn say(d: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } { let _ = std.sys.Stdio.write_out_or_broken_pipe(d)? }
 
-/// Reads only as far as it has to, so it can end a long pipe early.
-priv fn head(files: Vec<str>, n: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let all = or_input(files)
-    for i in 0..all.len() {
-        if all.len() > 1 { say("${if i > 0 { "\n" } else { "" }}==> ${if all[i] == "-" { "standard input" } else { all[i] }} <==\n")? }
-        let text = std.bytes.Bytes.new()
-        if n == 0 { continue }
-        if all[i] == "-" {
-            let lines: u64 = 0
-            while lines < n {
-                let from = text.len()
-                if std.sys.Stdio.read_in(mut text)? == 0 { break }
-                lines += std.bytes.count_byte(text.view_range(from, text.len()), '\n')
-            }
-        } else {
-            let fd = std.sys.Fs.open(all[i], .Read)?
-            defer std.sys.Fs.close_quiet(move fd)
-            let lines: u64 = 0
-            while lines < n {
-                let from = text.len()
-                if std.sys.Fs.read_some(fd, mut text)? == 0 { break }
-                lines += std.bytes.count_byte(text.view_range(from, text.len()), '\n')
-            }
-        }
-        say(text.view_range(0, head_end(text.view_of(), n)))?
-    }
-}
-
 /// Counts a file's lines, words and bytes. A piece starts and ends anywhere, so a word cut in two is counted once.
 priv fn count_file(path: str, words_too: bool, lines_too: bool) -> (u64, u64, u64) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
@@ -443,28 +415,30 @@ priv fn tail_file(path: str, n: u64) needs { std.sys.Fs, std.sys.Stdio } fails {
     }
 }
 
-priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
+priv fn run(tool: str, words: [str]) needs { Sys, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
     match tool {
         "cat" => {
             let o = read_options(words, "", "")?
             let text = std.bytes.Bytes.with_capacity(PIECE)
+            // Only into a file: a pipe would show changes that are made to the input later.
+            let to_file = look_fd(1).kind == .File
             for f in or_input(o.files) {
-                if f == "-" { while std.sys.Stdio.read_in(mut text)? > 0 {
-                    say(text.view_of())?
-                    text.clear()
-                } } else {
+                if f == "-" {
+                    if to_file && copy_inside(0, 1) { continue }
+                    while std.sys.Stdio.read_in(mut text)? > 0 {
+                        say(text.view_of())?
+                        text.clear()
+                    }
+                } else {
                     let fd = std.sys.Fs.open(f, .Read)?
                     defer std.sys.Fs.close_quiet(move fd)
+                    if to_file && copy_inside(fd.borrow().raw_fd(), 1) { continue }
                     while (std.sys.Fs.read_some_max(fd, mut text, PIECE) catch { e => fail e.with_path(f) }) > 0 {
                         say(text.view_of())?
                         text.clear()
                     }
                 }
             }
-        }
-        "head" => {
-            let o = read_options(words, "", "n")?
-            head(o.files, number(o.count ?? "10")?)?
         }
         "tail" => {
             let o = read_options(words, "", "n")?
@@ -585,24 +559,20 @@ priv fn run(tool: str, words: [str]) needs { std.sys.Fs, std.sys.Stdio, std.os.L
         "sha256" => {
             let o = read_options(words, "", "")?
             for f in or_input(o.files) {
-                let h = std.crypto.Sha256.new()
-                if f == "-" {
+                let sum = if f == "-" {
+                    let h = std.crypto.Sha256.new()
                     let text = std.bytes.Bytes.with_capacity(PIECE)
                     while std.sys.Stdio.read_in(mut text)? > 0 {
                         h.update(text.view_of())
                         text.clear()
                     }
+                    std.enc.hex_str(h.finish())
                 } else {
                     let text = lines.open(f)?
                     defer lines.close(move text)
-                    h.update(text.view_of())
+                    sum_of(text.view_of(), .Sha256)
                 }
-                let line = ""
-                for b in h.finish() {
-                    line.push("0123456789abcdef"[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
-                    line.push("0123456789abcdef"[(b & 15).to_u64()..(b & 15).to_u64() + 1])
-                }
-                say("${line}  ${f}\n")?
+                say("${sum}  ${f}\n")?
             }
         }
         "basename" => {
@@ -623,7 +593,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let words = std.os.args()
     let tool: str = if words.is_empty() { "--help" } else { words[0].clone() }
     try {
-        if tool == "--help" || tool == "-h" { say(HELP)? } else if tool == "--version" { say("core 0.1.0\n")? } else { provide { std.os.Libc, std.tasks.PoolTasks } { run(tool, words[1..])? } }
+        if tool == "--help" || tool == "-h" { say(HELP)? } else if tool == "--version" { say("core 0.1.0\n")? } else { provide { Sys, std.os.Libc, std.tasks.PoolTasks } { run(tool, words[1..])? } }
         0
     } catch {
         Refused { why } => {
