@@ -11,6 +11,9 @@ pub shareable extern service Maths {
     fn exp2(x: f64) -> f64 = "exp2";
     /// Finds a byte. All it is used for is to say where that byte lies.
     fn memchr(@ptr d: [u8], c: i32, count: u64) -> u64 = "memchr";
+    fn local_time(@ptr seconds: [i64], mut m: clock.Moment) -> u64 = "localtime_r";
+    fn make_time(mut m: clock.Moment) -> i64 = "mktime";
+    fn write_time(mut into: [u8], @ptr format: [u8], m: clock.Moment) -> u64 = "strftime";
 }
 
 // Getting parts
@@ -985,6 +988,7 @@ priv fn function(mut r: Run, p: Program, doc: Doc, name: Native, first: u32, cou
             yes(e != 0 && e != 0x7ff)
         }
         .Now => number(r.now)
+        .GmTime | .LocalTime | .MkTime | .WriteTime | .WriteLocal | .ReadTime => dated(mut r, doc, name, v, a)?
         .Sort => {
             let all = need_list(mut r, doc, v, "sorted")?
             let out = sorted(mut r, doc, all, all)

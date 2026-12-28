@@ -1,7 +1,14 @@
 /// Files and commands that a program reads from or writes to by itself.
 namespace gabawk
 
-pub bundle World = { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+/// What the C library knows about time zones.
+pub shareable extern service Zones {
+    fn local_time(@ptr seconds: [i64], mut m: clock.Moment) -> u64 = "localtime_r";
+    fn make_time(mut m: clock.Moment) -> i64 = "mktime";
+    fn write_time(mut into: [u8], @ptr format: [u8], m: clock.Moment) -> u64 = "strftime";
+}
+
+pub bundle World = { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, Zones }
 
 /// How much is gathered before it is written, and how much is read at once.
 const FULL: u64 = 262_144

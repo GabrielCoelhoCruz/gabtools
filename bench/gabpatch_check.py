@@ -59,7 +59,7 @@ def one(seed, root):
     """One pair of texts through dif and patch. Gives the checks back, since many run side by side."""
     r = random.Random(seed); out = []; d = Path(root)/f'one{seed}'; d.mkdir()
     old = text(r, r.choice([0, 1, 3, 12, 60])); new = change(r, old); u = r.choice(['0', '1', '3', '10']); flag = r.choice([[], ['--suppress-blank-empty']])
-    (d/'old').write_bytes(old); (d/'new').write_bytes(new); p = run([DIF, '-U', u, *flag, 'old', 'new'], d); diff = p.stdout; out.append((p.returncode == int(old != new), 'dif status', seed))
+    (d/'old').write_bytes(old); (d/'new').write_bytes(new); p = run([DIF, '-a', '-U', u, *flag, 'old', 'new'], d); diff = p.stdout; out.append((p.returncode == int(old != new), 'dif status', seed))
     if flag and u != '0':
         # Git writes the same lines, but counts a hunk of one line and names functions in its own way.
         g = run(['git', '-c', 'diff.suppressBlankEmpty=true', 'diff', '--no-index', '--text', f'-U{u}', 'old', 'new'], d).stdout

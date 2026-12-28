@@ -1,0 +1,110 @@
+/// Dates: numbers are seconds since 1970, and a list of eight numbers is a time taken apart.
+namespace gabjq
+
+/// Zone names are short, and so is what C writes for one.
+priv const SHORT: u64 = 64
+
+priv fn zone_of(m: clock.Moment) -> str needs { Maths } {
+    let room = [0u8; 64]
+    let n = Maths.write_time(mut room, "%Z\0", m)
+    std.text.from_utf8_lossy(room[0..std.num.min<u64>(n, SHORT)])
+}
+
+priv fn local(seconds: i64) -> clock.Moment needs { Maths } {
+    let m = clock.Moment.empty()
+    let _ = Maths.local_time([seconds], mut m)
+    m
+}
+
+/// The seconds of a number, and the part of one that is left. Where that can't be a date, `gmtime` says so.
+priv fn seconds_of(mut r: Run, doc: Doc, v: Value) -> (i64, f64) fails { Fault } {
+    let x = to_f64(r.h, doc, v)
+    let whole = x.trunc()
+    if !(whole > -clock.FAR.to_f64() && whole < clock.FAR.to_f64()) { fail error(mut r, "error converting number of seconds since epoch to datetime") }
+    (whole.to_i64(), x - std.f64.floor(x))
+}
+
+priv fn taken_apart(mut r: Run, t: clock.Time, part: f64) -> Value {
+    let all = parts_of(t, part)
+    r.h.list(all)
+}
+
+priv fn parts_of(t: clock.Time, part: f64) -> Vec<Value> { [number(t.year.to_f64()), number(t.month.to_f64()), number(t.day.to_f64()), number(t.hour.to_f64()), number(t.minute.to_f64()), number(t.second.to_f64() + part), number(t.weekday.to_f64()), number(t.yearday.to_f64())] }
+
+/// A time from a list as `gmtime` gives it.
+priv fn time_from(mut r: Run, doc: Doc, v: Value) -> Option<clock.Time> {
+    if !is_list(v) || size(v) < 8 { return .None }
+    let n: [i64; 8] = [0; 8]
+    let all = children(mut r.h, doc, v)
+    for i in 0..8 {
+        if !is_number(all[i]) { return .None }
+        let x = to_f64(r.h, doc, all[i]).trunc()
+        // As much as C takes.
+        let shift: f64 = if i == 0 { 1900.0 } else { 0.0 }
+        let (low, high) = (-2_147_483_648.0 + shift, 2_147_483_647.0 + shift)
+        n[i] = if x > low && x < high { x.to_i64() } else if x < 0.0 { low.to_i64() } else { high.to_i64() }
+    }
+    .Some(clock.Time { year: n[0], month: n[1], day: n[2], hour: n[3], minute: n[4], second: n[5], weekday: n[6], yearday: n[7] })
+}
+
+fn dated(mut r: Run, doc: Doc, name: Native, v: Value, a: Value) -> Value needs { Maths } fails { Fault } {
+    match name {
+        .GmTime | .LocalTime => {
+            if !is_number(v) { fail error(mut r, "${if name is .GmTime { "gmtime" } else { "localtime" }}() requires numeric inputs") }
+            let (seconds, part) = seconds_of(mut r, doc, v)?
+            taken_apart(mut r, if name is .GmTime { clock.utc(seconds) } else { local(seconds).time() }, part)
+        }
+        .MkTime => {
+            if !is_list(v) { fail error(mut r, "mktime requires array inputs") }
+            let .Some(t) = time_from(mut r, doc, v) else { fail error(mut r, "mktime requires parsed datetime inputs") }
+            number(t.seconds().to_f64())
+        }
+        .ReadTime => {
+            if !is_text(v) || !is_text(a) { fail error(mut r, "strptime/1 requires string inputs and arguments") }
+            let (x, y) = (plain(mut r.h, doc, v), plain(mut r.h, doc, a))
+            let (text, shape) = (bytes(r.h, doc, x).to_vec(), bytes(r.h, doc, y).to_vec())
+            let found = clock.read(text, shape)
+            if found is .Some(f) { if f.end == text.len() || std.bytes.find_byte(" \t\n\r\x0b\x0c", 0, 6, text[f.end]) < 6 {
+                // Only `%s` gives a time in the local zone.
+                let all = parts_of(if f.stamp is .Some(s) { local(s).time() } else { f.time }, 0.0)
+                // What follows a blank isn't wrong, but comes along.
+                if f.end < text.len() { all.push(r.h.str(text[f.end..text.len()])) }
+                return r.h.list(all)
+            } }
+            fail error(mut r, "date \"${std.text.from_utf8_lossy(text)}\" does not match format \"${std.text.from_utf8_lossy(shape)}\"")
+        }
+        _ => {
+            let own = if name is .WriteLocal { "strflocaltime" } else { "strftime" }
+            if !is_text(a) { fail error(mut r, "${own}/1 requires a string format") }
+            let y = plain(mut r.h, doc, a)
+            let shape = bytes(r.h, doc, y).to_vec()
+            let place = clock.Place { zone: "UTC", offset: 0, stamp: 0 }
+            let time = clock.Time {}
+            if is_number(v) {
+                let (seconds, _) = seconds_of(mut r, doc, v)?
+                place.stamp = seconds
+                if name is .WriteLocal {
+                    let m = local(seconds)
+                    time = m.time()
+                    place.offset = m.offset
+                    if clock.asks(shape, 'Z') { place.zone = zone_of(m) }
+                } else { time = clock.utc(seconds) }
+            } else {
+                let .Some(t) = time_from(mut r, doc, v) else { fail error(mut r, "${own}/1 requires parsed datetime inputs") }
+                time = t
+                if name is .WriteLocal {
+                    if clock.asks(shape, 'Z') || clock.asks(shape, 'z') || clock.asks(shape, 's') {
+                        let m = t.moment(-1)
+                        place.stamp = Maths.make_time(mut m)
+                        place.offset = m.offset
+                        place.zone = zone_of(m)
+                    }
+                } else { place.stamp = t.seconds() }
+            }
+            let out = std.bytes.Bytes.new()
+            clock.write(mut out, shape, time, place)
+            if out.is_empty() { fail error(mut r, "${own}/1: unknown system failure") }
+            r.h.str(out)
+        }
+    }
+}

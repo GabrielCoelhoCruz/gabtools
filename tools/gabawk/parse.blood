@@ -33,7 +33,7 @@ enum Op { Add, Sub, Mul, Div, Mod, Pow }
 enum Test { Less, LessEqual, Equal, NotEqual, Greater, GreaterEqual }
 
 @derive(Copy, Eq)
-enum Known { Length, Substr, Index, Split, Sub, Gsub, Match, Sprintf, Sin, Cos, Atan2, Exp, Log, Sqrt, Int, Rand, Srand, Lower, Upper, System, Close, Flush }
+enum Known { Length, Substr, Index, Split, Sub, Gsub, Match, Sprintf, Sin, Cos, Atan2, Exp, Log, Sqrt, Int, Rand, Srand, Lower, Upper, System, Close, Flush, WriteTime, SysTime, MakeTime }
 
 @derive(Copy)
 enum Expr {
@@ -1030,6 +1030,9 @@ priv fn Parser.known(mut s: Parser, name: str) -> u32 fails { Stop } {
         "toupper" => (.Upper, 1, 1, .Text),
         "system" => (.System, 1, 1, .Number),
         "close" => (.Close, 1, 1, .Number),
+        "strftime" => (.WriteTime, 0, 3, .Text),
+        "systime" => (.SysTime, 0, 0, .Number),
+        "mktime" => (.MakeTime, 1, 2, .Number),
         _ => (.Flush, 0, 1, .Number),
     }
     if count < least || count > most { fail Stop { why: "line ${line}: ${name} can't take ${count} arguments" } }

@@ -1,0 +1,457 @@
+namespace clock
+
+/// C's `struct tm`, for the calls of the C library that know about time zones: seconds to daylight saving, the offset from
+/// UTC, and where the zone's name is.
+@repr(C) @derive(Copy)
+pub struct Moment { f: [i32; 9], pad: i32, offset: i64, zone: u64 }
+
+/// A date and a time of day. Months and the days of a year and of a week count from 0, and the week starts on Sunday.
+@derive(Copy, Eq)
+pub struct Time { year: i64 = 1970, month: i64 = 0, day: i64 = 1, hour: i64 = 0, minute: i64 = 0, second: i64 = 0, weekday: i64 = 0, yearday: i64 = 0 }
+
+/// What a time alone doesn't tell: the zone's name, its offset in seconds, and the seconds since 1970.
+pub struct Place { zone: str, offset: i64, stamp: i64 }
+
+/// More seconds than this don't give a year that C can hold.
+pub const FAR: i64 = 67_767_976_233_532_800
+
+pub const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+pub const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+pub fn Moment.empty() -> Moment { Moment { f: [0; 9], pad: 0, offset: 0, zone: 0 } }
+
+pub fn Moment.time(m: Moment) -> Time {
+    let f = m.f
+    Time { year: f[5].to_i64() + 1900, month: f[4].to_i64(), day: f[3].to_i64(), hour: f[2].to_i64(), minute: f[1].to_i64(), second: f[0].to_i64(), weekday: f[6].to_i64(), yearday: f[7].to_i64() }
+}
+
+/// For a time whose parts all fit into 32 bits. `summer` is C's `tm_isdst`: -1 lets the library find out.
+pub fn Time.moment(t: Time, summer: i32) -> Moment {
+    let m = Moment.empty()
+    m.f = [t.second.to_i32(), t.minute.to_i32(), t.hour.to_i32(), t.day.to_i32(), t.month.to_i32(), (t.year - 1900).to_i32(), t.weekday.to_i32(), t.yearday.to_i32(), summer]
+    m
+}
+
+/// Division that rounds down, and what is left.
+priv fn floor(x: i64, by: i64) -> (i64, i64) {
+    let (q, r) = (x / by, x % by)
+    if r < 0 { (q - 1, r + by) } else { (q, r) }
+}
+
+/// Days from 1970 to the first of a month. Years here start in March, so that a leap day comes last.
+priv fn days_to(year: i64, month: i64) -> i64 {
+    let (more, m) = floor(month, 12)
+    let y = year + more - (if m < 2 { 1 } else { 0 })
+    let (era, of_era) = floor(y, 400)
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + (153 * ((m + 10) % 12) + 2) / 5 - 719_468
+}
+
+/// The seconds since 1970 of a time in UTC. Parts beyond their range count on into the next.
+pub fn Time.seconds(t: Time) -> i64 { (days_to(t.year, t.month) + t.day - 1) * 86_400 + t.hour * 3_600 + t.minute * 60 + t.second }
+
+/// The time in UTC so many seconds after 1970.
+pub fn utc(seconds: i64) -> Time {
+    let (days, rest) = floor(seconds, 86_400)
+    let (era, of_era) = floor(days + 719_468, 146_097)
+    let y = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365
+    let d = of_era - (365 * y + y / 4 - y / 100)
+    let m = (5 * d + 2) / 153
+    let month = (m + 2) % 12
+    let year = y + era * 400 + (if month < 2 { 1 } else { 0 })
+    let out = Time { year, month, day: d - (153 * m + 2) / 5 + 1, hour: rest / 3_600, minute: rest / 60 % 60, second: rest % 60 }
+    out.settle()
+    out
+}
+
+/// Works out the day of the week and of the year from the date.
+pub fn Time.settle(mut t: Time) {
+    let day = days_to(t.year, t.month) + t.day - 1
+    t.weekday = floor(day + 4, 7).1
+    t.yearday = day - days_to(t.year, 0)
+}
+
+priv fn is_leap(year: i64) -> bool { (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 }
+
+/// How many weeks of ISO 8601 a year has.
+priv fn weeks_of(year: i64) -> i64 {
+    let first = floor(days_to(year, 0) + 4, 7).1
+    if first == 4 || (first == 3 && is_leap(year)) { 53 } else { 52 }
+}
+
+/// The year and the week in it as ISO 8601 counts them: a week belongs to the year that has its Thursday.
+priv fn iso_week(t: Time) -> (i64, i64) {
+    let week = (t.yearday - (t.weekday + 6) % 7 + 10) / 7
+    if week < 1 { (t.year - 1, weeks_of(t.year - 1)) } else if week > weeks_of(t.year) { (t.year + 1, 1) } else { (t.year, week) }
+}
+
+/// How a part is written: `%-d` and the like.
+@derive(Copy)
+priv struct Look { pad: u8, large: bool, turned: bool, width: u64 }
+
+priv fn put(mut out: std.bytes.Bytes, text: [u8], look: Look, usual: u8, width: u64) {
+    let pad = if look.pad != 0 { look.pad } else { usual }
+    let wanted = std.num.max<u64>(look.width, if pad == '-' { 0 } else { width })
+    let minus = text.len() > 1 && text[0] == '-' && pad == '0'
+    if minus { out.push_byte('-') }
+    for _i in text.len()..std.num.max<u64>(wanted, text.len()) { out.push_byte(if pad == '0' { '0' } else { ' ' }) }
+    let from: u64 = if minus { 1 } else { 0 }
+    for b in text[from..text.len()] { out.push_byte(if look.turned { std.text.ascii_lower(b) } else if look.large { std.text.ascii_upper(b) } else { b }) }
+}
+
+/// Whether a format asks for this part, as `%Z` for the name of the zone. Who writes it can save looking that up.
+pub fn asks(shape: [u8], part: u8) -> bool {
+    let i: u64 = 0
+    while i + 1 < shape.len() {
+        i += 1
+        if shape[i - 1] != '%' { continue }
+        while i + 1 < shape.len() && std.bytes.find_byte("-_0^#EO123456789", 0, 16, shape[i]) < 16 { i += 1 }
+        if shape[i] == part { return true }
+        i += 1
+    }
+    false
+}
+
+/// Writes a time in the way of `strftime`, with the marks that GNU adds: `%-d`, `%_d`, `%0e`, `%^a`, `%#Z` and a width.
+/// What isn't known stays as it is.
+pub fn write(mut out: std.bytes.Bytes, shape: [u8], t: Time, p: Place) {
+    let i: u64 = 0
+    while i < shape.len() {
+        if shape[i] != '%' {
+            out.push_byte(shape[i])
+            i += 1
+            continue
+        }
+        let start = i
+        i += 1
+        let look = Look { pad: 0, large: false, turned: false, width: 0 }
+        while i < shape.len() {
+            match shape[i] { '-' | '_' | '0' => look.pad = shape[i], '^' => look.large = true, '#' => look.turned = true, _ => break }
+            i += 1
+        }
+        while i < shape.len() && std.text.is_ascii_digit(shape[i]) {
+            look.width = std.num.min<u64>(look.width * 10 + (shape[i] - '0').to_u64(), 4_096)
+            i += 1
+        }
+        // E and O ask for another way to write some parts, which is the same one here, and make no sense before the others.
+        let refused = ""
+        if i < shape.len() && (shape[i] == 'E' || shape[i] == 'O') {
+            refused = if shape[i] == 'E' { "abdeghjklmwABDFGHIMSUVW" } else { "acxADFXY" }
+            i += 1
+        }
+        let known = i < shape.len() && std.bytes.find_byte(refused, 0, refused.len(), shape[i]) == refused.len() && part(mut out, shape[i], look, t, p)
+        i = std.num.min<u64>(i + 1, shape.len())
+        if !known {
+            look.turned = false
+            put(mut out, shape[start..i], look, ' ', 0)
+        }
+    }
+}
+
+priv fn part(mut out: std.bytes.Bytes, c: u8, look: Look, t: Time, p: Place) -> bool {
+    let twelve = if t.hour % 12 == 0 { 12 } else { t.hour % 12 }
+    // `#` turns over the case of a name, makes the zone and the half of the day small, and does nothing to the rest.
+    let plain = look
+    plain.turned = false
+    let name = plain
+    if look.turned { name.large = true }
+    let (number, width, pad): (i64, u64, u8) = match c {
+        'C' => (floor(t.year, 100).0, 1, '0')
+        'd' => (t.day, 2, '0')
+        'e' => (t.day, 2, ' ')
+        'g' => (floor(iso_week(t).0, 100).1, 2, '0')
+        'G' => (iso_week(t).0, 0, '0')
+        'H' => (t.hour, 2, '0')
+        'I' => (twelve, 2, '0')
+        'j' => (t.yearday + 1, 3, '0')
+        'k' => (t.hour, 2, ' ')
+        'l' => (twelve, 2, ' ')
+        'm' => (t.month + 1, 2, '0')
+        'M' => (t.minute, 2, '0')
+        's' => (p.stamp, 0, ' ')
+        'S' => (t.second, 2, '0')
+        'u' => ((t.weekday + 6) % 7 + 1, 1, '0')
+        'U' => ((t.yearday + 7 - t.weekday) / 7, 2, '0')
+        'V' => (iso_week(t).1, 2, '0')
+        'w' => (t.weekday, 1, '0')
+        'W' => ((t.yearday + 7 - (t.weekday + 6) % 7) / 7, 2, '0')
+        'y' => (floor(t.year, 100).1, 2, '0')
+        'Y' => (t.year, 0, '0')
+        _ => (0, 0, 0)
+    }
+    if pad != 0 {
+        put(mut out, "${number}", plain, pad, width)
+        return true
+    }
+    let whole = match c {
+        'c' => "%a %b %e %H:%M:%S %Y"
+        'D' | 'x' => "%m/%d/%y"
+        'F' => "%Y-%m-%d"
+        'r' => "%I:%M:%S %p"
+        'R' => "%H:%M"
+        'T' | 'X' => "%H:%M:%S"
+        _ => ""
+    }
+    if whole != "" {
+        let text = std.bytes.Bytes.new()
+        write(mut text, whole, t, p)
+        put(mut out, text.view_of(), plain, ' ', 0)
+        return true
+    }
+    match c {
+        'a' => put(mut out, day_name(t)[0..std.num.min<u64>(day_name(t).len(), 3)], name, ' ', 0)
+        'A' => put(mut out, day_name(t), name, ' ', 0)
+        'b' | 'h' => put(mut out, month_name(t)[0..std.num.min<u64>(month_name(t).len(), 3)], name, ' ', 0)
+        'B' => put(mut out, month_name(t), name, ' ', 0)
+        'p' => put(mut out, if t.hour < 12 { "AM" } else { "PM" }, look, ' ', 0)
+        'P' => {
+            plain.large = false
+            put(mut out, if t.hour < 12 { "am" } else { "pm" }, plain, ' ', 0)
+        }
+        'Z' => put(mut out, p.zone, look, ' ', 0)
+        'z' => {
+            let away = if p.offset < 0 { -p.offset } else { p.offset }
+            // The sign gets the width for itself, and then the number once more.
+            put(mut out, if p.offset < 0 { "-" } else { "+" }, plain, ' ', 0)
+            put(mut out, "${away / 3_600 * 100 + away / 60 % 60}", plain, '0', 4)
+        }
+        'n' => put(mut out, "\n", look, ' ', 0)
+        't' => put(mut out, "\t", look, ' ', 0)
+        '%' => put(mut out, "%", look, ' ', 0)
+        _ => return false
+    }
+    true
+}
+
+// Who makes up a time of its own may name a day that no week has.
+priv fn day_name(t: Time) -> str { if t.weekday >= 0 && t.weekday < 7 { DAYS[t.weekday.to_u64()].clone() } else { "?" } }
+
+priv fn month_name(t: Time) -> str { if t.month >= 0 && t.month < 12 { MONTHS[t.month.to_u64()].clone() } else { "?" } }
+
+/// What was read, or the seconds since 1970 that `%s` gave, which are a time in the local zone. The text was read up to `end`.
+pub struct Found { time: Time, stamp: Option<i64>, end: u64 }
+
+/// What the parts of a text have said so far.
+priv struct Reading {
+    time: Time
+    stamp: Option<i64>
+    at: u64
+    century: Option<i64>
+    short_year: Option<i64>
+    /// Whether the hour is one of 12, and in which half of the day.
+    twelve: bool
+    late: Option<bool>
+    has_year: bool
+    has_month: bool
+    has_day: bool
+    has_yearday: bool
+    has_weekday: bool
+    /// The week of the year, and whether it starts on a Monday.
+    week: Option<(i64, bool)>
+}
+
+/// Reads a text in the way of `strptime`. What comes behind it in the text is left. What the format doesn't name is zero, also the day.
+pub fn read(text: [u8], shape: [u8]) -> Option<Found> {
+    let r = Reading { time: Time { year: 1900, day: 0 }, stamp: .None, at: 0, century: .None, short_year: .None, twelve: false, late: .None, has_year: false, has_month: false, has_day: false, has_yearday: false, has_weekday: false, week: .None }
+    if !r.all(text, shape) { return .None }
+    let t = r.time
+    if r.twelve { t.hour = t.hour % 12 + (if r.late ?? false { 12 } else { 0 }) }
+    if r.short_year is .Some(y) { t.year = if r.century is .Some(c) { c * 100 + y } else if y < 69 { 2000 + y } else { 1900 + y } } else if r.century is .Some(c) { t.year = c * 100 + floor(t.year, 100).1 }
+    if r.has_yearday && !(r.has_month && r.has_day) {
+        let from_start = utc((days_to(t.year, 0) + t.yearday) * 86_400)
+        // Day 366 of a short year is in the next.
+        if !r.has_month && !r.has_day { t.year = from_start.year }
+        if !r.has_month { t.month = from_start.month }
+        if !r.has_day { t.day = from_start.day }
+        r.has_month = true
+        r.has_day = true
+    }
+    if r.week is .Some((week, monday)) { if r.has_weekday && !(r.has_month && r.has_day) {
+        let first = floor(days_to(t.year, 0) + 4, 7).1
+        let shift = if monday { 1 } else { 0 }
+        let day = floor(7 - (first - shift), 7).1 + (week - 1) * 7 + floor(t.weekday - shift, 7).1
+        let from_start = utc((days_to(t.year, 0) + day) * 86_400)
+        // The first and the last week can reach into another year.
+        t.year = from_start.year
+        t.month = from_start.month
+        t.day = from_start.day
+        r.has_day = true
+    } }
+    let said = t.weekday
+    if t.day > 0 || !r.has_weekday { t.settle() }
+    if t.day == 0 && r.has_weekday { t.weekday = said }
+    .Some(Found { time: t, stamp: r.stamp, end: r.at })
+}
+
+priv fn is_gap(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Reads a number of at most `most` digits, with blanks in front, that lies between two others.
+priv fn Reading.number(mut r: Reading, text: [u8], most: u64, low: i64, high: i64) -> Option<i64> {
+    r.gap(text)
+    let from = r.at
+    let n: i64 = 0
+    while r.at < text.len() && r.at < from + most && std.text.is_ascii_digit(text[r.at]) {
+        n = n * 10 + (text[r.at] - '0').to_i64()
+        r.at += 1
+    }
+    if r.at == from || n < low || n > high { .None } else { .Some(n) }
+}
+
+priv fn Reading.gap(mut r: Reading, text: [u8]) { while r.at < text.len() && is_gap(text[r.at]) { r.at += 1 } }
+
+/// Reads one of some names, whole or its first three letters, in small or capital ones.
+priv fn Reading.named(mut r: Reading, text: [u8], names: [str]) -> Option<i64> {
+    for i in 0..names.len() { for size in [names[i].len(), 3] {
+        if r.at + size > text.len() { continue }
+        let same = true
+        for k in 0..size { if std.text.ascii_lower(text[r.at + k]) != std.text.ascii_lower(names[i].byte(k)) { same = false } }
+        if same {
+            r.at += size
+            return .Some(i.to_i64())
+        }
+    } }
+    .None
+}
+
+priv fn Reading.all(mut r: Reading, text: [u8], shape: [u8]) -> bool {
+    let i: u64 = 0
+    while i < shape.len() {
+        let c = shape[i]
+        i += 1
+        if is_gap(c) { r.gap(text); continue }
+        if c != '%' || i == shape.len() {
+            if r.at == text.len() || text[r.at] != c { return false }
+            r.at += 1
+            continue
+        }
+        while i + 1 < shape.len() && std.bytes.find_byte("-_0^#EO", 0, 7, shape[i]) < 7 { i += 1 }
+        c = shape[i]
+        i += 1
+        if !r.one(text, c) { return false }
+    }
+    true
+}
+
+priv fn Reading.one(mut r: Reading, text: [u8], c: u8) -> bool {
+    match c {
+        'Y' => {
+            let .Some(n) = r.number(text, 4, 0, 9_999) else { return false }
+            r.time.year = n
+            r.has_year = true
+            r.short_year = .None
+            r.century = .None
+        }
+        'm' => {
+            let .Some(n) = r.number(text, 2, 1, 12) else { return false }
+            r.time.month = n - 1
+            r.has_month = true
+        }
+        'd' | 'e' => {
+            let .Some(n) = r.number(text, 2, 1, 31) else { return false }
+            r.time.day = n
+            r.has_day = true
+        }
+        'H' | 'k' => {
+            let .Some(n) = r.number(text, 2, 0, 23) else { return false }
+            r.time.hour = n
+            r.twelve = false
+        }
+        'I' | 'l' => {
+            let .Some(n) = r.number(text, 2, 1, 12) else { return false }
+            r.time.hour = n % 12
+            r.twelve = true
+        }
+        'M' => {
+            let .Some(n) = r.number(text, 2, 0, 59) else { return false }
+            r.time.minute = n
+        }
+        'S' => {
+            let .Some(n) = r.number(text, 2, 0, 61) else { return false }
+            r.time.second = n
+        }
+        'j' => {
+            let .Some(n) = r.number(text, 3, 1, 366) else { return false }
+            r.time.yearday = n - 1
+            r.has_yearday = true
+        }
+        'y' => {
+            let .Some(n) = r.number(text, 2, 0, 99) else { return false }
+            r.short_year = .Some(n)
+            r.has_year = true
+        }
+        'C' => {
+            let .Some(n) = r.number(text, 2, 0, 99) else { return false }
+            r.century = .Some(n)
+        }
+        'u' => {
+            let .Some(n) = r.number(text, 1, 1, 7) else { return false }
+            r.time.weekday = n % 7
+            r.has_weekday = true
+        }
+        'w' => {
+            let .Some(n) = r.number(text, 1, 0, 6) else { return false }
+            r.time.weekday = n
+            r.has_weekday = true
+        }
+        'U' | 'W' => {
+            let .Some(n) = r.number(text, 2, 0, 53) else { return false }
+            r.week = .Some((n, c == 'W'))
+        }
+        // Read, but C doesn't use them either.
+        'V' => return r.number(text, 2, 0, 53) is .Some(_)
+        'G' => return r.number(text, 4, 0, 9_999) is .Some(_)
+        'g' => return r.number(text, 2, 0, 99) is .Some(_)
+        'a' | 'A' => {
+            let .Some(n) = r.named(text, DAYS) else { return false }
+            r.time.weekday = n
+            r.has_weekday = true
+        }
+        'b' | 'B' | 'h' => {
+            let .Some(n) = r.named(text, MONTHS) else { return false }
+            r.time.month = n
+            r.has_month = true
+        }
+        'p' | 'P' => {
+            if r.at + 2 > text.len() || std.text.ascii_lower(text[r.at + 1]) != 'm' { return false }
+            let half = std.text.ascii_lower(text[r.at])
+            if half != 'a' && half != 'p' { return false }
+            r.late = .Some(half == 'p')
+            r.at += 2
+        }
+        's' => {
+            let from = r.at
+            let less = r.at < text.len() && text[r.at] == '-'
+            if less { r.at += 1 }
+            let .Some(n) = r.number(text, 17, 0, FAR) else { return false }
+            if from == r.at { return false }
+            r.stamp = .Some(if less { -n } else { n })
+        }
+        'z' => {
+            r.gap(text)
+            if r.at == text.len() { return false }
+            if text[r.at] == 'Z' { r.at += 1; return true }
+            if text[r.at] != '+' && text[r.at] != '-' { return false }
+            r.at += 1
+            if r.at + 2 > text.len() || !std.text.is_ascii_digit(text[r.at]) || !std.text.is_ascii_digit(text[r.at + 1]) { return false }
+            r.at += 2
+            let more = r.at + (if r.at < text.len() && text[r.at] == ':' { 1 } else { 0 })
+            if more + 2 <= text.len() && std.text.is_ascii_digit(text[more]) && std.text.is_ascii_digit(text[more + 1]) {
+                if text[more] > '5' { return false }
+                r.at = more + 2
+            }
+        }
+        'Z' => while r.at < text.len() && !is_gap(text[r.at]) { r.at += 1 }
+        'c' => return r.all(text, "%a %b %e %H:%M:%S %Y")
+        'D' | 'x' => return r.all(text, "%m/%d/%y")
+        'F' => return r.all(text, "%Y-%m-%d")
+        'r' => return r.all(text, "%I:%M:%S %p")
+        'R' => return r.all(text, "%H:%M")
+        'T' | 'X' => return r.all(text, "%H:%M:%S")
+        'n' | 't' => r.gap(text)
+        '%' => {
+            if r.at == text.len() || text[r.at] != '%' { return false }
+            r.at += 1
+        }
+        _ => return false
+    }
+    true
+}

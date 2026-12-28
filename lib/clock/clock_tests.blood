@@ -1,0 +1,63 @@
+namespace clock
+
+priv fn shown(shape: str, seconds: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    write(mut out, shape, utc(seconds), Place { zone: "UTC", offset: 0, stamp: seconds })
+    out.to_str() ?? "not a text"
+}
+
+test "times are written as strftime does" {
+    assert shown("%Y-%m-%dT%H:%M:%SZ", 1_425_599_621) == "2015-03-05T23:53:41Z"
+    assert shown("%A, %B %d, %Y %j %U %w %a %b %e %I %p %Z %z %s %%", 1_425_599_621) == "Thursday, March 05, 2015 064 09 4 Thu Mar  5 11 PM UTC +0000 1425599621 %"
+    assert shown("%c|%D|%G-%V|%C|%k|%l|%P|%r|%Q", 1_425_599_621) == "Thu Mar  5 23:53:41 2015|03/05/15|2015-10|20|23|11|pm|11:53:41 PM|%Q"
+    assert shown("%-d %_m %^a %#Z %5Y %03e", 1_425_599_621) == "5  3 THU utc 02015 005"
+    assert shown("%F", -1) == "1969-12-31"
+    assert shown("%F", 253_402_300_800) == "10000-01-01"
+}
+
+test "flags do what the C library of Linux does with them" {
+    let t: i64 = 1_425_599_621
+    assert shown("%#p %^#p %^P %#Z %^#Z %#a %#c %^c", t) == "pm pm pm utc utc THU Thu Mar  5 23:53:41 2015 THU MAR  5 23:53:41 2015"
+    assert shown("%z|%-z|%_z|%5z|%05z|%_5z|%3z", t) == "+0000|+0|+   0|    +00000|0000+00000|    +    0|  +0000"
+    let west = std.bytes.Bytes.new()
+    write(mut west, "%z %_z %05z", utc(t), Place { zone: "NST", offset: -12_600, stamp: t })
+    assert (west.to_str() ?? "") == "-0330 - 330 0000-00330"
+    assert shown("%1d %-1d %_1m %5C %-5d", t) == "05 5  3 00020     5"
+    assert shown("%5s|%05s|%Es", -7) == "   -7|-0007|-7"
+    assert shown("%C %G", -62_135_596_800) == "0 1"
+    // E and O are for some letters only, and what isn't a part stays as it is, but in its width.
+    assert shown("%Ey %EY %Ec %Od %OB %Oy", t) == "15 2015 Thu Mar  5 23:53:41 2015 05 March 15"
+    assert shown("%Ea %Od %Oa %OY %EOd %5f|%05f|%^f|%5Ed|%5", t) == "%Ea 05 %Oa %OY %EOd   %5f|0%05f|%^F| %5Ed|   %5"
+}
+
+test "weeks of ISO 8601 at the ends of a year" {
+    let ends: [(i64, i64, i64, str); 5] = [(2021, 0, 3, "2020-53"), (2018, 11, 31, "2019-01"), (2016, 0, 3, "2015-53"), (2020, 11, 31, "2020-53"), (2024, 0, 1, "2024-01")]
+    for (year, month, day, want) in ends { assert shown("%G-%V", Time { year, month, day }.seconds()) == want }
+}
+
+test "every day of 800 years comes back" {
+    let day: i64 = -146_097
+    while day < 146_097 {
+        let t = utc(day * 86_400 + 86_399)
+        assert t.seconds() == day * 86_400 + 86_399
+        assert t.yearday >= 0 && t.yearday < 366 && t.day >= 1 && t.day <= 31
+        day += 1
+    }
+}
+
+priv fn must(f: Option<Found>) -> Found { f ?? Found { time: Time {}, stamp: .None, end: 0 } }
+
+test "times are read as strptime does" {
+    let f = must(read("2015-03-05T23:51:47Z", "%Y-%m-%dT%H:%M:%SZ"))
+    assert f.time == Time { year: 2015, month: 2, day: 5, hour: 23, minute: 51, second: 47, weekday: 4, yearday: 63 }
+    assert must(read("5 mar 2015 11:05 pm", "%d %b %Y %I:%M %p")).time.seconds() == 1_425_596_700
+    assert must(read("64 2015", "%j %Y")).time.month == 2
+    // The next year and the one before.
+    for (text, shape, want) in [("2023 366", "%Y %j", "2024-01-01"), ("2023 53 6", "%Y %U %w", "2024-01-06"), ("2023 0 0", "%Y %U %w", "2022-12-25"), ("2024 366", "%Y %j", "2024-12-31")] {
+        assert shown("%F", must(read(text, shape)).time.seconds()) == want
+    }
+    assert must(read("1/2/70", "%D")).time.seconds() == 86_400
+    assert must(read("77", "%s")).stamp == .Some(77)
+    assert must(read("2015-03-05 more", "%Y-%m-%d")).end == 10
+    for (text, shape) in [("2015-13-05", "%Y-%m-%d"), ("2015", "%Y-%m"), ("x", "%d"), ("", "%Y"), ("+0560", "%z")] { assert read(text, shape) is .None }
+}

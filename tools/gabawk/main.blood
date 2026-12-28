@@ -14,7 +14,8 @@ Runs a program in the language awk. Without a FILE, or for -, it reads standard 
   -f FILE        reads the program from FILE
 
 The language is that of POSIX, with ** for ^, nextfile, delete of a whole array, length of an array and fflush.
-Functions that only gawk has, as gensub and strftime, are refused.
+strftime([FORMAT [, SECONDS [, UTC]]]), systime() and mktime("YYYY MM DD HH MM SS") are those of mawk and gawk.
+Functions that only gawk has, as gensub, are refused.
 length, substr, index and widths count bytes. In regular expressions, tolower and toupper characters are UTF-8 if
 LC_ALL, LC_CTYPE or LANG says so. Those also know \\w \\W \\s \\S \\y \\B \\< and \\>.
 """
@@ -199,14 +200,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         m.put(ARGV, "0", "gabawk")
         for i in 0..c.words.len() { m.put(ARGV, "${i + 1}", c.words[i]) }
         m.vars[ARGC.to_u64()].set_number((c.words.len() + 1).to_f64())
-        let ran = provide { std.os.Libc, std.tasks.PoolTasks } {
+        let ran = provide { std.os.Libc, std.tasks.PoolTasks, Zones } {
             // Linux gives this thread more when it is asked. That is only for functions that call themselves very often.
             if p.weights.len() > 0 { m.room = std.num.max<u64>(std.os.raise_stack_limit(1 << 30), ROOM + 700_000) - 700_000 }
             try m.run(p, c)
         }
-        let done = try m.finish()
+        let done = provide { Zones } { try m.finish() }
         let code = m.code
-        m.close()
+        provide { Zones } { m.close() }
         if ran is .Err(e) { if e.why != LEAVE { fail Stop { why: e.why.clone() } } }
         if done is .Err(e) { if e.why != LEAVE { fail Stop { why: e.why.clone() } } }
         code
