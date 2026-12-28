@@ -406,6 +406,7 @@ pub fn run_more(words: [std.bytes.Bytes]) -> Option<u8> needs { Sys, std.os.Libc
             "tee" => tee(mut c, rest)?
             "md5" => md5(mut c, rest)?
             "sha1" => sums(mut c, .Sha1, rest)?
+            "shasum" => shasum(mut c, rest)?
             "sha384" => sums(mut c, .Sha384, rest)?
             "sha512" => sums(mut c, .Sha512, rest)?
             "md5sum" => gnu_sums(mut c, .Md5, 32, "MD5", rest)?

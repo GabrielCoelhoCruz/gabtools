@@ -32,6 +32,8 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
   sha1, sha384, sha512     checksums, as shasum prints them
   md5sum, sha1sum, sha256sum, sha384sum, sha512sum, b2sum [-c [--quiet] [--status]]   as GNU's; b2sum has 512 bits,
                            and -c checks the files in a list of sums
+  shasum [-a 1|256|384|512] [-b] [--tag] [FILE]..., shasum -c [-qsw] [--strict] [--ignore-missing] [LIST]...
+                           as Perl's, which macOS has; -c knows each sum by its length
   b3                       BLAKE3 on all cores, as b3sum prints it
   cksum                    the CRC of POSIX and the size, on all cores
   cmp [-l | -s] FILE FILE  the first byte that differs, or all of them; status 1 if there is one

@@ -1,9 +1,11 @@
 Package {
     name: "dif"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "dif.main"
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi { symbols: ["readlinkat"] }
     deps: [
         Dep { name: "lines", caps: [.Fs] }
+        Dep { name: "tree", caps: [.Fs, .Env], allow_ffi: true }
+        Dep { name: "gabsed", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
         Dep { name: "diff", source: .Blood, caps: [], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }]
 }

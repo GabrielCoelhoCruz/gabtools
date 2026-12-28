@@ -155,14 +155,16 @@ priv fn stray(t: [u8], after_hunk: bool, line: u64) fails { Refused } {
 
 /// The name after `---` or `+++`. A tab and a date can follow.
 priv fn label_of(mut side: Side, d: [u8], line: u64) fails { Refused } {
+    let tab: u64 = 0
     if begins(d, "\"") {
-        let (name, _) = unquote(d, line)?
+        let (name, end) = unquote(d, line)?
         side.name = move name
-        return
+        tab = std.bytes.find_byte(d, end, d.len(), '\t')
+    } else {
+        tab = std.bytes.find_byte(d, 0, d.len(), '\t')
+        side.name = text_of(d[0..tab], line)?
+        if side.name == "/dev/null" { side.none = true }
     }
-    let tab = std.bytes.find_byte(d, 0, d.len(), '\t')
-    side.name = text_of(d[0..tab], line)?
-    if side.name == "/dev/null" { side.none = true }
     let date = d[std.num.min<u64>(tab + 1, d.len())..d.len()]
     // Midnight in Greenwich, whatever time that is here.
     side.epoch = (begins(date, "1970-01-01 ") || begins(date, "1969-12-31 ")) && date.len() >= 19 && std.bytes.eq(date[17..19], "00")

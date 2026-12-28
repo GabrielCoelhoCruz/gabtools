@@ -26,9 +26,9 @@ enum Sort {
 struct Word { sort: Sort, text: str, bytes: Vec<u8>, number: f64, line: u64 }
 
 const KEYWORDS: [str; 20] = ["BEGIN", "END", "function", "func", "if", "else", "while", "for", "do", "break", "continue", "next", "nextfile", "exit", "return", "delete", "in", "getline", "print", "printf"]
-const KNOWN: [str; 22] = ["length", "substr", "index", "split", "sub", "gsub", "match", "sprintf", "sin", "cos", "atan2", "exp", "log", "sqrt", "int", "rand", "srand", "tolower", "toupper", "system", "close", "fflush"]
+const KNOWN: [str; 25] = ["length", "substr", "index", "split", "sub", "gsub", "match", "sprintf", "sin", "cos", "atan2", "exp", "log", "sqrt", "int", "rand", "srand", "tolower", "toupper", "system", "close", "fflush", "strftime", "systime", "mktime"]
 /// What only gawk has. A call of these is refused by name.
-const FOREIGN: [str; 24] = ["gensub", "strftime", "systime", "mktime", "asort", "asorti", "and", "or", "xor", "lshift", "rshift", "compl", "strtonum", "patsplit", "typeof", "isarray", "BEGINFILE", "ENDFILE", "switch", "case", "default", "bindtextdomain", "dcgettext", "dcngettext"]
+const FOREIGN: [str; 21] = ["gensub", "asort", "asorti", "and", "or", "xor", "lshift", "rshift", "compl", "strtonum", "patsplit", "typeof", "isarray", "BEGINFILE", "ENDFILE", "switch", "case", "default", "bindtextdomain", "dcgettext", "dcngettext"]
 const SIGNS: [str; 42] = ["**=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "**", "==", "<=", ">=", "!=", "!~", ">>", "|&", "{", "}", "(", ")", "[", "]", ";", ",", "+", "-", "*", "/", "%", "^", "!", ">", "<", "|", "?", ":", "~", "$$", "="]
 
 priv fn is_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }

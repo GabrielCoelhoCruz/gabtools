@@ -109,3 +109,9 @@ test "names in quotes, and folders cut from the front" {
     assert stripped("a/b/c", 1) == .Some("b/c") && stripped("a//b", 1) == .Some("b") && stripped("/a/b", 1) == .Some("a/b") && stripped("a", 0) == .Some("a")
     assert stripped("a", 1) is .None && stripped("a/b", 2) is .None
 }
+
+test "the time of 1970 also counts behind a name in quotes" {
+    let gone = "--- \"a b\"\n+++ \"c d\"\t1970-01-01 00:00:00.000000000 +0000\n@@ -1 +0,0 @@\n-a\n"
+    provide { std.sys.MemFs } { assert done(gone, false, [("a b", "a\n")]) == "a b=-;" }
+    provide { std.sys.MemFs } { assert done(gone, true, []) == "a b=a\n;" }
+}

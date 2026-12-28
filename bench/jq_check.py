@@ -8,7 +8,7 @@ compared: everything printed, in its order, and the status. Not compared: the te
 A filter that gabjq refuses (jq accepts it, gabjq exits before any output and says that it isn't supported) is counted
 by itself. Every other difference is printed and makes the check fail.
 """
-import json, os, random, subprocess, sys, time
+import json, os, random, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -483,17 +483,17 @@ def value(depth, names=()):
 
 FLAGS = [["-c"], ["-c"], ["-c"], [], ["-r"], ["-cS"], ["-S"], ["-j"], ["-ce"], ["--tab"], ["--indent", "1"], ["-ca"], ["-ra"], ["-ja"], ["-s", "-c"], ["-c", "-n"]]
 
-def run(tool, flags, filter, data):
+def run(tool, flags, filter, data, zone="UTC"):
     try:
-        p = subprocess.run([tool, *flags, filter], input=data, capture_output=True, timeout=10, env={"HOME": "/x", "PATH": "/bin"})
+        p = subprocess.run([tool, *flags, filter], input=data, capture_output=True, timeout=10, env={"HOME": "/x", "PATH": "/bin", "TZ": zone})
         return p.stdout, p.returncode, p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return None, "timeout", ""
 
 def compare(case):
-    flags, filter, data = case
-    theirs = run(JQ, flags, filter, data)
-    ours = run(GABJQ, flags, filter, data)
+    flags, filter, data, *zone = case
+    theirs = run(JQ, flags, filter, data, *zone)
+    ours = run(GABJQ, flags, filter, data, *zone)
     if theirs[1] == "timeout" or theirs[1] < 0: return "skipped", case, theirs, ours
     if theirs[:2] == ours[:2]: return "same", case, theirs, ours
     if theirs[1] == 3 and "syntax error" in theirs[2] and ours[1] != 3: return "looser", case, theirs, ours
@@ -503,10 +503,10 @@ def compare(case):
 
 def smaller(case):
     """The first single document that still differs, to show a short example."""
-    flags, filter, data = case
+    flags, filter, data, *zone = case
     if len(data) > 100000: return compare(case)
     for line in data.split(b"\n"):
-        one = (flags, filter, line + b"\n")
+        one = (flags, filter, line + b"\n", *zone)
         r = compare(one)
         if r[0] == "different": return r
     return compare(case)
@@ -544,6 +544,30 @@ def large():
         for flags, f in [(["-c"], "."), (["-c"], ".id?"), (["-c"], ".id"), (["-c", "-s"], "length, .[7]"), (["-c", "-s"], "map(.id?)"), (["-c", "-n"], "[inputs | .id?] | length"), (["-c", "-n"], "reduce inputs as $x (0; . + 1)"), (["-r"], ".s?"), (["-R"], "length"), (["-c"], "[., input] | length"), (["-ce"], "select(.id? == 5)")]: out.append((flags, f, text.encode()))
     return out
 
+def dates():
+    """Times written, read and taken apart, in UTC and where the clocks change.
+
+    Left out: in other zones jq 1.7.1 gives strftime the local zone's name, and strflocaltime the name and offset of its
+    winter, which 1.8.1 has right; a time without a day, for which it makes up one of the week; and what macOS's C library does in its
+    own way, such as an hour more for a %z in summer."""
+    mac = sys.platform == "darwin"; parts = "aAbBcCdDeFgGHIjmMnprRStTuUVwWxXyY%"; more = "" if mac else "klP"
+    marks = [""] if mac else ["", "", "", "-", "_", "0", "^", "#", "5", "05", "_4", "-3", "E", "O"]
+    shape = lambda ps: "".join(rng.choice(["", " ", "/", "T", "é", "x"]) + "%" + rng.choice(marks) + rng.choice(ps) for _ in range(rng.randint(1, 5)))
+    # The C library of macOS writes four digits for the year 1 and has no way back for times before 1970.
+    when = lambda: rng.choice([0, 1 if mac else -1, 1425599621, 951782400, 4102444800, 253402300800, 5 if mac else -62135596800, rng.randrange(0 if mac else -10**10, 10**11), rng.randrange(0, 2 * 10**9), rng.randrange(0, 2 * 10**9)])
+    out = []; numbers = lambda n: "\n".join(str(when()) + rng.choice(["", "", ".5", ".678", ".25"]) for _ in range(n)).encode()
+    for zone in ("UTC", "America/New_York", "Europe/Paris"):
+        for f in ["gmtime", "localtime", "gmtime|mktime", "localtime|mktime", "gmtime|todate", "todate", "todate|fromdate", "todateiso8601|fromdateiso8601", "localtime|strftime(\"%c\")", "gmtime|strflocaltime(\"%F %T\")", "strflocaltime(\"%F %T %j %a\")", "[gmtime|.[5] = 3.9|mktime]"]:
+            # jq means a failure by -1 and -2, so it calls the last two seconds before 1970 an error.
+            some = numbers(12); out.append((["-c"], f, re.sub(rb"(?m)^-1(\.\d+)?$", b"-3", some) if "mktime" in f or "from" in f else some, zone))
+        for _ in range(60): out.append((["-c"], "%s(%s)" % (rng.choice(["strftime", "strflocaltime"]), json.dumps(shape(parts + more + ("Zsz" if zone == "UTC" else "")), ensure_ascii=False)), numbers(8), zone))
+        for f in ["%Y-%m-%d %H:%M:%S", "%d %b %Y %I:%M %p", "%A %B %d %Y", "%D %T", "%F %R", "%c", "%e/%m/%y", "%Y %j", "%d%m%Y", *([] if mac else ["%a, %d %b %Y %H:%M:%S %z"]), " %Y  -  %m-%d", "%C%y %m %d"]: out.append((["-c"], "todate|fromdate|strftime(%s)|strptime(%s)|., mktime" % (json.dumps(f), json.dumps(f)), "\n".join(str(rng.randrange(0, 2 * 10**9)) for _ in range(8)).encode(), zone))
+    texts = ["2015-03-05T23:51:47Z", "2015-03-05T23:51:47.123Z", "2015-03-05", "2015-3-5T1:2:3Z", "2015-02-31T00:00:00Z", "2015-13-01T00:00:00Z", *([] if mac else [" 2015-03-05T23:51:47Z"]), "2015-03-05T23:51:47Z ", "2015-03-05T24:00:00Z", "x", "", "2015-03-05T23:51:60Z", *([] if mac else ["15-03-05T23:51:47Z"])]
+    all_kinds = "\n".join([*map(json.dumps, texts), "null", "true", "[]", "{}", "[1]", "[2015,2,5,23,51]", '["a",2,5,23,51,47,4,63]', "[2015,14,35,23,51,47,4,63]", "[2015,-3,5,23,51,-47,4,63]", "[2015.9,2.9,5,23,51,47.9,4,63]", "1e18", "-1e18", "[1960,0,1,0,0,0,0,0]"]).encode()
+    out += [(["-c"], "try %s catch ." % f, all_kinds) for f in ["fromdate", "todate", "gmtime", "localtime", "mktime", "strftime(\"%F\")", "strflocaltime(\"%F\")", "strptime(\"%Y-%m-%dT%H:%M:%SZ\")", "strptime(\"%Y-%m-%dT%H:%M:%SZ\")|mktime", "strptime(\"%Y-%m-%d\")", "strptime(5)"]]
+    out += [(["-c", "-n"], f, b"") for f in ["[now|type]", "now|todate|length", "now - (now|gmtime|mktime) | . >= 0 and . < 2", "0|strftime(\"%Y\", \"%m\")", "0|try strftime(\"\") catch .", "66269537032780800|gmtime|mktime", *([] if mac else ["\"+0560\"|try strptime(\"%z\") catch .", "\"2015-03-05 +0530\"|strptime(\"%F %z\")|., mktime"]), "date", "dateadd(\"seconds\"; 1)", "datesub(\"seconds\"; 1)", "[1425599621|strftime(\"%Y\", \"%H\")]"]]
+    return out
+
 def main():
     start = time.time()
     docs = "\n".join(["null", "1", '"a"', "[1,2,3]", '{"a":1,"b":[1,{"c":2}]}', '{"b":2,"a":{"b":{"c":{"d":3}}}}', '[{"a":1},{"a":null,"b":2},[3,4],"x"]', "[]", "{}", '{"a":1,"a":2,"\\u0061":3}', "[[1,2],[3,4]]", "false", '["a","b","a"]', "[1.0,1.10,1e2]", '[null,false,{"a":[]}]'] + [document(3) for _ in range(25)]).encode() + b"\n"
@@ -557,7 +581,9 @@ def main():
     cases += [(["-c", "-n"], f, b"1 2 3 4") for f in ["input", "[inputs]", "input, input", "reduce inputs as $x (0; .+$x)", "[limit(2; inputs)]", "first(inputs)", ".", "[input, (input|.*2)]", "try input catch 1", "[.,input]"]]
     cases += [(f, ".", b"a b\n1\n\nlast") for f in (["-R"], ["-Rs"], ["-Rn"], ["-Rr"])] + [(["-Rn"], "[inputs]", b"a\nb\n"), (["-R"], "split(\" \")", b"a b\nc")]
     cases += [(["-c", "--arg", "x", "1", "--argjson", "y", '{"a":[1.0]}'], f, b"null") for f in ["$x, $y", "$ARGS", "[$x, $y.a]", "{$x, $y}", "$z", "$ENV.HOME, env.PATH"]]
-    cases += large()
+    cases += large() + dates()
+    # PART=0/3 to PART=2/3 share one run among three processes.
+    part, parts = map(int, os.environ.get("PART", "0/1").split("/")); cases = cases[part::parts]
     count = {"same": 0, "refused": 0, "different": 0, "skipped": 0, "looser": 0}
     refused, shown = {}, 0
     with ThreadPoolExecutor(6) as pool:
@@ -566,7 +592,7 @@ def main():
             if r[0] == "refused": refused.setdefault(r[3][2].strip().split("\n")[-1][:110], r[1][1])
             if r[0] == "different" and shown < 25:
                 shown += 1
-                _, (flags, filter, data), theirs, ours = smaller(r[1])
+                _, (flags, filter, data, *_zone), theirs, ours = smaller(r[1])
                 print("DIFFERENT %s %r on %r\n   jq    %s %r %s\n   gabjq %s %r %s" % (" ".join(flags), filter, data[:200], theirs[1], (theirs[0] or b"")[:300], theirs[2].strip()[:160], ours[1], (ours[0] or b"")[:300], ours[2].strip()[:160]))
     for why, example in sorted(refused.items()): print("refused: %s   e.g. %s" % (why, example[:90]))
     print("%d filters: %d the same, %d refused, %d that only gabjq can read, %d skipped because jq itself didn't finish, %d different. %.0f s" % (len(cases), count["same"], count["refused"], count["looser"], count["skipped"], count["different"], time.time() - start))

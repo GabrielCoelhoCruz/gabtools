@@ -2,8 +2,9 @@ Package {
     name: "gabawk"
     version: "0.1.0"
     entry: "gabawk.main"
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi { symbols: ["localtime_r", "mktime", "strftime"] }
     deps: [
+        Dep { name: "clock" }
         Dep { name: "regex", source: .Blood, caps: [] }
         Dep { name: "lines", caps: [.Fs] }
         Dep { name: "gabsed", caps: [.Fs, .Env, .Stdio], allow_ffi: true }

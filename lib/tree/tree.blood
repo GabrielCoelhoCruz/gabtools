@@ -519,3 +519,30 @@ priv fn root_rules(path: str, dir: std.os.DirFd, found: walk.DirMeta) -> Rules n
 priv fn load(mut r: Rules, folder: str, rel: str, name: str, tier: walk.Tier) needs { std.sys.Fs } {
     if walk.read_ignore_file_fs(std.path.join(folder, name)) is .Ok { data } { r.all.root.add_bytes_tiered_raw(rel, walk.BaseKind.UnderRoot, data.view_of(), tier) }
 }
+
+/// What one folder holds, hidden files too, in no order. Links are named as links.
+pub struct Names { text: std.bytes.Bytes, items: Vec<Named> }
+@derive(Copy)
+pub struct Named { off: u32, len: u32, kind: std.sys.FileKind }
+
+pub fn Names.name(n: Names, i: u64) -> [u8] from { n } { n.text.view_range(n.items[i].off.to_u64(), (n.items[i].off + n.items[i].len).to_u64()) }
+
+/// Reads one folder for a tool that goes through two trees side by side, where a walk of its own through each would also
+/// read what the other doesn't have.
+pub fn names_in(path: [u8]) -> Names needs { std.os.Libc } fails { std.os.Errno } {
+    let out = Names { text: std.bytes.Bytes.new(), items: [] }
+    let dir = std.os.DirFd.open_dir_bytes(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let buffer = std.bytes.Bytes.new()
+    let st = std.sys.zero_stat()
+    let at = std.os.DirCursor.new()
+    while at.read_chunk(dir, mut buffer, LISTED)? {
+        while at.next_in_chunk(buffer)? is .Some(e) {
+            let kind = walk.resolve_dirent_kind(dir, buffer, e, mut st)
+            if out.text.len() + e.name_len > std.u32.MAX.to_u64() { fail std.os.Errno { code: std.os.ENOMEM } }
+            out.items.push(Named { off: out.text.len().to_u32(), len: e.name_len.to_u32(), kind })
+            out.text.push_bytes(buffer.view_range(e.name_off, e.name_off + e.name_len))
+        }
+    }
+    out
+}

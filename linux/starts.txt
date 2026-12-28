@@ -28,6 +28,7 @@ core rm -f no-such-file
 core env
 core xargs true
 dif LICENSE LICENSE
+dif LICENSE README.md
 files txt linux
 gabawk {print$1} LICENSE
 gabjq .

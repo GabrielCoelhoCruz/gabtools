@@ -1,0 +1,193 @@
+/// Which lines of two texts differ, and which of the changes count.
+namespace dif
+
+/// Lines `a..a_end` of the old text gave way to lines `b..b_end` of the new one. Both count from 0.
+@derive(Copy, Eq)
+pub struct Change { a: u64, a_end: u64, b: u64, b_end: u64, idle: bool }
+
+/// All changes, in order, and where each line of the texts starts, with their ends as the last entry.
+pub struct Changes { left: Vec<u64>, right: Vec<u64>, all: Vec<Change> }
+
+pub fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// The text without any blanks, and where the lines of `d` start. Every byte is written, but only one that counts moves on.
+@overflow(wrap)
+priv fn without_blank(d: [u8]) -> (std.bytes.Bytes, Vec<u64>) {
+    let out = std.bytes.Bytes.zeroed(d.len() + 1)
+    let starts = Vec.with_capacity<u64>(d.len() / 32 + 2)
+    let to = out.slice_mut(0, d.len() + 1)
+    let n: u64 = 0
+    if d.len() > 0 { starts.push(0) }
+    for i in 0..d.len() {
+        let b = d[i]
+        to[n] = b
+        if b > ' ' { n += 1; continue }
+        if b == '\n' {
+            n += 1
+            starts.push(i + 1)
+        } else if !is_blank(b) { n += 1 }
+    }
+    // A last line without an end has one here, since that is a blank, too.
+    if d.len() > 0 && d[d.len() - 1] != '\n' {
+        to[n] = '\n'
+        n += 1
+        starts.push(d.len())
+    }
+    if d.len() == 0 { starts.push(0) }
+    out.truncate(n)
+    (out, starts)
+}
+
+/// A text whose lines are equal where those of `d` count as equal, and where the lines of `d` start.
+priv fn folded(o: Asked, d: [u8]) -> (std.bytes.Bytes, Vec<u64>) {
+    if o.space == .All && !o.fold { return without_blank(d) }
+    let out = std.bytes.Bytes.with_capacity(d.len() + 1)
+    let starts: Vec<u64> = []
+    let c = lines.Cursor.new(0, d.len())
+    while c.at < c.to {
+        let from = c.at
+        let end = c.line_end(d)
+        starts.push(from)
+        let start = out.len()
+        if o.space == .Exact && !o.tabs { out.push_bytes(d[from..end]) } else { push_folded(o, d[from..end], mut out) }
+        if o.fold {
+            let line = out.slice_mut(start, out.len())
+            for i in 0..line.len() { if line[i] >= 'A' && line[i] <= 'Z' { line[i] += 32 } }
+        }
+        // Whether the last line has an end is a blank, too, and a script for ed can't say it.
+        if end < d.len() || o.space != .Exact || o.style == .Ed { out.push_byte('\n') }
+    }
+    starts.push(d.len())
+    (out, starts)
+}
+
+priv fn push_folded(o: Asked, line: [u8], mut out: std.bytes.Bytes) {
+    let end = line.len()
+    if o.space != .Exact { while end > 0 && is_blank(line[end - 1]) { end -= 1 } }
+    if o.space == .All {
+        for b in line[0..end] { if !is_blank(b) { out.push_byte(b) } }
+        return
+    }
+    if o.space == .Amount {
+        let gap = false
+        for b in line[0..end] {
+            if is_blank(b) { gap = true; continue }
+            if gap { out.push_byte(' ') }
+            gap = false
+            out.push_byte(b)
+        }
+        return
+    }
+    if !o.tabs { return out.push_bytes(line[0..end]) }
+    let column: u64 = 0
+    // Behind one of these nobody knows the column, so a tab stays one.
+    let lost = false
+    for b in line[0..end] {
+        if b == '\r' || b == 8 { lost = true }
+        if b != '\t' || lost {
+            out.push_byte(b)
+            column += 1
+            continue
+        }
+        out.push_byte(' ')
+        column += 1
+        while column % 8 != 0 {
+            out.push_byte(' ')
+            column += 1
+        }
+    }
+}
+
+/// The text without a carriage return at the end of each whole line.
+pub fn without_cr(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() { out.push_bytes(d[at..end]); break }
+        out.push_bytes(d[at..if end > at && d[end - 1] == '\r' { end - 1 } else { end }])
+        out.push_byte('\n')
+        at = end + 1
+    }
+    out
+}
+
+/// Compares two texts line by line.
+pub fn changes_of(o: Asked, a: [u8], b: [u8]) -> Changes {
+    let how = diff.Options { space: .Exact, ignore_case: false, ignore_blank: false, algorithm: if o.minimal { .Minimal } else { .Standard } }
+    let out = Changes { left: [], right: [], all: [] }
+    let edits: Vec<diff.Edit> = []
+    if o.folds() || o.style == .Ed {
+        let (x, left) = folded(o, a)
+        let (y, right) = folded(o, b)
+        edits = diff.compare(x.view_of(), y.view_of(), how, o.around).edits.clone()
+        out.left = move left
+        out.right = move right
+    } else {
+        let diff.Comparison { left, right, edits: found, opts: _ } = diff.compare(a, b, how, o.around)
+        out.left = move left
+        out.right = move right
+        edits = move found
+    }
+    let open = false
+    for e in edits {
+        if e.op is .Equal { open = false; continue }
+        if !open { out.all.push(Change { a: e.a_start, a_end: e.a_start, b: e.b_start, b_end: e.b_start, idle: false }) }
+        open = true
+        let last = out.all.len() - 1
+        out.all[last].a_end += e.a_len
+        out.all[last].b_end += e.b_len
+    }
+    if o.skips() {
+        let work = gabsed.Work.new()
+        for k in 0..out.all.len() {
+            let c = out.all[k]
+            out.all[k].idle = idle(o, a, out.left, c.a, c.a_end, mut work) && idle(o, b, out.right, c.b, c.b_end, mut work)
+        }
+    }
+    out
+}
+
+/// Whether none of these lines counts.
+priv fn idle(o: Asked, d: [u8], starts: Vec<u64>, from: u64, to: u64, mut work: gabsed.Work) -> bool {
+    for i in from..to {
+        let line = line_at(d, starts, i)
+        if o.blank && (if o.space == .Exact { line.is_empty() } else { !(line.any { b => !is_blank(b) }) }) { continue }
+        if !matches(o.ignored, line, mut work) { return false }
+    }
+    true
+}
+
+pub fn matches(all: Vec<gabsed.Regex>, line: [u8], mut work: gabsed.Work) -> bool {
+    for r in all {
+        work.ready = false
+        if r.find(line, 0, mut work) is .Some(_) { return true }
+    }
+    false
+}
+
+/// A line without its end.
+pub fn line_at(d: [u8], starts: Vec<u64>, i: u64) -> [u8] from { d } {
+    let (from, to) = (starts[i], starts[i + 1])
+    d[from..if to > from && d[to - 1] == '\n' { to - 1 } else { to }]
+}
+
+/// The changes that are written together, as ranges of `all`: those with so few lines between them that what is shown
+/// around them would touch. One that doesn't count only comes along if it is nearer than that.
+pub fn groups(all: Vec<Change>, around: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i + 1
+        let counts = !all[i].idle
+        while j < all.len() {
+            let gap = all[j].a - all[j - 1].a_end
+            if if all[j].idle { gap >= around } else { gap > around.saturating_mul(2) } { break }
+            counts = counts || !all[j].idle
+            j += 1
+        }
+        if counts { out.push((i, j)) }
+        i = j
+    }
+    out
+}

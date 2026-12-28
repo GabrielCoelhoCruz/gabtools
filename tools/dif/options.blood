@@ -1,0 +1,425 @@
+/// What `dif` is asked for on its command line.
+namespace dif
+
+const HELP: str = r#"dif [OPTIONS] OLD NEW     what changed between two files or two folders; - is standard input
+
+Ends with 0 if they are the same, 1 if not and 2 if something went wrong. Without a style it writes a unified diff.
+
+Styles
+  -u, -U N, --unified[=N]      a unified diff with N unchanged lines around a change (3); -uN too
+  -c, -C N, --context[=N]      the old and the new lines of each place one below the other
+  --normal                     as diff writes without options: 5c5, < old, > new
+  -y, --side-by-side           two columns; -W N: this wide in all (130), --left-column: equal lines only on the left,
+                               --suppress-common-lines: none of them
+  -e, --ed and -n, --rcs       a script for ed, or in the format of RCS
+  -q, --brief                  only whether they differ
+  -s, --short                  only count: +2 -1. In diff, -s is what --report-identical-files is here
+  --report-identical-files     also say so if two files are the same
+
+Differences that don't count. What is written is still each file's own text
+  -w, --ignore-all-space       blanks
+  -b, --ignore-space-change    how many blanks there are, and those at the end of a line
+  -Z, --ignore-trailing-space  blanks at the end of a line
+  -E, --ignore-tab-expansion   whether tabs or blanks get to a column
+  -i, --ignore-case            small and capital letters from a to z
+  -B, --ignore-blank-lines     changes of empty lines alone
+  -I RE, --ignore-matching-lines=RE    changes in which every line matches; a basic pattern, as for grep
+  --strip-trailing-cr          a carriage return at the end of a line. It isn't written either
+
+Folders
+  -r, --recursive              also the folders in them
+  -N, --new-file               a file that is only on one side counts as empty on the other
+  -P, --unidirectional-new-file    the same, but only for files that the old side lacks
+  -x GLOB, --exclude=GLOB      leave out files and folders with such a name; can be repeated
+  -X FILE, --exclude-from=FILE     the same for each line of a file
+  -S NAME, --starting-file=NAME    start at this name
+  --no-dereference             compare where links lead to as text, instead of going there
+
+And
+  -a, --text                   treat all files as text
+  -d, --minimal                look longer for a smaller set of changes
+  -p, --show-c-function        name the function that each change is in
+  -F RE, --show-function-line=RE   name the last line before that matches
+  --label NAME                 call the old file this; a second one is for the new file
+  --color[=auto|always|never]  auto, which --color alone also means, is for a terminal only
+  --suppress-blank-empty       write unchanged empty lines without the blank in front
+"#
+
+/// How the lines of a change are written.
+@derive(Copy, Eq)
+pub enum Style { Unified, Context, Normal, Side, Ed, Rcs }
+
+/// Which blanks in a line don't count.
+@derive(Copy, Eq)
+pub enum Space { Exact, Trailing, Amount, All }
+
+/// A command line that makes no sense.
+pub struct Wrong { why: str }
+
+/// What was asked for.
+pub struct Asked {
+    style: Style = .Unified
+    styled: bool = false
+    around: u64 = 3
+    width: u64 = 130
+    left_column: bool = false
+    only_changes: bool = false
+    brief: bool = false
+    count: bool = false
+    say_same: bool = false
+    space: Space = .Exact
+    fold: bool = false
+    tabs: bool = false
+    cut_cr: bool = false
+    blank: bool = false
+    ignored: Vec<gabsed.Regex> = []
+    recursive: bool = false
+    new_files: bool = false
+    new_in_second: bool = false
+    left_out: Vec<std.bytes.Bytes> = []
+    start: std.bytes.Bytes = std.bytes.Bytes.new()
+    links: bool = false
+    text: bool = false
+    minimal: bool = false
+    functions: bool = false
+    titles: Vec<gabsed.Regex> = []
+    labels: Vec<std.bytes.Bytes> = []
+    color: bool = false
+    bare: bool = false
+    /// Whether letters are those of UTF-8.
+    wide: bool = false
+    /// The options as they were typed, which stand in front of each file of a folder.
+    typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    paths: Vec<std.bytes.Bytes> = []
+    show: str = ""
+}
+
+/// Whether two lines can be equal without having the same bytes.
+pub fn Asked.folds(o: Asked) -> bool { o.space != .Exact || o.fold || o.tabs }
+
+/// Whether some changes don't count.
+pub fn Asked.skips(o: Asked) -> bool { o.blank || !o.ignored.is_empty() }
+
+@derive(Copy, Eq)
+priv enum Takes { Nothing, Value, Perhaps }
+
+/// The long names, the letter each stands for, or a digit if it has none, and what follows it.
+priv const LONG: [(str, u8, Takes); 43] = [
+    ("unified", 'u', .Perhaps), ("context", 'c', .Perhaps), ("around", 'U', .Value), ("normal", '2', .Nothing), ("ed", 'e', .Nothing), ("rcs", 'n', .Nothing),
+    ("side-by-side", 'y', .Nothing), ("width", 'W', .Value), ("left-column", '3', .Nothing), ("suppress-common-lines", '4', .Nothing),
+    ("brief", 'q', .Nothing), ("short", 's', .Nothing), ("report-identical-files", '5', .Nothing),
+    ("ignore-all-space", 'w', .Nothing), ("ignore-space-change", 'b', .Nothing), ("ignore-trailing-space", 'Z', .Nothing), ("ignore-tab-expansion", 'E', .Nothing),
+    ("ignore-case", 'i', .Nothing), ("ignore-blank-lines", 'B', .Nothing), ("ignore-matching-lines", 'I', .Value), ("strip-trailing-cr", '7', .Nothing),
+    ("recursive", 'r', .Nothing), ("new-file", 'N', .Nothing), ("unidirectional-new-file", 'P', .Nothing), ("exclude", 'x', .Value), ("exclude-from", 'X', .Value),
+    ("starting-file", 'S', .Value), ("no-dereference", '6', .Nothing), ("text", 'a', .Nothing), ("minimal", 'd', .Nothing), ("show-c-function", 'p', .Nothing),
+    ("show-function-line", 'F', .Value), ("label", 'L', .Value), ("color", '8', .Perhaps), ("suppress-blank-empty", '1', .Nothing),
+    ("help", 'h', .Nothing), ("version", 'v', .Nothing),
+    // Other spellings that people know from diff and git.
+    ("colour", '8', .Perhaps), ("no-color", '9', .Nothing), ("ignore-space-at-eol", 'Z', .Nothing), ("unidirectional-new-files", 'P', .Nothing), ("new-files", 'N', .Nothing), ("no-colour", '9', .Nothing),
+]
+
+priv fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+pub fn own(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    out.push_bytes(d)
+    out
+}
+
+priv fn number(d: [u8], what: str) -> u64 fails { Wrong } { std.num.parse_u64(text_of(d)) catch { _ => { fail Wrong { why: "${what} takes a number, not '${text_of(d)}'" } } } }
+
+priv fn pattern(d: [u8], wide: bool) -> gabsed.Regex fails { Wrong } { gabsed.compile(d, .Basic, gabsed.Options { wide }) catch { gabsed.Bad { why } => { fail Wrong { why: "${text_of(d)}: ${why}" } } } }
+
+/// Sets the style. A second one would have to win over the first without saying so.
+priv fn Asked.choose(mut o: Asked, style: Style) fails { Wrong } {
+    if o.styled && o.style != style { fail Wrong { why: "these two styles don't go together" } }
+    o.styled = true
+    o.style = style
+}
+
+/// The lines around a change: the most that was asked for.
+priv fn Asked.widen(mut o: Asked, n: u64, mut asked: Option<u64>) {
+    let most = std.num.max<u64>(n, asked ?? 0)
+    asked = .Some(most)
+    o.around = most
+}
+
+/// Reads the command line. `is_tty` is for `--color`, and `wide` says that the locale is one of UTF-8.
+pub fn read_words(words: [std.bytes.Bytes], is_tty: bool, wide: bool) -> Asked needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Wrong } {
+    let o = Asked { wide }
+    let around: Option<u64> = .None
+    let i: u64 = 0
+    let plain = false
+    while i < words.len() {
+        let w = words[i].view_of()
+        i += 1
+        if plain || w.len() < 2 || w[0] != '-' {
+            o.paths.push(own(w))
+            continue
+        }
+        if std.bytes.eq(w, "--") {
+            plain = true
+            continue
+        }
+        o.typed.push_byte(' ')
+        push_word(mut o.typed, w)
+        if w[1] == '-' {
+            let equals = std.bytes.find_byte(w, 2, w.len(), '=')
+            let name = w[2..equals]
+            let found = false
+            for (long, letter, takes) in LONG {
+                if !std.bytes.eq(name, long) { continue }
+                found = true
+                if equals < w.len() {
+                    if takes == .Nothing { fail Wrong { why: "--${long} takes no value" } }
+                    o.set(letter, w[equals + 1..w.len()], true, is_tty, mut around)?
+                } else if takes == .Value {
+                    if i == words.len() { fail Wrong { why: "--${long} needs a value" } }
+                    o.typed.push_byte(' ')
+                    push_word(mut o.typed, words[i].view_of())
+                    o.set(letter, words[i].view_of(), true, is_tty, mut around)?
+                    i += 1
+                } else { o.set(letter, "", false, is_tty, mut around)? }
+                break
+            }
+            if !found { fail Wrong { why: "there is no option ${text_of(w)}; see dif --help" } }
+            continue
+        }
+        let k: u64 = 1
+        while k < w.len() {
+            let c = w[k]
+            k += 1
+            if c == 'u' || c == 'c' {
+                let end = k
+                while end < w.len() && std.text.is_ascii_digit(w[end]) { end += 1 }
+                o.set(c, w[k..end], end > k, is_tty, mut around)?
+                k = end
+                continue
+            }
+            if std.bytes.find_byte("UCWIxXSFL", 0, 9, c) == 9 {
+                if std.bytes.find_byte("enyqswbZEiBrNPadphvV", 0, 20, c) == 20 { fail Wrong { why: "there is no option -${text_of(w[k - 1..k])}; see dif --help" } }
+                o.set(c, "", false, is_tty, mut around)?
+                continue
+            }
+            if k < w.len() { o.set(c, w[k..w.len()], true, is_tty, mut around)? } else {
+                if i == words.len() { fail Wrong { why: "-${text_of(w[k - 1..k])} needs a value" } }
+                o.typed.push_byte(' ')
+                push_word(mut o.typed, words[i].view_of())
+                o.set(c, words[i].view_of(), true, is_tty, mut around)?
+                i += 1
+            }
+            break
+        }
+    }
+    o
+}
+
+priv fn Asked.set(mut o: Asked, letter: u8, value: [u8], given: bool, is_tty: bool, mut around: Option<u64>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Wrong } {
+    match letter {
+        'u' | 'U' => {
+            o.choose(.Unified)?
+            o.widen(if given { number(value, "-U")? } else { 3 }, mut around)
+        }
+        'c' | 'C' => {
+            o.choose(.Context)?
+            o.widen(if given { number(value, "-C")? } else { 3 }, mut around)
+        }
+        '2' => o.choose(.Normal)?
+        'y' => o.choose(.Side)?
+        'e' => o.choose(.Ed)?
+        'n' => o.choose(.Rcs)?
+        'W' => {
+            o.width = number(value, "-W")?
+            if o.width == 0 || o.width > 1_000_000 { fail Wrong { why: "-W takes a number from 1 to 1000000" } }
+        }
+        '3' => o.left_column = true
+        '4' => o.only_changes = true
+        'q' => o.brief = true
+        's' => o.count = true
+        '5' => o.say_same = true
+        // The one that ignores more wins, in any order.
+        'w' => o.space = .All
+        'b' => if o.space != .All { o.space = .Amount }
+        'Z' => if o.space == .Exact { o.space = .Trailing }
+        'E' => o.tabs = true
+        'i' => o.fold = true
+        'B' => o.blank = true
+        'I' => o.ignored.push(pattern(value, o.wide)?)
+        '7' => o.cut_cr = true
+        'r' => o.recursive = true
+        'N' => o.new_files = true
+        'P' => o.new_in_second = true
+        'x' => o.left_out.push(own(value))
+        'X' => o.leave_out_from(value)?
+        'S' => o.start = own(value)
+        '6' => o.links = true
+        'a' => o.text = true
+        'd' => o.minimal = true
+        'p' => {
+            o.functions = true
+            // Beyond ASCII, which bytes are a letter is for the pattern to say.
+            if o.wide { o.titles.push(pattern("^[[:alpha:]]", true)?) }
+        }
+        'F' => o.titles.push(pattern(value, o.wide)?)
+        'L' => {
+            if o.labels.len() == 2 { fail Wrong { why: "--label is for the old and the new file, so there can be two" } }
+            o.labels.push(own(value))
+        }
+        '8' => {
+            let when = if given { text_of(value) } else { "auto" }
+            if when != "auto" && when != "always" && when != "never" { fail Wrong { why: "--color takes auto, always or never" } }
+            o.color = when == "always" || (when == "auto" && is_tty)
+        }
+        '9' => o.color = false
+        '1' => o.bare = true
+        'h' => o.show = HELP
+        _ => o.show = "dif 0.3.0\n"
+    }
+}
+
+priv fn Asked.leave_out_from(mut o: Asked, path: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Wrong } {
+    try {
+        let all = open(path)?
+        defer lines.close(move all)
+        let d = all.view_of()
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '\n')
+            let to = end
+            while to > at && is_blank(d[to - 1]) { to -= 1 }
+            if to > at { o.left_out.push(own(d[at..to])) }
+            at = end + 1
+        }
+    } catch { Lost { why } => { fail Wrong { why: "${text_of(path)}: ${why}" } } }
+}
+
+/// Adds a word as a shell would need it.
+pub fn push_word(mut out: std.bytes.Bytes, w: [u8]) {
+    let plain = w.len() > 0 && w[0] != '~' && w[0] != '#'
+    let quote = false
+    let hard = false
+    for b in w {
+        if !(std.text.is_ascii_alnum(b) || b >= 128 || std.bytes.find_byte("_-./:,%+@{}]", 0, 12, b) < 12) { plain = false }
+        if b == '\'' { quote = true }
+        if b == '"' || b == '$' || b == '`' || b == '\\' || b == '!' { hard = true }
+    }
+    if plain { return out.push_bytes(w) }
+    if quote && !hard {
+        out.push_byte('"')
+        out.push_bytes(w)
+        return out.push_byte('"')
+    }
+    out.push_byte('\'')
+    for b in w { if b == '\'' { out.push_str("'\\''") } else { out.push_byte(b) } }
+    out.push_byte('\'')
+}
+
+/// Adds a file name for a line that `patch` reads: one with a blank or anything odd goes in quotes, as C writes them.
+/// Letters beyond ASCII stay as they are.
+pub fn push_name(mut out: std.bytes.Bytes, name: [u8]) {
+    let odd = false
+    for b in name { if b <= ' ' || b == '"' || b == '\\' { odd = true } }
+    if !odd { return out.push_bytes(name) }
+    out.push_byte('"')
+    for b in name { match b {
+        '"' => out.push_str("\\\"")
+        '\\' => out.push_str("\\\\")
+        '\n' => out.push_str("\\n")
+        '\t' => out.push_str("\\t")
+        '\r' => out.push_str("\\r")
+        _ => if b < ' ' {
+            out.push_byte('\\')
+            out.push_byte('0' + (b >> 6))
+            out.push_byte('0' + ((b >> 3) & 7))
+            out.push_byte('0' + (b & 7))
+        } else { out.push_byte(b) }
+    } }
+    out.push_byte('"')
+}
+
+/// Whether a name fits a pattern with `*`, `?` and `[...]`. `*` also takes a dot at the start.
+pub fn fits(pattern: [u8], name: [u8]) -> bool {
+    let (p, n) = (0u64, 0u64)
+    // Where the last `*` stands, and how much of the name it has taken so far.
+    let star: Option<(u64, u64)> = .None
+    loop {
+        if p < pattern.len() && pattern[p] == '*' {
+            p += 1
+            star = .Some((p, n))
+            continue
+        }
+        if p == pattern.len() && n == name.len() { return true }
+        if p < pattern.len() && n < name.len() { if one(pattern, p, name[n]) is .Some(next) {
+            p = next
+            n += 1
+            continue
+        } }
+        let .Some((after, taken)) = star else { return false }
+        if taken == name.len() { return false }
+        star = .Some((after, taken + 1))
+        p = after
+        n = taken + 1
+    }
+}
+
+/// Where the pattern goes on if what stands at `p` takes this byte.
+priv fn one(pattern: [u8], p: u64, b: u8) -> Option<u64> {
+    let c = pattern[p]
+    if c == '?' { return .Some(p + 1) }
+    if c == '\\' && p + 1 < pattern.len() { return if pattern[p + 1] == b { .Some(p + 2) } else { .None } }
+    if c == '[' { if set(pattern, p, b) is .Some((next, hit)) { return if hit { .Some(next) } else { .None } } }
+    if c == b { .Some(p + 1) } else { .None }
+}
+
+/// Reads `[...]`: where it ends and whether the byte is in it. Nothing if it has no end, and then the `[` is only that.
+priv fn set(pattern: [u8], p: u64, b: u8) -> Option<(u64, bool)> {
+    let i = p + 1
+    let not = i < pattern.len() && (pattern[i] == '!' || pattern[i] == '^')
+    if not { i += 1 }
+    let first = i
+    let hit = false
+    while i < pattern.len() {
+        let c = pattern[i]
+        if c == ']' && i > first { return .Some((i + 1, hit != not)) }
+        if c == '[' && i + 1 < pattern.len() && pattern[i + 1] == ':' {
+            let end = std.bytes.find(pattern, i + 2, pattern.len(), ":]")
+            if end < pattern.len() {
+                if in_class(text_of(pattern[i + 2..end]), b) { hit = true }
+                i = end + 2
+                continue
+            }
+        }
+        if c == '\\' && i + 1 < pattern.len() {
+            i += 1
+            c = pattern[i]
+        }
+        let to = c
+        if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
+            i += 2
+            if pattern[i] == '\\' && i + 1 < pattern.len() { i += 1 }
+            to = pattern[i]
+        }
+        if c <= b && b <= to { hit = true }
+        i += 1
+    }
+    .None
+}
+
+priv fn in_class(name: str, b: u8) -> bool {
+    let (small, large, digit) = (b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9')
+    match name {
+        "alpha" => small || large
+        "digit" => digit
+        "alnum" => small || large || digit
+        "lower" => small
+        "upper" => large
+        "space" => is_blank(b)
+        "blank" => b == ' ' || b == '\t'
+        "punct" => b > ' ' && b < 127 && !(small || large || digit)
+        "xdigit" => digit || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        "print" => b >= ' ' && b < 127
+        "graph" => b > ' ' && b < 127
+        "cntrl" => b < ' ' || b == 127
+        _ => false
+    }
+}
