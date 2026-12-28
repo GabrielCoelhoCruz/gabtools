@@ -145,7 +145,7 @@ J = {
  'shell: cat into while read': (sh('cat two | { n=0; while read -r a b; do n=$((n+1)); done; echo $n; }'), None),
  'shell: a script with 3,300 functions': (file('functions.sh'), None),
  'shell: a script with 20,000 commands': (file('commands.sh'), None),
- # Reading ahead here could give two readers of one pipe the same lines, so gsh takes byte by byte, as bash does.
+ # Reading ahead on a shared pipe can lose lines to another reader, so gsh buffers only when the loop drains to EOF without external commands.
  'shell: its own input from a pipe': ({k: ['sh', '-c', 'cat two | "$0" "$@"', *v] for k, v in sh('n=0; while read a b; do n=$((n+1)); done; echo $n').items()}, None),
 }
 OUT = '/dev/shm/three.out'

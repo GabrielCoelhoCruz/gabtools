@@ -61,3 +61,40 @@ test "written from the end, once each and with something in front" {
         assert out == "- c\n- b\n- a\n"
     }
 }
+
+priv fn as_plain(text: std.bytes.Bytes, move plain: Vec<str>) -> bool needs { std.tasks.Tasks } {
+    plain.sort_by { a, b => std.bytes.cmp(a, b) }
+    in_order(text.view_of(), .Bytes) == std.text.join(plain, "\n")
+}
+
+test "a few lines that start in another way than all others" {
+    provide { std.tasks.PoolTasks } {
+        // The sample can miss them, and then what it says all lines share isn't shared by all.
+        for odd in ["", "2026", "2026-12-9", "2025-12-01 GET /api/item/7", "x"] {
+            let text = std.bytes.Bytes.new()
+            let plain: Vec<str> = []
+            for i in 0..12_000 {
+                let line = if i % 5_987 == 4_321 { odd.clone() } else { "2026-12-${i % 28 + 1} GET /api/item/${i * 7_919 % 1_000_003} and a long end so that the text is large" }
+                text.push_str(line)
+                text.push_byte('\n')
+                plain.push(line)
+            }
+            assert as_plain(text, move plain)
+        }
+    }
+}
+
+test "lines of every length around what is copied at once, and a last one without its end" {
+    provide { std.tasks.PoolTasks } {
+        let text = std.bytes.Bytes.new()
+        let plain: Vec<str> = []
+        for i in 0..9_000 {
+            let line = "${i * 7_919 % 9_001}"
+            while line.len() < i % 71 { line.push("z") }
+            text.push_str(line)
+            if i < 8_999 { text.push_byte('\n') }
+            plain.push(line)
+        }
+        assert as_plain(text, move plain)
+    }
+}

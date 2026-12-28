@@ -1,8 +1,8 @@
-/// `md5`, `sha1`, `sha384`, `sha512` and `b3`.
+/// `md5`, `sha1`, `sha384`, `sha512` and `b3`, and what `sha256` shares with them.
 namespace core
 
 @derive(Copy, Eq)
-pub enum Sum { Md5, Sha1, Sha384, Sha512, Blake3 }
+pub enum Sum { Md5, Sha1, Sha256, Sha384, Sha512, Blake3 }
 
 pub fn blake3(d: [u8]) -> [u8; 32] needs { std.tasks.Tasks } { if d.len() < lines.LARGE * 2 { std.hash.blake3(d) } else { in_branches(d, 8) } }
 
@@ -20,10 +20,35 @@ pub fn in_branches(d: [u8], height: u64) -> [u8; 32] needs { std.tasks.Tasks } {
     h.finish()
 }
 
+/// Texts of this size are worth a second worker. Of larger ones than the last, the start might be gone from memory again
+/// before its turn comes.
+const AHEAD_FROM: u64 = 2_097_152
+const AHEAD_TO: u64 = 1_073_741_824
+
+/// Most sums go through a text byte after byte, on one processor. But the pages of a mapped file have to be fetched, too,
+/// which takes a fifth of the time. A second worker goes ahead and does that.
 pub fn sum_of(d: [u8], kind: Sum) -> str needs { std.tasks.Tasks } {
+    if kind == .Blake3 || d.len() < AHEAD_FROM || d.len() > AHEAD_TO || std.tasks.Tasks.width() < 2 { return one_sum(d, kind) }
+    let both = std.tasks.run_workers(2) { w => if w == 0 { one_sum(d, kind) } else { fetch(d) } }
+    both[0].clone()
+}
+
+priv fn fetch(d: [u8]) -> str {
+    let seen: u8 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        seen ^= d[at]
+        at += 4_096
+    }
+    let _ = seen.black_box()
+    ""
+}
+
+fn one_sum(d: [u8], kind: Sum) -> str needs { std.tasks.Tasks } {
     match kind {
         .Md5 => std.enc.hex_str(std.crypto.md5(d))
         .Sha1 => std.enc.hex_str(std.crypto.sha1(d))
+        .Sha256 => std.enc.hex_str(std.crypto.sha256(d))
         .Sha384 => std.enc.hex_str(std.crypto.sha384(d))
         .Sha512 => std.enc.hex_str(std.crypto.sha512(d))
         .Blake3 => std.enc.hex_str(blake3(d))

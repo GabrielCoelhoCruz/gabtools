@@ -642,10 +642,14 @@ priv fn look_ahead(mut sh: Shell, fd: i32) -> More needs { Os, std.sys.ProcSys }
 /// Fills `sh.ahead` from a file that can go back or a pipe.
 priv fn read_ahead(mut sh: Shell, fd: i32) -> More needs { Os, std.sys.ProcSys } {
     if sh.ahead.fd != fd { settle(mut sh) }
-    if Os.lseek(fd, 0, 1) < 0 { return look_ahead(mut sh, fd) }
+    // What a loop drains is taken for good.
+    let drain = fd == sh.drain
+    if !drain && Os.lseek(fd, 0, 1) < 0 { return look_ahead(mut sh, fd) }
+    if drain && sh.piped { settle(mut sh) }
     let text = std.mem.replace(mut sh.ahead.text, std.bytes.Bytes.new())
-    text.resize(16_384, 0)
-    let n = Os.read(fd, mut text.slice_mut(0, 16_384))
+    let most: u64 = if drain { 65_536 } else { 16_384 }
+    text.resize(most, 0)
+    let n = Os.read(fd, mut text.slice_mut(0, most))
     text.truncate(std.num.max(n, 0).to_u64())
     sh.ahead = Ahead { fd: if n > 0 { fd } else { -1 }, text: move text, at: 0 }
     if n > 0 { .Some } else { .End }

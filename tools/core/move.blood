@@ -199,16 +199,7 @@ priv fn copy_data(src: i32, dst: i32, plain: bool) needs { Sys, std.os.Libc } fa
         if (try Sys.sys_copy(src, dst, 0, 12)) is .Ok(_) { return }
         let _ = try Sys.sys_seek(src, 0, 0)
     }
-    if std.os.target() is .Linux && plain {
-        let any = false
-        loop {
-            let n: i64 = try { Sys.sys_copy_range(src, 0, dst, 0, 1 << 30, 0)? } catch { std.os.Errno { .. } => -1 }
-            // Files in `/proc` say 0 at once, though there is something to read.
-            if n == 0 && any { return }
-            if n <= 0 { break }
-            any = true
-        }
-    }
+    if plain && copy_inside(src, dst) { return }
     let block = std.bytes.Bytes.with_capacity(262_144)
     while take(src, mut block, 262_144)? > 0 {
         put(dst, block.view_of())?

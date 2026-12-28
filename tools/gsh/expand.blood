@@ -54,6 +54,18 @@ priv fn add_value(mut sh: Shell, mut f: Fields, text: str, quoted: bool) needs {
     if quoted || !f.split { return add(mut f, text, quoted) }
     let d: [u8] = text
     let at: u64 = 0
+    if sh.usual && !f.open && !f.special && is_literal(d) {
+        // Without files to find, words between blanks can go straight to the others. The last one may go on behind this.
+        loop {
+            while at < d.len() && parts_words(sh, d[at]) { at += 1 }
+            let end = at
+            while end < d.len() && !parts_words(sh, d[end]) { end += 1 }
+            if end == d.len() { break }
+            f.done.push(text[at..end].clone())
+            f.spaced = true
+            at = end
+        }
+    }
     while at < d.len() {
         let end = at
         while end < d.len() && !parts_words(sh, d[end]) { end += 1 }
@@ -120,7 +132,7 @@ priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
     }
 }
 
-priv fn expand(mut sh: Shell, code: Code, words: Vec<Word>, fds: Fds) -> Vec<str> needs { World } fails { Stop } {
+priv fn expand(mut sh: Shell, code: Code, words: [Word], fds: Fds) -> Vec<str> needs { World } fails { Stop } {
     let done: Vec<str> = Vec.with_capacity(words.len())
     for w in words {
         if plainly(sh, w, true) is .Some(x) {
@@ -321,7 +333,17 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
     }
     if many && join && quoted { return add(mut f, std.text.join(list, joint(sh)), true) }
     if many && !f.split { return add(mut f, std.text.join(list, if join { joint(sh) } else { " " }), quoted) }
-    for i in 0..list.len() {
+    let end = list.len()
+    if quoted && f.split && end > 2 {
+        // Those between the first and the last one touch nothing else in the word.
+        add(mut f, list[0], true)
+        close_field(mut sh, mut f)
+        f.done.reserve(end)
+        for i in 1..end - 1 { f.done.push(std.mem.take(mut list[i])) }
+        f.spaced = false
+        return add(mut f, list[end - 1], true)
+    }
+    for i in 0..end {
         if i > 0 {
             close_field(mut sh, mut f)
             f.spaced = false

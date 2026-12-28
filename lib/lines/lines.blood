@@ -65,16 +65,20 @@ pub fn share(size: u64) -> u64 needs { std.tasks.Tasks } { if size < LARGE { 1 }
 @derive(Copy)
 pub struct Row { head: u64, place: u64 }
 
+priv const NOTHING: Row = Row { head: 0, place: 0 }
+
 /// A line as long as this or longer. Its end has to be looked up.
 priv const LONG: u64 = 0xff_ffff
 
 @inline
+@overflow(wrap)
 pub fn Row.new(head: u64, from: u64, to: u64) -> Row { Row { head, place: from << 24 | std.num.min<u64>(to - from, LONG) } }
 
-@inline
+@inline(always)
 pub fn Row.from(r: Row) -> u64 { r.place >> 24 }
 
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn Row.to(r: Row, d: [u8]) -> u64 {
     let n = r.place & LONG
     let from = r.place >> 24
@@ -96,10 +100,13 @@ pub struct Look { front: str = "", reverse: bool = false, once: bool = false }
 /// Lines to sort: all of a piece of text, or some that were picked.
 pub enum Part { Piece { from: u64, to: u64 }, Rows { rows: Vec<Row> } }
 
+/// A piece of this size and its rows fit into a processor's cache.
+priv const PIECE: u64 = 1_048_576
+
 /// All lines of a text.
 pub fn split(d: [u8]) -> Vec<Part> needs { std.tasks.Tasks } {
     let out: Vec<Part> = []
-    for (from, to) in pieces(d, share(d.len())) { out.push(.Piece { from, to }) }
+    for (from, to) in pieces(d, std.num.max(share(d.len()), d.len() / PIECE)) { out.push(.Piece { from, to }) }
     out
 }
 
@@ -132,7 +139,8 @@ pub fn Cursor.line_end(mut c: Cursor, d: [u8]) -> u64 {
 }
 
 /// Eight bytes from `at` as a number that orders as they do. Past the line's end they count as zeros.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn eight(d: [u8], at: u64, to: u64) -> u64 {
     if at + 8 <= to { return std.bytes.load_u64_be(d, at) }
     if at >= to { return 0 }
@@ -142,197 +150,362 @@ pub fn eight(d: [u8], at: u64, to: u64) -> u64 {
     head
 }
 
-/// Lines dealt out to buckets, each of which can be sorted by itself: `spread[part][bucket]`.
+/// Lines dealt out to buckets, each of which can be sorted by itself.
 ///
 /// Every worker takes some of the text. A sample of the lines sets the limits between the buckets.
 priv struct Dealt { spread: Vec<Hand>, count: u64, skip: u64, rough: bool }
 
-/// What one worker dealt out. `rough` says that some head doesn't hold all of its number.
-priv struct Hand { buckets: Vec<Vec<Row>>, rough: bool }
+/// About how much text a bucket should hold, if 256 of them are enough for that.
+priv const BUCKET: u64 = 393_216
+
+/// What one worker dealt out: bucket `b` is `rows[ends[b]..ends[b + 1]]`. `rough` says that some head doesn't hold all of
+/// its number, `same` with how many bytes all of the lines start like the first of the sample, up to what was asked.
+priv struct Hand { rows: Vec<Row>, ends: Vec<u64>, rough: bool, same: u64 }
 
 priv fn deal_all(d: [u8], parts: Vec<Part>, bytes: bool) -> Dealt needs { std.tasks.Tasks } {
-    // What all lines start with decides nothing.
-    let skip = if bytes { common(d, parts) } else { 0 }
-    let limits = if parts.len() < 2 || std.tasks.Tasks.width() < 2 { Limits { heads: [], base: 0, shift: 0, first: [0] } } else { limits_of(d, parts, skip, bytes) }
-    let spread = std.tasks.par_map_dynamic(parts, 1) { p => deal(d, p, limits, skip, bytes) }
-    Dealt { count: limits.heads.len() + 1, skip, rough: spread.any { h => h.rough }, spread }
+    let wanted = if parts.len() < 2 { 1 } else { std.num.min<u64>(std.num.max(std.tasks.Tasks.width() * 8, d.len() / BUCKET), 256) }
+    let sample: Vec<Row> = []
+    if wanted > 1 {
+        let some = std.tasks.par_map_dynamic(parts, 1) { p => some_lines(d, p, wanted * 12 / parts.len() + 1) }
+        for s in some { sample.append_copy(s) }
+    }
+    // What all lines start with decides nothing. The sample says how much that is, and whoever deals finds out if it's less.
+    let skip: u64 = 0
+    if bytes && !sample.is_empty() {
+        skip = sample[0].to(d) - sample[0].from()
+        for r in sample { skip = alike(d, sample[0], r, 0, skip) }
+    }
+    loop {
+        let limits = limits_of(d, sample, wanted, skip, bytes)
+        let first = if skip > 0 { sample[0] } else { NOTHING }
+        let spread = std.tasks.par_map_dynamic(parts, 1) { p => deal(d, p, limits, first, skip, bytes) }
+        let same = skip
+        for h in spread { same = std.num.min(same, h.same) }
+        if same == skip { return Dealt { count: limits.heads.len() + 1, skip, rough: spread.any { h => h.rough }, spread } }
+        skip = same
+    }
 }
 
-/// Sorts one bucket and writes it while it is still in the processor's cache.
-priv fn bucket_text(d: [u8], t: Dealt, b: u64, order: Order, look: Look) -> std.bytes.Bytes {
+/// What a worker sorts in, kept from one bucket to the next.
+priv struct Desk { rows: Vec<Row>, spare: Vec<Row> }
+
+/// Sorts one bucket and writes it to `text` while it is still in the processor's cache. Answers how long it is. `text`
+/// only grows: memory that was written before is much faster than new memory.
+priv fn write_bucket(d: [u8], t: Dealt, b: u64, order: Order, look: Look, mut desk: Desk, mut text: std.bytes.Bytes) -> u64 {
     let n: u64 = 0
-    for s in t.spread { n += s.buckets[b].len() }
-    let rows = Vec.with_capacity<Row>(n)
-    for s in t.spread { rows.append_copy(s.buckets[b]) }
-    let spare = rows.clone()
-    by_head(mut rows, mut spare, 0, n)
+    for h in t.spread { n += h.ends[b + 1] - h.ends[b] }
+    desk.rows.clear()
+    desk.rows.reserve(n)
+    for h in t.spread {
+        let at = desk.rows.len()
+        std.buf.copy_from_slice<Row>(mut desk.rows.items, at, h.rows.view_of(), h.ends[b], h.ends[b + 1] - h.ends[b])
+    }
+    if desk.spare.len() < n { desk.spare = Vec.filled(n + n / 4, NOTHING) }
+    sort_rows(d, mut desk.rows, mut desk.spare, t, order)
+    write(d, desk.rows.view_of(), order, look, mut text)
+}
+
+priv fn sort_rows(d: [u8], mut rows: Vec<Row>, mut spare: Vec<Row>, t: Dealt, order: Order) {
+    let n = rows.len()
+    by_head(mut rows.slice_mut(0, n), mut spare.slice_mut(0, n), false)
     let i: u64 = 0
     while i < n {
-        let j = i + 1
-        while j < n && rows[j].head == rows[i].head { j += 1 }
+        let j = run_end(rows.view_of(), i, n)
         if j - i > 1 { match order {
             .Bytes => settle_bytes(d, mut rows, mut spare, i, j, t.skip)
             _ => if t.rough { settle_numbers(d, mut rows, i, j, order is .NumberOnly) } else if order is .Number { order_bytes(d, mut rows, mut spare, i, j, 0) }
         } }
         i = j
     }
-    write(d, rows, order, look)
+}
+
+/// Where the rows end that have the same head as row `i`.
+@inline(always)
+@overflow(wrap)
+priv fn run_end(rows: [Row], i: u64, to: u64) -> u64 {
+    let head = rows[i].head
+    let j = i + 1
+    while j < to && rows[j].head == head { j += 1 }
+    j
 }
 
 /// Sorts lines and writes them. The text comes in parts, one after the other.
 pub fn sorted(d: [u8], parts: Vec<Part>, order: Order, look: Look) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
     let dealt = deal_all(d, parts, order is .Bytes)
     let numbers: Vec<u64> = [i for i in 0..dealt.count]
-    let out = std.tasks.par_map_dynamic(numbers, 1) { b => bucket_text(d, dealt, b, order, look) }
+    let out = std.tasks.par_map_dynamic(numbers, 1) { b =>
+        let desk = Desk { rows: [], spare: [] }
+        let text = std.bytes.Bytes.new()
+        text.truncate(write_bucket(d, dealt, b, order, look, mut desk, mut text))
+        text
+    }
     if look.reverse { out.reverse() }
     out
 }
+
+/// More workers than this only wait for the one who prints, and each touches memory of its own.
+priv const WRITERS: u64 = 8
+
+/// About how many bytes may wait to be printed.
+priv const WAITING: u64 = 8_388_608
+
+/// One bucket's text: the first `size` bytes of `text`.
+priv struct Ready { number: u64, size: u64, text: std.bytes.Bytes }
 
 /// Sorts lines and prints them. What is in order goes out while the rest is still being sorted.
 pub fn print_sorted(d: [u8], parts: Vec<Part>, order: Order, look: Look) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
     let dealt = deal_all(d, parts, order is .Bytes)
     let count = dealt.count
+    let workers = std.num.min(std.num.min(std.tasks.Tasks.width(), count), WRITERS)
     if count == 1 {
-        let _ = std.sys.Stdio.write_out_or_broken_pipe(bucket_text(d, dealt, 0, order, look).view_of())?
+        let desk = Desk { rows: [], spare: [] }
+        let text = std.bytes.Bytes.new()
+        let size = write_bucket(d, dealt, 0, order, look, mut desk, mut text)
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text.view_range(0, size))?
         return
     }
-    let done: std.sync.Channel<(u64, std.bytes.Bytes)> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<Ready> = std.sync.Channel.unbounded()
+    // Texts go round between those who write and the one who prints. A worker takes one before it takes a bucket, so the
+    // bucket that is printed next always has one. Small ones may wait in larger number, so that nobody stops when the
+    // printing is held up for a moment.
+    let idle: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.unbounded()
+    let made = std.sync.Atomic.new<u64>(0)
+    let most = workers + std.num.max<u64>(WAITING / (d.len() / count + 1), 2)
     let taken = std.sync.Atomic.new<u64>(0)
-    let ended = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), count) + 1) { w =>
-        if w == 0 { print_in_order(done, count) } else {
+    let ended = std.tasks.run_workers(workers + 1) { w =>
+        if w == 0 { print_in_order(done, idle, count) } else {
+            let desk = Desk { rows: [], spare: [] }
             loop {
+                let used: Option<std.bytes.Bytes> = idle.try_recv().ok()
+                let got: Option<std.bytes.Bytes> = if used is .Some(_) { move used } else if made.fetch_add(1, .Relaxed) < most { .Some(std.bytes.Bytes.new()) } else { try idle.recv() }
+                let .Some(text) = got else { break }
                 let k = taken.fetch_add(1, .Relaxed)
-                if k >= count { break }
-                let _ = done.send((k, bucket_text(d, dealt, if look.reverse { count - 1 - k } else { k }, order, look)))
+                if k >= count {
+                    let _ = idle.send(move text)
+                    break
+                }
+                let size = write_bucket(d, dealt, if look.reverse { count - 1 - k } else { k }, order, look, mut desk, mut text)
+                let _ = done.send(Ready { number: k, size, text: move text })
             }
             Option<std.sys.IoError>.None
         }
     }
     std.sync.Channel.release(move done)
+    std.sync.Channel.release(move idle)
     for e in move ended { if e is .Some(x) { fail x } }
 }
 
-/// Prints `count` texts by their numbers, in whatever order they come.
-priv fn print_in_order(texts: std.sync.Channel<(u64, std.bytes.Bytes)>, count: u64) -> Option<std.sys.IoError> needs { std.sys.Stdio } {
-    let waiting: Vec<Option<std.bytes.Bytes>> = []
+/// Prints `count` texts by their numbers, in whatever order they come, and hands each back.
+priv fn print_in_order(texts: std.sync.Channel<Ready>, idle: std.sync.Channel<std.bytes.Bytes>, count: u64) -> Option<std.sys.IoError> needs { std.sys.Stdio } {
+    let waiting: Vec<Option<Ready>> = []
     for _i in 0..count { waiting.push(.None) }
     let next: u64 = 0
     let failed: Option<std.sys.IoError> = .None
     let open = true
     while next < count {
-        let got: Option<(u64, std.bytes.Bytes)> = try texts.recv()
-        let .Some((k, text)) = got else { break }
-        waiting[k] = .Some(text)
-        while next < count && waiting[next] is .Some(ready) {
+        let got: Option<Ready> = try texts.recv()
+        let .Some(one) = got else { break }
+        let number = one.number
+        waiting[number] = .Some(move one)
+        while next < count && waiting[next].is_some() {
+            let .Some(ready) = std.mem.replace(mut waiting[next], .None) else { break }
             if open {
-                let wrote = try std.sys.Stdio.write_out_or_broken_pipe(ready.view_of())
+                let wrote = try std.sys.Stdio.write_out_or_broken_pipe(ready.text.view_range(0, ready.size))
                 open = wrote is .Ok(true)
                 if wrote is .Err(e) { failed = .Some(e) }
             }
-            waiting[next] = .None
+            let _ = idle.send(move ready.text)
             next += 1
         }
     }
     failed
 }
 
-/// Deals the lines of one part out to buckets.
-priv fn deal(d: [u8], p: Part, limits: Limits, skip: u64, bytes: bool) -> Hand {
+/// Deals the lines of one part out to buckets. All should start with the `skip` bytes that `first` starts with. From the
+/// first one that doesn't, only how much they share still counts.
+@overflow(wrap)
+priv fn deal(d: [u8], p: Part, limits: Limits, first: Row, skip: u64, bytes: bool) -> Hand {
     let rough = false
-    let buckets: Vec<Vec<Row>> = []
-    let some = lines_in(d, p) / (limits.heads.len() + 1) * 5 / 4 + 8
-    for _i in 0..limits.heads.len() + 1 { buckets.push(Vec.with_capacity<Row>(some)) }
-    match p {
-        .Piece { from, to } => {
-            let c = Cursor.new(from, to)
-            while c.at < to {
-                let start = c.at
-                let end = c.line_end(d)
-                let (head, cut): (u64, bool) = if bytes { (eight(d, start + skip, end), false) } else { number_head(d, start, end) }
-                rough = rough || cut
-                buckets[limits.bucket(head)].push(Row.new(head, start, end))
-            }
-        }
-        .Rows { rows } => for r in rows {
-            let (head, cut): (u64, bool) = if bytes { (eight(d, r.from() + skip, r.to(d)), false) } else { number_head(d, r.from(), r.to(d)) }
-            rough = rough || cut
-            buckets[limits.bucket(head)].push(Row { head, place: r.place })
-        }
+    let same = skip
+    let c = if p is .Piece { from, to } { Cursor.new(from, to) } else { Cursor.new(0, 0) }
+    let picked: [Row] = if p is .Rows { rows } { rows.view_of() } else { [] }
+    let most = picked.len() + (if c.at < c.to { std.bytes.count_byte(d[c.at..c.to], '\n') + 1 } else { 0 })
+    let all = Vec.filled(most, NOTHING)
+    // Which bucket each line belongs to. There are 256 at most.
+    let all_into = Vec.filled(most, 0u8)
+    let ends = Vec.filled(limits.heads.len() + 2, 0u64)
+    let (rows, into, sizes) = (all.slice_mut(0, most), all_into.slice_mut(0, most), ends.slice_mut(1, limits.heads.len() + 2))
+    let n: u64 = if bytes && skip <= 8 { deal_plain(d, mut c, limits, first, skip, mut rows, mut into, mut sizes) } else { 0 }
+    let k: u64 = 0
+    while c.at < c.to || k < picked.len() {
+        let (start, end) = if k < picked.len() { (picked[k].from(), picked[k].to(d)) } else { (c.at, c.line_end(d)) }
+        k += 1
+        if skip > 0 { same = alike(d, first, Row.new(0, start, end), 0, same) }
+        if same < skip { continue }
+        let (head, cut): (u64, bool) = if bytes { (eight(d, start + skip, end), false) } else { number_head(d, start, end) }
+        rough = rough || cut
+        let b = limits.bucket(head)
+        rows[n] = Row.new(head, start, end)
+        into[n] = b.to_u8()
+        sizes[b] += 1
+        n += 1
     }
-    Hand { buckets, rough }
+    if same < skip { return Hand { rows: [], ends, rough, same } }
+    for b in 1..ends.len() { ends[b] += ends[b - 1] }
+    all.truncate(n)
+    if ends.len() == 2 { return Hand { rows: all, ends, rough, same } }
+    let dealt = all.clone()
+    let next = ends.clone()
+    deal_out(all.view_of(), all_into.view_of(), mut next.slice_mut(0, next.len()), mut dealt.slice_mut(0, n))
+    Hand { rows: dealt, ends, rough, same }
 }
 
-priv fn write(d: [u8], rows: Vec<Row>, order: Order, look: Look) -> std.bytes.Bytes {
-    let size = rows.len() * (look.front.len() + 1)
-    for r in rows { size += if r.place & LONG < LONG { r.place & LONG } else { r.to(d) - r.from() } }
-    let text = std.bytes.Bytes.with_capacity(size)
+/// The usual lines, in a loop that does nothing else: whole text, by bytes, and `skip` is 8 at most. Stops where `c` ends or
+/// in front of a line that starts in another way or lies at the end of the text. Answers how many it dealt.
+@overflow(wrap)
+priv fn deal_plain(d: [u8], mut c: Cursor, limits: Limits, first: Row, skip: u64, mut rows: [Row], mut into: [u8], mut sizes: [u64]) -> u64 {
+    let (heads, table, base, shift, last) = (limits.heads.view_of(), limits.first.view_of(), limits.base, limits.shift, limits.first.len() - 1)
+    let mask = if skip > 0 { std.u64.MAX << (64 - skip * 8) } else { 0 }
+    let lead = eight(d, first.from(), first.to(d)) & mask
+    let n: u64 = 0
+    let start = c.at
+    let at = c.at
+    while at + 32 <= c.to && at + 48 <= d.len() {
+        let ends = (std.simd.u8x32.load(d, at) == std.simd.u8x32.splat('\n')).bitmask()
+        while ends != 0 {
+            let end = at + ends.trailing_zeros().to_u64()
+            ends &= ends - 1
+            let size = end - start
+            if size < skip || std.bytes.load_u64_be(d, start) & mask != lead {
+                c = Cursor.new(start, c.to)
+                return n
+            }
+            let left = size - skip
+            let eight_there = std.bytes.load_u64_be(d, start + skip)
+            let head = if left >= 8 { eight_there } else if left == 0 { 0 } else { eight_there & (std.u64.MAX << (64 - left * 8)) }
+            let b = if head <= base { table[0].to_u64() } else { table[std.num.min<u64>((head - base) >> shift, last)].to_u64() }
+            while b < heads.len() && heads[b] <= head { b += 1 }
+            rows[n] = Row { head, place: start << 24 | std.num.min<u64>(size, LONG) }
+            into[n] = b.to_u8()
+            sizes[b] += 1
+            n += 1
+            start = end + 1
+        }
+        at += 32
+    }
+    c = Cursor.new(start, c.to)
+    n
+}
+
+@overflow(wrap)
+priv fn deal_out(rows: [Row], into: [u8], mut next: [u64], mut dealt: [Row]) {
+    for i in 0..rows.len() {
+        let b = into[i].to_u64()
+        let at = next[b]
+        dealt[at] = rows[i]
+        next[b] = at + 1
+    }
+}
+
+/// Room behind a text that is written 32 bytes at a time.
+priv const SLACK: u64 = 64
+
+/// Writes lines to the start of `text`, which grows if it has to. Answers how many bytes that was.
+@overflow(wrap)
+priv fn write(d: [u8], rows: [Row], order: Order, look: Look, mut text: std.bytes.Bytes) -> u64 {
+    let front = look.front.len()
+    let size = rows.len() * (front + 1)
+    let long = false
+    for i in 0..rows.len() {
+        let n = rows[i].place & LONG
+        size += n
+        long = long || n == LONG
+    }
+    if long { for r in rows { if r.place & LONG == LONG { size += r.to(d) - r.from() - LONG } } }
+    if text.len() < size + SLACK { text = std.bytes.Bytes.zeroed(size + size / 8 + SLACK) }
+    let out = text.slice_mut(0, size + SLACK)
+    let at: u64 = 0
     for k in 0..rows.len() {
         let i = if look.reverse { rows.len() - 1 - k } else { k }
         let r = rows[i]
         if look.once && i > 0 && (if order is .Bytes { std.bytes.eq(d[rows[i - 1].from()..rows[i - 1].to(d)], d[r.from()..r.to(d)]) } else { same_number(d, rows[i - 1], r) }) { continue }
-        if look.front.len() > 0 { text.push_str(look.front) }
+        if front > 0 {
+            let _ = std.slice.copy_bytes(mut out[at..at + front], look.front)
+            at += front
+        }
         let from = r.from()
-        let to = r.to(d)
-        // With its line end, where the text has one behind the line. Only the last line may lack it.
-        if to < d.len() { text.push_bytes(d[from..to + 1]) } else {
-            text.push_bytes(d[from..to])
-            text.push_byte('\n')
+        let long = r.place & LONG
+        // With its line end, where the text has one behind the line. Only the last line may lack it. Most lines are short:
+        // copied without a call and with what follows them, which the next line overwrites.
+        if long < SLACK && from + SLACK <= d.len() {
+            std.simd.u8x32.store(std.simd.u8x32.load(d, from), mut out, at)
+            if long >= 32 { std.simd.u8x32.store(std.simd.u8x32.load(d, from + 32), mut out, at + 32) }
+            at += long + 1
+        } else {
+            let to = r.to(d)
+            let _ = std.slice.copy_bytes(mut out[at..at + (to - from)], d[from..to])
+            at += to - from
+            out[at] = '\n'
+            at += 1
         }
     }
-    text
+    at
 }
 
-/// About how many lines a part has, judged by its start.
-priv fn lines_in(d: [u8], p: Part) -> u64 {
-    match p {
-        .Piece { from, to } => {
-            let some = std.num.min<u64>(to - from, 8192)
-            if some == 0 { 0 } else { (std.bytes.count_byte(d[from..from + some], '\n') + 1) * ((to - from) / some + 1) }
-        }
-        .Rows { rows } => rows.len()
-    }
-}
-
-/// Sorts `rows[from..to]` by the heads alone and keeps the order of equal ones: deals them out by the highest bits in
-/// which they differ, and so on in each pile until it is small.
-priv fn by_head(mut rows: Vec<Row>, mut spare: Vec<Row>, from: u64, to: u64) {
-    let n = to - from
+/// Sorts rows by their heads alone and keeps the order of equal ones: deals them out by the highest bits in which they
+/// differ, and so on in each pile until it is small. The answer is in `rows`, or with `over` in `spare`.
+@overflow(wrap)
+priv fn by_head(mut rows: [Row], mut spare: [Row], over: bool) {
+    let n = rows.len()
     if n <= 20 {
-        for i in from + 1..std.num.max(to, from + 1) {
+        for i in 1..std.num.max(n, 1) {
             let r = rows[i]
             let k = i
-            while k > from && rows[k - 1].head > r.head {
+            while k > 0 && rows[k - 1].head > r.head {
                 rows[k] = rows[k - 1]
                 k -= 1
             }
             rows[k] = r
         }
+        if over { for i in 0..n { spare[i] = rows[i] } }
         return
     }
-    let (least, most) = (rows[from].head, rows[from].head)
-    for i in from..to {
+    let (least, most) = (rows[0].head, rows[0].head)
+    for i in 1..n {
         least = std.num.min(least, rows[i].head)
         most = std.num.max(most, rows[i].head)
     }
-    if least == most { return }
+    if least == most {
+        if over { let _ = std.slice.copy_from(mut spare, rows) }
+        return
+    }
+    // The table for a small pile is small, too: to clear a large one would take longer than the pile.
+    if n <= 256 { let ends = [0u32; 65]; by_bits(mut rows, mut spare, over, mut ends, least, most, 6) } else { let ends = [0u32; 2049]; by_bits(mut rows, mut spare, over, mut ends, least, most, 11) }
+}
+
+@overflow(wrap)
+priv fn by_bits(mut rows: [Row], mut spare: [Row], over: bool, mut ends: [u32], least: u64, most: u64, width: u64) {
+    let n = rows.len()
     let bits = 64 - (most - least).leading_zeros()
-    let width = std.num.min<u64>(64 - n.leading_zeros(), 11)
     let shift = if bits > width { bits - width } else { 0 }
-    let ends = [0u32; 2049]
-    for i in from..to { ends[((rows[i].head - least) >> shift) + 1] += 1 }
-    for k in 1..(1u64 << width) + 1 { ends[k] += ends[k - 1] }
-    for i in from..to {
-        let pile = (rows[i].head - least) >> shift
-        spare[from + ends[pile].to_u64()] = rows[i]
+    for i in 0..n { ends[((rows[i].head - least) >> shift) + 1] += 1 }
+    let piles = ((most - least) >> shift) + 1
+    for k in 1..piles + 1 { ends[k] += ends[k - 1] }
+    for i in 0..n {
+        let r = rows[i]
+        let pile = (r.head - least) >> shift
+        spare[ends[pile].to_u64()] = r
         ends[pile] += 1
     }
-    for i in from..to { rows[i] = spare[i] }
-    if shift == 0 { return }
-    // Now each entry holds where its pile ends.
+    if shift == 0 {
+        if !over { let _ = std.slice.copy_from(mut rows, spare) }
+        return
+    }
+    // Now each entry holds where its pile ends, and what was the spare room holds the rows.
     let start: u64 = 0
-    for k in 0..1u64 << width {
+    for k in 0..piles {
         let end = ends[k].to_u64()
-        if end - start > 1 { by_head(mut rows, mut spare, from + start, from + end) }
+        if end - start == 1 { if !over { rows[start] = spare[start] } } else if end > start { by_head(mut spare[start..end], mut rows[start..end], !over) }
         start = end
     }
 }
@@ -341,37 +514,31 @@ priv fn by_head(mut rows: Vec<Row>, mut spare: Vec<Row>, from: u64, to: u64) {
 /// to start looking from.
 priv struct Limits { heads: Vec<u64>, base: u64, shift: u64, first: Vec<u32> }
 
-@inline
+@inline(always)
 priv fn Limits.bucket(l: Limits, head: u64) -> u64 {
-    if l.heads.is_empty() { return 0 }
+    let heads = l.heads.view_of()
+    if heads.is_empty() { return 0 }
     let k = if head <= l.base { 0 } else { std.num.min<u64>((head - l.base) >> l.shift, l.first.len() - 1) }
     let b = l.first[k].to_u64()
-    while b < l.heads.len() && l.heads[b] <= head { b += 1 }
+    while b < heads.len() && heads[b] <= head { b += 1 }
     b
 }
 
-priv fn limits_of(d: [u8], parts: Vec<Part>, skip: u64, bytes: bool) -> Limits needs { std.tasks.Tasks } {
-    let wanted = std.num.min<u64>(std.tasks.Tasks.width() * 8, 256)
-    let each_part = wanted * 24 / parts.len() + 1
-    let sample: Vec<u64> = []
-    for p in parts {
-        for k in 0..each_part {
-            let (at, to) = match p {
-                .Piece { from, to } => {
-                    let spot = from + (to - from) * k / each_part
-                    let start = if k == 0 { from } else { std.bytes.find_byte(d, spot, to, '\n') + 1 }
-                    if start >= to { continue }
-                    (start, std.bytes.find_byte(d, start, to, '\n'))
-                }
-                .Rows { rows } => {
-                    if rows.is_empty() { continue }
-                    let r = rows[rows.len() * k / each_part]
-                    (r.from(), r.to(d))
-                }
-            }
-            sample.push(if bytes { eight(d, at + skip, to) } else { number_head(d, at, to).0 })
+/// Some lines of a part, spread evenly.
+priv fn some_lines(d: [u8], p: Part, count: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for k in 0..count { match p {
+        .Piece { from, to } => {
+            let start = if k == 0 { from } else { std.bytes.find_byte(d, from + (to - from) * k / count, to, '\n') + 1 }
+            if start < to { out.push(Row.new(0, start, std.bytes.find_byte(d, start, to, '\n'))) }
         }
-    }
+        .Rows { rows } => if !rows.is_empty() { out.push(rows[rows.len() * k / count]) }
+    } }
+    out
+}
+
+priv fn limits_of(d: [u8], some: Vec<Row>, wanted: u64, skip: u64, bytes: bool) -> Limits {
+    let sample: Vec<u64> = [if bytes { eight(d, r.from() + skip, r.to(d)) } else { number_head(d, r.from(), r.to(d)).0 } for r in some]
     let heads: Vec<u64> = []
     std.slice.sort_u64_stable(mut sample)
     if !sample.is_empty() { for k in 1..wanted {
@@ -392,45 +559,23 @@ priv fn limits_of(d: [u8], parts: Vec<Part>, skip: u64, bytes: bool) -> Limits n
     Limits { heads, base, shift, first }
 }
 
-/// How many bytes all lines start with alike.
-priv fn common(d: [u8], parts: Vec<Part>) -> u64 needs { std.tasks.Tasks } {
-    let first: Option<(u64, u64)> = .None
-    for p in parts {
-        match p {
-            .Piece { from, to } => if from < to { first = .Some((from, std.bytes.find_byte(d, from, to, '\n'))) }
-            .Rows { rows } => if !rows.is_empty() { first = .Some((rows[0].from(), rows[0].to(d))) }
-        }
-        if first is .Some(_) { break }
-    }
-    let .Some(line) = first else { return 0 }
-    let n = line.1 - line.0
-    let found = std.tasks.par_map_dynamic(parts, 1) { p => alike(d, p, line.0, line.1 - line.0) }
-    for x in found { n = std.num.min<u64>(n, x) }
-    n
-}
-
-/// With how many of the `n` bytes from `first` all lines of a part start.
-priv fn alike(d: [u8], p: Part, first: u64, n: u64) -> u64 {
-    let same = n
-    match p {
-        .Piece { from, to } => {
-            let c = Cursor.new(from, to)
-            while c.at < to && same > 0 {
-                let start = c.at
-                same = shared(d, first, start, std.num.min<u64>(same, c.line_end(d) - start))
-            }
-        }
-        .Rows { rows } => for r in rows { same = shared(d, first, r.from(), std.num.min<u64>(same, r.to(d) - r.from())) }
-    }
-    same
-}
-
-@inline
-priv fn shared(d: [u8], a: u64, b: u64, most: u64) -> u64 {
+/// How many bytes from `depth` on, `most` at most, two lines share.
+@inline(always)
+@overflow(wrap)
+priv fn alike(d: [u8], x: Row, y: Row, depth: u64, most: u64) -> u64 {
+    let (a, b) = (x.from() + depth, y.from() + depth)
+    let n = std.num.min(most, std.num.min(x.to(d) - std.num.min(a, x.to(d)), y.to(d) - std.num.min(b, y.to(d))))
     let k: u64 = 0
-    while k + 8 <= most && std.bytes.load_u64_be(d, a + k) == std.bytes.load_u64_be(d, b + k) { k += 8 }
-    while k < most && d[a + k] == d[b + k] { k += 1 }
-    k
+    while k < n {
+        if std.num.max(a, b) + k + 8 > d.len() {
+            while k < n && d[a + k] == d[b + k] { k += 1 }
+            return k
+        }
+        let other = std.bytes.load_u64_be(d, a + k) ^ std.bytes.load_u64_be(d, b + k)
+        if other != 0 { return std.num.min(n, k + other.leading_zeros() / 8) }
+        k += 8
+    }
+    n
 }
 
 /// Orders `rows[i..j]`, which are alike up to `depth` and in the eight bytes there, by what follows.
@@ -453,14 +598,18 @@ priv fn settle_bytes(d: [u8], mut rows: Vec<Row>, mut spare: Vec<Row>, i: u64, j
     order_bytes(d, mut rows, mut spare, i, j, depth + 8)
 }
 
-/// Orders `rows[i..j]`, which are alike up to `depth`, by what follows.
-priv fn order_bytes(d: [u8], mut rows: Vec<Row>, mut spare: Vec<Row>, i: u64, j: u64, depth: u64) {
-    for k in i..j { rows[k].head = eight(d, rows[k].from() + depth, rows[k].to(d)) }
-    by_head(mut rows, mut spare, i, j)
+/// Orders `rows[i..j]`, which are alike up to `from`, by what follows.
+priv fn order_bytes(d: [u8], mut rows: Vec<Row>, mut spare: Vec<Row>, i: u64, j: u64, from: u64) {
+    // Lines that were alike so far often go on so. Three of them say how far, and a look at each line whether that holds.
+    let first = rows[i]
+    let more = alike(d, first, rows[j - 1], from, alike(d, first, rows[(i + j) / 2], from, std.u64.MAX))
+    if more > 0 { for k in i..j { if alike(d, first, rows[k], from, more) < more { more = 0; break } else { rows[k].head = eight(d, rows[k].from() + from + more, rows[k].to(d)) } } }
+    if more == 0 { for k in i..j { rows[k].head = eight(d, rows[k].from() + from, rows[k].to(d)) } }
+    let depth = from + more
+    by_head(mut rows.slice_mut(i, j), mut spare.slice_mut(i, j), false)
     let a = i
     while a < j {
-        let b = a + 1
-        while b < j && rows[b].head == rows[a].head { b += 1 }
+        let b = run_end(rows.view_of(), a, j)
         if b - a > 1 { settle_bytes(d, mut rows, mut spare, a, b, depth) }
         a = b
     }

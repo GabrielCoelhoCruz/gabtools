@@ -78,6 +78,8 @@ pub struct Worker {
     priv taken: u64
     /// The open folder that the files are in, or -1.
     priv dir: i32
+    /// Whether it has a job that still counts as open.
+    priv busy: bool
     /// Whether no other worker has started, and about how much this one has done since: a byte read is 1.
     priv alone: bool
     priv done: u64
@@ -88,7 +90,7 @@ pub struct Worker {
     priv bulk: Vec<walk.RawDirItem>
 }
 
-priv fn Worker.new() -> Worker { Worker { path: "", below: 0, number: 0, up: 0, files: [], folders: [], names: std.bytes.Bytes.new(), made_up: false, unreadable: false, taken: 0, dir: -1, alone: false, done: 0, mine: [], rules: [], buffer: std.bytes.Bytes.new(), raw: [], bulk: [] } }
+priv fn Worker.new() -> Worker { Worker { path: "", below: 0, number: 0, up: 0, files: [], folders: [], names: std.bytes.Bytes.new(), made_up: false, unreadable: false, taken: 0, dir: -1, busy: false, alone: false, done: 0, mine: [], rules: [], buffer: std.bytes.Bytes.new(), raw: [], bulk: [] } }
 
 pub fn Worker.name(w: Worker, f: Item) -> [u8] from { w } { w.names.view_range(f.off.to_u64(), f.off.to_u64() + f.len.to_u64()) }
 
@@ -116,6 +118,73 @@ pub fn Worker.read(mut w: Worker, f: Item, mut text: std.bytes.Bytes) -> bool ne
         w.done += text.len() + A_FILE
         true
     } catch { std.os.Errno { .. } => false, std.sys.IoError { .. } => false }
+}
+
+/// How much of a file is looked at in one go by `lines`. It stays in the processor's cache, and a worker only ever
+/// touches this much memory, however long its files are: new memory costs more than reading into old.
+priv const WINDOW: u64 = 65_536
+
+/// A zero byte near the start marks a file that isn't text.
+pub fn is_binary(text: [u8]) -> bool {
+    let near = std.num.min<u64>(text.len(), 8_192)
+    std.bytes.find_byte(text, 0, near, 0) < near
+}
+
+/// Gives a file to `part` in pieces of whole lines and says where each starts, and nothing if it isn't text. `text` holds them
+/// and keeps its room for the next file. False: the file can't be read, or not to its end.
+pub fn Worker.lines(mut w: Worker, f: Item, mut text: std.bytes.Bytes, part: |[u8], u64| -> ()) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if w.made_up {
+        // Its reads can end anywhere, so nothing is known before all of it is there.
+        if !w.read(f, mut text) { return false }
+        if !is_binary(text.view_of()) { part(text.view_of(), 0) }
+        return true
+    }
+    text.clear()
+    w.done += A_FILE
+    try {
+        let fd = open(w, f)?
+        defer std.os.close_quiet(move fd)
+        let at: u64 = 0
+        let fresh = true
+        loop {
+            // A line longer than the window needs more room. Else what is left of the last piece leaves enough.
+            if text.len() * 2 > WINDOW { text.reserve(text.len()) } else { text.reserve(WINDOW - text.len()) }
+            let want = std.num.max<u64>(WINDOW, text.cap()) - text.len()
+            let got = std.sys.Fs.read_some_max(fd, mut text, want)?
+            w.done += got
+            if fresh && is_binary(text.view_of()) { break }
+            fresh = false
+            if got < want {
+                if !text.is_empty() { part(text.view_of(), at) }
+                break
+            }
+            let .Some(end) = std.bytes.rfind_byte(text.view_of(), '\n') else { continue }
+            part(text.view_range(0, end + 1), at)
+            at += end + 1
+            text.consume(end + 1)
+        }
+        true
+    } catch { std.os.Errno { .. } => false, std.sys.IoError { .. } => false }
+}
+
+/// How many lines end in the first `to` bytes of a file. None: they can't be read any more.
+pub fn Worker.lines_before(mut w: Worker, f: Item, to: u64, mut text: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs, std.os.Libc } {
+    let n: u64 = 0
+    let left = to
+    try {
+        let fd = open(w, f)?
+        defer std.os.close_quiet(move fd)
+        while left > 0 {
+            text.clear()
+            text.reserve(WINDOW)
+            let got = std.sys.Fs.read_some_max(fd, mut text, std.num.min<u64>(left, WINDOW))?
+            if got == 0 { return .None }
+            n += std.bytes.count_byte(text.view_of(), '\n')
+            left -= got
+        }
+    } catch { std.os.Errno { .. } => return .None, std.sys.IoError { .. } => return .None }
+    w.done += to
+    .Some(n)
 }
 
 /// From its open folder a file is found without going down the whole path again.
@@ -147,6 +216,11 @@ priv const MANY: u64 = 12
 
 /// How many workers are worth it.
 pub fn workers() -> u64 needs { std.tasks.Tasks } { std.num.min<u64>(std.tasks.Tasks.width(), 16) }
+
+/// Reading names is work for the kernel, which has locks of its own, so half of them do it with less effort.
+priv fn Walk.helpers(w: Walk) -> u64 needs { std.tasks.Tasks } {
+    if w.options.sizes || w.options.batch > 0 { workers() } else { std.num.max<u64>(workers() / 2, 1) }
+}
 
 /// A walk through `roots`. Those that are no folders are left out.
 pub fn Walk.new(roots: Vec<str>, move options: Options) -> Walk needs { std.sys.Fs } {
@@ -180,7 +254,7 @@ pub fn Walk.run<T: std.Portable>(w: Walk, work: |u64| -> T from {}) -> Vec<T> ne
     let _ = w.open.fetch_add(1, .AcqRel)
     let out = [work(0)]
     w.helped.store(true, .Release)
-    if w.open.fetch_sub(1, .AcqRel) > 1 { out.append_move(std.tasks.run_workers(workers(), work)) }
+    if w.open.fetch_sub(1, .AcqRel) > 1 { out.append_move(std.tasks.run_workers(w.helpers(), work)) }
     out
 }
 
@@ -188,6 +262,14 @@ pub fn Walk.run<T: std.Portable>(w: Walk, work: |u64| -> T from {}) -> Vec<T> ne
 pub fn Walk.worker(w: Walk) -> Worker {
     let me = Worker.new()
     me.alone = !w.helped.load(.Acquire)
+    if !me.alone {
+        // Lists that grow leave their old places behind, and each new page of memory costs as much as several system
+        // calls. Room that isn't used costs nothing.
+        me.raw.reserve(1_024)
+        me.files.reserve(1_024)
+        me.names.reserve(32_768)
+        me.mine.reserve(256)
+    }
     me
 }
 
@@ -203,8 +285,29 @@ pub fn Walk.take(w: Walk, mut me: Worker) -> Option<Item> {
         let _ = w.open.fetch_add(n, .AcqRel)
         return .None
     }
+    if !me.alone && w.options.batch > 0 && w.idle.load(.Relaxed) > 0 { share(w, mut me) }
     me.taken += 1
     .Some(me.files[me.taken - 1])
+}
+
+/// Fewer files than this aren't worth a message to another worker.
+priv const FEW: u64 = 4
+
+/// Gives another worker that waits half of what there is: folders, or else files of the one at hand.
+priv fn share(w: Walk, mut me: Worker) {
+    if me.mine.is_empty() {
+        let left = me.files.len() - me.taken
+        if left < FEW { return }
+        give_files(mut me, left / 2)
+        let _ = w.open.fetch_add(1, .AcqRel)
+        if (try me.mine.pop()) is .Ok(j) { let _ = w.jobs.send(j) }
+        return
+    }
+    // The oldest are nearest to the root and lead to the most work.
+    let keep: Vec<Job> = []
+    for _i in 0..me.mine.len() / 2 { if (try me.mine.pop()) is .Ok(j) { keep.push(j) } }
+    while (try me.mine.pop()) is .Ok(j) { let _ = w.jobs.send(j) }
+    while (try keep.pop()) is .Ok(j) { me.mine.push(j) }
 }
 
 /// Makes a job of the last `n` files of the folder at hand.
@@ -223,17 +326,14 @@ priv fn give_files(mut me: Worker, n: u64) {
 /// Gives the worker its next folder. False says that there are no more, or that others should go on.
 pub fn Walk.next(w: Walk, mut me: Worker) -> bool needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
     leave(mut me)
+    // Only now is the last one done: until here the worker could still give some of its files away.
+    if me.busy && w.open.fetch_sub(1, .AcqRel) == 1 { w.jobs.close() }
+    me.busy = false
     if me.alone && !me.mine.is_empty() && (me.done >= ENOUGH || me.mine.len() + (me.mine.count { j => j.files is .Some(_) }) * 2 >= MANY) {
         while (try me.mine.pop()) is .Ok(j) { let _ = w.jobs.send(j) }
         return false
     }
-    if me.mine.len() > 1 && w.idle.load(.Relaxed) > 0 {
-        // The oldest are nearest to the root and lead to the most work.
-        let keep: Vec<Job> = []
-        for _i in 0..(me.mine.len() + 1) / 2 { if (try me.mine.pop()) is .Ok(j) { keep.push(j) } }
-        while (try me.mine.pop()) is .Ok(j) { let _ = w.jobs.send(j) }
-        while (try keep.pop()) is .Ok(j) { me.mine.push(j) }
-    }
+    if me.mine.len() > 1 && w.idle.load(.Relaxed) > 0 { share(w, mut me) }
     let job: Option<Job> = try me.mine.pop()
     if job is .None && me.alone {
         job = w.jobs.try_recv().ok()
@@ -262,7 +362,7 @@ pub fn Walk.next(w: Walk, mut me: Worker) -> bool needs { std.sys.Fs, std.os.Lib
         }
         .None => read(w, mut me, depth, rules)
     }
-    if w.open.fetch_sub(1, .AcqRel) == 1 { w.jobs.close() }
+    me.busy = true
     true
 }
 
@@ -333,7 +433,7 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
 }
 
 /// How much the system is asked for at once of what a folder holds. Few hold more.
-priv const LISTED: u64 = 32_768
+priv const LISTED: u64 = 16_384
 
 /// The files and folders in `dir`, and which ignore files are among them if it is asked for.
 priv fn list(dir: std.os.DirFd, mut me: Worker, dots: bool, sizes: bool) -> walk.DirMeta needs { std.os.Libc, walk.DarwinBulkSys } fails { std.os.Errno } {
