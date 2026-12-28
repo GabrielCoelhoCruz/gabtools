@@ -27,7 +27,7 @@ test "connected and UDP sockets don't listen" {
 test "processes of one name add up" {
     let all: Vec<Process> = []
     for (pid, name, memory) in [(1u64, "node", 5_000_000u64), (2u64, "zsh", 7_000_000u64), (3u64, "node", 4_000_000u64)] {
-        all.push(Process { pid, name: name.clone(), path: "/bin/${name}", memory, cpu_ns: 61_000_000_000 })
+        all.push(Process { pid, parent: 1, name: name.clone(), path: "/bin/${name}", memory, cpu_ns: 61_000_000_000 })
     }
     let out = render_groups(group(all, false), 1)
     assert out.contains("     9 MB       2m2s      2  node\n") && out.ends_with("(1 more names)\n")
@@ -64,4 +64,37 @@ test "a port shows the command line if it is known" {
     let out = render_ports(list, ["node vite", ""])
     assert out.contains("COMMAND\n") && out.contains("  node vite\n") && out.ends_with("  node\n")
     assert render_ports(list, []).contains("NAME\n")
+}
+
+test "the parent comes from the kernel's own record" {
+    let b = std.bytes.Bytes.zeroed(232)
+    let d = b.slice_mut(0, 232)
+    d[16] = 7
+    d[17] = 1
+    let p = read_info(9, "/bin/x", d)
+    assert p.pid == 9 && p.parent == 263 && p.name == "x"
+}
+
+priv fn pattern(text: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile(text, regex.CompileOptions { unicode: true, budget: .Runtime, longest: true })? }
+
+test "a pattern is found in names and command lines" {
+    let all: Vec<Process> = []
+    for (pid, name) in [(5u64, "node"), (6u64, "zsh"), (7u64, "kworker"), (8u64, "nodemon")] { all.push(Process { pid, parent: 1, name: name.clone(), path: "/bin/${name}", memory: pid * 1_000_000, cpu_ns: 0 }) }
+    let commands: Vec<Vec<str>> = [["node", "vite", "--port", "3000"], ["zsh", "-c", "node x"], [], ["node", "mon"]]
+    for (text, whole, without, want) in [
+        ("node", false, 0u64, "5 6 8 "), ("node", true, 0u64, "5 "), ("node", false, 6u64, "5 8 "), ("^node", false, 0u64, "5 8 "), ("vite|kwork", false, 0u64, "5 7 "),
+        ("vite --port [0-9]+", false, 0u64, "5 "), ("node vite --port [0-9]+", true, 0u64, "5 "), ("node|node vite.*", true, 0u64, "5 "), ("nod|node", true, 0u64, "5 "), ("NODE", false, 0u64, ""), ("(?i)NODE", true, 0u64, "5 "),
+    ] {
+        let got = ""
+        for (p, _) in pick(all, commands, [without], pattern(text)?, whole) { got.push("${p.pid} ") }
+        assert got == want
+    }
+    let found = pick(all, commands, [], pattern("vite|kworker")?, false)
+    assert found[0].1 == "node vite --port 3000" && found[1].1 == "/bin/kworker"
+}
+
+test "the column of parents is there only if asked for" {
+    let p = Process { pid: 9, parent: 263, name: "x", path: "/bin/x", memory: 5_000_000, cpu_ns: 0 }
+    assert "${row_head("PATH", false)}${row(p, "/bin/x", false)}" == "    PID     MEMORY   CPU TIME  PATH\n      9       5 MB         0s  /bin/x\n"
+    assert "${row_head("PATH", true)}${row(p, "/bin/x", true)}" == "    PID     PPID     MEMORY   CPU TIME  PATH\n      9      263       5 MB         0s  /bin/x\n"
 }
