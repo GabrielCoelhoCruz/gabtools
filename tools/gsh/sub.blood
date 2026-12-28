@@ -1,0 +1,190 @@
+// `<( )` and `>( )`: a copy of the shell at the other end of a pipe, and `wait`, which knows it and all other jobs.
+namespace gsh
+
+/// Starts the commands of a `<( )`, or of a `>( )` if `out`, and gives the shell's end of the pipe, or -1.
+@inline(never)
+priv fn start_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, outer: Fds) -> i32 needs { World } {
+    settle(mut sh)
+    if sh.loose > 0 { sweep(mut sh) }
+    // A `$( )` ends when nobody can write to it any more.
+    let holds = outer.errors == MEMORY || (out && outer.write == MEMORY)
+    let fds = Fds { read: outer.read, write: if out { solid(mut sh, outer.write) } else { outer.write }, errors: solid(mut sh, outer.errors) }
+    if holds && sh.alive.read < 0 { let _ = open_pipe(mut sh.alive) }
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    if !open_pipe(mut ends) {
+        no_pipe(mut sh, fds)
+        return -1
+    }
+    let pid = fork_shell(mut sh)
+    if pid == 0 {
+        if !holds && sh.alive.write >= 0 { let _ = Os.close(sh.alive.write) }
+        let _ = Os.close(if out { ends.write } else { ends.read })
+        become_child(mut sh)
+        sh.alone = false
+        let looked = sh.looked
+        sh.looked = false
+        for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
+        if out { fds.read = ends.read } else { fds.write = ends.write }
+        let done = try run_list(mut sh, code, list, fds, looked)
+        end_child(mut sh, code, done, fds)
+    }
+    let _ = Os.close(if out { ends.read } else { ends.write })
+    let mine = if out { ends.write } else { ends.read }
+    if pid < 0 {
+        complain(mut sh, fds, "cannot start another process")
+        let _ = Os.close(mine)
+        return -1
+    }
+    sh.jobs.push(Job { pid, code: -1, sub: true, seen: false })
+    sh.loose += 1
+    sh.last = pid
+    mine
+}
+
+/// The same with a number that programs get too, for /dev/fd. As in bash they go down from 63.
+@inline(never)
+priv fn name_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, fds: Fds) -> i32 needs { World } fails { Stop } {
+    let mine = start_sub(mut sh, code, list, out, fds)
+    if mine < 0 { fail Stop.Exit { code: 1 } }
+    for i: i32 in 0..190 {
+        // Below 10 is what the shell opens for itself, and `start` uses those from 200 on.
+        let n = if i < 54 { 63 - i } else { 10 + i }
+        if n == mine || Os.dup2(n, n) >= 0 { continue }
+        if Os.dup2(mine, n) < 0 { break }
+        let _ = Os.close(mine)
+        sh.subs.push(n)
+        return n
+    }
+    let _ = Os.close(mine)
+    complain(mut sh, fds, "too many files are open for another <( )")
+    fail Stop.Exit { code: 1 }
+}
+
+/// Closes the files of `<( )` that came after the first `mark`.
+@inline(never)
+priv fn end_subs(mut sh: Shell, mark: u64) needs { World } {
+    while sh.subs.len() > mark { if sh.subs.try_pop() is .Some(fd) { let _ = Os.close(fd) } }
+    sweep(mut sh)
+}
+
+/// Takes note of every `<( )` that has ended, so that the system can forget it. Only the last one's status is kept, for $!.
+@inline(never)
+priv fn sweep(mut sh: Shell) needs { World } {
+    let s = std.sys.SpawnStatus { value: 0 }
+    let left: u64 = 0
+    for i in 0..sh.jobs.len() { if sh.jobs[i].sub && sh.jobs[i].code < 0 {
+        look_at(mut sh, i, mut s)
+        if sh.jobs[i].code < 0 { left += 1 }
+    } }
+    let last = sh.last
+    sh.jobs.retain { j => !j.sub || j.code < 0 || j.pid == last }
+    sh.loose = left
+}
+
+/// Notes the status of a job if it has ended.
+priv fn look_at(mut sh: Shell, i: u64, mut s: std.sys.SpawnStatus) needs { World } {
+    let r: Option<i32> = try std.sys.ProcSys.wait(sh.jobs[i].pid, mut s, 1)
+    if r is .None { sh.jobs[i].code = 127 } else if r == .Some(sh.jobs[i].pid) { sh.jobs[i].code = status_of(s.value).to_i32() }
+}
+
+/// The options of `wait`: whether -n is there, the name behind -p, and where the numbers start.
+struct Waits { next: bool, name: str, from: u64, wrong: Option<str> }
+
+priv fn wait_words(a: [str]) -> Waits {
+    let w = Waits { next: false, name: "", from: 1, wrong: .None }
+    while w.from < a.len() && a[w.from].starts_with("-") && a[w.from].len() > 1 {
+        let word: view str = a[w.from]
+        w.from += 1
+        if word == "--" { break }
+        for k in 1..word.len() {
+            let c = word.byte(k)
+            if c == 'n' { w.next = true } else if c == 'p' {
+                w.name = if k + 1 < word.len() { word[k + 1..].clone() } else if w.from < a.len() { a[w.from].clone() } else { "" }
+                if k + 1 == word.len() { w.from += 1 }
+                if !is_whole_name(w.name) { w.wrong = .Some("wait -p needs a name") }
+                break
+            } else if c != 'f' { w.wrong = .Some("wait ${word} isn't supported") }
+        }
+    }
+    w
+}
+
+@inline(never)
+priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
+    let w = wait_words(argv)
+    let slot: u64 = 0
+    if w.name != "" {
+        slot = slot_now(mut sh, w.name)
+        drop_var(mut sh, slot, fds)?
+    }
+    let all = w.from >= argv.len()
+    let status: u8 = 0
+    let found: i32 = 0
+    let these: Vec<i32> = []
+    if all && !w.next {
+        for i in 0..sh.jobs.len() {
+            let got = wait_job(mut sh, i)
+            if sh.jobs[i].code < 0 && got > 128 { return got }
+        }
+        sh.jobs = []
+        sh.loose = 0
+        return 0
+    }
+    for x in argv[std.num.min(w.from, argv.len())..] {
+        status = 127
+        // A job can end with 127 as well.
+        let mine = false
+        for i in 0..sh.jobs.len() { if whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) && !(w.next && sh.jobs[i].sub) {
+            mine = true
+            if w.next { these.push(sh.jobs[i].pid) } else {
+                status = wait_job(mut sh, i)
+                found = sh.jobs[i].pid
+                sh.jobs[i].seen = sh.jobs[i].code >= 0
+            }
+        } }
+        if !mine { complain(mut sh, fds, "wait: ${x} is no process of this shell") }
+    }
+    if w.next && (all || !these.is_empty()) {
+        let (code, pid) = wait_next(mut sh, these)
+        status = code
+        found = pid
+    }
+    if w.name != "" && found > 0 { put_number(mut sh, slot, found.to_i64(), fds)? }
+    status
+}
+
+/// Waits until one more job has ended, one of `these` if there are any, and gives its status and number, or 127 and 0.
+priv fn wait_next(mut sh: Shell, these: Vec<i32>) -> (u8, i32) needs { World } {
+    let s = std.sys.SpawnStatus { value: 0 }
+    let none: [i32; 2] = [0; 2]
+    loop {
+        if sh.guarded {
+            let signal = pending(sh)
+            if signal > 0 { return ((128 + signal).to_u8(), 0) }
+        }
+        let left = false
+        for i in 0..sh.jobs.len() {
+            let job = sh.jobs[i]
+            if job.sub || job.seen || !(these.is_empty() || these.contains(job.pid)) { continue }
+            left = true
+            if job.code < 0 { look_at(mut sh, i, mut s) }
+            if sh.jobs[i].code < 0 { continue }
+            sh.jobs[i].seen = true
+            return (sh.jobs[i].code.to_u8(), job.pid)
+        }
+        if !left { return (127, 0) }
+        if sh.guarded {
+            let _ = Os.poll(mut none, 0, 5)
+            continue
+        }
+        // Sleeps until any process has ended. If that is none of these, it stays as it is for whoever asks for it, and the
+        // shell has to look again from time to time.
+        let ended = try std.sys.wait_no_reap(std.sys.P_ALL, 0, false)
+        let ours = false
+        if ended is .Ok(.Some(info)) { for j in sh.jobs { if j.pid == info.pid && !j.sub && !j.seen && (these.is_empty() || these.contains(j.pid)) { ours = true } } }
+        if !ours {
+            if sh.loose > 0 { sweep(mut sh) }
+            let _ = Os.poll(mut none, 0, 2)
+        }
+    }
+}

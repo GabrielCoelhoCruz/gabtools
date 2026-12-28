@@ -15,6 +15,7 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         return -126
     } }
     fresh_env(mut sh)
+    if sh.loose > 0 { sweep(mut sh) }
     if fds.read == sh.own { sh.own = -1 }
     let pid = std.sys.SpawnPid { value: 0 }
     let acts = std.sys.SpawnActions { words: [0; 12] }
@@ -28,6 +29,10 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         for i: i32 in 0..3 { if clash { let _ = std.sys.ProcSys.actions_dup(mut acts, from[i.to_u64()], 200 + i) } }
         for i: i32 in 0..3 { if clash { let _ = std.sys.ProcSys.actions_dup(mut acts, 200 + i, i) } else if from[i.to_u64()] != i { let _ = std.sys.ProcSys.actions_dup(mut acts, from[i.to_u64()], i) } }
         for i: i32 in 0..3 { if clash { let _ = Os.close_in(mut acts, 200 + i) } }
+    }
+    if !std.os.linux() {
+        for f in sh.subs { let _ = std.sys.ProcSys.actions_dup(mut acts, f, f) }
+        for f in sh.kept { let _ = std.sys.ProcSys.actions_dup(mut acts, f, f) }
     }
     let plain = std.os.linux() && !sh.guarded
     if !plain {
@@ -135,6 +140,7 @@ priv fn become_child(mut sh: Shell) needs { World } {
     sh.base = sh.level
     sh.loops = 0
     sh.jobs = []
+    sh.loose = 0
     sh.traps.retain { t => t.action == "" && t.signal != 0 }
     unguard(mut sh)
     sh.leaving = -1

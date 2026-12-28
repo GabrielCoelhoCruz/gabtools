@@ -2,9 +2,9 @@
 namespace gsh
 
 @derive(Copy, Eq)
-pub enum Builtin { Colon, True, False, Echo, Printf, Pwd, Cd, Exit, Export, Local, Readonly, Declare, Unset, Set, Read, Break, Continue, Return, Shift, Exec, Test, Bracket, Wait, Kill, Trap, Getopts, Command, Refused }
+pub enum Builtin { Colon, True, False, Echo, Printf, Pwd, Cd, Exit, Export, Local, Readonly, Declare, Unset, Set, Read, Break, Continue, Return, Shift, Exec, Test, Bracket, Wait, Kill, Trap, Getopts, Command, Eval, Source, Refused }
 
-const REFUSED: [str; 38] = ["eval", "source", ".", "alias", "unalias", "let", "shopt", "mapfile", "readarray", "jobs", "fg", "bg", "disown", "suspend", "type", "hash", "umask", "ulimit", "builtin", "enable", "pushd", "popd", "dirs", "times", "caller", "bind", "compgen", "complete", "compopt", "history", "fc", "logout", "help", "newgrp", "login", "coproc", "select", "time"]
+const REFUSED: [str; 35] = ["alias", "unalias", "let", "shopt", "mapfile", "readarray", "jobs", "fg", "bg", "disown", "suspend", "type", "hash", "umask", "ulimit", "builtin", "enable", "pushd", "popd", "dirs", "times", "caller", "bind", "compgen", "complete", "compopt", "history", "fc", "logout", "help", "newgrp", "login", "coproc", "select", "time"]
 
 priv fn builtin_named(name: str) -> Option<Builtin> {
     match name {
@@ -36,6 +36,9 @@ priv fn builtin_named(name: str) -> Option<Builtin> {
         "trap" => .Some(.Trap)
         "getopts" => .Some(.Getopts)
         "command" => .Some(.Command)
+        "eval" => .Some(.Eval)
+        "source" => .Some(.Source)
+        "." => .Some(.Source)
         _ => if known(REFUSED, name) { .Some(.Refused) } else { .None }
     }
 }
@@ -50,7 +53,7 @@ priv fn misused(b: Builtin, a: [str]) -> Option<str> {
         .Cd => if flag { .Some("cd ${first} isn't supported") } else { .None }
         .Exec => if a.len() < 2 || flag { .Some("exec needs a command") } else { .None }
         .Command => if a.len() < 2 || (flag && first != "-v") { .Some("command knows -v and a command") } else { .None }
-        .Wait => if flag { .Some("wait ${first} isn't supported") } else { .None }
+        .Wait => wait_words(a).wrong
         .Unset => if flag && first != "-f" && first != "-v" { .Some("unset ${first} isn't supported") } else { .None }
         .Kill => {
             if a.len() < 2 || first == "-l" || first == "-L" { return .Some("kill needs the number of a process") }
@@ -94,7 +97,6 @@ priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, line: u64) fails { Synt
         return ()
     }
     if harmless(b) { return () }
-    if b == .Return && p.within == 0 && !p.late { fail Syntax { line, why: "`return` only works in a function" } }
     let argv: Vec<str> = []
     let all = true
     for w in words {
@@ -401,29 +403,6 @@ priv fn kill(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     status
 }
 
-priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
-    let status: u8 = 0
-    if argv.len() < 2 {
-        for i in 0..sh.jobs.len() {
-            let got = wait_job(mut sh, i)
-            if sh.jobs[i].code < 0 && got > 128 { return got }
-        }
-        sh.jobs = []
-        return 0
-    }
-    for x in argv[1..] {
-        status = 127
-        // A job can end with 127 as well.
-        let mine = false
-        for i in 0..sh.jobs.len() { if whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) {
-            mine = true
-            status = wait_job(mut sh, i)
-        } }
-        if !mine { complain(mut sh, fds, "wait: ${x} is no process of this shell") }
-    }
-    status
-}
-
 @inline(never)
 priv fn getopts(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     if argv.len() < 3 || !is_whole_name(argv[2]) {
@@ -490,7 +469,7 @@ priv fn getopts(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } f
     0
 }
 
-priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: Fds) needs { World } fails { Stop } {
+priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
     let status: u8 = 0
     if b != .Echo && b != .Test && b != .Bracket && b != .Colon && misused(b, argv) is .Some(why) {
         complain(mut sh, fds, why)
@@ -512,11 +491,9 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             fail Stop.Exit { code: status_word(mut sh, argv, fds) }
         }
         .Return => {
-            if sh.calls == 0 {
-                complain(mut sh, fds, "return only works in a function")
-                fail Stop.Exit { code: 2 }
-            }
-            fail Stop.Return { code: status_word(mut sh, argv, fds) }
+            if sh.calls > 0 || sh.sourced > 0 { fail Stop.Return { code: status_word(mut sh, argv, fds) } }
+            complain(mut sh, fds, "return only works in a function or in a file that `source` reads")
+            status = 2
         }
         .Unset => status = unset(mut sh, code, argv, fds)?
         .Set => {
@@ -531,6 +508,7 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
                 let args: Vec<str> = [sh.args[0].clone()]
                 for x in argv[rest..] { args.push(x.clone()) }
                 sh.args = args
+                if sh.calls == 0 { sh.replaced = true }
             }
         }
         .Read => status = read(mut sh, argv, fds)?
@@ -556,11 +534,13 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             sh.traps.retain { t => t.signal != 0 }
             fail Stop.Exit { code: become_program(mut sh, argv[1..].to_vec(), fds) }
         }
-        .Wait => status = wait(mut sh, argv, fds)
+        .Wait => status = wait(mut sh, argv, fds)?
         .Kill => status = kill(mut sh, argv, fds)
         .Trap => set_trap(mut sh, argv)
         .Getopts => status = getopts(mut sh, argv, fds)?
-        .Command => status = command(mut sh, code, argv, fds)?
+        .Command => status = command(mut sh, code, argv, fds, tested)?
+        .Eval => return eval(mut sh, argv, fds, tested)?
+        .Source => return source(mut sh, argv, fds, tested)?
         .Test => status = test_status(mut sh, code, argv[1..], fds)?
         .Bracket => {
             if argv[argv.len() - 1] != "]" || argv.len() < 2 {
@@ -590,13 +570,13 @@ priv fn test_status(mut sh: Shell, code: Code, a: [str], fds: Fds) -> u8 needs {
 const KEYWORDS: [str; 21] = ["if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "{", "}", "!", "[[", "]]", "select", "time"]
 
 /// `command NAME` passes by functions, `command -v NAME` says what a name is.
-priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
+priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: bool) -> u8 needs { World } fails { Stop } {
     if argv[1] != "-v" {
         let from: u64 = if argv[1] == "--" { 2 } else { 1 }
         let rest: Vec<str> = argv[from..].to_vec()
         if rest.is_empty() { return 0 }
         let b = builtin_named(rest[0])
-        run_words(mut sh, code, [], move rest, b, 0, fds, false, false)?
+        run_words(mut sh, code, [], move rest, b, 0, fds, tested, false)?
         return sh.status
     }
     let status: u8 = 1
