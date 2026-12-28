@@ -101,7 +101,8 @@ pub struct Var {
 pub enum Spot { At { n: i64 }, Key { text: str } }
 
 /// `stays`: what the variable is now goes on when its time is over, since the function exported it.
-struct Aside { slot: u64, var: Var, stays: bool = false }
+/// `letter`: where `getopts` was in a word, for OPTIND.
+struct Aside { slot: u64, var: Var, stays: bool = false, letter: u64 = 0 }
 
 /// Text of a file or a pipe, seen before it was needed. Until `settle`, a file's own place is behind it, and a pipe still
 /// holds all of it.
@@ -858,7 +859,8 @@ priv fn make_local(mut sh: Shell, slot: u64) {
     if new.exported { sh.env_old = true }
     let watched = sh.vars[slot].marks & WATCHED
     new.marks = watched
-    sh.locals.push(Aside { slot, var: std.mem.replace(mut sh.vars[slot], new) })
+    sh.locals.push(Aside { slot, var: std.mem.replace(mut sh.vars[slot], new), letter: if slot == OPTIND { sh.letter } else { 0 } })
+    if slot == OPTIND { sh.letter = 0 }
     if watched != 0 { changed(mut sh, slot) }
 }
 
@@ -877,7 +879,8 @@ priv fn unset_outer(mut sh: Shell, slot: u64) -> bool {
         if sh.locals[i].stays { return false }
         touch(mut sh, slot)
         let old = sh.locals[i].var.clone()
-        put_back(mut sh, Aside { slot, var: old })
+        let letter = sh.locals[i].letter
+        put_back(mut sh, Aside { slot, var: old, letter })
         sh.vars[slot].level = sh.level
         // A subshell inside of this process must not change what the function puts back.
         if sh.level == sh.base { sh.locals[i].slot = GONE }
@@ -933,8 +936,10 @@ priv fn end_some(mut sh: Shell, from: u64, to: u64) {
 priv fn put_back(mut sh: Shell, move a: Aside) {
     if sh.vars[a.slot].exported || a.var.exported { sh.env_old = true }
     let slot = a.slot
+    let letter = a.letter
     sh.vars[slot] = move a.var
     if slot <= OPTIND || sh.vars[slot].marks & WATCHED != 0 { changed(mut sh, slot) }
+    if slot == OPTIND { sh.letter = letter }
 }
 
 /// What a subshell can change besides variables.

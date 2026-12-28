@@ -25,7 +25,7 @@ priv fn start_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, outer: 
         sh.looked = false
         for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
         if out { fds.read = ends.read } else { fds.write = ends.write }
-        let done = try run_list(mut sh, code, list, fds, looked)
+        let done: Result<(), Stop> = if !out && only_file(list) { try copy_file(mut sh, code, list, fds) } else { try run_list(mut sh, code, list, fds, looked) }
         end_child(mut sh, code, done, fds)
     }
     let _ = Os.close(if out { ends.read } else { ends.write })
@@ -39,6 +39,24 @@ priv fn start_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, outer: 
     sh.loose += 1
     sh.last = pid
     mine
+}
+
+/// `<(< file)` stands for the text of the file, as `$(< file)` does.
+@inline(never)
+priv fn copy_file(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) needs { World } fails { Stop } {
+    sh.status = 1
+    let .Some(o) = redirect(mut sh, code, list[0].stages[0].redirects, fds, false)? else { return () }
+    let piece = std.bytes.Bytes.zeroed(65_536)
+    loop {
+        let n = Os.read(o.fds.read, mut piece.slice_mut(0, 65_536))
+        if n < 0 {
+            complain(mut sh, fds, "cannot read the file in <(< )")
+            return ()
+        }
+        if n == 0 { break }
+        if !emit(mut sh, fds.write, piece.view_range(0, n.to_u64())) { return () }
+    }
+    sh.status = 0
 }
 
 /// The same with a number that programs get too, for /dev/fd. As in bash they go down from 63.

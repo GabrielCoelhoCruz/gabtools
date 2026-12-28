@@ -188,6 +188,8 @@ struct Parser {
     depth: u64
     /// Inside "${x:-...}" a ' is a plain letter.
     literal: bool
+    /// Inside of a here-document, where $' and $" are plain letters.
+    here: bool = false
     /// shopt -s extglob and set -B, as far as the text says so before this place.
     glob: bool
     braces: bool
@@ -1946,10 +1948,12 @@ priv fn read_special(mut p: Parser, mut parts: Vec<Part>, mut text: str) fails {
         let n = std.num.min(char_len(next), p.end - p.at - 1)
         parts.push(.Text { text: piece(p, p.at + 1, p.at + 1 + n), quoted: true })
         p.at += n + 1
-    } else if c == '`' { read_backticks(mut p, mut parts, p.literal)? } else if peek(p, 1) == '\'' && !p.literal {
+    } else if c == '`' { read_backticks(mut p, mut parts, p.literal)? } else if peek(p, 1) == '\'' && !(p.literal && p.here) {
         p.at += 2
         let out = std.bytes.Bytes.new()
         read_escaped(mut p, mut out)?
+        // In "${x:-$'...'}" bash reads what comes out once more.
+        if p.literal { for x in out.view_of() { if x == '}' || x == '$' || x == '`' || x == '"' || x == '\\' { fail Syntax { line, why: "such a sign in $$'...' inside of $${ } in quotes isn't supported" } } } }
         parts.push(.Text { text: text_of(out), quoted: true })
     } else { read_dollar(mut p, mut parts, p.literal)? }
 }
@@ -2006,6 +2010,8 @@ priv fn read_quoted(mut p: Parser, mut parts: Vec<Part>, here: bool) fails { Syn
     let line = p.line
     let text = ""
     let first = parts.len()
+    let was = p.here
+    p.here = here
     loop {
         if at_end(p) && !here { fail Syntax { wrong: true, line, why: "a \" isn't closed" } }
         let c = peek(p, 0)
@@ -2013,6 +2019,7 @@ priv fn read_quoted(mut p: Parser, mut parts: Vec<Part>, here: bool) fails { Syn
             // Quotes around nothing are still a word.
             if text != "" || parts.len() == first { parts.push(.Text { text, quoted: true }) }
             if !here { p.at += 1 }
+            p.here = was
             return ()
         }
         let end = p.at
@@ -2060,10 +2067,13 @@ priv fn read_dollar(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails { S
         parts.push(read_param(mut p, quoted)?)
         if peek(p, 0) != '}' { fail Syntax { line, why: "`$${ }` doesn't know `${next_text(p)}`" } }
         p.at += 1
-    } else if c == '"' && !quoted {
+    } else if c == '"' && (!quoted || (p.literal && !p.here)) {
         // Nobody translates it.
         p.at += 2
+        let was = p.literal
+        p.literal = false
         read_quoted(mut p, mut parts, false)?
+        p.literal = was
     } else {
         p.at += 1
         let name = read_name(mut p)

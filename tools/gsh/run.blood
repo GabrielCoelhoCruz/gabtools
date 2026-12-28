@@ -360,7 +360,8 @@ priv fn run_redirected(mut sh: Shell, code: Code, c: Command, outer: Fds, tested
     let fed = sh.fed
     sh.fed = feeds(c.redirects)
     let done = try run_body(mut sh, code, c.body, o.fds, tested)
-    sh.fed = fed
+    // As in bash, what comes behind it still counts as fed or not, unless this was a process of its own.
+    if c.body is .Group { apart: true, .. } { sh.fed = fed }
     if sh.stern && sh.status != 0 && !tested && done is .Ok(_) && (c.body is .Test { .. } || c.body is .Sum { .. }) && sh.traps.any({ t => t.signal == ON_ERR && t.action != "" }) {
         // Their trap for ERR writes where they do.
         done = try on_failure(mut sh, o.fds)
@@ -962,10 +963,7 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
         sh.status = 0
         return ()
     }
-    let fed = sh.fed
-    if function > 0 && redirects.len() > 0 { sh.fed = fed || feeds(redirects) }
     let done = try run_words(mut sh, code, sets, move argv, builtin, function, o.fds, tested, staged)
-    sh.fed = fed
     if last && builtin is .Some(_) { done = end_with(mut sh, done, o.fds) }
     if o.files.len() > 0 || o.undo.len() > 0 {
         if o.files.contains(sh.ahead.fd) { settle(mut sh) }
@@ -1453,7 +1451,8 @@ priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, 
         become_child(mut sh)
         turn(mut sh, 'm', false)
         if !grouped { for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) } }
-        if !sh.fed && !sh.piped_in && !grouped { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
+        // Only a single command loses its input, not a pipeline.
+        if stages.len() == 1 && !sh.fed && !sh.piped_in && !grouped { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
         // This process is the subshell of a ( ) already. One more inside of it would keep its traps from running.
         if stages.len() == 1 { if stages[0].body is .Group { apart: true, body } {
             let opened = try redirect(mut sh, code, stages[0].redirects, fds, false)

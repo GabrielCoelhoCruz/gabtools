@@ -65,3 +65,13 @@ test "a pattern out of a variable starts with # or % as one in the script does" 
         assert said("v=a#b; p='#'; echo $${v/$$p/_} \"$${v/\"$$p\"/_}\" $${v//$$p/_}; x=; echo \"$${x/*/none}\"; echo \"$${y-'}'}\"") == "_a#b a_b a_b\nnone\n'}'"
     }
 }
+
+test "quotes around nothing, getopts inside of getopts, and files in <( )" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("p() { printf '<%s>' \"$$@\"; echo $$#; }; unset u; p \"$${u+x}\" b; p \"$${u:+$$1}\"; p \"$${a[@]+x}\" b; p $${u+x} b") == "<><b>2\n<>1\n<b>1\n<b>1"
+        assert said("g() { local OPTIND o; while getopts xy o; do echo g$$o; done; }; f() { local OPTIND o; while getopts ab o; do echo f$$o; g -x; done; }; f -ab") == "fa\ngx\nfb\ngx"
+        assert said("y=; echo \"$${y:-$$'a\\tb'}\" \"$${y:-$$\"l\"}\"; cat <<X\n$${y:-$$'a'}\nX") == "a\tb l\n$$'a'"
+        assert said("printf \"%'d|%'5d\" 12 3") == "12|    3"
+        assert said("cat <(< /dev/null); cat <(</etc/shells) | cmp - /etc/shells && echo same") == "same"
+    }
+}

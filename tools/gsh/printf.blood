@@ -2,10 +2,10 @@
 namespace gsh
 
 /// One `%...` of a format: flags, width and precision (-1 is none, -2 is taken from an argument), and the letter.
-struct Spec { minus: bool, plus: bool, space: bool, zero: bool, sharp: bool, width: i64, precision: i64, letter: u8, end: u64, time: str }
+struct Spec { groups: bool, minus: bool, plus: bool, space: bool, zero: bool, sharp: bool, width: i64, precision: i64, letter: u8, end: u64, time: str }
 
 priv fn spec_at(d: [u8], from: u64) -> Spec {
-    let s = Spec { minus: false, plus: false, space: false, zero: false, sharp: false, width: -1, precision: -1, letter: 0, end: from, time: "" }
+    let s = Spec { groups: false, minus: false, plus: false, space: false, zero: false, sharp: false, width: -1, precision: -1, letter: 0, end: from, time: "" }
     let i = from
     while i < d.len() {
         match d[i] {
@@ -14,6 +14,7 @@ priv fn spec_at(d: [u8], from: u64) -> Spec {
             ' ' => s.space = true
             '0' => s.zero = true
             '#' => s.sharp = true
+            '\'' => s.groups = true
             _ => break
         }
         i += 1
@@ -258,7 +259,8 @@ priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs 
                         complain(mut sh, fds, "printf: ${given}: no number")
                         status = 1
                     }
-                    whole_number(mut out, n, s)
+                    // How a language groups digits is something its C library knows.
+                    if s.groups && s.letter != 'o' && s.letter != 'x' && s.letter != 'X' { if !print_float(mut sh, mut out, s, "${n}", fds) { status = 1 } } else { whole_number(mut out, n, s) }
                 }
             }
         }
@@ -281,7 +283,7 @@ priv fn first_bytes(d: [u8], n: i64) -> [u8] { if n >= 0 && n.to_u64() < d.len()
 /// bash works with C's long double, which Blood doesn't have, and rounds differently for it. The program printf uses
 /// the same type, so it writes these.
 priv fn print_float(mut sh: Shell, mut out: std.bytes.Bytes, s: Spec, given: str, fds: Fds) -> bool needs { World } {
-    let format = "%${if s.minus { "-" } else { "" }}${if s.plus { "+" } else { "" }}${if s.space { " " } else { "" }}${if s.zero { "0" } else { "" }}${if s.sharp { "#" } else { "" }}${if s.width >= 0 { "${s.width}" } else { "" }}${if s.precision >= 0 { ".${s.precision}" } else { "" }}${std.text.from_utf8_lossy([s.letter])}"
+    let format = "%${if s.groups { "'" } else { "" }}${if s.minus { "-" } else { "" }}${if s.plus { "+" } else { "" }}${if s.space { " " } else { "" }}${if s.zero { "0" } else { "" }}${if s.sharp { "#" } else { "" }}${if s.width >= 0 { "${s.width}" } else { "" }}${if s.precision >= 0 { ".${s.precision}" } else { "" }}${std.text.from_utf8_lossy([s.letter])}"
     let file = scratch()
     let pid = start(mut sh, ["printf", format, if given == "" { "0" } else { given.clone() }], [], Fds { read: fds.read, write: file, errors: fds.errors })
     if pid < 0 {

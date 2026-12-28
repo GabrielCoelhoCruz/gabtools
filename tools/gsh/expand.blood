@@ -403,7 +403,10 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
             return add_value(mut sh, mut f, "${n}", quoted)
         }
         .Then => {
-            if there { expand_inner(mut sh, code, words[0], mut f, fds)? }
+            if there { expand_inner(mut sh, code, words[0], mut f, fds)? } else if quoted && !(many && !join && list.is_empty()) {
+                // Quotes around nothing are still a word.
+                add(mut f, "", true)
+            }
             return ()
         }
         .Else => if !there { return expand_inner(mut sh, code, words[0], mut f, fds)? }
