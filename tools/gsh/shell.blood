@@ -186,7 +186,9 @@ pub struct Shell {
     subs: Vec<i32>
     loose: u64
     /// Whether something looks at the status of the command whose words are being read, so that -e doesn't count in its `<( )`.
+    /// `quiet`: the same for all commands of an `eval` or `source`.
     looked: bool
+    quiet: bool
     /// Files from whoever started the shell that its arguments name, for programs.
     kept: Vec<i32>
 }
@@ -608,10 +610,10 @@ priv fn put_back(mut sh: Shell, a: Aside) {
 }
 
 /// What a subshell can change besides variables.
-struct Rest { args: Vec<str>, folder: str, careful: bool, strict: bool, literal: bool, pipefail: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64 }
+struct Rest { args: Vec<str>, folder: str, careful: bool, strict: bool, literal: bool, pipefail: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64, tells: bool }
 
 priv fn enter_subshell(mut sh: Shell) -> Rest needs { World } {
-    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, literal: sh.literal, pipefail: sh.pipefail, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose }
+    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, literal: sh.literal, pipefail: sh.pipefail, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose, tells: sh.tells }
     if sh.traps.len() > 0 {
         r.traps = sh.traps.clone()
         // Only what is ignored stays so.
@@ -629,6 +631,8 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
     while sh.journal.len() > r.journal { if sh.journal.try_pop() is .Some(a) { put_back(mut sh, a) } }
     sh.level -= 1
     sh.lacking = false
+    // BASH_SOURCE went back to nothing if a text in here was the first to ask for it.
+    if sh.tells && !r.tells { tell(mut sh) }
     sh.nest = r.nest
     sh.replaced = r.replaced
     sh.looked = false

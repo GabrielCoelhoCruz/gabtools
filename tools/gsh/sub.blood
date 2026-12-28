@@ -21,7 +21,7 @@ priv fn start_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, outer: 
         let _ = Os.close(if out { ends.write } else { ends.read })
         become_child(mut sh)
         sh.alone = false
-        let looked = sh.looked
+        let looked = sh.looked || sh.quiet
         sh.looked = false
         for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
         if out { fds.read = ends.read } else { fds.write = ends.write }

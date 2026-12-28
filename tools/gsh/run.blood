@@ -306,7 +306,8 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
         }
         .Case { of, arms } => {
             let text = expand_one(mut sh, code, of, fds)?
-            let some = false
+            // Without commands the status is 0, but only once all of it is over.
+            let empty = true
             let fall = false
             for arm in arms {
                 let hit = fall
@@ -315,13 +316,12 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
                     if hit { break }
                 } }
                 if !hit { continue }
-                some = true
-                if arm.body.is_empty() { sh.status = 0 }
+                empty = arm.body.is_empty()
                 run_list(mut sh, code, arm.body, fds, tested)?
                 if arm.next == .Leave { break }
                 fall = arm.next == .Fall
             }
-            if !some { sh.status = 0 }
+            if empty { sh.status = 0 }
         }
         .Test { ask } => sh.status = if answer(mut sh, code, ask, fds)? { 0 } else { 1 }
         .Sum { sum } => {

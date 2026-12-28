@@ -463,7 +463,7 @@ wait; f() { local -r c=1; declare d=2; declare -g e=3; echo $c $d; }; f; echo "[
 
 (echo ${n:?gone}) 2>/dev/null; echo $?; (set -u; echo $n) 2>/dev/null; echo $?; x=$(echo ${n:?gone}) 2>/dev/null; echo $?; echo ${n:?x} | cat; echo $?
 
-false; for x in 1 2; do echo $?; done; false; for x in; do :; done; echo $?; for x in a $(exit 3); do echo $?; done; false; case x in x) echo $?;; esac; false; case x in y) ;; esac; echo $?; false; case x in x) ;; esac; echo $?; false; case x in x) ;;& x) echo $?;; esac; false; for ((i=0;i<2;i++)); do echo $?; done; false; for ((;0;)); do :; done; echo $?; false; for ((;;)); do echo $?; break; done
+false; for x in 1 2; do echo $?; done; false; for x in; do :; done; echo $?; for x in a $(exit 3); do echo $?; done; false; case x in x) echo $?;; esac; false; case x in y) ;; esac; echo $?; false; case x in x) ;; esac; echo $?; false; case x in x) ;;& x) echo $?;; esac; case x in x) false;;& x) ;; esac; echo $?; false; for ((i=0;i<2;i++)); do echo $?; done; false; for ((;0;)); do :; done; echo $?; false; for ((;;)); do echo $?; break; done
 
 readonly r=1; r=2 true; echo $?; unset r; echo $?; export r=5; echo $?; echo $r
 
@@ -591,7 +591,7 @@ cat <(exit 3); echo $?; wait $!; echo $?; p=$!; cat <(true); [ $p = $! ] && echo
 
 set -e; cat <(false; echo no); echo go; set -o pipefail; cat <(exit 4) | cat; echo on; cat <(trap 'echo t' EXIT; echo b); trap 'echo main' EXIT; cat <(echo c); x=1; cat <(x=2; set -- q; cd /; echo $x); echo $x $#; cat <(return 3 2>/dev/null; echo r); cat <(echo a | cat | cat; exit 1; echo no); cat <(set +e; false; echo y); : <(sleep 3); echo quick
 
-set -e; if cat <(false; echo a); then :; fi; cat <(false; echo b) || true; ! cat <(false; echo c); f() { cat <(false; echo d); }; f || true; if cat < <(false; echo no); then :; fi; if { (false; echo e) & wait; }; then :; fi; cat <(false; echo no) && echo f; echo 'cat <(false; echo g); false; echo h' > s; if . ./s; then echo i; fi; (. ./s; echo no); echo no
+set -e; if cat <(false; echo a); then :; fi; cat <(false; echo b) || true; ! cat <(false; echo c); f() { cat <(false; echo d); }; f || true; if cat < <(false; echo no); then :; fi; if { (false; echo e) & wait; }; then :; fi; W='while read a; do echo $a; done < <(false; echo w)'; if eval "$W"; then :; fi; eval "g() { $W; }; g" || :; if g; then :; fi; eval "$W"; if eval 'eval "$W"; cat < <(false; echo x)'; then :; fi; cat <(false; echo no) && echo f; echo 'cat <(false; echo g); false; echo h' > s; if . ./s; then echo i; fi; (. ./s; echo no); echo no
 
 (sleep 0.3; exit 2) & (sleep 0.05; exit 1) & wait -n; echo $?; wait -n; echo $?; wait -n; echo $?; (exit 3) & p=$!; (exit 4) & q=$!; wait -n $q; echo $?; wait $p; echo $?; wait -n; echo $?; wait $q; echo $?; wait -n $p; echo $?; wait; echo $?; wait -n 1 2>/dev/null; echo $?; (exit 5) & wait -n 1 $! 2>/dev/null; echo $?; (exit 6) & p=$!; wait $p; wait -n; echo $?
 
@@ -720,7 +720,8 @@ def late(r):
         if k == 16: return f'. <( {sub(d+1, fn, False)}\n) >/dev/null 2>&1; echo "$x"' if r.random() < .3 else f'. <(printf %s {quote(some(d+1, fn, loop))})'
         # Only outside of everything: elsewhere bash keeps the pipe open until what is around it ends, and `wait` never does.
         if k == 17 and d == 0: return f'{{ {some(9, fn, loop)}\n}} > >(cat > o{(n := next(names))}); wait; cat o{n}'
-        if k == 18: return f'cat <( {sub(d+1, fn, False)}\n) <( {sub(d+1, fn, False)}\n) | cat'
+        # Both run at the same time, so they can't share an input or a file that f writes.
+        if k == 18: return f'cat <( {sub(d+1, fn, False)}\n) <( {sub(d+1, fn, False)}\n) < /dev/null | cat'.replace('read z', ':').replace('f 2>/dev/null', ':')
         if k == 19: return f'( {sub(d+1, fn, False)}\nexit {r.randrange(9)}) > o{(n := next(names))} < /dev/null & wait {"-n" if d == 0 else "$!"}; echo $?; cat o{n}'
         return small(fn, loop)
     # Only commands outside of functions call the f that is there, so none calls itself for ever.

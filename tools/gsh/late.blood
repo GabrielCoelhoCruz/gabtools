@@ -89,7 +89,10 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
     supply(mut sh, from)
     sh.nest += LATE_NEST
     if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
+    let quiet = sh.quiet
+    sh.quiet = quiet || tested
     let done = try run_rest(mut sh, from, line, functions, fds, tested)
+    sh.quiet = quiet
     if sh.functions.len() == functions { sh.src.truncate(from) }
     let some = done?
     if !some { sh.status = 0 }

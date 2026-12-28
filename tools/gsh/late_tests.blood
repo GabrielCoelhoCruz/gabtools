@@ -56,6 +56,8 @@ test "source: arguments, return, BASH_SOURCE and files that aren't there" {
         // As in bash, new arguments stay if they were set outside of functions.
         assert told("set -- z; echo $$1", ". $$F p; echo $$1; f() { . $$F p; echo $$1; }; f mine")? == "z\nz\nz\nmine"
         assert told("[[ $${BASH_SOURCE[0]} == \"$$0\" ]] || echo sourced; (return 0 2>/dev/null) && echo so; g() { echo $${#BASH_SOURCE[@]}; }", ". $$F; g; f() { g; . $$F; }; f")? == "sourced\nso\n1\n2\nsourced\nso"
+        // Its name is first seen inside of the $( ), and it still has a value behind it.
+        assert told("if [ $$# = 1 ]; then eval 'echo $${#BASH_SOURCE[@]}'; else y=$$(. $$F 1); eval 'echo $$y $${#BASH_SOURCE[@]}'; fi", ". $$F")? == "2 1"
         assert told("echo a; break; echo no", "for i in 1 2; do . $$F; echo no; done; . /no/such 2>/dev/null; echo $$?; . 2>/dev/null; echo $$?; . / 2>/dev/null; echo $$?; return 2>/dev/null; echo $$?")? == "a\n1\n2\n1\n2"
         assert told("", "false; . $$F; echo $$?; . /dev/stdin <<< 'echo in'; echo 'echo pipe' | . /dev/stdin; . <(echo 'x=5'); echo $$x")? == "0\nin\npipe\n5"
     }
