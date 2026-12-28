@@ -38,7 +38,7 @@ pub fn read_uptime(text: str) -> Option<u64> {
     if hundredths(text.trim().split(" ")[0]) is .Some(n) { .Some(n / 100) } else { .None }
 }
 
-/// The three loads in `/proc/loadavg`. The counts behind them are of threads, not of processes.
+/// The three loads in `/proc/loadavg`.
 pub fn read_load(text: str) -> Option<[u64; 3]> {
     let words = text.trim().split(" ")
     if words.len() < 3 { return .None }
@@ -50,9 +50,11 @@ pub fn read_load(text: str) -> Option<[u64; 3]> {
     .Some(out)
 }
 
-/// Whether `/proc/PID/stat` is of a process that runs or waits for a processor.
-pub fn runs(stat: [u8]) -> bool {
-    if std.bytes.rfind_byte(stat, ')') is .Some(i) { i + 2 < stat.len() && stat[i + 2] == 'R' } else { false }
+/// How many threads run or wait for a processor: the `3` in the `3/1234` of `/proc/loadavg`.
+pub fn read_running(text: str) -> Option<u64> {
+    let words = text.trim().split(" ")
+    if words.len() < 4 { return .None }
+    try { .Some(std.num.parse_u64(words[3].split("/")[0])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
 /// What `/proc/meminfo` tells.
@@ -79,15 +81,11 @@ fn linux_uptime() -> Option<Uptime> needs { Files, std.os.Libc } {
     let n = start_of("/proc/uptime", mut buf)
     let .Some(seconds) = read_uptime(std.text.from_utf8_lossy(buf[0..n])) else { return .None }
     n = start_of("/proc/loadavg", mut buf)
-    let .Some(load) = read_load(std.text.from_utf8_lossy(buf[0..n])) else { return .None }
-    let running: u64 = 0
-    let processes: u64 = 0
-    for pid in numbers_in("/proc") {
-        n = start_of("/proc/${pid}/stat", mut buf)
-        if n > 0 { processes += 1 }
-        if runs(buf[0..n]) { running += 1 }
-    }
-    .Some(Uptime { seconds, load, running, processes })
+    let text = std.text.from_utf8_lossy(buf[0..n])
+    let .Some(load) = read_load(text) else { return .None }
+    let .Some(running) = read_running(text) else { return .None }
+    // Asking each process whether it runs would take ten times as long as all the rest.
+    .Some(Uptime { seconds, load, running, processes: numbers_in("/proc").len() })
 }
 
 fn linux_memory() -> Option<Memory> needs { Files } {
@@ -167,7 +165,7 @@ pub fn long_time(seconds: u64) -> str {
 priv fn decimal(n: u64) -> str { "${n / 100}.${n % 100 / 10}${n % 10}" }
 
 pub fn render_uptime(u: Uptime, linux: bool) -> str {
-    "UPTIME     ${long_time(u.seconds)}\nLOAD       ${decimal(u.load[0])}  ${decimal(u.load[1])}  ${decimal(u.load[2])}  (1, 5 and 15 minutes)\nPROCESSES  ${u.processes}, ${u.running}${if linux { "" } else { " of yours" }} running\n"
+    "UPTIME     ${long_time(u.seconds)}\nLOAD       ${decimal(u.load[0])}  ${decimal(u.load[1])}  ${decimal(u.load[2])}  (1, 5 and 15 minutes)\nPROCESSES  ${u.processes}, ${u.running} ${if !linux { "of yours running" } else if u.running == 1 { "running thread" } else { "running threads" }}\n"
 }
 
 priv fn mb(bytes: u64) -> str { right("${bytes / 1_000_000} MB", 11) }

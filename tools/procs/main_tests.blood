@@ -150,7 +150,8 @@ test "what Linux tells about its time and load" {
     assert read_load("0.52 12.08 100.90 2/1234 56789\n") == .Some([52, 1_208, 10_090])
     for bad in ["", "\n", "x 1.00 1.00", "1 2 3", "1.0 1.0 1.0", "1.00 1.00", "-1.00 1.00 1.00", "99999999999999999999.00 1.00 1.00"] { assert read_load(bad) is .None }
     for bad in ["", "12", "x.00 1.00"] { assert read_uptime(bad) is .None }
-    assert runs("7 (a) R 1 7") && runs("7 (a) S) R 1") && !runs("7 (R) S 1 7") && !runs("7 (a) R) S 1") && !runs("") && !runs("7 (a)")
+    assert read_running("0.52 12.08 100.90 2/1234 56789\n") == .Some(2) && read_running("0.00 0.00 0.00 17/90 1") == .Some(17)
+    for bad in ["", "0.52 12.08 100.90", "0.52 12.08 100.90 x/2 1", "0.52 12.08 100.90 /2 1", "0.52 12.08 100.90 99999999999999999999/2 1"] { assert read_running(bad) is .None }
 }
 
 test "what Linux tells about its memory" {
@@ -181,7 +182,8 @@ test "what macOS tells about its load and memory" {
 test "the machine as it is shown" {
     for (seconds, want) in [(0u64, "0m"), (59, "0m"), (3_599, "59m"), (3_600, "1h 0m"), (86_399, "23h 59m"), (86_400, "1d 0h 0m"), (188_220, "2d 4h 17m")] { assert long_time(seconds) == want }
     let u = Uptime { seconds: 188_220, load: [5, 1_208, 100], running: 3, processes: 512 }
-    assert render_uptime(u, true) == "UPTIME     2d 4h 17m\nLOAD       0.05  12.08  1.00  (1, 5 and 15 minutes)\nPROCESSES  512, 3 running\n"
+    assert render_uptime(u, true) == "UPTIME     2d 4h 17m\nLOAD       0.05  12.08  1.00  (1, 5 and 15 minutes)\nPROCESSES  512, 3 running threads\n"
+    assert render_uptime(Uptime { seconds: 0, load: [0; 3], running: 1, processes: 9 }, true).ends_with("9, 1 running thread\n")
     assert render_uptime(u, false).ends_with("512, 3 of yours running\n")
     let m = Memory { total: 16_000_000_000, free: 1_000_000_000, cached: 7_000_000_000, available: 9_000_000_000, swap_total: 0, swap_free: 0 }
     assert render_memory(m) == "              TOTAL       USED       FREE     CACHED  AVAILABLE\nmemory     16000 MB    7000 MB    1000 MB    7000 MB    9000 MB\nswap           0 MB       0 MB       0 MB\n"

@@ -1,0 +1,43 @@
+# What linux.sh runs to see which functions a start needs: a tool and its arguments, in this folder's parent.
+# A tool that isn't here is asked for --help.
+core true
+core uname
+core expr 1 + 1
+core stat -c %s README.md
+core ls -l linux
+core date
+core id
+core wc -l README.md
+core head -n 3 README.md
+core tail -n 3 README.md
+core cat README.md
+core cut -c 1-9 LICENSE
+core sort LICENSE
+core uniq LICENSE
+core tr a b
+core seq 3
+core basename a/b
+core dirname a/b
+core realpath linux
+core od LICENSE
+core sha256sum LICENSE
+core cp -n LICENSE LICENSE
+core mkdir -p linux
+core rm -f no-such-file
+core env
+core xargs true
+dif LICENSE LICENSE
+files txt linux
+gabawk {print$1} LICENSE
+gabjq .
+gabsed s/a/b/ LICENSE
+gitlook
+gsh -c x=1;for\ i\ in\ a\ b;do\ y=$x$i;done;[\ $y\ =\ 1b\ ]&&echo\ $y;f(){\ echo\ $1;};z=$(f\ 1);case\ $z\ in\ 1)\ /bin/true;;esac
+jslook LICENSE
+look MIT LICENSE
+nums LICENSE
+procs --mem
+procs --uptime
+procs :1
+tally LICENSE
+weigh linux

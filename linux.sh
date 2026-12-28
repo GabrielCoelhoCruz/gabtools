@@ -6,7 +6,9 @@
 set -eu
 out=$(realpath -m "$1"); shift; cd "$(dirname "$0")"; mkdir -p "$out"
 [ $# -gt 0 ] || set -- $(cd tools && for t in *; do case $t in fetch|ghlook) ;; *) echo "$t";; esac; done)
-m=${MUSL:-/usr/lib/x86_64-linux-musl}
+m=${MUSL:-/usr/lib/x86_64-linux-musl}; runtime=$(clang --print-libgcc-file-name)
+own=$(mktemp -d); trap 'rm -rf "$own"' EXIT
+clang -O2 -Wall -static -nostdlib -fno-stack-protector -idirafter /usr/include/x86_64-linux-musl "$m/crt1.o" "$m/crti.o" linux/steps.c "$m/libc.a" "$runtime" "$m/crtn.o" -fuse-ld=lld -o "$own/steps"
 for tool; do
   w=$(mktemp -d)
   blood build "$tool.main" --emit ir -o "$w/ir" > /dev/null
@@ -22,7 +24,23 @@ for tool; do
   # Without -fno-builtin, clang would turn the copying into a call to itself.
   clang -c -O2 -march=x86-64-v3 -fno-builtin -fno-pic -fno-stack-protector -Wall -idirafter /usr/include/x86_64-linux-musl linux/memory.c -o "$w/o/memory.o"
   printf '%s\n' "$w"/ir/*.ll | xargs -P 6 -I{} sh -c 'clang -c '"$cflags"' -march=x86-64-v3 -flto=full "$1" -o "$2/$(basename "$1").o"' _ {} "$w/o"
-  clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections,-O2,-s,--build-id=none,-z,norelro,-z,noseparate-code \
-    "$m/crt1.o" "$m/crti.o" "$w"/o/*.o "$m/libc.a" "$(clang --print-libgcc-file-name)" "$m/crtn.o" -o "$out/$tool"
+  # Links these objects as one program: join OUT [OPTION]... -- OBJECT...
+  join() {
+    local to=$1 more=(); shift
+    while [ "$1" != -- ]; do more+=("$1"); shift; done; shift
+    clang -O2 -march=x86-64-v3 -flto=full -fuse-ld=lld -static -nostdlib -Wl,--gc-sections,-O2,--build-id=none,-z,norelro,-z,noseparate-code \
+      "${more[@]}" "$m/crt1.o" "$m/crti.o" "$@" "$m/libc.a" "$runtime" "$m/crtn.o" -o "$to"
+  }
+  # Once to see which functions a start needs, and again with those side by side. What the first made of Blood's part is
+  # kept for the second, since that takes nearly all of the time.
+  join "$w/first" -Wl,-plugin-opt=save-temps -- "$w"/o/*.o
+  { sed -n "s/^$tool //p" linux/starts.txt | grep . || echo --help; } > "$w/starts"
+  while read -a words; do "$own/steps" "$w/first" "${words[@]}" || echo "linux.sh: $tool can't be watched, so it starts a little slower" >&2; done < "$w/starts" > "$w/places"
+  nm -n --defined-only "$w/first" | awk '$2 ~ /[tTwW]/' > "$w/names"
+  # Both files hold addresses of 16 digits. The x keeps awk from taking one such as 219e00 for a number.
+  awk 'NR == FNR { at[++n] = "x" $1; name[n] = $3; next }
+    n { lo = 1; hi = n; while (lo < hi) { mid = int((lo + hi + 1) / 2); if (at[mid] <= "x" $1) lo = mid; else hi = mid - 1 }
+        if (!seen[name[lo]]++) print name[lo] }' "$w/names" "$w/places" > "$w/order"
+  join "$out/$tool" "-Wl,-s,--symbol-ordering-file=$w/order,--no-warn-symbol-ordering" -- "$w/first.lto.o" "$w/o/memory.o"
   rm -rf "$w"; echo "$tool $(stat -c %s "$out/$tool")"
 done
