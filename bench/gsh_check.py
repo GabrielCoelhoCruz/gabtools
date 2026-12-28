@@ -562,6 +562,8 @@ for w in ./none /tmp ''; do . $w 2>/dev/null; echo $?; done; . -x 2>/dev/null; e
 
 echo 'echo "[${BASH_SOURCE[@]}] ${#BASH_SOURCE[@]}"; [[ "${BASH_SOURCE[0]}" == "$0" ]] && echo main || echo sourced; (return 0 2>/dev/null) && echo so; g() { echo "g ${BASH_SOURCE[@]}"; }; g' > lib; . ./lib; g; f() { g; . ./lib; echo "f ${BASH_SOURCE[@]}"; }; f; eval 'h() { echo "h $BASH_SOURCE"; g; }; h'; echo "[${BASH_SOURCE[0]}]"; printf '. ./lib\ng\nh() { g; }; h\necho "${BASH_SOURCE[0]} $BASH_SOURCE"\n' > main; "$SELF" main; mkdir q; cp lib q; (cd q; . lib; x=$(. ./lib); echo "$x"); echo ${#BASH_SOURCE[@]}
 
+echo 'echo "${BASH_SOURCE[@]}"; k() { echo "k ${BASH_SOURCE[@]}"; }' > a; printf 'f() { g; eval "echo \\${#BASH_""SOURCE[@]}"; }\ng() { [ $n ] && . ./a; :; }\nf; n=1; f; k; f\n' > m; "$SELF" m; (f() { x=$(. ./a); echo "$x"; . ./a; k; }; f; k)
+
 (return 0 2>/dev/null) && echo so; return 2>/dev/null; echo $?; return 5 2>/dev/null; echo $?; f() { (return 3); echo $?; return 4; }; f; echo $?; echo 'f() { return 7; }; f; echo $?; return 2' > r; . ./r; echo $?; for i in 1 2; do . ./r > /dev/null; done; echo $?
 
 echo 'break; echo no' > b; for i in 1 2; do . ./b; echo no; done; echo $i; echo 'echo c; continue; echo no' > c; for i in 1 2; do . ./c; echo no; done; echo 'exit 7' > x; (. ./x; echo no); echo $?; f() { echo 'local l=5; m=6' > l; . ./l; echo $l $m; }; f; echo "[$l] $m"; echo 'x=1; y=$(echo $x); export Z=9' > v; . ./v; echo $x $y; sh -c 'echo $Z'; echo '. ./x' > w; . ./w; echo no
@@ -585,7 +587,7 @@ while read x; do echo "l $x"; done < <(seq 3); echo "[$x]"; n=0; while IFS=: rea
 
 f() { cat $1; cat $2; echo $#; }; f <(echo a) <(echo b); g() { while read l; do echo "$1:$l"; done < "$2"; }; g x <(seq 2); g y <(seq 2) | cat; h() { f <(echo i) $1; }; h <(echo o); for i in <(echo 1) <(echo 2); do cat $i; done; f() { local v=<(echo L); cat $v 2>/dev/null; echo $?; }; f; "$SELF" -c 'cat "$1" "$2"; cat < "$1"; echo $?' x <(echo s) <(echo t); sh -c 'cat $0' <(echo sh); "$SELF" -c '/bin/echo "$1"' x /dev/fd/9; echo 'echo "from $1"' > w; "$SELF" <(cat w) a; (cat <(echo sub)); cat <(echo bg) & wait
 
-echo z > >(cat); wait; echo a | tee >(sed s/a/b/ > o1) >(sed s/a/c/ > o2) | cat; sleep 0.2; cat o1 o2; { echo out; echo err >&2; } > >(sed s/^/O/ > o3) 2> >(sed s/^/E/ > o4); wait; sleep 0.1; cat o3 o4; x=$(echo hi > >(sleep 0.1; cat)); echo "[$x]"; x=$({ cat <(echo e >&2); } 2>&1); echo "[$x]"; (exit 9) > >(cat); echo $?; seq 5 > >(while read x; do s=$s$x; done; echo $s > o5); wait; cat o5; f() { cat; }; echo fn > >(f); wait; echo hi | tee >(cat > o6) | tr h H; sleep 0.1; cat o6
+echo z > >(cat); wait; echo a | tee >(sed s/a/b/ > o1) >(sed s/a/c/ > o2) | cat; sleep 0.2; cat o1 o2; { echo out; echo err >&2; } > >(sed s/^/O/ > o3) 2> >(sed s/^/E/ > o4); wait; sleep 0.1; cat o3 o4; x=$(echo hi > >(sleep 0.1; cat)); echo "[$x]"; x=$({ cat <(echo e >&2); } 2>&1); echo "[$x]"; (exit 9) > >(cat); echo $?; seq 5 > >(while read x; do s=$s$x; done; echo $s > o5); wait; sleep 0.1; cat o5; f() { cat; }; echo fn > >(f); wait; sleep 0.1; echo hi | tee >(cat > o6) | tr h H; sleep 0.1; cat o6
 
 cat <(exit 3); echo $?; wait $!; echo $?; p=$!; cat <(true); [ $p = $! ] && echo same || echo other; sleep 0.05 & q=$!; [ $q = $! ] && echo same; (exit 4) & cat <(exit 5); r=$!; wait $r; echo $?; wait $r; echo $?; wait; echo $?; wait $r 2>/dev/null; echo $?; : <(sleep 0.3; echo t > tt); wait; ls tt; : <(sleep 0.3; echo u > uu); sleep 0 & wait; ls uu; x=$(cat <(exit 6); wait $!; echo $?); echo $x
 

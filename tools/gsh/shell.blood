@@ -175,6 +175,8 @@ pub struct Shell {
     /// The names of the files that were read, the script's first, and which of them the running functions and `source` are in.
     files: Vec<str>
     frames: Vec<u64>
+    /// Whether `frames` is kept up to date, which starts with the first text that needs it.
+    tracks: bool
     /// Whether the script asks for BASH_SOURCE, and its number.
     tells: bool
     tell_slot: u64

@@ -685,14 +685,12 @@ priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, fds: Fds, tested
     sh.frame = sh.locals.len()
     sh.loops = 0
     sh.calls += 1
-    sh.frames.push(sh.functions[function].file)
-    if sh.tells { tell(mut sh) }
+    if sh.tracks { enter_file(mut sh, sh.functions[function].file) }
     let done = try run_command(mut sh, ready.view().code, ready.view().body, fds, tested, false)
     sh.functions[function].ready.push(move ready)
     end_locals(mut sh, sh.frame)
     sh.calls -= 1
-    let _ = sh.frames.try_pop()
-    if sh.tells { tell(mut sh) }
+    if sh.tracks { leave_file(mut sh) }
     sh.nest = nest
     sh.loops = loops
     sh.frame = frame
