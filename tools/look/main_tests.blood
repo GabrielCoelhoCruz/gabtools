@@ -1,8 +1,6 @@
 namespace look
 
-priv fn matcher(pattern: str, fixed: bool, fold: bool) -> regex.Matcher fails { regex.Refused } {
-    regex.Matcher.compile(regex_text(pattern, fixed, fold), regex.CompileOptions { budget: .Runtime })?
-}
+priv fn matcher(pattern: str, fixed: bool, fold: bool) -> Finder fails { regex.Refused } { Finder.new(pattern, fixed, fold)? }
 
 /// The numbers of the matching lines.
 priv fn lines_of(text: str, pattern: str, fixed: bool, fold: bool) -> Vec<u64> fails { regex.Refused } {
@@ -127,4 +125,78 @@ test "ignored, hidden and binary files are left out, and long ones read to the e
             assert found[1].hits[0].line == 2
         }?
     }
+}
+
+test "a long file is searched in pieces as if it were whole" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("look") { r =>
+            // Lines of all lengths, so that pieces end anywhere: some are longer than a piece, and one file ends on its edge.
+            let texts: Vec<std.bytes.Bytes> = []
+            for longest in [7u64, 1_000u64, 30_000u64, 200_000u64] {
+                let t = std.bytes.Bytes.new()
+                let n: u64 = 1
+                while t.len() < 700_000 {
+                    n = (n * 7_919 + 13) % 1_000_003
+                    t.push_str("x".repeat(n % longest))
+                    if n % 5 == 0 { t.push_str(" needle") }
+                    t.push_byte('\n')
+                }
+                if longest == 1_000 { t.push_str("needle without an end") }
+                texts.push(move t)
+            }
+            let edge = std.bytes.Bytes.new()
+            while edge.len() < 131_072 { edge.push_str("needle.\n") }
+            texts.push(move edge)
+            for i in 0..texts.len() { std.sys.Fs.write_atomic("${r}/${i}", texts[i].view_of())? }
+            // A zero byte near the start counts even when no line ends for long after it, and one far behind doesn't.
+            let early = std.bytes.Bytes.new()
+            early.push_str("needle\nx\0")
+            early.push_str("y".repeat(100_000))
+            std.sys.Fs.write_atomic("${r}/8", early.view_of())?
+            let late = std.bytes.Bytes.new()
+            late.push_str("needle\n".repeat(20_000))
+            late.push_byte(0)
+            std.sys.Fs.write_atomic("${r}/9", late.view_of())?
+            for keep in [0u64, 3u64, 1_000_000u64] {
+                let m = matcher("needle", false, false)?
+                let found = search_all([r.clone()], false, [], m, Show { keep, width: 40, before: 0, after: 0 })
+                found.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+                assert found.len() == texts.len() + 1 && found[texts.len()].total == 20_000
+                for i in 0..texts.len() {
+                    let (total, hits) = search(texts[i].view_of(), m, keep, 40)
+                    assert found[i].total == total && found[i].hits.len() == hits.len()
+                    for j in 0..hits.len() { assert found[i].hits[j].line == hits[j].line && found[i].hits[j].text == hits[j].text }
+                }
+            }
+        }?
+    }
+}
+
+test "files that change hands near the end are not lost" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("look") { r =>
+            // One folder is left when all others are done, and its files take a while.
+            let text = "a line without it\n".repeat(20_000)
+            text.push("needle\n")
+            for i in 0..14 { std.sys.write_text("${r}/${i}", text)? }
+            let m = matcher("needle", false, false)?
+            for _round in 0..30 { assert search_all([r.clone()], false, [], m, Show { keep: 1, width: 80, before: 0, after: 0 }).len() == 14 }
+        }?
+    }
+}
+
+test "looking for a word first finds the same lines as the pattern alone" {
+    let text = "fn a_quiet\nfn a\n_quiet\nxfn bb_quiet fn c_quiet\nFN a_quiet\nneedle\nneedles in\nin needle\n\nfn _quiet\nneed le\nab needle\nneedle\ncd\nfn z_quiet"
+    let patterns: Vec<str> = ["fn [a-z]+_quiet", "needle", "needle$", "^needle", "needle\\s+in", "needle\\b", "\\bneedle", "(needle)?", "needle|quiet", "(needle|quiet)s", "need( )?le", "needle{0}", "(?i)needle", "[^x]needle", "needle\\ncd", "a\\n_quiet", "\\Aneedle", "needle\\z", "_quiet.*_quiet", "nee.*dle", "needle.", ".needle", "x?needle"]
+    for p in patterns {
+        let f = matcher(p, false, false)?
+        let alone = matcher(p, false, false)?
+        alone.word = ""
+        alone.plain = false
+        let (total, hits) = search(text, f, 100, 80)
+        let (want, same) = search(text, alone, 100, 80)
+        assert total == want && [h.line for h in hits] == [h.line for h in same]
+    }
+    assert matcher("fn [a-z]+_quiet", false, false)?.word == "_quiet" && !matcher("fn [a-z]+_quiet", false, false)?.plain
+    assert matcher("needle", false, false)?.plain && matcher("a.b", true, false)?.word == "a.b" && matcher("needle", false, true)?.word == ""
 }

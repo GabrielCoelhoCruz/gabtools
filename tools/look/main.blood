@@ -99,6 +99,9 @@ pub fn parse_range(word: str) -> Option<Range> {
     .Some(Range { path: word[0..colon].clone(), from, to })
 }
 
+/// Whether a character may mean more than itself in a pattern.
+priv fn is_special(c: u32) -> bool { c < 128 && "\\.+*?()|[]{}^$#&-~/".contains(std.text.from_utf8_lossy([c.to_u8()])) }
+
 /// The pattern as the regex engine wants it: `^` and `$` stand for the ends of a line.
 pub fn regex_text(pattern: str, fixed: bool, ignore_case: bool) -> str {
     let out = if ignore_case { "(?mi)" } else { "(?m)" }
@@ -107,11 +110,49 @@ pub fn regex_text(pattern: str, fixed: bool, ignore_case: bool) -> str {
         return out
     }
     for c in pattern.chars() {
-        let special = c < 128 && "\\.+*?()|[]{}^$#&-~/".contains(std.text.from_utf8_lossy([c.to_u8()]))
-        if special { out.push("\\") }
+        if is_special(c) { out.push("\\") }
         std.text.push_scalar(mut out, c)
     }
     out
+}
+
+/// What is searched for. Most patterns have a word in them that every match must hold, and looking for that is quicker
+/// than running the pattern. Then only the lines with it are tried.
+pub struct Finder {
+    m: regex.Matcher
+    /// The word, or nothing if there is none.
+    word: str
+    pair: regex.FastLitPair
+    /// Whether the word is all there is to the pattern.
+    plain: bool
+}
+
+/// Shorter words are in too many lines to be of use.
+priv const SHORTEST: u64 = 4
+
+pub fn Finder.new(pattern: str, fixed: bool, ignore_case: bool) -> Finder fails { regex.Refused } {
+    let parsed = regex.parse_runtime(regex_text(pattern, fixed, ignore_case))?
+    let m = regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?
+    let plain = !ignore_case && pattern != "" && !pattern.contains("\n")
+    if !fixed { for c in pattern.chars() { if is_special(c) { plain = false } } }
+    let word: str = if plain { pattern.clone() } else { "" }
+    // What a match only looks at may lie outside of its line, and the ends of the whole text aren't those of a line.
+    let about = parsed.info()
+    // The library lists words of which each match holds one, so only a single one is in all of them.
+    if !plain && !about.has_lookaround && !parsed.has_text_anchor() && about.required_literals.len() == 1 {
+        let l = about.required_literals[0]
+        if !l.fold && l.text.len() >= SHORTEST && !l.text.contains("\n") { word = l.text.clone() }
+    }
+    let pair = regex.fast_lit_pair_new(word)
+    Finder { m, word, pair, plain }
+}
+
+/// Where the word is next, or the length of the text.
+priv fn Finder.next_word(f: Finder, text: [u8], from: u64) -> u64 {
+    if text.len() < f.word.len() { return text.len() }
+    let starts = text.len() - f.word.len() + 1
+    let hit = regex.fast_lit_find_from(text, from, starts, f.word, f.pair)
+    if hit < starts { hit } else { text.len() }
 }
 
 /// At most `width` bytes of a line, around byte `at`, with what is missing marked.
@@ -124,21 +165,32 @@ pub fn cut(line: [u8], at: u64, width: u64) -> str {
 }
 
 /// The lines of `text` that match: how many, and the first `keep` of them.
-pub fn search(text: [u8], m: regex.Matcher, keep: u64, width: u64) -> (u64, Vec<Hit>) {
+pub fn search(text: [u8], f: Finder, keep: u64, width: u64) -> (u64, Vec<Hit>) {
+    let m = f.m
     let hits: Vec<Hit> = []
     let total: u64 = 0
     let at: u64 = 0
     let line: u64 = 1
     let counted: u64 = 0
     while at < text.len() {
-        let .Some(span) = regex.find_bytes(m, text[at..]) else { break }
-        let lo = at + span.lo
+        let word = f.word != ""
+        let lo: u64 = 0
+        let hi: u64 = 0
+        if word {
+            lo = f.next_word(text, at)
+            if lo == text.len() { break }
+            hi = lo + f.word.len()
+        } else {
+            let .Some(span) = regex.find_bytes(m, text[at..]) else { break }
+            lo = at + span.lo
+            hi = at + span.hi
+        }
         // Behind the last line end there is no line, but a last line may lack its end.
         if lo >= text.len() && text[text.len() - 1] == '\n' { break }
         let start = if std.bytes.rfind_byte(text[at..lo], '\n') is .Some(i) { at + i + 1 } else { at }
         let end = std.bytes.find_byte(text, lo, text.len(), '\n')
         // A match may run over a line's end. Then the line has to match by itself.
-        let own: Option<u64> = if at + span.hi <= end { .Some(lo - start) } else if regex.find_bytes(m, text[start..end]) is .Some(s) { .Some(s.lo) } else { .None }
+        let own: Option<u64> = if (f.plain || !word) && hi <= end { .Some(lo - start) } else if regex.find_bytes(m, text[start..end]) is .Some(s) { .Some(s.lo) } else { .None }
         if own is .Some(place) {
             total += 1
             if hits.len() < keep {
@@ -199,14 +251,42 @@ pub struct Show {
 /// The text after a byte order mark, which some Windows editors put first.
 priv fn unmarked(d: [u8]) -> [u8] { if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { d[3..d.len()] } else { d } }
 
-/// A zero byte near the start marks a file that isn't text.
-priv fn is_binary(text: [u8]) -> bool {
-    let near = std.num.min<u64>(text.len(), 8_192)
-    std.bytes.find_byte(text, 0, near, 0) < near
+/// The matches in a file with the lines around them, which may be anywhere. So this takes all of its text at once.
+priv fn with_near(mut me: tree.Worker, file: tree.Item, mut text: std.bytes.Bytes, f: Finder, show: Show) -> (u64, Vec<Hit>, bool) needs { std.sys.Fs, std.os.Libc } {
+    if !me.read(file, mut text) { return (0, [], false) }
+    if tree.is_binary(text.view_of()) { return (0, [], true) }
+    let d = unmarked(text.view_of())
+    let (total, hits) = search(d, f, show.keep, show.width)
+    (total, if total > 0 { surround(d, hits, show.before, show.after, show.width) } else { [] }, true)
+}
+
+/// The matches in a file, how many and the first ones, and whether it could be read.
+priv fn in_pieces(mut me: tree.Worker, file: tree.Item, mut text: std.bytes.Bytes, f: Finder, show: Show) -> (u64, Vec<Hit>, bool) needs { std.sys.Fs, std.os.Libc } {
+    let total: u64 = 0
+    let hits: Vec<Hit> = []
+    // Where the piece with the first match starts, and how many lines were counted from there on.
+    let start: u64 = 0
+    let lines: u64 = 0
+    let good = me.lines(file, mut text) { piece, at =>
+        let d = if at == 0 { unmarked(piece) } else { piece }
+        let (n, some) = search(d, f, show.keep - hits.len(), show.width)
+        if hits.is_empty() { start = at }
+        for h in mut some { h.line += lines }
+        hits.append_move(move some)
+        total += n
+        // Line numbers only matter from the first match on, and as long as lines are kept.
+        if !hits.is_empty() && hits.len() < show.keep { lines += std.bytes.count_byte(piece, '\n') }
+    }
+    if good && start > 0 && !hits.is_empty() {
+        // Few files get here, so the others are spared the counting.
+        let above = me.lines_before(file, start, mut text)
+        for h in mut hits { h.line += above }
+    }
+    (total, move hits, good)
 }
 
 /// Searches the files below `roots` while the folders are still being read.
-pub fn search_all(roots: Vec<str>, all: bool, include: Vec<str>, m: regex.Matcher, show: Show) -> Vec<Found> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+pub fn search_all(roots: Vec<str>, all: bool, include: Vec<str>, finder: Finder, show: Show) -> Vec<Found> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
     let w = tree.Walk.new(roots, tree.Options { all, batch: 32, made_up: true })
     let parts = w.run() { _i =>
         let me = w.worker()
@@ -214,11 +294,8 @@ pub fn search_all(roots: Vec<str>, all: bool, include: Vec<str>, m: regex.Matche
         let text = std.bytes.Bytes.new()
         while w.next(mut me) { while w.take(mut me) is .Some(f) {
             if !include.is_empty() && !included(me.name(f), include) { continue }
-            if !me.read(f, mut text) { mine.push(Found { path: me.path_of(f), total: 0, hits: [], unreadable: true }) } else if !is_binary(text.view_of()) {
-                let (total, hits) = search(unmarked(text.view_of()), m, show.keep, show.width)
-                if (show.before > 0 || show.after > 0) && total > 0 { hits = surround(unmarked(text.view_of()), hits, show.before, show.after, show.width) }
-                if total > 0 { mine.push(Found { path: me.path_of(f), total, hits, unreadable: false }) }
-            }
+            let (total, hits, good) = if show.before > 0 || show.after > 0 { with_near(mut me, f, mut text, finder, show) } else { in_pieces(mut me, f, mut text, finder, show) }
+            if !good { mine.push(Found { path: me.path_of(f), total: 0, hits: [], unreadable: true }) } else if total > 0 { mine.push(Found { path: me.path_of(f), total, hits, unreadable: false }) }
         } }
         mine
     }
@@ -229,14 +306,14 @@ pub fn search_all(roots: Vec<str>, all: bool, include: Vec<str>, m: regex.Matche
 }
 
 /// One large file, its pieces side by side. The lines before a piece are only counted if one of its hits is shown.
-pub fn search_large(path: str, m: regex.Matcher, show: Show) -> Found needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn search_large(path: str, f: Finder, show: Show) -> Found needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let text = lines.open(path)?
     defer lines.close(move text)
     let d = unmarked(text.view_of())
     let out = Found { path: path.clone(), total: 0, hits: [], unreadable: false }
-    if is_binary(d) { return out }
+    if tree.is_binary(d) { return out }
     let pieces = lines.pieces(d, lines.share(d.len()))
-    let parts = std.tasks.par_map_dynamic(pieces, 1) { p => search(d[p.0..p.1], m, show.keep, show.width) }
+    let parts = std.tasks.par_map_dynamic(pieces, 1) { p => search(d[p.0..p.1], f, show.keep, show.width) }
     let before: u64 = 0
     let counted: u64 = 0
     for i in 0..parts.len() {
@@ -356,14 +433,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             before: if args.files_with_matches { 0 } else { std.num.max(args.before_context, args.context) }
             after: if args.files_with_matches { 0 } else { std.num.max(args.after_context, args.context) }
         }
-        let m = regex.Matcher.compile(regex_text(args.words[0], args.fixed, args.ignore_case), regex.CompileOptions { budget: .Runtime })?
+        let finder = Finder.new(args.words[0], args.fixed, args.ignore_case)?
         let missing: u64 = 0
         let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
             let folders: Vec<str> = []
             let out: Vec<Found> = []
             for p in roots {
                 try {
-                    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.kind is .Dir { folders.push(p.clone()) } else { out.push(search_large(p, m, show)?) }
+                    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.kind is .Dir { folders.push(p.clone()) } else { out.push(search_large(p, finder, show)?) }
                 } catch { std.sys.IoError { .. } => {
                     // The others are still searched.
                     cannot_read(p)
@@ -371,7 +448,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                     out.push(Found { path: p.clone(), total: 0, hits: [], unreadable: true })
                 } }
             }
-            if !folders.is_empty() { out.append_move(search_all(folders, args.all, args.include, m, show)) }
+            if !folders.is_empty() { out.append_move(search_all(folders, args.all, args.include, finder, show)) }
             out
         }
         if missing == roots.len() { return 2 }
