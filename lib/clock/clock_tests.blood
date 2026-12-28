@@ -15,6 +15,21 @@ test "times are written as strftime does" {
     assert shown("%F", 253_402_300_800) == "10000-01-01"
 }
 
+test "flags do what the C library of Linux does with them" {
+    let t: i64 = 1_425_599_621
+    assert shown("%#p %^#p %^P %#Z %^#Z %#a %#c %^c", t) == "pm pm pm utc utc THU Thu Mar  5 23:53:41 2015 THU MAR  5 23:53:41 2015"
+    assert shown("%z|%-z|%_z|%5z|%05z|%_5z|%3z", t) == "+0000|+0|+   0|    +00000|0000+00000|    +    0|  +0000"
+    let west = std.bytes.Bytes.new()
+    write(mut west, "%z %_z %05z", utc(t), Place { zone: "NST", offset: -12_600, stamp: t })
+    assert (west.to_str() ?? "") == "-0330 - 330 0000-00330"
+    assert shown("%1d %-1d %_1m %5C %-5d", t) == "05 5  3 00020     5"
+    assert shown("%5s|%05s|%Es", -7) == "   -7|-0007|-7"
+    assert shown("%C %G", -62_135_596_800) == "0 1"
+    // E and O are for some letters only, and what isn't a part stays as it is, but in its width.
+    assert shown("%Ey %EY %Ec %Od %OB %Oy", t) == "15 2015 Thu Mar  5 23:53:41 2015 05 March 15"
+    assert shown("%Ea %Od %Oa %OY %EOd %5f|%05f|%^f|%5Ed|%5", t) == "%Ea 05 %Oa %OY %EOd   %5f|0%05f|%^F| %5Ed|   %5"
+}
+
 test "weeks of ISO 8601 at the ends of a year" {
     let ends: [(i64, i64, i64, str); 5] = [(2021, 0, 3, "2020-53"), (2018, 11, 31, "2019-01"), (2016, 0, 3, "2015-53"), (2020, 11, 31, "2020-53"), (2024, 0, 1, "2024-01")]
     for (year, month, day, want) in ends { assert shown("%G-%V", Time { year, month, day }.seconds()) == want }

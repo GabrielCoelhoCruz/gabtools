@@ -90,13 +90,12 @@ priv struct Look { pad: u8, large: bool, turned: bool, width: u64 }
 
 priv fn put(mut out: std.bytes.Bytes, text: [u8], look: Look, usual: u8, width: u64) {
     let pad = if look.pad != 0 { look.pad } else { usual }
-    let wanted = if look.width > 0 { look.width } else if pad == '-' { 0 } else { width }
-    let minus = text.len() > 0 && text[0] == '-' && pad == '0'
+    let wanted = std.num.max<u64>(look.width, if pad == '-' { 0 } else { width })
+    let minus = text.len() > 1 && text[0] == '-' && pad == '0'
     if minus { out.push_byte('-') }
     for _i in text.len()..std.num.max<u64>(wanted, text.len()) { out.push_byte(if pad == '0' { '0' } else { ' ' }) }
-    let small = look.turned && !look.large
     let from: u64 = if minus { 1 } else { 0 }
-    for b in text[from..text.len()] { out.push_byte(if look.large { std.text.ascii_upper(b) } else if small { std.text.ascii_lower(b) } else { b }) }
+    for b in text[from..text.len()] { out.push_byte(if look.turned { std.text.ascii_lower(b) } else if look.large { std.text.ascii_upper(b) } else { b }) }
 }
 
 /// Whether a format asks for this part, as `%Z` for the name of the zone. Who writes it can save looking that up.
@@ -133,22 +132,30 @@ pub fn write(mut out: std.bytes.Bytes, shape: [u8], t: Time, p: Place) {
             look.width = std.num.min<u64>(look.width * 10 + (shape[i] - '0').to_u64(), 4_096)
             i += 1
         }
-        if i < shape.len() && (shape[i] == 'E' || shape[i] == 'O') { i += 1 }
-        if i == shape.len() || !part(mut out, shape[i], look, t, p) {
-            i = std.num.min<u64>(i + 1, shape.len())
-            out.push_bytes(shape[start..i])
-            continue
+        // E and O ask for another way to write some parts, which is the same one here, and make no sense before the others.
+        let refused = ""
+        if i < shape.len() && (shape[i] == 'E' || shape[i] == 'O') {
+            refused = if shape[i] == 'E' { "abdeghjklmwABDFGHIMSUVW" } else { "acxADFXY" }
+            i += 1
         }
-        i += 1
+        let known = i < shape.len() && std.bytes.find_byte(refused, 0, refused.len(), shape[i]) == refused.len() && part(mut out, shape[i], look, t, p)
+        i = std.num.min<u64>(i + 1, shape.len())
+        if !known {
+            look.turned = false
+            put(mut out, shape[start..i], look, ' ', 0)
+        }
     }
 }
 
 priv fn part(mut out: std.bytes.Bytes, c: u8, look: Look, t: Time, p: Place) -> bool {
     let twelve = if t.hour % 12 == 0 { 12 } else { t.hour % 12 }
-    let name = look
+    // `#` turns over the case of a name, makes the zone and the half of the day small, and does nothing to the rest.
+    let plain = look
+    plain.turned = false
+    let name = plain
     if look.turned { name.large = true }
     let (number, width, pad): (i64, u64, u8) = match c {
-        'C' => (floor(t.year, 100).0, 2, '0')
+        'C' => (floor(t.year, 100).0, 1, '0')
         'd' => (t.day, 2, '0')
         'e' => (t.day, 2, ' ')
         'g' => (floor(iso_week(t).0, 100).1, 2, '0')
@@ -160,7 +167,7 @@ priv fn part(mut out: std.bytes.Bytes, c: u8, look: Look, t: Time, p: Place) -> 
         'l' => (twelve, 2, ' ')
         'm' => (t.month + 1, 2, '0')
         'M' => (t.minute, 2, '0')
-        's' => (p.stamp, 0, '0')
+        's' => (p.stamp, 0, ' ')
         'S' => (t.second, 2, '0')
         'u' => ((t.weekday + 6) % 7 + 1, 1, '0')
         'U' => ((t.yearday + 7 - t.weekday) / 7, 2, '0')
@@ -172,7 +179,7 @@ priv fn part(mut out: std.bytes.Bytes, c: u8, look: Look, t: Time, p: Place) -> 
         _ => (0, 0, 0)
     }
     if pad != 0 {
-        put(mut out, "${number}", look, pad, width)
+        put(mut out, "${number}", plain, pad, width)
         return true
     }
     let whole = match c {
@@ -187,7 +194,7 @@ priv fn part(mut out: std.bytes.Bytes, c: u8, look: Look, t: Time, p: Place) -> 
     if whole != "" {
         let text = std.bytes.Bytes.new()
         write(mut text, whole, t, p)
-        put(mut out, text.view_of(), look, ' ', 0)
+        put(mut out, text.view_of(), plain, ' ', 0)
         return true
     }
     match c {
@@ -196,14 +203,16 @@ priv fn part(mut out: std.bytes.Bytes, c: u8, look: Look, t: Time, p: Place) -> 
         'b' | 'h' => put(mut out, month_name(t)[0..std.num.min<u64>(month_name(t).len(), 3)], name, ' ', 0)
         'B' => put(mut out, month_name(t), name, ' ', 0)
         'p' => put(mut out, if t.hour < 12 { "AM" } else { "PM" }, look, ' ', 0)
-        'P' => put(mut out, if t.hour < 12 { "am" } else { "pm" }, look, ' ', 0)
+        'P' => {
+            plain.large = false
+            put(mut out, if t.hour < 12 { "am" } else { "pm" }, plain, ' ', 0)
+        }
         'Z' => put(mut out, p.zone, look, ' ', 0)
         'z' => {
             let away = if p.offset < 0 { -p.offset } else { p.offset }
-            let text = std.bytes.Bytes.new()
-            text.push_byte(if p.offset < 0 { '-' } else { '+' })
-            for x in [away / 36_000, away / 3_600 % 10, away / 600 % 6, away / 60 % 10] { text.push_i64(x) }
-            put(mut out, text.view_of(), look, ' ', 0)
+            // The sign gets the width for itself, and then the number once more.
+            put(mut out, if p.offset < 0 { "-" } else { "+" }, plain, ' ', 0)
+            put(mut out, "${away / 3_600 * 100 + away / 60 % 60}", plain, '0', 4)
         }
         'n' => put(mut out, "\n", look, ' ', 0)
         't' => put(mut out, "\t", look, ' ', 0)

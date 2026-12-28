@@ -8,7 +8,7 @@ compared: everything printed, in its order, and the status. Not compared: the te
 A filter that gabjq refuses (jq accepts it, gabjq exits before any output and says that it isn't supported) is counted
 by itself. Every other difference is printed and makes the check fail.
 """
-import json, os, random, subprocess, sys, time
+import json, os, random, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -557,7 +557,9 @@ def dates():
     when = lambda: rng.choice([0, 1 if mac else -1, 1425599621, 951782400, 4102444800, 253402300800, 5 if mac else -62135596800, rng.randrange(0 if mac else -10**10, 10**11), rng.randrange(0, 2 * 10**9), rng.randrange(0, 2 * 10**9)])
     out = []; numbers = lambda n: "\n".join(str(when()) + rng.choice(["", "", ".5", ".678", ".25"]) for _ in range(n)).encode()
     for zone in ("UTC", "America/New_York", "Europe/Paris"):
-        for f in ["gmtime", "localtime", "gmtime|mktime", "localtime|mktime", "gmtime|todate", "todate", "todate|fromdate", "todateiso8601|fromdateiso8601", "localtime|strftime(\"%c\")", "gmtime|strflocaltime(\"%F %T\")", "strflocaltime(\"%F %T %j %a\")", "[gmtime|.[5] = 3.9|mktime]"]: out.append((["-c"], f, numbers(12), zone))
+        for f in ["gmtime", "localtime", "gmtime|mktime", "localtime|mktime", "gmtime|todate", "todate", "todate|fromdate", "todateiso8601|fromdateiso8601", "localtime|strftime(\"%c\")", "gmtime|strflocaltime(\"%F %T\")", "strflocaltime(\"%F %T %j %a\")", "[gmtime|.[5] = 3.9|mktime]"]:
+            # jq means a failure by -1 and -2, so it calls the last two seconds before 1970 an error.
+            some = numbers(12); out.append((["-c"], f, re.sub(rb"(?m)^-1(\.\d+)?$", b"-3", some) if "mktime" in f or "from" in f else some, zone))
         for _ in range(60): out.append((["-c"], "%s(%s)" % (rng.choice(["strftime", "strflocaltime"]), json.dumps(shape(parts + more + ("Zsz" if zone == "UTC" else "")), ensure_ascii=False)), numbers(8), zone))
         for f in ["%Y-%m-%d %H:%M:%S", "%d %b %Y %I:%M %p", "%A %B %d %Y", "%D %T", "%F %R", "%c", "%e/%m/%y", "%Y %j", "%d%m%Y", *([] if mac else ["%a, %d %b %Y %H:%M:%S %z"]), " %Y  -  %m-%d", "%C%y %m %d"]: out.append((["-c"], "todate|fromdate|strftime(%s)|strptime(%s)|., mktime" % (json.dumps(f), json.dumps(f)), "\n".join(str(rng.randrange(0, 2 * 10**9)) for _ in range(8)).encode(), zone))
     texts = ["2015-03-05T23:51:47Z", "2015-03-05T23:51:47.123Z", "2015-03-05", "2015-3-5T1:2:3Z", "2015-02-31T00:00:00Z", "2015-13-01T00:00:00Z", *([] if mac else [" 2015-03-05T23:51:47Z"]), "2015-03-05T23:51:47Z ", "2015-03-05T24:00:00Z", "x", "", "2015-03-05T23:51:60Z", *([] if mac else ["15-03-05T23:51:47Z"])]
