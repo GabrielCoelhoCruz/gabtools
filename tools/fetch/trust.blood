@@ -25,7 +25,7 @@ pub fn roots(r: Request, linux: bool) -> Option<Roots> needs { std.sys.Env, std.
     for f in FILES { if file == "" && (std.sys.Fs.exists(f) ?? false) { file = f.clone() } }
     // Reading a file with 150 authorities takes longer than all the rest. From a folder only the one that is needed is
     // read. For http neither is, unless it leads to https.
-    if is_https(r.url) && (file == "" || repeatable(r)) {
+    if file == "" || (is_https(r.url) && repeatable(r)) {
         for f in FOLDERS { if folder == "" && has_hashes(f) { folder = f.clone() } }
     }
     if folder != "" { return .Some(Roots { folder, file: "", spare: file }) }
@@ -33,8 +33,9 @@ pub fn roots(r: Request, linux: bool) -> Option<Roots> needs { std.sys.Env, std.
     .Some(Roots { folder: "", file, spare: "" })
 }
 
-/// Whether the request can start over once a later server's certificate wasn't recognised, with nothing sent or printed twice.
-priv fn repeatable(r: Request) -> bool { !r.follow || (r.method.is_none() && r.body.is_none() && !r.include) }
+/// Whether the request can go on at a later server whose certificate wasn't recognised, as if it had started there. Not with a
+/// body or method, which redirects change, with headers printed so far, or with headers and a login that belong to the first server.
+priv fn repeatable(r: Request) -> bool { !r.follow || (r.method.is_none() && r.body.is_none() && !r.include && r.headers.is_empty() && !r.url.contains("@")) }
 
 /// Whether a folder has files named as `openssl rehash` does, such as `4042bcee.0`.
 priv fn has_hashes(folder: str) -> bool needs { std.sys.Fs } {

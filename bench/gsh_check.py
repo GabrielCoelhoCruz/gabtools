@@ -604,9 +604,36 @@ trap 'echo T' TERM; (sleep 0.2; kill -TERM $$; sleep 0.2) & p=$!; sleep 0.8 & wa
 : <(sleep 0.1; exit 3); wait -n; echo $?; (sleep 0.2; exit 5) & wait -n; echo $?; : <(exit 7); wait -n $! 2>/dev/null; echo $?; sleep 0.2 | { (exit 2) & wait -n; echo $?; }; (true & wait -n; echo $?); true & (wait -n; echo $?)
 
 f() { (exit 6) & wait -n; }; f; echo $?; r=0; for i in 1 2 3 4 5 6; do (exit $i) & done; while wait -n; s=$?; [ $s != 127 ]; do r=$((r+s)); done; echo $r; n=0; for i in 1 2 3 4 5 6 7 8; do [ $n -ge 3 ] && { wait -n; n=$((n-1)); }; { sleep 0.0$i; echo $i >> jobs; } & n=$((n+1)); done; wait; sort jobs | tr -d '\n'; rm jobs; set -e; (exit 2) & wait -n; echo no
+
+cat <(exit 7); p=$!; cat <(exit 3); q=$!; cat <(exit 4); wait $p; echo $?; wait $q; echo $?; wait $p; echo $?; true & p=$!; wait -p x $p 1 2>/dev/null; echo "$? ${x-unset}"; wait -p x 1 $p 2>/dev/null; [ "$x" = $p ] && echo ok
+
+sleep 0.05 & p=$!; sleep 0.2; sleep 0.1 & q=$!; wait -np a; [ "$a" = $p ] && echo p; wait -np a; [ "$a" = $q ] && echo q; wait -n; echo $?
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; echo 'x=$?; echo "[${PIPESTATUS[@]}] $x"' > rs2; true | false; . ./rs; false; . ./rs; true | false | true; { . ./rs; }; true | false; if . ./rs; then :; fi; false | true; x=1; . ./rs; echo
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; true | false; eval '. ./rs'
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; false | true; for i in 1; do . ./rs; done
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; true | false; f() { . ./rs; }; f; false; . ./rs
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; ! false; . ./rs
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; false | true; [[ a = a ]]; . ./rs
+
+echo 'x=$?; echo "[${PIPESTATUS[@]}] $x"' > rs; true | false; . ./rs
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; false; ( . ./rs ); echo a | cat; . ./rs
+
+echo a
+command eval 'echo $LINENO
+echo $LINENO'
+command \
+ eval 'echo $LINENO'; command -- eval 'echo $LINENO'; command echo b; command printf '%s\n' c; echo 'read x; echo "$x"' > f; command . ./f <<< d; echo() { command echo "[$1]"; }; echo e
 '''
 # What bash runs and gsh doesn't know, in a text that only exists by then. Nothing of that text may run and nothing behind it.
-LATE_REFUSED = ["eval 'touch no; alias a=b'", "eval 'touch no; f() { shopt -s x; }'", "x='select y in a; do :; done'; eval \"touch no; $x\"", "eval 'touch no; echo $RANDOM' || :", "echo 'touch no; mapfile a' > ran2; . ./ran2", "echo 'touch no; exec 3< f' > ran2; source ./ran2 a b", ". <(echo 'touch no; let x=1')", "f() { eval \"eval 'touch no; declare -i x'\"; }; f", "eval 'touch no; cat <(coproc a)'"]
+LATE_REFUSED = ["eval 'touch no; alias a=b'", "eval 'touch no; f() { shopt -s x; }'", "x='select y in a; do :; done'; eval \"touch no; $x\"", "eval 'touch no; echo $RANDOM' || :", "echo 'touch no; mapfile a' > ran2; . ./ran2", "echo 'touch no; exec 3< f' > ran2; source ./ran2 a b", ". <(echo 'touch no; let x=1')", "f() { eval \"eval 'touch no; declare -i x'\"; }; f", "eval 'touch no; cat <(coproc a)'",
+                "eval 'touch no; command shopt -s nullglob'", "echo 'touch no; command -- let x=1' > ran2; . ./ran2", "(eval 'let() { :; }'); eval 'touch no; let x=1'", "eval 'let() { :; }'; unset -f let; eval 'touch no; let x=1'", "(eval 'RANDOM=5'); eval 'touch no; echo $RANDOM'"]
 # Input from a pipe that others read as well: whatever the shell doesn't use has to be there for the next one, and nobody
 # may get what somebody else got.
 SHARED = r'''

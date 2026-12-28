@@ -1,4 +1,5 @@
-# What linux.sh runs to see which functions a start needs: a tool and its arguments, in this folder's parent.
+# What linux.sh runs to see which functions a start needs: a tool and its arguments, in a
+# copy of README.md, LICENSE and this folder.
 # A tool that isn't here is asked for --help.
 core true
 core uname

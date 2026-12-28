@@ -39,5 +39,6 @@ int main(int n, char **a) {
         int sig = WSTOPSIG(s);
         if (ptrace(PTRACE_SINGLESTEP, p, 0, sig == SIGTRAP ? 0 : sig)) return 1;
     }
-    return 0;
+    /* Without a first stop it was never watched: it couldn't start, or the system doesn't allow this. */
+    return first;
 }

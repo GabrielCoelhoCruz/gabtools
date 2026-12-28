@@ -438,6 +438,8 @@ for t, label in SUMS.items():
             if real(t): beside([t, '-c', *o, name], K, b=[real(t), '-c', *o, name])
     (K/'list').write_text(f"{h['c1']}  c1\n{no}  c2\n"); p = go([CORE, t, '-c', 'list'], b'', K); note(t, p.stdout == b'c1: OK\nc2: FAILED\n' and p.returncode == 1 and b'1 computed checksum did NOT match' in p.stderr, p)
     p = go([CORE, t, '--check'], f"{h['c1']}  c1\n".encode(), K); note(t, p.stdout == b'c1: OK\n' and p.returncode == 0 and p.stderr == b'', p)
+for x in (f"BLAKE2b-256 (c2) = {'0' * 64}", f" {'0' * 64}  c2", f"\\{'0' * 64}  c2"):
+    (K/'list').write_text(f"{digest('b2sum', b'one')}  c1\n{x}\n"); p = go([CORE, 'b2sum', '-c', '--status', 'list'], b'', K); note('b2sum', p.returncode == 2 and b'512' in p.stderr, x, p)
 if B2SUM := shutil.which('b2sum') or shutil.which('gb2sum'): beside(['b2sum', 'b2 3', 'b2\nx\\y', '-', 'missing'], K, data=b'abc', b=[B2SUM, 'b2 3', 'b2\nx\\y', '-', 'missing'], err=True)
 
 with ThreadPoolExecutor(6) as ex:

@@ -74,8 +74,9 @@ struct Aside { slot: u64, var: Var }
 struct Ahead { fd: i32, text: std.bytes.Bytes, at: u64 }
 
 /// `sub`: it's a `<( )`, which only `wait` without -n knows. `seen`: some `wait` gave its status already.
+/// `kept`: the script read its number in `$!`, so it can still ask for the status.
 @derive(Copy)
-struct Job { pid: i32, code: i32, sub: bool, seen: bool }
+struct Job { pid: i32, code: i32, sub: bool, seen: bool, kept: bool }
 
 /// Signal 0 is EXIT.
 struct Trap { signal: i32, action: str }
@@ -156,6 +157,9 @@ pub struct Shell {
     /// Whether the script asks for PIPESTATUS, and its number.
     pipes: bool
     pipe_slot: u64
+    /// While nobody asks: whether PIPESTATUS would now be something else than `$?`, and what. A file for `source` can ask.
+    multi: bool
+    codes: Vec<u8>
     pid: i32
     /// The level of the process itself.
     base: u64

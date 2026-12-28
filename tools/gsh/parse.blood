@@ -84,8 +84,8 @@ pub enum Side { Number { n: i64, text: str }, Text { text: str }, Slot { slot: u
 pub struct Quick { left: Side, op: Compare, right: Side }
 
 /// What a command's first word is, if that is known before it runs. `slot` is its name's number, for functions. The lines of
-/// `eval` count from its own.
-pub enum Head { Late, Known { slot: u64, builtin: Option<Builtin> }, Eval { slot: u64, line: u64 } }
+/// `eval` count from its own. `Passed` is `command`, which can stand in front of `eval`.
+pub enum Head { Late, Known { slot: u64, builtin: Option<Builtin> }, Eval { slot: u64, line: u64 }, Passed { slot: u64, line: u64 } }
 
 pub enum Body {
     Simple { sets: Vec<Set>, words: Vec<Word>, head: Head, quick: Vec<Quick> },
@@ -260,12 +260,27 @@ priv fn check_script(mut sh: Shell, from: u64, line: u64, file: u64) fails { Syn
     std.mem.swap(mut p.given, mut sh.given)
     std.mem.swap(mut p.defined, mut sh.defined)
     share(mut sh, mut p)
+    if got is .Ok(_) { if gone(sh, p, given, defined) is .Some(e) { got = .Err(e) } }
     if got is .Err(_) {
         sh.functions.truncate(functions)
         sh.given.truncate(given)
         sh.defined.truncate(defined)
     }
     let _ = got?
+}
+
+/// What an earlier text defined may be gone again, as after a subshell or `unset -f`, or was never reached. Then a name means
+/// what it does in bash, which this shell doesn't know. What the new text has itself comes after `given` and `defined`.
+priv fn gone(sh: Shell, p: Parser, given: u64, defined: u64) -> Option<Syntax> {
+    for (name, line) in p.asked {
+        let slot = sh.names.index_of_str_opt(name) ?? sh.vars.len()
+        if !sh.given[given..].any({ x => x == name }) && (slot >= sh.vars.len() || sh.vars[slot].kind == .Unset) { return .Some(Syntax { line, why: "$$${name} isn't supported" }) }
+    }
+    for (name, line) in p.refused {
+        let slot = sh.names.index_of_str_opt(name) ?? sh.vars.len()
+        if !sh.defined[defined..].any({ x => x == name }) && (slot >= sh.vars.len() || sh.vars[slot].function == 0) { return .Some(Syntax { line, why: "`${name}` isn't supported" }) }
+    }
+    .None
 }
 
 /// How many commands of a script are read before they run.
@@ -1049,8 +1064,8 @@ priv fn read_simple(mut p: Parser) -> Command fails { Syntax } {
         }
         let second = words.len() == 1
         read_words(mut p, mut words, true)?
-        // As in bash, the lines of an `eval` count from the end of its first argument.
-        if second && head is .Eval { slot, .. } { head = .Eval { slot, line: p.line } }
+        // As in bash, the lines of an `eval` count from the end of its first argument, and those of `command eval` too.
+        if second { head = head_at(head, p.line) }
         if words.len() > 0 && head is .Late && words[0] is .Text { text, plain: true, .. } {
             let (slot, builtin) = meaning(mut p, text)
             head = head_of(slot, builtin, line)
@@ -1117,7 +1132,7 @@ priv fn read_untied(mut p: Parser, mut lane: Lane) -> Option<Head> fails { Synta
         if lane.words.len() > first {
             let second = lane.words.len() == first + 1
             read_words(mut p, mut lane.words, true)?
-            if second && head is .Eval { slot, .. } { head = .Eval { slot, line: p.line } }
+            if second { head = head_at(head, p.line) }
             continue
         }
         if read_set(mut p)? is .Some(set) {
@@ -1134,7 +1149,11 @@ priv fn read_untied(mut p: Parser, mut lane: Lane) -> Option<Head> fails { Synta
     .Some(head)
 }
 
-priv fn head_of(slot: u64, builtin: Option<Builtin>, line: u64) -> Head { if builtin == .Some(.Eval) { .Eval { slot, line } } else { .Known { slot, builtin } } }
+priv fn head_of(slot: u64, builtin: Option<Builtin>, line: u64) -> Head { if builtin == .Some(.Eval) { .Eval { slot, line } } else if builtin == .Some(.Command) { .Passed { slot, line } } else { .Known { slot, builtin } } }
+
+/// The same with another line, for those that have one.
+@inline
+priv fn head_at(head: Head, line: u64) -> Head { match head { .Eval { slot, .. } => .Eval { slot, line }, .Passed { slot, .. } => .Passed { slot, line }, _ => head } }
 
 priv fn declares(b: Builtin) -> bool { b == .Export || b == .Local || b == .Readonly || b == .Declare }
 

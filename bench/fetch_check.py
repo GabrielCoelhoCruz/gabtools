@@ -17,7 +17,7 @@ ENV = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')} 
 BUILT_IN = b'AWS-LC' in subprocess.run([FETCH, '--version'], capture_output=True).stdout
 BIG = random.Random(1).randbytes(1 << 20) * 64
 TEXT = b'one\ntwo\0\xff\n' * 50
-bad, n, lock = [], 0, threading.Lock()
+bad, n, lock, ONCE = [], 0, threading.Lock(), []
 
 
 def check(ok, *what):
@@ -49,6 +49,7 @@ class Server(http.server.BaseHTTPRequestHandler):
             elif path == '/big': self.reply(200, BIG)
             elif path == '/gzip': self.reply(200, gzip.compress(TEXT, mtime=0), [('Content-Encoding', 'gzip')]) if 'gzip' in self.headers.get('Accept-Encoding', '') else self.reply(200, TEXT)
             elif path == '/to': self.reply(int(query.split(',', 1)[0]), b'moved\n', [('Location', query.split(',', 1)[1])])
+            elif path == '/once': key, to = query.split(',', 1); ONCE.append(key); self.reply(302, b'moved\n', [('Location', to)])
             elif path == '/status': self.reply(int(query), b'the body of an error\n')
             elif path == '/slow': time.sleep(3); self.reply(200, TEXT)
             elif path == '/stall': self.reply(200, TEXT, length=len(TEXT) + 9); self.wfile.flush(); time.sleep(3); self.close_connection = True
@@ -331,7 +332,12 @@ def container(H, S, closed, root):
         b = run(FETCH, args); check(b.returncode == 0 and b.stdout.count(sent) == 1, 'an authority that is only in the file', args, b)
     b = run(FETCH, [f'{good}/to?302,{H}/text']); check(b.returncode == 1 and TEXT not in b.stdout, 'no way back to http', b)
     bundle.write_bytes(whole); name = subprocess.run(['openssl', 'x509', '-hash', '-noout', '-in', d/'ca.pem'], check=True, capture_output=True, text=True).stdout.strip()
-    (certs/f'{name}.0').write_bytes((d/'ca.pem').read_bytes()); b = run(FETCH, [good + '/text']); check(b.returncode == 0 and b.stdout == TEXT, 'an authority in the folder', b); (certs/f'{name}.0').unlink()
+    (certs/f'{name}.0').write_bytes((d/'ca.pem').read_bytes()); b = run(FETCH, [good + '/text']); check(b.returncode == 0 and b.stdout == TEXT, 'an authority in the folder', b)
+    # The first server is known from the folder, and the one that it leads to only from the file. The first is asked once.
+    sign(d, 'late', None); sign(d, 'second', 'DNS:localhost', ca='late'); second = f'https://localhost:{secure(d, "second")}'; bundle.write_bytes(whole + (d/'ca.pem').read_bytes() + (d/'late.pem').read_bytes())
+    for first in f'{good}/once?{{}},{second}/text', f'{good}/once?{{}},{good}/to?302,{second}/text':
+        key = f'k{len(ONCE)}'; b = run(FETCH, [first.format(key)]); check(b.returncode == 0 and b.stdout == TEXT and ONCE.count(key) == 1, 'goes on where the redirect led', b, ONCE)
+    bundle.write_bytes(whole); shutil.move(bundle, d/'bundle'); b = run(FETCH, [f'{H}/to?302,{good}/text']); check(b.returncode == 0 and b.stdout == TEXT, 'from http to https with only a folder', b); shutil.move(d/'bundle', bundle); (certs/f'{name}.0').unlink()
     away = '/etc/ssl/away'; shutil.move(certs, away)
     b = run(FETCH, [good + '/text']); check(b.returncode == 77 and b.stdout == b'' and b'SSL_CERT_FILE' in b.stderr, 'no list, no connection', b)
     b = run(FETCH, ['-L', f'{H}/to?302,{good}/text']); check(b.returncode == 60 and b.stdout == b'', 'no list, and a redirect to https', b)

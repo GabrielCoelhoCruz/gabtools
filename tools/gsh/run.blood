@@ -18,8 +18,15 @@ pub fn run_list(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bo
         let looked_at = tested || list[i].not || (i + 1 < list.len() && list[i + 1].link != .Always)
         if list[i].stages.len() == 1 { run_command(mut sh, code, list[i].stages[0], fds, looked_at, false)? } else { run_pipe(mut sh, code, list[i].stages, fds, looked_at)? }
         if sh.subs.len() > subs { end_subs(mut sh, subs) }
-        if sh.pipes && list[i].stages.len() == 1 && ends_shell(list[i].stages[0].body) { put_list(mut sh, sh.pipe_slot, ["${sh.status}"], fds)? }
-        if list[i].not { sh.status = if sh.status == 0 { 1 } else { 0 } }
+        if (sh.pipes || sh.multi) && list[i].stages.len() == 1 && ends_shell(list[i].stages[0].body) { note_status(mut sh, fds)? }
+        if list[i].not {
+            // PIPESTATUS has it as it was before the !.
+            if !sh.pipes && list[i].stages.len() == 1 {
+                sh.multi = true
+                sh.codes = [sh.status]
+            }
+            sh.status = if sh.status == 0 { 1 } else { 0 }
+        }
         // Inside of { }, loops and the like -e has looked already.
         if sh.careful && sh.status != 0 && !looked_at && (list[i].stages.len() > 1 || ends_shell(list[i].stages[0].body)) { fail Stop.Exit { code: sh.status } }
     }
@@ -36,12 +43,19 @@ priv fn run_lane(mut sh: Shell, code: Code, lane: Lane, fds: Fds, tested: bool) 
         if sh.guarded { notice(mut sh, code, fds)? }
         run_simple(mut sh, code, lane.sets[sets..c.sets], lane.words[words..c.words], c.head, [], [], fds, tested, false)?
         if sh.subs.len() > subs { end_subs(mut sh, subs) }
-        if sh.pipes { put_list(mut sh, sh.pipe_slot, ["${sh.status}"], fds)? }
+        if sh.pipes || sh.multi { note_status(mut sh, fds)? }
         if sh.careful && sh.status != 0 && !tested { fail Stop.Exit { code: sh.status } }
         sets = c.sets
         words = c.words
     }
     if sh.guarded { notice(mut sh, code, fds)? }
+}
+
+/// PIPESTATUS after a command that is no pipe.
+@inline(never)
+priv fn note_status(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
+    sh.multi = false
+    if sh.pipes { put_list(mut sh, sh.pipe_slot, ["${sh.status}"], fds)? }
 }
 
 /// How many lists of commands can run inside of each other before the stack is full. One takes up to 2.5 KB of the
@@ -593,6 +607,10 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
         builtin = .Some(.Eval)
         function = sh.vars[slot].function
         sh.line = line
+    } else if head is .Passed { slot, line } {
+        builtin = .Some(.Command)
+        function = sh.vars[slot].function
+        sh.line = line
     }
     sh.ran = false
     sh.looked = tested
@@ -628,7 +646,10 @@ priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, b
         settle(mut sh)
         if alone && fds.write == MEMORY && sh.spill < 0 { return collect(mut sh, argv, given, fds) }
         let pid = start(mut sh, argv, given, fds)
-        if pid < 0 { sh.status = (0 - pid).to_u8() } else if staged { sh.started = pid } else { sh.status = reap(pid) }
+        if pid < 0 { sh.status = (0 - pid).to_u8() } else if staged { sh.started = pid } else {
+            sh.status = reap(pid)
+            if sh.loose > 0 { sweep(mut sh) }
+        }
         return ()
     }
     // Values in front of a function or a builtin last as long as it runs.
@@ -802,7 +823,9 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
         if codes[i] != 0 { failed = codes[i] }
     }
     sh.status = if sh.pipefail || broken { failed } else { codes[codes.len() - 1] }
-    if sh.pipes { put_list(mut sh, sh.pipe_slot, ["${c}" for c in codes], fds)? }
+    if sh.pipes { return put_list(mut sh, sh.pipe_slot, ["${c}" for c in codes], fds)? }
+    sh.multi = true
+    sh.codes = move codes
 }
 
 priv fn no_pipe(mut sh: Shell, fds: Fds) needs { World } {
@@ -908,7 +931,7 @@ priv fn add_job(mut sh: Shell, pid: i32, fds: Fds) needs { Os } {
         sh.status = 1
         return
     }
-    sh.jobs.push(Job { pid, code: -1, sub: false, seen: false })
+    sh.jobs.push(Job { pid, code: -1, sub: false, seen: false, kept: false })
     sh.last = pid
 }
 

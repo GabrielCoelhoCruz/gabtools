@@ -90,7 +90,8 @@ test "no <( ) is left as a zombie" {
         let sh = new_shell(["gsh"])
         let done = try run_late(mut sh, "for i in 1 2 3 4 5 6 7 8; do : <(:); (: <(:)); done; wait; : <(:); wait $$!; : <(:); wait $$!", "eval", 1, 0, TERMINAL, false)
         sweep(mut sh)
-        assert done is .Ok(_) && sh.jobs.len() == 1 && sh.loose == 0 && sh.subs.is_empty()
+        // The two that `$!` was read of stay, so that `wait` can still be asked.
+        assert done is .Ok(_) && sh.jobs.len() == 2 && sh.loose == 0 && sh.subs.is_empty()
     }
 }
 
@@ -100,5 +101,29 @@ test "wait -n gives each job once, the first to end first" {
         assert said("(exit 3) & p=$$!; (exit 4) & q=$$!; wait -n $$q; echo $$?; wait $$p; echo $$?; wait -n; echo $$?; wait $$q; echo $$?") == "4\n3\n127\n4"
         assert said("(exit 3) & p=$$!; wait -n -p v; echo $$?; [ $$v = $$p ] && echo ok; wait -np v; echo \"$$?[$${v-un}]\"; (exit 4) & wait -p v $$!; echo $$?; [ $$v = $$! ] && echo ok") == "3\nok\n127[un]\n4\nok"
         assert said("sleep 0.1 | { (exit 2) & wait -n; echo $$?; }; true & (wait -n; echo $$?); : <(:); wait -n; echo $$?; wait -n; echo $$?") == "2\n127\n0\n127"
+        assert said("true & p=$$!; wait -p x $$p 1 2>/dev/null; echo \"$$? $${x-gone}\"") == "127 gone"
+    }
+}
+
+test "the status of a <( ) stays for whoever read its number" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("cat <(exit 7); p=$$!; cat <(exit 3); q=$$!; wait $$p; echo $$?; wait $$q; echo $$?") == "7\n3"
+    }
+}
+
+test "command eval, command shopt and functions that are gone again" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("echo a\ncommand eval 'echo $$LINENO\necho $$LINENO'") == "a\n2\n3" && said("command \\\n eval 'echo $$LINENO'") == "2"
+        for text in ["eval 'echo no; command shopt -s x'", "(eval 'let() { :; }'); eval 'echo no; let x=1'", "(eval 'RANDOM=5'); eval 'echo no; echo $$RANDOM'"] {
+            assert said("${text} 2>/dev/null; echo no") == ""
+        }
+    }
+}
+
+test "PIPESTATUS that only a sourced file asks for" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let asks = "echo $${PIPESTATUS[@]}"
+        assert told(asks, "false | true | false; . $$F")? == "1 0 1" && told(asks, "true | false; false; . $$F")? == "1"
+        assert told(asks, "! false; . $$F")? == "1" && told(asks, "false | true; . $$F; . $$F")? == "1 0\n0"
     }
 }

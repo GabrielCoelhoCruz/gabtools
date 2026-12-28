@@ -22,6 +22,12 @@ priv fn supply(mut sh: Shell, from: u64) needs { World } {
     if !sh.pipes && sh.names.index_of_str_opt("PIPESTATUS") is .Some(i) {
         sh.pipes = true
         sh.pipe_slot = i
+        // What ran before this text was read.
+        if from > 0 {
+            touch(mut sh, i)
+            sh.vars[i].kind = .List
+            sh.vars[i].items = list_of(if sh.multi { ["${c}" for c in sh.codes] } else { ["${sh.status}"] })
+        }
     }
 }
 

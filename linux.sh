@@ -44,7 +44,9 @@ for tool; do
   # kept for the second, since that takes nearly all of the time.
   join "$w/first" -Wl,-plugin-opt=save-temps -- "$w"/o/*.o
   { sed -n "s/^$tool //p" linux/starts.txt | grep . || echo --help; } > "$w/starts"
-  while read -a words; do "$own/steps" "$w/first" "${words[@]}" || echo "linux.sh: $tool can't be watched, so it starts a little slower" >&2; done < "$w/starts" > "$w/places"
+  # In a folder of its own, since some of them write or remove files.
+  mkdir "$w/room"; cp -r README.md LICENSE linux "$w/room/"
+  (cd "$w/room"; while read -a words; do "$own/steps" "$w/first" "${words[@]}" || echo "linux.sh: $tool can't be watched, so it starts a little slower" >&2; done) < "$w/starts" > "$w/places"
   nm -n --defined-only "$w/first" | awk '$2 ~ /[tTwW]/' > "$w/names"
   # Both files hold addresses of 16 digits. The x keeps awk from taking one such as 219e00 for a number.
   awk 'NR == FNR { at[++n] = "x" $1; name[n] = $3; next }

@@ -261,7 +261,8 @@ pub fn read_diag(d: [u8], mut out: Vec<Ear>) -> Diag {
         let kind = d[at + 4].to_u64() | (d[at + 5].to_u64() << 8)
         // The list changed while it was made, and may lack something.
         if size < 16 || at + size > d.len() || d[at + 6] & 0x10 != 0 { return .Bad }
-        if kind == 3 { return .Done }
+        // The end carries a number, which isn't 0 if the list was cut short.
+        if kind == 3 { return if size >= 20 && u32_at(d, at + 16) != 0 { .Bad } else { .Done } }
         if kind != 20 || size < 88 { return .Bad }
         let s = d[at + 16..at + size]
         let address = s[8..24]

@@ -105,8 +105,7 @@ priv fn check_list(mut c: Call, kind: Sum, size: u64, label: str, d: [u8], list:
         at = end + 1
         if line.len() > 0 && line[0] == '#' { continue }
         let .Some(w) = read_wanted(line, size, label, mut gap) else {
-            let n = digits_at(line)
-            if kind == .Blake2b && n >= 2 && n < size && n % 2 == 0 && n < line.len() && is_blank(line[n]) { fail Refused { why: "only sums of 512 bits are supported" } }
+            if kind == .Blake2b && is_shorter(line, size, label) { fail Refused { why: "only sums of 512 bits are supported" } }
             odd += 1
             continue
         }
@@ -138,6 +137,16 @@ priv fn check_list(mut c: Call, kind: Sum, size: u64, label: str, d: [u8], list:
     if lost > 0 { warnings.push("core ${c.tool}: WARNING: ${lost} listed ${if lost == 1 { "file" } else { "files" }} could not be read\n") }
     if wrong > 0 { warnings.push("core ${c.tool}: WARNING: ${wrong} computed ${if wrong == 1 { "checksum" } else { "checksums" }} did NOT match\n") }
     let _ = try put(2, warnings)
+}
+
+/// Whether a line has a BLAKE2b sum of fewer bits, which GNU's checks. To pass over it would be to call it right.
+pub fn is_shorter(line: [u8], size: u64, label: str) -> bool {
+    let at: u64 = 0
+    while at < line.len() && (is_blank(line[at]) || line[at] == '\\') { at += 1 }
+    let d = line[at..line.len()]
+    if d.len() > label.len() && std.bytes.eq(d[0..label.len()], label) { return d[label.len()] == '-' }
+    let n = digits_at(d)
+    n >= 2 && n < size && n % 2 == 0 && n < d.len() && is_blank(d[n])
 }
 
 priv fn put_checked_name(mut out: std.bytes.Bytes, name: [u8]) {

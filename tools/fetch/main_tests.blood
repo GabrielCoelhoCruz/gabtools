@@ -150,17 +150,27 @@ test "where each Linux keeps its authorities" {
     }
 }
 
+test "http that leads to https has the folder where there is no file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/ssl/certs")?
+        std.sys.write_text("/etc/ssl/certs/4042bcee.0", "x")?
+        let c = listed("http://a", ["-L"], std.sys.EnvMap.empty())?
+        assert c.folder == "/etc/ssl/certs" && c.file == "" && c.spare == ""
+    }
+}
+
 test "a request that can't start over takes the file at once" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/etc/ssl/certs")?
         std.sys.write_text("/etc/ssl/certs/4042bcee.0", "x")?
         assert listed("https://a", ["-L", "-d", "x"], std.sys.EnvMap.empty())?.folder == "/etc/ssl/certs"
         std.sys.write_text("/etc/ssl/certs/ca-certificates.crt", "x")?
-        let calls: Vec<Vec<str>> = [["-L", "-d", "x"], ["-L", "-X", "DELETE"], ["-i"]]
+        let calls: Vec<Vec<str>> = [["-L", "-d", "x"], ["-L", "-X", "DELETE"], ["-i"], ["-L", "-H", "a: b"]]
         for more in calls {
             let c = listed("https://a", more, std.sys.EnvMap.empty())?
             assert c.folder == "" && c.spare == "" && c.file == "/etc/ssl/certs/ca-certificates.crt"
         }
+        assert listed("https://me:word@a", [], std.sys.EnvMap.empty())?.folder == ""
         assert listed("https://a", ["-d", "x"], std.sys.EnvMap.empty())?.folder == "/etc/ssl/certs"
     }
 }

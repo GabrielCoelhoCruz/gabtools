@@ -70,6 +70,9 @@ test "what the kernel answers about sockets" {
     assert read_diag(all.view_of(), mut out) == .Done && out.len() == 2 && out[1].port == 65_535 && out[1].inode == 4_294_967_295
     // Cut off, a refusal, nothing at all, a length that leads nowhere, and a list that changed on the way.
     assert read_diag(all.view_range(0, 100), mut out) == .Bad && read_diag([], mut out) == .Bad
+    let failed = std.bytes.Bytes.new()
+    for n in [20u32, 3, 0, 0, 4_294_967_284] { failed.push_u32_le(n) }
+    assert read_diag(failed.view_of(), mut out) == .Bad
     let bad = std.bytes.Bytes.new()
     for n in [20u32, 2, 0, 0, 0] { bad.push_u32_le(n) }
     assert read_diag(bad.view_of(), mut out) == .Bad && read_diag([0; 16], mut out) == .Bad

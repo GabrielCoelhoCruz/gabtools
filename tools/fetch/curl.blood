@@ -55,6 +55,9 @@ const REDIRECT_PROTOCOLS: i32 = 182
 const RESPONSE_CODE: i32 = 0x20_0002
 const VERIFY_RESULT: i32 = 0x20_000D
 const TOTAL_TIME: i32 = 0x60_0032
+const REDIRECT_COUNT: i32 = 0x20_0014
+/// A text in the transfer's own memory.
+const EFFECTIVE_URL: i32 = 0x10_0001
 
 const HTTP: i64 = 1
 const HTTPS: i64 = 2
@@ -163,7 +166,7 @@ priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64
     let code = Curl.perform(t)
     if code == BAD_CERTIFICATE && roots is .Some(c) {
         // Nothing was sent to that server. A certificate that is wrong in another way stays refused.
-        if c.spare != "" && unknown_issuer(t) && time_left(t, r.limit) && trust(t, "", c.spare) { code = Curl.perform(t) }
+        if c.spare != "" && unknown_issuer(t) && time_left(t, r.limit) && from_here(t) && trust(t, "", c.spare) { code = Curl.perform(t) }
     }
     let flushed = Curl.flush(out) == 0
     if code == WRITE_ERROR || (code == 0 && !flushed) {
@@ -187,6 +190,15 @@ priv fn trust(t: u64, folder: str, file: str) -> bool needs { Curl } {
 priv fn unknown_issuer(t: u64) -> bool needs { Curl } {
     let why: i64 = 0
     Curl.ask(t, VERIFY_RESULT, mut why) == 0 && why >= 18 && why <= 21
+}
+
+/// Goes on at the address that a redirect led to, so that no server before it is asked twice. `repeatable` leaves only requests
+/// for which nothing else changes with that.
+priv fn from_here(t: u64) -> bool needs { Curl } {
+    let (gone, at) = (0i64, 0i64)
+    if Curl.ask(t, REDIRECT_COUNT, mut gone) != 0 { return false }
+    if gone == 0 { return true }
+    Curl.ask(t, EFFECTIVE_URL, mut at) == 0 && at != 0 && Curl.set_address(t, URL, at.to_u64()) == 0 && Curl.set(t, MAX_REDIRECTS, 10 - gone) == 0
 }
 
 /// Takes the time that is gone from the limit. False if none is left.

@@ -111,6 +111,10 @@ test "b2sum marks names that would break a line" {
     assert escaped("plain") is .None && escaped("a\nb\\c\r") is .Some(x) && show(x.view_of()) == "a\\nb\\\\c\\r"
 }
 
+test "BLAKE2b sums that are shorter" {
+    for (line, want) in [("BLAKE2b-256 (a) = 00", true), ("  BLAKE2b-8 (a) = 00", true), ("\\BLAKE2b-256 (a) = 00", true), ("0011  a", true), (" 0011  a", true), ("\\0011  a", true), ("BLAKE2b (a) = 00", false), ("BLAKE2b", false), ("001  a", false), ("0011", false), ("", false), ("word  a", false)] { assert is_shorter(line, 128, "BLAKE2b") == want }
+}
+
 /// The name that a line of a list of MD5 sums gives, or `!`.
 priv fn listed(line: str, mut gap: Gap) -> str {
     let .Some(w) = read_wanted(line, 32, "MD5", mut gap) else { return "!" }

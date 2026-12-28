@@ -376,7 +376,11 @@ priv fn read_of(mut sh: Shell, code: Code, of: Of, fds: Fds) -> Option<str> need
             '?' => .Some("${sh.status}")
             '#' => .Some("${sh.args.len() - 1}")
             '$' => .Some("${sh.pid}")
-            _ => if sh.last > 0 { .Some("${sh.last}") } else { .None }
+            _ => {
+                let last = sh.last
+                for j in mut sh.jobs { if j.pid == last { j.kept = true } }
+                if last > 0 { .Some("${last}") } else { .None }
+            }
         }
         .Item { slot, sub } => {
             let spot = spot_of(mut sh, code, slot, sub, fds)?

@@ -35,7 +35,7 @@ priv fn start_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, outer: 
         let _ = Os.close(mine)
         return -1
     }
-    sh.jobs.push(Job { pid, code: -1, sub: true, seen: false })
+    sh.jobs.push(Job { pid, code: -1, sub: true, seen: false, kept: false })
     sh.loose += 1
     sh.last = pid
     mine
@@ -67,7 +67,8 @@ priv fn end_subs(mut sh: Shell, mark: u64) needs { World } {
     sweep(mut sh)
 }
 
-/// Takes note of every `<( )` that has ended, so that the system can forget it. Only the last one's status is kept, for $!.
+/// Takes note of every `<( )` that has ended, so that the system can forget it. A status stays if the script read
+/// the number in $!, or still can.
 @inline(never)
 priv fn sweep(mut sh: Shell) needs { World } {
     let s = std.sys.SpawnStatus { value: 0 }
@@ -77,7 +78,7 @@ priv fn sweep(mut sh: Shell) needs { World } {
         if sh.jobs[i].code < 0 { left += 1 }
     } }
     let last = sh.last
-    sh.jobs.retain { j => !j.sub || j.code < 0 || j.pid == last }
+    sh.jobs.retain { j => !j.sub || j.code < 0 || j.kept || j.pid == last }
     sh.loose = left
 }
 
@@ -131,7 +132,9 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
         return 0
     }
     for x in argv[std.num.min(w.from, argv.len())..] {
+        // -p tells about the last one, which may be none of this shell's.
         status = 127
+        found = 0
         // A job can end with 127 as well.
         let mine = false
         for i in 0..sh.jobs.len() { if whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) && !(w.next && sh.jobs[i].sub) {
