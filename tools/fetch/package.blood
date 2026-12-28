@@ -1,6 +1,12 @@
+/// On macOS libcurl is part of the system. On Linux, building needs its development package, such as
+/// `libcurl4-openssl-dev`, and running needs `libcurl.so.4`.
 Package {
     name: "fetch"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "fetch.main"
-    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["calloc", "curl_easy_cleanup", "curl_easy_getinfo", "curl_easy_init", "curl_easy_perform", "curl_easy_setopt", "curl_slist_append", "curl_slist_free_all", "fdopen", "fflush", "free", "memmove", "poll", "signal"]
+        common: Link { libs: ["curl"] }
+    }
 }
