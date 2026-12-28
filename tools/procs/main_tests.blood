@@ -102,3 +102,96 @@ test "the column of parents is there only if asked for" {
     assert "${row_head("PATH", false)}${row(p, "/bin/x", false)}" == "    PID     MEMORY   CPU TIME  PATH\n      9       5 MB         0s  /bin/x\n"
     assert "${row_head("PATH", true)}${row(p, "/bin/x", true)}" == "    PID     PPID     MEMORY   CPU TIME  PATH\n      9      263       5 MB         0s  /bin/x\n"
 }
+
+test "signals by name and number" {
+    for (text, on_linux, on_mac) in [("TERM", 15i32, 15i32), ("sigterm", 15, 15), ("Kill", 9, 9), ("SIGINT", 2, 2), ("hup", 1, 1), ("QUIT", 3, 3), ("USR1", 10, 30), ("SigUsr2", 12, 31), ("STOP", 19, 17), ("cont", 18, 19), ("9", 9, 9), ("31", 31, 31)] {
+        assert read_signal(text, true) == .Some(on_linux) && read_signal(text, false) == .Some(on_mac)
+    }
+    for bad in ["", "0", "-9", "65", "SIG", "SIG9", "SIGSIGTERM", "TERMS", "9x", " 9", "99999999999999999999"] { assert read_signal(bad, true) is .None && read_signal(bad, false) is .None }
+    assert read_signal("64", true) == .Some(64) && read_signal("32", false) is .None
+    assert signal_name(10, true) == "USR1" && signal_name(30, false) == "USR1" && signal_name(28, true) == "signal 28"
+}
+
+test "no word turns into a group, process 1 or procs itself" {
+    assert read_targets(["12", "7", "12"], 99)? == [12, 7]
+    for bad in ["0", "00", "1", "01", "99", "-1", "-12", "", "node", "12x", "2147483648", "4294967297", "18446744073709551617"] {
+        let refused = false
+        try { let _ = read_targets(["12", bad.clone()], 99)? } catch { NoTarget { .. } => refused = true }
+        assert refused
+    }
+}
+
+priv fn given(line: str) -> Args fails { cli.Usage } { cli.parse_versioned<Args>("procs", "", line.split(" "))? }
+
+test "a signal always spares procs, process 1 and what started procs" {
+    let all: Vec<Process> = []
+    let commands: Vec<Vec<str>> = []
+    for pid in [1u64, 40, 50, 60, 70] {
+        all.push(Process { pid, parent: 1, name: "bash", path: "/bin/bash", memory: 0, cpu_ns: 0 })
+        commands.push(["bash"])
+    }
+    // 70 is procs. 60 started it, and 50 started that.
+    for (words, want) in [("-f bash -k", "40 "), ("-f bash -k --dry-run -x", "40 "), ("-f bash -k -A", "40 "), ("-f bash -A", "40 "), ("-f bash", "1 40 50 60 ")] {
+        let got = ""
+        for (p, _) in pick(all, commands, spared(70, [60, 50, 1], given(words)?), pattern("bash")?, false) { got.push("${p.pid} ") }
+        assert got == want
+    }
+    // Even if the way up is hidden.
+    let without = spared(70, [], given("-f bash -k")?)
+    assert without.contains(0) && without.contains(1) && without.contains(70)
+}
+
+test "why a signal didn't go out" {
+    assert send_error(std.os.EPERM) == "not allowed to signal it" && send_error(std.os.ESRCH) == "no such process" && send_error(22).ends_with("error 22")
+}
+
+test "what Linux tells about its time and load" {
+    assert read_uptime("273541.32 4112233.98\n") == .Some(273_541) && read_uptime("0.05 0.00\n") == .Some(0)
+    assert read_load("0.52 12.08 100.90 2/1234 56789\n") == .Some([52, 1_208, 10_090])
+    for bad in ["", "\n", "x 1.00 1.00", "1 2 3", "1.0 1.0 1.0", "1.00 1.00", "-1.00 1.00 1.00", "99999999999999999999.00 1.00 1.00"] { assert read_load(bad) is .None }
+    for bad in ["", "12", "x.00 1.00"] { assert read_uptime(bad) is .None }
+    assert runs("7 (a) R 1 7") && runs("7 (a) S) R 1") && !runs("7 (R) S 1 7") && !runs("7 (a) R) S 1") && !runs("") && !runs("7 (a)")
+}
+
+test "what Linux tells about its memory" {
+    let text = "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    9000000 kB\nBuffers:          500000 kB\nCached:          7000000 kB\nSwapCached:        12345 kB\nSwapTotal:       2000000 kB\nSwapFree:        1500000 kB\nSReclaimable:     250000 kB\nHugePages_Total:       0\n"
+    let .Some(m) = read_meminfo(text) else { fail NotFound {} }
+    assert m.total == 16_384_000_000 && m.free == 1_024_000_000 && m.cached == 7_936_000_000 && m.available == 9_216_000_000 && m.swap_total == 2_048_000_000 && m.swap_free == 1_536_000_000
+    // Before Linux 3.14, and without swap.
+    let .Some(old) = read_meminfo("MemTotal: 100 kB\nMemFree: 10 kB\nBuffers: 1 kB\nCached: 20 kB\n") else { fail NotFound {} }
+    assert old.available == 31 * 1_024 && old.swap_total == 0
+    for bad in ["", "MemTotal: x kB\n", "MemFree: 5 kB\n"] { assert read_meminfo(bad) is .None }
+}
+
+test "what macOS tells about its load and memory" {
+    let load = std.bytes.Bytes.new()
+    for n in [2_048u32, 3_072, 20] { load.push_u32_le(n) }
+    load.push_u32_le(0)
+    load.push_u64_le(2_048)
+    assert read_mac_load(load.view_of()) == [100, 150, 1]
+    let vm = std.bytes.Bytes.zeroed(152)
+    let d = vm.slice_mut(0, 152)
+    for (at, pages) in [(0u64, 9u8), (92, 2), (136, 5), (88, 1)] { d[at] = pages }
+    let swap = std.bytes.Bytes.new()
+    for n in [900u64, 300, 600] { swap.push_u64_le(n) }
+    let m = read_mac_memory(1_000_000, 16_384, d, swap.view_of())
+    assert m.total == 1_000_000 && m.free == 7 * 16_384 && m.cached == 6 * 16_384 && m.available == 13 * 16_384 && m.swap_total == 900 && m.swap_free == 300
+}
+
+test "the machine as it is shown" {
+    for (seconds, want) in [(0u64, "0m"), (59, "0m"), (3_599, "59m"), (3_600, "1h 0m"), (86_399, "23h 59m"), (86_400, "1d 0h 0m"), (188_220, "2d 4h 17m")] { assert long_time(seconds) == want }
+    let u = Uptime { seconds: 188_220, load: [5, 1_208, 100], running: 3, processes: 512 }
+    assert render_uptime(u, true) == "UPTIME     2d 4h 17m\nLOAD       0.05  12.08  1.00  (1, 5 and 15 minutes)\nPROCESSES  512, 3 running\n"
+    assert render_uptime(u, false).ends_with("512, 3 of yours running\n")
+    let m = Memory { total: 16_000_000_000, free: 1_000_000_000, cached: 7_000_000_000, available: 9_000_000_000, swap_total: 0, swap_free: 0 }
+    assert render_memory(m) == "              TOTAL       USED       FREE     CACHED  AVAILABLE\nmemory     16000 MB    7000 MB    1000 MB    7000 MB    9000 MB\nswap           0 MB       0 MB       0 MB\n"
+}
+
+test "options that don't go together" {
+    for bad in ["--uptime --mem", "--uptime -f x", "--uptime -k", "--mem -k 5", "--free x", "--uptime -c", "--mem -n 3", "--mem -p", "-k -p 5", "-k -n 1 5", "-k -q 5", "-s TERM 5", "--dry-run 5"] {
+        let refused = false
+        try { let _ = given(bad)? } catch { cli.Usage { .. } => refused = true }
+        assert refused
+    }
+    assert given("--free")?.mem && given("-k 5 6")?.words.len() == 2
+}

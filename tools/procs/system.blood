@@ -1,0 +1,178 @@
+/// The machine as a whole: `procs --uptime` and `procs --mem`.
+namespace procs
+
+@derive(Copy)
+pub struct Uptime {
+    seconds: u64
+    /// Hundredths, over 1, 5 and 15 minutes.
+    load: [u64; 3]
+    running: u64
+    processes: u64
+}
+
+/// In bytes.
+@derive(Copy)
+pub struct Memory {
+    total: u64
+    free: u64
+    /// Copies of files, which make room when a program needs it.
+    cached: u64
+    available: u64
+    swap_total: u64
+    swap_free: u64
+}
+
+// Linux.
+
+/// A number with two decimals, in hundredths.
+priv fn hundredths(text: str) -> Option<u64> {
+    let parts = text.split(".")
+    if parts.len() != 2 || parts[1].len() != 2 { return .None }
+    let whole: u64 = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let rest: u64 = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if whole > 1_000_000_000_000 { .None } else { .Some(whole * 100 + rest) }
+}
+
+/// The seconds in `/proc/uptime`.
+pub fn read_uptime(text: str) -> Option<u64> {
+    if hundredths(text.trim().split(" ")[0]) is .Some(n) { .Some(n / 100) } else { .None }
+}
+
+/// The three loads in `/proc/loadavg`. The counts behind them are of threads, not of processes.
+pub fn read_load(text: str) -> Option<[u64; 3]> {
+    let words = text.trim().split(" ")
+    if words.len() < 3 { return .None }
+    let out: [u64; 3] = [0; 3]
+    for i in 0..3 {
+        let .Some(n) = hundredths(words[i]) else { return .None }
+        out[i] = n
+    }
+    .Some(out)
+}
+
+/// Whether `/proc/PID/stat` is of a process that runs or waits for a processor.
+pub fn runs(stat: [u8]) -> bool {
+    if std.bytes.rfind_byte(stat, ')') is .Some(i) { i + 2 < stat.len() && stat[i + 2] == 'R' } else { false }
+}
+
+/// What `/proc/meminfo` tells.
+pub fn read_meminfo(text: str) -> Option<Memory> {
+    let sizes: Map<str, u64> = Map.new()
+    for line in text.lines() {
+        let parts = line.split(":")
+        if parts.len() != 2 { continue }
+        // Its kB are 1,024 bytes.
+        let kb = std.num.parse_u64(parts[1].trim().split(" ")[0]) ?? 0
+        if kb < 1_000_000_000_000_000 { sizes.insert(parts[0].clone(), kb * 1_024) }
+    }
+    let total = sizes.get_cloned("MemTotal") ?? 0
+    if total == 0 { return .None }
+    let free = sizes.get_cloned("MemFree") ?? 0
+    let cached = (sizes.get_cloned("Buffers") ?? 0) + (sizes.get_cloned("Cached") ?? 0) + (sizes.get_cloned("SReclaimable") ?? 0)
+    // Linux before 3.14 doesn't say what is available.
+    let available = sizes.get_cloned("MemAvailable") ?? free + cached
+    .Some(Memory { total, free, cached, available, swap_total: sizes.get_cloned("SwapTotal") ?? 0, swap_free: sizes.get_cloned("SwapFree") ?? 0 })
+}
+
+fn linux_uptime() -> Option<Uptime> needs { Files, std.os.Libc } {
+    let buf: [u8; 1024] = [0; 1024]
+    let n = start_of("/proc/uptime", mut buf)
+    let .Some(seconds) = read_uptime(std.text.from_utf8_lossy(buf[0..n])) else { return .None }
+    n = start_of("/proc/loadavg", mut buf)
+    let .Some(load) = read_load(std.text.from_utf8_lossy(buf[0..n])) else { return .None }
+    let running: u64 = 0
+    let processes: u64 = 0
+    for pid in numbers_in("/proc") {
+        n = start_of("/proc/${pid}/stat", mut buf)
+        if n > 0 { processes += 1 }
+        if runs(buf[0..n]) { running += 1 }
+    }
+    .Some(Uptime { seconds, load, running, processes })
+}
+
+fn linux_memory() -> Option<Memory> needs { Files } {
+    let buf: [u8; 8192] = [0; 8192]
+    let n = start_of("/proc/meminfo", mut buf)
+    read_meminfo(std.text.from_utf8_lossy(buf[0..n]))
+}
+
+// macOS. The numbers are those of <sys/sysctl.h> and <mach/vm_statistics.h>.
+
+const BOOT_TIME: [i32; 2] = [1, 21]
+const LOAD: [i32; 2] = [2, 2]
+const SWAP: [i32; 2] = [2, 5]
+const MEMORY_SIZE: [i32; 2] = [6, 24]
+const PAGE_SIZE: [i32; 2] = [6, 7]
+const VM_INFO: i32 = 4
+/// The first form of `vm_statistics64`, in words of 4 bytes. Every macOS fills it.
+const VM_INFO_WORDS: u32 = 38
+/// Where `proc_taskallinfo` counts the threads that run right now.
+const THREADS_RUNNING: u64 = 224
+
+/// The loads in `struct loadavg`: three numbers, and what they are to be divided by.
+pub fn read_mac_load(d: [u8]) -> [u64; 3] {
+    let scale = std.num.max<u64>(std.bytes.load_u64_le(d, 16), 1)
+    let out: [u64; 3] = [0; 3]
+    for i in 0..3 { out[i] = (u32_at(d, i * 4) * 100 + scale / 2) / scale }
+    out
+}
+
+/// The memory in `vm_statistics64`, counted in pages, and the swap in `struct xsw_usage`.
+pub fn read_mac_memory(total: u64, page: u64, vm: [u8], swap: [u8]) -> Memory {
+    // Pages read ahead count as free and as copies of files. Here they are copies only.
+    let free = std.u64.saturating_sub(u32_at(vm, 0), u32_at(vm, 92)) * page
+    let cached = (u32_at(vm, 136) + u32_at(vm, 88)) * page
+    Memory { total, free, cached, available: free + cached, swap_total: std.bytes.load_u64_le(swap, 0), swap_free: std.bytes.load_u64_le(swap, 8) }
+}
+
+/// One of the system's own values, with zeros behind it, or nothing if it can't be had.
+fn mac_value(name: [i32; 2]) -> Option<std.bytes.Bytes> needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let buf = std.bytes.Bytes.zeroed(64)
+    let size: [u64; 1] = [64]
+    if Kernel.control(name, 2, mut buf.slice_mut(0, 64), mut size, .None, 0) == 0 { .Some(move buf) } else { .None }
+}
+
+/// `now` is in seconds since 1970. Only processes of the same user tell whether they run.
+fn mac_uptime(now: u64) -> Option<Uptime> needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let .Some(boot) = mac_value(BOOT_TIME) else { return .None }
+    let .Some(load) = mac_value(LOAD) else { return .None }
+    let all = pids()
+    let running: u64 = 0
+    let d = std.bytes.Bytes.zeroed(TASK_ALL_SIZE)
+    for pid in all { if Kernel.info(pid.to_i32(), TASK_ALL, 0, mut d.slice_mut(0, TASK_ALL_SIZE)) == TASK_ALL_SIZE.to_i32() && u32_at(d.view_of(), THREADS_RUNNING) > 0 { running += 1 } }
+    .Some(Uptime { seconds: std.u64.saturating_sub(now, std.bytes.load_u64_le(boot.view_of(), 0)), load: read_mac_load(load.view_of()), running, processes: all.len() })
+}
+
+fn mac_memory() -> Option<Memory> needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let .Some(total) = mac_value(MEMORY_SIZE) else { return .None }
+    let .Some(page) = mac_value(PAGE_SIZE) else { return .None }
+    let .Some(swap) = mac_value(SWAP) else { return .None }
+    let vm = std.bytes.Bytes.zeroed(VM_INFO_WORDS.to_u64() * 4)
+    let words: [u32; 1] = [VM_INFO_WORDS]
+    if Kernel.statistics(Kernel.host(), VM_INFO, mut vm.slice_mut(0, VM_INFO_WORDS.to_u64() * 4), mut words) != 0 { return .None }
+    .Some(read_mac_memory(std.bytes.load_u64_le(total.view_of(), 0), std.bytes.load_u64_le(page.view_of(), 0), vm.view_of(), swap.view_of()))
+}
+
+// What is shown.
+
+/// Days, hours and minutes.
+pub fn long_time(seconds: u64) -> str {
+    let (d, h, m) = (seconds / 86_400, seconds % 86_400 / 3_600, seconds % 3_600 / 60)
+    if d > 0 { "${d}d ${h}h ${m}m" } else if h > 0 { "${h}h ${m}m" } else { "${m}m" }
+}
+
+priv fn decimal(n: u64) -> str { "${n / 100}.${n % 100 / 10}${n % 10}" }
+
+pub fn render_uptime(u: Uptime, linux: bool) -> str {
+    "UPTIME     ${long_time(u.seconds)}\nLOAD       ${decimal(u.load[0])}  ${decimal(u.load[1])}  ${decimal(u.load[2])}  (1, 5 and 15 minutes)\nPROCESSES  ${u.processes}, ${u.running}${if linux { "" } else { " of yours" }} running\n"
+}
+
+priv fn mb(bytes: u64) -> str { right("${bytes / 1_000_000} MB", 11) }
+
+/// Used is what isn't available, so the two add up to the total. MB are 1,000,000 bytes, as everywhere in `procs`.
+pub fn render_memory(m: Memory) -> str {
+    "              TOTAL       USED       FREE     CACHED  AVAILABLE\nmemory  ${mb(m.total)}${mb(std.u64.saturating_sub(m.total, m.available))}${mb(m.free)}${mb(m.cached)}${mb(m.available)}\nswap    ${mb(m.swap_total)}${mb(std.u64.saturating_sub(m.swap_total, m.swap_free))}${mb(m.swap_free)}\n"
+}

@@ -24,7 +24,7 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `gabpatch` | Applies a unified or Git diff to all of its files, or to none if a line doesn't fit | `patch`, `git apply` |
 | `gitlook` | Branch, commits ahead of and behind `origin`, changes and last commits in one answer | `git status`, `git diff --stat`, `git log` |
 | `ghlook` | A pull request in one answer: failed checks, reviews, open threads, comments | `gh pr view`, `gh pr checks` |
-| `procs` | Programs by memory or processor time, by a pattern in the command line, and who listens on which port | `ps`, `lsof`, `pgrep` |
+| `procs` | Programs by memory or processor time, by a pattern in the command line, and who listens on which port. `-k` sends signals, `--dry-run` shows to whom, and `--uptime` and `--mem` are about the whole machine | `ps`, `lsof`, `pgrep`, `pkill`, `kill`, `uptime`, `free` |
 | `waitfor` | Waits for a line in a file, a file, a port, a command or the end of a program, and ends right then | `sleep 30; tail`, `until ...; do sleep 5; done` |
 | `weigh` | The largest folders and files | `du` |
 | `onbox` | Runs a command for this git checkout on another machine | `rsync` and `ssh` |
