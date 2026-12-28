@@ -1,0 +1,76 @@
+/// `procs -k`: sends a signal to processes, by their numbers as `kill` does or by a pattern as `pkill` does.
+namespace procs
+
+@target(os: "linux", os: "macos")
+extern service Signals {
+    fn send(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+}
+
+/// Why a word can't be signaled.
+pub struct NoTarget { why: str }
+
+/// The signals known by name, with their numbers on Linux and on macOS.
+const NAMES: [(str, i32, i32); 9] = [("TERM", 15, 15), ("KILL", 9, 9), ("INT", 2, 2), ("HUP", 1, 1), ("QUIT", 3, 3), ("USR1", 10, 30), ("USR2", 12, 31), ("STOP", 19, 17), ("CONT", 18, 19)]
+
+/// The number of a signal like `TERM`, `sigterm` or `15`.
+pub fn read_signal(text: str, linux: bool) -> Option<i32> {
+    let name = std.text.upper(text)
+    if name.starts_with("SIG") { name = name[3..name.len()].clone() }
+    for (known, on_linux, on_mac) in NAMES { if name == known { return .Some(if linux { on_linux } else { on_mac }) } }
+    let n = std.num.parse_u64(text) ?? 0
+    if n < 1 || n > (if linux { 64 } else { 31 }) { .None } else { .Some(n.to_i32()) }
+}
+
+pub fn signal_name(signal: i32, linux: bool) -> str {
+    for (known, on_linux, on_mac) in NAMES { if signal == (if linux { on_linux } else { on_mac }) { return known.clone() } }
+    "signal ${signal}"
+}
+
+/// The process numbers in these words. One bad word refuses them all, before anything is sent.
+pub fn read_targets(words: Vec<str>, me: u64) -> Vec<u64> fails { NoTarget } {
+    let out: Vec<u64> = []
+    for w in words {
+        // To `kill`, 0 and negative numbers are whole groups of processes, so nothing may turn into one.
+        let pid: u64 = std.num.parse_u64(w) catch {
+            std.Malformed { .. } => fail NoTarget { why: "${w} is no process number. For a name there is -f PATTERN -k" }
+            std.Overflow { .. } => fail NoTarget { why: "${w} is no process number" }
+        }
+        if pid == 0 || pid > 2_147_483_647 { fail NoTarget { why: "${w} is no process number" } }
+        if pid == 1 { fail NoTarget { why: "process 1 runs the system and is never signaled" } }
+        if pid == me { fail NoTarget { why: "${w} is procs itself" } }
+        if !out.contains(pid) { out.push(pid) }
+    }
+    out
+}
+
+/// The processes a pattern leaves out: this one, which has the pattern in its own command line, and those that led to
+/// it if asked for. A signal always spares those, or `procs -f bash -k` would end the shell it was typed in.
+pub fn spared(me: u64, above: Vec<u64>, args: Args) -> Vec<u64> {
+    let out: Vec<u64> = [me]
+    if args.kill { out.append_move([0, 1]) }
+    if args.kill || args.exclude_ancestors { for pid in above { out.push(pid) } }
+    out
+}
+
+pub fn send_error(code: i32) -> str {
+    if code == std.os.EPERM { "not allowed to signal it" } else if code == std.os.ESRCH { "no such process" } else { "the system refused the signal, error ${code}" }
+}
+
+/// Sends the signal to each of them, or with `dry` only asks whether it could. Answers what was done, a line for each,
+/// and whether all of it worked.
+fn signal_all(targets: Vec<(u64, str)>, signal: i32, dry: bool) -> (str, bool) needs { Signals, std.sys.Stdio } {
+    let out = ""
+    let good = true
+    let what = "${if dry { "would send" } else { "sent" }} ${signal_name(signal, std.os.linux())} to"
+    for (pid, command) in targets {
+        try {
+            // Signal 0 reaches nobody. The system only checks whether another one could.
+            let _ = Signals.send(pid.to_i32(), if dry { 0 } else { signal })?
+            out.push("${what} ${pid}  ${command}\n")
+        } catch { std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("procs: ${pid}: ${send_error(code)}")
+            good = false
+        } }
+    }
+    (out, good)
+}

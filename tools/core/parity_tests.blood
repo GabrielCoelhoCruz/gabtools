@@ -1,0 +1,231 @@
+namespace core
+
+priv fn words_of(words: [str]) -> Vec<std.bytes.Bytes> { [own(w) for w in words] }
+
+/// What a tool printed and its status, with `|` for each line end or zero byte.
+priv fn ran(words: [str]) -> str needs { Sys, std.os.Libc, std.sys.Env, std.tasks.Tasks } fails { Refused } {
+    let c = Call { tool: words[0].clone(), out: std.bytes.Bytes.new(), status: 0 }
+    let list = words_of(words[1..words.len()])
+    match words[0] {
+        "realpath" => realpath(mut c, list)?
+        "rmdir" => rmdir(mut c, list)?
+        "du" => du(mut c, list)?
+        "chown" => chown(mut c, list)?
+        "pwd" => pwd(mut c, list)?
+        "uname" => uname(mut c, list)?
+        "id" => id(mut c, list)?
+        "nproc" => nproc(mut c, list)?
+        "printenv" => printenv(mut c, list)?
+        "b2sum" => sums(mut c, .Blake2b, list)?
+        _ => expr(mut c, list)?
+    }
+    "${show(c.out.view_of()).replace("\n", "|").replace("\0", "|")}${c.status}"
+}
+
+/// `expr` with blanks between its words.
+priv fn worked(line: str) -> str needs { Sys } {
+    let c = Call { tool: "expr", out: std.bytes.Bytes.new(), status: 0 }
+    try { expr(mut c, words_of(line.split(" ")))? } catch { Refused { .. } => return "refused" }
+    "${show(c.out.view_of()).trim()} ${c.status}"
+}
+
+test "expr: what binds more, and from left to right" {
+    provide { Sys } { for (line, want) in [
+        ("2 + 3 * 4", "14 0"), ("( 2 + 3 ) * 4", "20 0"), ("8 - 3 - 2", "3 0"), ("100 / 10 / 5", "2 0"), ("7 % 4 * 2", "6 0"), ("1 + 2 = 3", "1 0"), ("1 = 1 = 1", "1 0"), ("3 > 2 & 5", "1 0"),
+        ("0 | 0 & 1", "0 1"), ("4 | 0 & 1", "4 0"), ("2 * abc : .*", "6 0"), ("-7 / 2", "-3 0"), ("-7 % 3", "-1 0"), ("-1 + 2", "1 0"), ("-- 1 + 1", "2 0"),
+    ] { assert worked(line) == want } }
+}
+
+test "expr: numbers as numbers and texts as texts" {
+    provide { Sys } { for (line, want) in [
+        ("10 < 9", "0 1"), ("10 < 9a", "1 0"), ("a < B", "0 1"), ("007 = 7", "1 0"), ("a != b", "1 0"), ("b >= b", "1 0"), ("b <= a", "0 1"), ("007", "7 0"), ("007 : .*", "3 0"), ("99999999999999999999", "99999999999999999999 0"), ("x-1", "x-1 0"),
+    ] { assert worked(line) == want } }
+}
+
+test "expr: matches from the start, and what a group matched" {
+    provide { Sys } { for (line, want) in [
+        ("abc : b", "0 1"), ("abc : a.", "2 0"), ("abc : \\(b\\)", "1"), ("abc : a\\(b\\)*", "b 0"), ("a/b/c : .*/\\(.*\\)", "c 0"), ("abc : \\(z*\\)", "1"), ("x007 : x\\(.*\\)", "007 0"), ("x00 : x\\(.*\\)", "00 1"), ("a : [", "refused"),
+    ] { assert worked(line).trim() == want } }
+}
+
+test "expr: functions on texts" {
+    provide { Sys } { for (line, want) in [
+        ("length hello", "5 0"), ("length abc + 1", "4 0"), ("index hello lo", "3 0"), ("index hello z", "0 1"), ("match hello h.l", "3 0"), ("substr hello 2 3", "ell 0"), ("substr hello 4 99", "lo 0"), ("substr hello 0 2", "1"), ("substr hello 6 1", "1"), ("substr hello x 1", "1"),
+        ("+ length", "length 0"), ("length", "length 0"), ("a = index", "0 1"), ("length + index", "5 0"), ("length ( 12 + 3 )", "2 0"), ("+ length = length", "1 0"), ("length = length", "refused"), ("index = x", "refused"),
+    ] { assert worked(line).trim() == want } }
+}
+
+test "expr: more than 64 bits, a zero below, and what is no expression" {
+    provide { Sys } {
+        for line in [
+            "9223372036854775807 + 1", "-9223372036854775808 - 1", "9223372036854775807 * 2", "-9223372036854775808 / -1", "9223372036854775808 + 0", "99999999999999999999 = 1", "1 / 0", "1 % 0", "1 + a", "+5 + 1", "1 +", "1 2", "( 1", "1 )", ") 1", "( )", "a == a",
+        ] { assert worked(line) == "refused" }
+        assert worked("9223372036854775806 + 1") == "9223372036854775807 0" && worked("-9223372036854775808 % -1") == "0 1" && worked("0 - 9223372036854775807 - 1") == "-9223372036854775808 0"
+        // The side that doesn't count isn't worked out.
+        assert worked("1 | 1 / 0") == "1 0" && worked("0 & 1 / 0") == "0 1" && worked("0 | 1 / 0") == "refused" && worked("1 | a : [") == "1 0"
+        assert (try evaluated([])) is .Err(_)
+    }
+}
+
+test "expr: the status says whether something came out" {
+    provide { Sys } {
+        for (line, want) in [("0", "0 1"), ("-0", "0 1"), ("00", "0 1"), ("", "1"), ("1", "1 0"), ("5 - 5", "0 1"), ("0 | 0", "0 1"), ("-", "- 0")] { assert worked(line).trim() == want }
+        let deep = std.text.join([if k < 600 { "(" } else if k == 600 { "1" } else { ")" } for k in 0u64..1_201], " ")
+        assert worked(deep) == "refused" && worked(deep[1_000..1_401]) == "1 0"
+    }
+}
+
+test "BLAKE2b as in RFC 7693 and in the vectors of its authors" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert one_sum("abc", .Blake2b) == "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+        assert one_sum("", .Blake2b) == "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+        assert one_sum("The quick brown fox jumps over the lazy dog", .Blake2b) == "a8add4bdddfd93e4877d2746e62817b116364a1fa7bc148d95090bc7333b3673f82401cf7aa2e4cb1ecd90296e3f14cb5413f8ed77be73045b13914cdcd6a918"
+    }
+    // Appendix E of the RFC: texts of these sizes, in sums of these sizes, with and without a key, all in one sum.
+    let all = std.crypto.Blake2b.new_with_len(32)?
+    for size in [20u64, 32, 48, 64] { for n in [0u64, 3, 128, 129, 255, 1_024] {
+        let text = sequence(n, n)
+        all.update(std.crypto.blake2b(text.view_of(), size)?)
+        all.update(std.crypto.blake2b_keyed(sequence(size, size).view_of(), text.view_of(), size)?)
+    } }
+    let sum = std.bytes.Bytes.zeroed(32)
+    all.finish_into(mut sum.slice_mut(0, 32))
+    assert std.enc.hex_str(sum.view_of()) == "c23a7800d98123bd10f506c61e29da5603d763b8bbad2e737f5e765a7bccd475"
+}
+
+/// The bytes that the RFC makes its texts of.
+@overflow(wrap)
+priv fn sequence(n: u64, seed: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let (a, b): (u32, u32) = (0xdead_4bad * seed.to_u32(), 1)
+    for _i in 0..n {
+        let t = a + b
+        a = b
+        b = t
+        out.push_byte((t >> 24 & 0xff).to_u8())
+    }
+    out
+}
+
+test "b2sum marks names that would break a line" {
+    assert escaped("plain") is .None && escaped("a\nb\\c\r") is .Some(x) && show(x.view_of()) == "a\\nb\\\\c\\r"
+}
+
+test "paths from one folder to another" {
+    for (path, start, want) in [("/a/b", "/a", "b"), ("/a", "/a/b", ".."), ("/a", "/a", "."), ("/", "/a/b", "../.."), ("/a", "/", "a"), ("/", "/", "."), ("/ab", "/a", "../ab"), ("/a/x/y", "/a/z", "../x/y"), ("/a/bc", "/a/b", "../bc")] { assert show(relative(path, start).view_of()) == want }
+    for (path, base, want) in [("/a/b", "/a", true), ("/a", "/a", true), ("/ab", "/a", false), ("/a", "/", true), ("/", "/a", false), ("/", "/", true)] { assert is_below(path, base) == want }
+}
+
+/// A folder with `d/x`, `d/sub/y`, `d/sub/deep`, the file `f`, and the links `ld` to `d`, `lx` to `d/x` and `dead`.
+priv fn scene(base: str) needs { Sys, std.os.Libc, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.make_dir_all("${base}/d/sub/deep")?
+    for name in ["d/x", "d/sub/y", "f"] { std.sys.write_text("${base}/${name}", name)? }
+    for (to, name) in [("d", "ld"), ("d/x", "lx"), ("nowhere", "dead")] { let _ = Sys.sys_symlink(c_text(to).view_of(), HERE, c_text("${base}/${name}").view_of())? }
+}
+
+test "realpath: links, what is missing, and paths from elsewhere" {
+    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("core")?
+        defer temp.close_quiet()
+        let b = show((real(temp.path()) ?? own("")).view_of())
+        scene(b)?
+        for (words, want) in [
+            (["-P", "${b}/ld/x"], "${b}/d/x|0"), (["-s", "${b}/ld/x"], "${b}/ld/x|0"), (["-L", "${b}/ld/../f"], "${b}/f|0"), (["-L", "${b}/ld"], "${b}/d|0"), (["-sP", "${b}/ld"], "${b}/d|0"), (["-Ps", "${b}/ld"], "${b}/ld|0"), (["-Ls", "${b}/ld"], "${b}/ld|0"),
+            (["-e", "${b}/lx"], "${b}/d/x|0"), (["-qe", "${b}/no"], "1"), (["-qe", "${b}/f/"], "1"), (["-qem", "${b}/no"], "${b}/no|0"), (["-qme", "${b}/no"], "1"), (["-s", "${b}/dead"], "${b}/dead|0"), (["-qes", "${b}/dead"], "1"), (["-mL", "${b}/ld/no/../q"], "${b}/d/q|0"), (["-z", "${b}/f"], "${b}/f|0"),
+        ] { assert ran(["realpath", words[0].clone(), words[1].clone()])? == want }
+        for (options, path, want) in [
+            (["--relative-to=${b}/d", "-e"], "d/x", "x|0"), (["--relative-to=${b}/d/sub", "-e"], "f", "../../f|0"), (["--relative-to=${b}/d", "-e"], "d", ".|0"), (["--relative-to=${b}/d/x", "-P"], "d", "..|0"), (["--relative-to=${b}/no/q", "-m"], "d", "../../d|0"),
+            (["--relative-to=${b}/ld", "-s"], "d/x", "../d/x|0"), (["--relative-to=${b}/ld", "-P"], "d/x", "x|0"), (["--relative-base=${b}/d", "-P"], "lx", "x|0"), (["--relative-base=${b}/d", "-P"], "f", "${b}/f|0"),
+            (["--relative-base=${b}", "--relative-to=${b}/d"], "f", "../f|0"), (["--relative-base=${b}/d", "--relative-to=${b}"], "d/x", "${b}/d/x|0"), (["--relative-base=${b}", "--relative-to=${b}/d"], "..", "${dirname(b)}|0"),
+        ] { assert ran(["realpath", options[0].clone(), options[1].clone(), "${b}/${path}"])? == want }
+        // Without a folder to start from there is no answer at all.
+        assert ran(["realpath", "-e", "--relative-to=${b}/f", "${b}/d"])? == "1" && ran(["realpath", "--relative-to=${b}/no", "${b}/d"])? == "1" && ran(["realpath", "--relative-base=", "${b}/d"])? == "1"
+    }
+}
+
+test "du counts a file with two names once" {
+    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("core")?
+        defer temp.close_quiet()
+        let b = temp.path().clone()
+        scene(b)?
+        std.sys.write_text("${b}/d/sub/big", "x".repeat(100_000))?
+        let one = blocks_in(ran(["du", "-s", "${b}/d"])?)
+        assert one >= 196
+        let _ = Sys.sys_link(HERE, c_text("${b}/d/sub/big").view_of(), HERE, c_text("${b}/d/again").view_of(), 0)?
+        assert blocks_in(ran(["du", "-s", "${b}/d"])?) == one
+        // The second name has nothing left to say, a copy has.
+        let twice = ran(["du", "${b}/d/again", "${b}/d/sub/big"])?
+        assert twice.contains("again|0") && !twice.contains("big")
+        std.sys.write_text("${b}/d/copy", "x".repeat(100_000))?
+        assert blocks_in(ran(["du", "-s", "${b}/d"])?) >= one + 196
+        // Folders come after what is in them, down to a depth; links are not followed.
+        let paths = ran(["du", "-0P", "${b}/d"])?.split("|")
+        assert paths.len() == 4 && paths[0].ends_with("/d/sub/deep") && paths[1].ends_with("/d/sub") && paths[2].ends_with("/d")
+        assert ran(["du", "-d", "1", "${b}/d"])?.split("|").len() == 3 && ran(["du", "--max-depth=0", "${b}/d"])?.split("|").len() == 2 && blocks_in(ran(["du", "${b}/ld"])?) < 8
+        assert blocks_in(ran(["du", "-sk", "${b}/d"])?) == (blocks_in(ran(["du", "-s", "${b}/d"])?) + 1) / 2
+        assert (try ran(["du", "-s", "-d", "1", b.clone()])) is .Err(_) && (try ran(["du", "-d", "x", b.clone()])) is .Err(_)
+    }
+}
+
+priv fn blocks_in(line: str) -> u64 { std.num.parse_u64(line.split("\t")[0]) ?? 0 }
+
+test "rmdir -p goes up as far as folders are empty" {
+    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("core")?
+        defer temp.close_quiet()
+        let b = temp.path().clone()
+        std.sys.Fs.make_dir_all("${b}/a/b/c")?
+        std.sys.write_text("${b}/keep", "")?
+        assert ran(["rmdir", "${b}/a"])? == "1" && ran(["rmdir", "--ignore-fail-on-non-empty", "${b}/a"])? == "0" && std.sys.Fs.exists("${b}/a/b/c")?
+        assert ran(["rmdir", "--ignore-fail-on-non-empty", "${b}/keep"])? == "1" && ran(["rmdir", "--ignore-fail-on-non-empty", "${b}/no"])? == "1"
+        assert ran(["rmdir", "-p", "--ignore-fail-on-non-empty", "${b}/a/b//c/"])? == "0" && !std.sys.Fs.exists("${b}/a")? && std.sys.Fs.exists(b)?
+        std.sys.Fs.make_dir_all("${b}/a/b")?
+        assert ran(["rmdir", "-p", "${b}/a/b"])? == "1" && !std.sys.Fs.exists("${b}/a")?
+    }
+}
+
+test "chown reads names and numbers, and refuses what is unclear" {
+    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks.Deterministic } {
+        assert read_owner("root")? == (0u32, SAME_ID) && read_owner("0:0")? == (0u32, 0u32) && read_owner(":0")? == (SAME_ID, 0u32) && read_owner("12345:4294967294")? == (12_345u32, 4_294_967_294u32)
+        for bad in ["", ":", "root:", "no such user", ":no such group", "4294967295", "-1", "+0", "root:0:0", "99999999999999999999"] { assert (try read_owner(bad)) is .Err(_) }
+        let temp = std.r#test.TempDir.with_prefix("core")?
+        defer temp.close_quiet()
+        let b = temp.path().clone()
+        scene(b)?
+        // Who owns it already may say so.
+        let s = look(HERE, "${b}/f", 0)
+        assert ran(["chown", "-R", "${s.user}:${s.group}", b.clone()])? == "0" && ran(["chown", "${s.user}", "${b}/lx"])? == "0"
+        assert ran(["chown", "${s.user}", "${b}/dead"])? == "1" && ran(["chown", "-h", "${s.user}", "${b}/dead"])? == "0" && ran(["chown", "${s.user}", "${b}/no"])? == "1"
+    }
+}
+
+test "what the system says about itself and its users" {
+    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks.Deterministic } {
+        let system = if std.os.linux() { "Linux" } else { "Darwin" }
+        assert ran(["uname"])? == "${system}|0" && ran(["uname", "-s"])? == "${system}|0" && ran(["uname", "-ms"])?.starts_with("${system} ") && ran(["uname", "-a"])?.starts_with("${system} ")
+        assert ran(["id", "-u", "root"])? == "0|0" && ran(["id", "-un", "0"])? == "root|0" && ran(["id", "-g", "root"])? == "0|0" && ran(["id", "root"])?.starts_with("uid=0(root) gid=0(") && ran(["id", "no such user"])? == "1"
+        assert ran(["id", "-u"])? == "${Sys.sys_geteuid()}|0" && ran(["id", "-G"])?.starts_with("${Sys.sys_getgid()}")
+        let all = std.num.parse_u64(ran(["nproc", "--all"])?.split("|")[0])?
+        assert all >= 1 && all >= std.os.cpu_count()
+        for bad in [["id", "-n"], ["id", "-ug"], ["uname", "-o"], ["uname", "x"], ["nproc", "x"], ["pwd", "x"], ["printenv", "-x"]] { assert (try ran(bad)) is .Err(_) }
+    }
+}
+
+test "processors in the lists of Linux, and threads for OpenMP" {
+    for (text, want) in [("0-19\n", 20u64), ("0\n", 1u64), ("0,2-5", 5u64), ("", 0u64), ("x", 0u64), ("3-1", 0u64)] { assert count_processors(text) == want }
+    for (text, want) in [("4", 4u64), (" 4,2", 4u64), ("0", 0u64), ("", 0u64), ("x", 0u64), ("-1", 0u64)] { assert read_threads(text) == want }
+}
+
+test "pwd trusts the shell only where it is right" {
+    for path in ["/", "/a/b", "/a/..b/.c"] { assert is_plain(path) }
+    for path in ["", "a", "/a/./b", "/a/..", "/."] { assert !is_plain(path) }
+    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks.Deterministic } { assert ran(["pwd", "-P"])? == "${show((real(".") ?? own("")).view_of())}|0" }
+}
+
+test "printenv prints values, and says when one is missing" {
+    provide { std.sys.Host, std.os.Libc, Sys, std.tasks.Tasks.Deterministic } {
+        let path = std.os.env("PATH")?
+        assert ran(["printenv", "PATH"])? == "${path}|0" && ran(["printenv", "-0", "PATH", "NO_SUCH_NAME", "PATH"])? == "${path}|${path}|1" && ran(["printenv", "PATH=${path}"])? == "1"
+    }
+}

@@ -2,7 +2,8 @@
 ///
 /// Programs of the same name are one line. `procs node` shows each process of that name, `procs 4711` the process
 /// of that number with its command line, `procs :3000` who listens there, with the same, and `procs :` every port.
-/// `procs -f PATTERN` looks for a pattern in names and command lines, as `pgrep -f` does. It only reads.
+/// `procs -f PATTERN` looks for a pattern in names and command lines, as `pgrep -f` does. `-k` sends a signal to what
+/// it finds, or to process numbers. `--uptime` and `--mem` are about the whole machine. Without `-k` it only reads.
 namespace procs
 
 @derive(cli.Command)
@@ -17,11 +18,21 @@ pub struct Args {
     find: Option<str>,
     @cli.Command(short: "x", help: "With -f: the pattern has to be all of the name or of the command line", require: "find")
     exact: bool,
-    @cli.Command(short: "A", help: "With -f: leave out the shells and programs that started this one", require: "find")
+    @cli.Command(short: "A", help: "With -f: leave out the shells and programs that started this one. -k always does", require: "find")
     exclude_ancestors: bool,
     @cli.Command(short: "q", help: "With -f: print nothing. The status tells: 0 found, 1 not", require: "find")
     quiet: bool,
-    @cli.Command(positional: true, help: "Part of a name, a process number, :PORT, or : for all ports")
+    @cli.Command(short: "k", help: "Send a signal to the processes with these numbers, or to all that -f finds", conflicts: "cpu lines ppid")
+    kill: bool,
+    @cli.Command(short: "s", help: "With -k: TERM, KILL, INT, HUP, QUIT, USR1, USR2, STOP, CONT or a number, instead of TERM", value_name: "SIG", require: "kill")
+    signal: Option<str>,
+    @cli.Command(help: "With -k: only tell which processes would get the signal", require: "kill")
+    dry_run: bool,
+    @cli.Command(help: "How long the system has been up, its load, and how many processes there are", conflicts: "cpu lines ppid find kill words mem")
+    uptime: bool,
+    @cli.Command(alias: "free", help: "Memory and swap of the whole machine", conflicts: "cpu lines ppid find kill words")
+    mem: bool,
+    @cli.Command(positional: true, help: "Part of a name, a process number, :PORT, or : for all ports. With -k: process numbers")
     words: Vec<str>,
 }
 
@@ -33,6 +44,8 @@ extern service Kernel {
     fn socket(pid: i32, fd: i32, flavor: i32, mut into: [u8]) -> i32 = "proc_pidfdinfo";
     fn path(pid: i32, mut into: [u8]) -> i32 = "proc_pidpath";
     fn control(@ptr name: [i32], names: u32, @ptr mut into: [u8], @ptr mut size: [u64], @ptr set: Option<[u8]>, set_size: u64) -> i32 = "sysctl";
+    fn host() -> u32 = "mach_host_self";
+    fn statistics(host: u32, flavor: i32, @ptr mut into: [u8], @ptr mut words: [u32]) -> i32 = "host_statistics64";
 }
 
 pub struct Process {
@@ -327,9 +340,45 @@ pub fn pick(all: Vec<Process>, commands: Vec<Vec<str>>, without: Vec<u64>, m: re
     out
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+/// Prints what was signaled. The status is 0 only if every signal went out.
+priv fn finish(done: (str, bool), quiet: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !quiet { let _ = std.sys.Stdio.write_out_or_broken_pipe(done.0)? }
+    if done.1 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     try {
-        let args = cli.parse_versioned<Args>("procs", "procs 0.3.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("procs", "procs 0.4.0", std.os.args())?
+        if args.uptime || args.mem {
+            let text = ""
+            if std.os.target() is .Linux { provide { Files, std.os.Libc } {
+                if args.uptime { if linux_uptime() is .Some(u) { text = render_uptime(u, true) } } else if linux_memory() is .Some(m) { text = render_memory(m) }
+            } }
+            if std.os.target() is .MacOs { provide { Kernel } {
+                if args.uptime { if mac_uptime((std.sys.Clock.wall().ns / 1_000_000_000).to_u64()) is .Some(u) { text = render_uptime(u, false) } } else if mac_memory() is .Some(m) { text = render_memory(m) }
+            } }
+            if text == "" {
+                std.sys.Stdio.eprintln("procs: the system doesn't tell")
+                return 1
+            }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+            return 0
+        }
+        let .Some(signal) = read_signal(args.signal ?? "TERM", std.os.linux()) else {
+            std.sys.Stdio.eprintln("procs: ${args.signal ?? ""} is no signal")
+            return 2
+        }
+        if args.kill && args.find.is_none() {
+            if args.words.is_empty() {
+                std.sys.Stdio.eprintln("procs: -k needs process numbers or -f PATTERN")
+                return 2
+            }
+            let targets = read_targets(args.words, std.sys.Process.pid().to_u64())?
+            let words: Vec<Vec<str>> = []
+            if std.os.target() is .Linux { provide { Files } { words = linux_commands(targets) } }
+            if std.os.target() is .MacOs { provide { Kernel } { words = mac_commands(targets) } }
+            return provide { Signals } { finish(signal_all([(targets[i], one_line(words[i])) for i in 0..targets.len()], signal, args.dry_run), false)? }
+        }
         if args.words.len() > 1 {
             std.sys.Stdio.eprintln("procs: one word: part of a name, a process number, :PORT, or :")
             return 2
@@ -350,6 +399,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
         }
         // A broken pattern is told before any work.
         let pattern: Option<regex.Matcher> = if args.find is .Some(f) { .Some(regex.Matcher.compile(f, regex.CompileOptions { unicode: true, budget: .Runtime, longest: true })?) } else { .None }
+        if pattern is .Some(m) {
+            // `x*` or an empty pattern is found in every text there is.
+            if args.kill && fits(m, "", args.exact) {
+                std.sys.Stdio.eprintln("procs: that pattern fits an empty text too, so -k would signal every process")
+                return 2
+            }
+        }
         let all: Vec<Process> = []
         let ports: Vec<Listener> = []
         let hidden: u64 = 0
@@ -375,20 +431,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
         }
         if pattern is .Some(m) {
             let me = std.sys.Process.pid().to_u64()
-            // This process has the pattern in its own command line.
-            let without: Vec<u64> = [me]
+            let above: Vec<u64> = []
             let words: Vec<Vec<str>> = []
             let pids = [p.pid for p in all]
             if std.os.target() is .Linux { provide { Files } {
                 words = linux_commands(pids)
-                if args.exclude_ancestors { without.append_move(linux_above(me)) }
+                if args.exclude_ancestors || args.kill { above = linux_above(me) }
             } }
             if std.os.target() is .MacOs { provide { Kernel } {
                 words = mac_commands(pids)
-                if args.exclude_ancestors { without.append_move(mac_above(me)) }
+                if args.exclude_ancestors || args.kill { above = mac_above(me) }
             } }
-            let found = pick(all, words, without, m, args.exact)
+            let found = pick(all, words, spared(me, above, args), m, args.exact)
             if found.is_empty() { return 1 }
+            if args.kill { return provide { Signals } { finish(signal_all([(f.0.pid, f.1.clone()) for f in found], signal, args.dry_run), args.quiet)? } }
             if !args.quiet { let _ = std.sys.Stdio.write_out_or_broken_pipe(render_rows(move found, "COMMAND", args))? }
             return 0
         }
@@ -418,6 +474,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
         std.sys.IoError { .. } => 1
         regex.Refused { why, .. } => {
             std.sys.Stdio.eprintln("procs: the pattern: ${why}")
+            2
+        }
+        NoTarget { why } => {
+            std.sys.Stdio.eprintln("procs: ${why}. Nothing was signaled")
             2
         }
         u => cli.report(u),

@@ -1,0 +1,163 @@
+/// The request itself, by the system's libcurl.
+namespace fetch
+
+/// Addresses in C's memory are plain numbers here: of the transfer, a list of headers, a `FILE`.
+/// libcurl copies every text it is given, so none has to outlive its call.
+pub extern service Curl {
+    fn start() -> u64 = "curl_easy_init";
+    fn finish(transfer: u64) = "curl_easy_cleanup";
+    fn perform(transfer: u64) -> i32 = "curl_easy_perform";
+    fn set(transfer: u64, option: i32, ...value: i64) -> i32 = "curl_easy_setopt";
+    fn set_text(transfer: u64, option: i32, ...@ptr value: [u8]) -> i32 = "curl_easy_setopt";
+    fn set_address(transfer: u64, option: i32, ...value: u64) -> i32 = "curl_easy_setopt";
+    fn ask(transfer: u64, what: i32, ...mut value: i64) -> i32 = "curl_easy_getinfo";
+    fn append(list: u64, @ptr line: [u8]) -> u64 = "curl_slist_append";
+    fn free_list(list: u64) = "curl_slist_free_all";
+
+    fn stream(fd: i32, @ptr mode: [u8]) -> u64 = "fdopen";
+    fn flush(stream: u64) -> i32 = "fflush";
+    fn allocate(count: u64, size: u64) -> u64 = "calloc";
+    fn free(address: u64) = "free";
+    fn copy(@ptr mut into: [u8], from: u64, n: u64) -> u64 = "memmove";
+    fn poll(@ptr mut fds: [i32], count: u64, wait: i32) -> i32 = "poll";
+    fn on_signal(signal: i32, what: u64) -> u64 = "signal";
+}
+
+// The numbers are from curl/curl.h and never change. Those from 10000 on take an address, those from 30000 on 64 bits.
+const WRITE_DATA: i32 = 10_001
+const URL: i32 = 10_002
+const ERROR_BUFFER: i32 = 10_010
+const USER_AGENT: i32 = 10_018
+const HTTP_HEADER: i32 = 10_023
+const CUSTOM_REQUEST: i32 = 10_036
+const HEADER: i32 = 42
+const NO_BODY: i32 = 44
+const FAIL_ON_ERROR: i32 = 45
+const FOLLOW_LOCATION: i32 = 52
+const VERIFY_PEER: i32 = 64
+const MAX_REDIRECTS: i32 = 68
+const VERIFY_HOST: i32 = 81
+const ACCEPT_ENCODING: i32 = 10_102
+const POST_FIELD_SIZE: i32 = 30_120
+const TIMEOUT_MS: i32 = 155
+const COPY_POST_FIELDS: i32 = 10_165
+const PROTOCOLS: i32 = 181
+const REDIRECT_PROTOCOLS: i32 = 182
+const RESPONSE_CODE: i32 = 0x20_0002
+
+const HTTP: i64 = 1
+const HTTPS: i64 = 2
+
+const UNSUPPORTED_PROTOCOL: i32 = 1
+const WRITE_ERROR: i32 = 23
+const ERROR_SIZE: u64 = 256
+
+const IGNORE: u64 = 1
+
+/// Sends the request and puts the reply where it belongs.
+pub fn run(r: Request, output: str) needs { Curl, std.sys.Fs, std.os.Libc } fails { Refused, Quiet, std.sys.IoError } {
+    // A reader that leaves early is then an error to end with, as in curl, whoever writes at that moment.
+    let _ = Curl.on_signal(std.os.SIGPIPE, IGNORE)
+    if output == "-" { return checked(transfer(r, 1)?, "")? }
+    // A link stays a link, and what it leads to is replaced.
+    let path = std.sys.Fs.resolve(output)?
+    let old: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { kind, path: p } => if kind is .NotFound { .None } else { fail std.sys.IoError { kind, path: p.clone() } } }
+    if old is .Some(s) {
+        if s.kind is .Dir { fail Refused { why: "${output} is a folder", status: 1 } }
+        // A device such as /dev/null is written to. Replacing it would remove it.
+        if !(s.kind is .File) {
+            let fd = std.sys.Fs.open(path, .WriteOnly)?
+            defer std.sys.Fs.close_quiet(move fd)
+            return checked(transfer(r, fd.borrow().raw_fd())?, "")?
+        }
+    }
+    let file = std.sys.AtomicFile.create(path, 0o666)?
+    try { fill(r, file.borrow_fd().raw_fd(), old, output)? } catch {
+        e => {
+            file.abort()
+            fail e
+        }
+    }
+    file.commit()?
+}
+
+/// Writes the reply to the new file that is to take the place of the old one, if there is one.
+priv fn fill(r: Request, fd: i32, old: Option<std.sys.Stat>, output: str) needs { Curl, std.os.Libc } fails { Refused, Quiet } {
+    if old is .Some(s) { std.os.fchmod(fd, s.mode.to_u32() & 0o777) catch { std.os.Errno { .. } => { fail Refused { why: "cannot give the new ${output} the permissions of the old", status: 1 } } } }
+    checked(transfer(r, fd)?, if old is .Some(_) { ". ${output} is as it was" } else { ". ${output} wasn't written" })?
+}
+
+/// Fails for a status that means there is no answer to what was asked.
+pub fn checked(status: i64, but: str) fails { Refused } { if status >= 400 { fail Refused { why: "the server answered ${status}${but}", status: 1 } } }
+
+/// Writes the reply to an open file as it comes. Returns the status of the last answer.
+priv fn transfer(r: Request, fd: i32) -> i64 needs { Curl } fails { Refused, Quiet } {
+    let t = Curl.start()
+    let out = Curl.stream(fd, "w\0")
+    let error = Curl.allocate(ERROR_SIZE, 1)
+    if t == 0 || out == 0 || error == 0 { fail Refused { why: "libcurl doesn't start", status: 1 } }
+    let headers: u64 = 0
+    defer {
+        Curl.finish(t)
+        Curl.free_list(headers)
+        Curl.free(error)
+    }
+    let good = Curl.set_address(t, ERROR_BUFFER, error) == 0
+    good = good && Curl.set_address(t, WRITE_DATA, out) == 0
+    good = good && Curl.set_text(t, URL, "${r.url}\0") == 0
+    good = good && Curl.set(t, PROTOCOLS, HTTP | HTTPS) == 0
+    good = good && Curl.set(t, REDIRECT_PROTOCOLS, if is_https(r.url) { HTTPS } else { HTTP | HTTPS }) == 0
+    good = good && Curl.set(t, FOLLOW_LOCATION, if r.follow { 1 } else { 0 }) == 0
+    good = good && Curl.set(t, MAX_REDIRECTS, 10) == 0
+    good = good && Curl.set(t, HEADER, if r.include { 1 } else { 0 }) == 0
+    good = good && Curl.set(t, FAIL_ON_ERROR, if r.fail_early { 1 } else { 0 }) == 0
+    good = good && Curl.set(t, TIMEOUT_MS, r.limit) == 0
+    // libcurl checks both by itself. 2 is the strict way to compare the server's name.
+    good = good && Curl.set(t, VERIFY_PEER, if r.insecure { 0 } else { 1 }) == 0
+    good = good && Curl.set(t, VERIFY_HOST, if r.insecure { 0 } else { 2 }) == 0
+    good = good && Curl.set_text(t, USER_AGENT, "fetch/0.2.0\0") == 0
+    // Nothing between the quotes stands for all that libcurl can unpack.
+    if r.compressed { good = good && Curl.set_text(t, ACCEPT_ENCODING, "\0") == 0 }
+    if r.body is .Some(b) {
+        good = good && Curl.set(t, POST_FIELD_SIZE, b.len().to_i64()) == 0
+        good = good && Curl.set_text(t, COPY_POST_FIELDS, if b.is_empty() { "\0" } else { b.view_of() }) == 0
+    }
+    if r.head { good = good && Curl.set(t, NO_BODY, 1) == 0 }
+    if r.method is .Some(m) { good = good && Curl.set_text(t, CUSTOM_REQUEST, "${m}\0") == 0 }
+    for h in r.headers {
+        let longer = Curl.append(headers, "${h}\0")
+        good = good && longer != 0
+        if longer != 0 { headers = longer }
+    }
+    if headers != 0 { good = good && Curl.set_address(t, HTTP_HEADER, headers) == 0 }
+    // An option that isn't taken could be the one that checks certificates.
+    if !good { fail Refused { why: "this libcurl doesn't know an option that fetch needs", status: 1 } }
+
+    let code = Curl.perform(t)
+    let flushed = Curl.flush(out) == 0
+    if code == WRITE_ERROR || (code == 0 && !flushed) {
+        if reader_left(fd) { fail Quiet { status: WRITE_ERROR.to_u8() } }
+        fail Refused { why: "cannot write all of the reply", status: WRITE_ERROR.to_u8() }
+    }
+    if code == UNSUPPORTED_PROTOCOL { fail Refused { why: "a redirect leads away from ${if is_https(r.url) { "https" } else { "the web" }}, and isn't followed", status: 1 } }
+    if code != 0 { fail Refused { why: "${told(error)} (curl's error ${code})", status: code.to_u8() } }
+    let status: i64 = 0
+    let _ = Curl.ask(t, RESPONSE_CODE, mut status)
+    status
+}
+
+/// What libcurl wrote about the error.
+priv fn told(error: u64) -> str needs { Curl } {
+    let text: [u8; 256] = [0; 256]
+    let _ = Curl.copy(mut text, error, ERROR_SIZE)
+    let why = std.text.from_utf8_lossy(text[0..std.bytes.find_byte(text, 0, ERROR_SIZE, 0)])
+    if why == "" { "no reply" } else { why }
+}
+
+/// Whether the program behind the pipe has ended, as `head` does once it has enough.
+priv fn reader_left(fd: i32) -> bool needs { Curl } {
+    // The second number holds what to look for in its lower half and what was found in the upper: 4 room to write,
+    // 8 error, 16 hung up. Only who asks for room is told on macOS that the reader hung up.
+    let one: [i32; 2] = [fd, 4]
+    Curl.poll(mut one, 1, 0) > 0 && (one[1] >> 16) & 24 != 0
+}

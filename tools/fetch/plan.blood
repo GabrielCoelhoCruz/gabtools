@@ -1,0 +1,106 @@
+/// Works out from the options what to ask for, before anything is sent.
+namespace fetch
+
+/// The status for a call that makes no sense.
+pub const USAGE: u8 = 2
+
+/// Why it didn't work, and the status to end with.
+pub struct Refused { why: str, status: u8 }
+
+/// An end with nothing to say, because nobody reads any more.
+@derive(Copy)
+pub struct Quiet { status: u8 }
+
+pub struct Request {
+    url: str
+    /// What to call the request, if libcurl wouldn't by itself.
+    method: Option<str>
+    head: bool
+    include: bool
+    headers: Vec<str>
+    body: Option<std.bytes.Bytes>
+    follow: bool
+    fail_early: bool
+    insecure: bool
+    compressed: bool
+    /// In milliseconds. 0 is no limit.
+    limit: i64
+}
+
+priv fn wrong(why: str) -> Refused { Refused { why: why.clone(), status: USAGE } }
+
+pub fn plan(a: Args) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+    if a.urls.len() != 1 { fail wrong("name one http:// or https:// address") }
+    let url = a.urls[0].clone()
+    if !is_web(url) { fail wrong("${url} doesn't start with http:// or https://") }
+    if a.request is .Some(m) { if !is_method(m) { fail wrong("-X takes GET, HEAD, POST, PUT, DELETE or PATCH, not ${m}") } }
+    for h in a.header { if !is_header(h) { fail wrong("'${h}' is no header. It looks like 'Name: value'") } }
+    // To libcurl, HEAD is a request without a body to wait for. Only naming it would wait for one forever.
+    let head = a.head || (a.request ?? "") == "HEAD"
+    let sends = !a.data.is_empty() || !a.data_raw.is_empty()
+    if head && sends { fail wrong("HEAD sends no data") }
+    let limit = if a.max_time is .Some(t) { milliseconds(t)? } else { 0 }
+    let method: Option<str> = if a.request == .Some("HEAD") { .None } else { a.request.clone() }
+    Request {
+        url
+        method
+        head
+        include: a.include || head
+        headers: a.header.clone()
+        body: if sends { .Some(body(a)?) } else { .None }
+        // A redirect can lead to another server. What was given for the first one goes there only if -L says so.
+        follow: a.location || (!sends && a.header.is_empty() && a.request.is_none())
+        fail_early: a.fail
+        insecure: a.insecure
+        compressed: a.compressed
+        limit
+    }
+}
+
+priv fn is_method(m: str) -> bool { m == "GET" || m == "HEAD" || m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" }
+
+pub fn is_https(url: str) -> bool { url.len() > 8 && std.text.lower(url[0..url.floor_char_boundary(8)]) == "https://" }
+
+priv fn is_web(url: str) -> bool { is_https(url) || (url.len() > 7 && std.text.lower(url[0..url.floor_char_boundary(7)]) == "http://") }
+
+/// `Name: value`, or as in curl `Name:` to leave out one that libcurl sends, and `Name;` for one without a value.
+/// A line break would smuggle in another header.
+pub fn is_header(line: str) -> bool {
+    let n: u64 = 0
+    while n < line.len() && is_name(line.byte(n)) { n += 1 }
+    if n == 0 || n == line.len() { return false }
+    for i in n..line.len() { if (line.byte(i) < ' ' && line.byte(i) != '\t') || line.byte(i) == 127 { return false } }
+    line.byte(n) == ':' || (line.byte(n) == ';' && n + 1 == line.len())
+}
+
+/// What the name of a header is made of, by RFC 9110.
+priv fn is_name(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || std.bytes.find_byte("!#$%&'*+-.^_`|~", 0, 15, b) < 15 }
+
+/// Seconds, with a fraction if need be. Anything above 0 is at least a millisecond, since 0 means no limit.
+pub fn milliseconds(text: str) -> i64 fails { Refused } {
+    let s = std.num.parse_f64(text) catch { std.Malformed { .. } => -1.0 }
+    if !(s >= 0.0 && s <= 10_000_000.0) { fail wrong("-m takes seconds, such as 10 or 0.5, not ${text}") }
+    let ms = (s * 1000.0).to_i64()
+    if ms == 0 && s > 0.0 { 1 } else { ms }
+}
+
+/// What to send. As curl does, `-d @FILE` leaves out line breaks and zero bytes.
+priv fn body(a: Args) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..a.data_raw.len() {
+        if i > 0 { out.push_byte('&') }
+        out.push_str(a.data_raw[i])
+    }
+    for i in 0..a.data.len() {
+        if i > 0 { out.push_byte('&') }
+        let d = a.data[i]
+        if !d.starts_with("@") {
+            out.push_str(d)
+            continue
+        }
+        let file = std.bytes.Bytes.new()
+        if d == "@-" { while std.sys.Stdio.read_in(mut file)? > 0 {} } else { std.sys.Fs.read_into(d[1..d.len()].clone(), mut file)? }
+        for b in file.view_of() { if b != '\r' && b != '\n' && b != 0 { out.push_byte(b) } }
+    }
+    out
+}

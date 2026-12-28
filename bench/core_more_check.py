@@ -4,7 +4,7 @@
 core_more_check.py [CALLS] [SEED]. PART=0/4 to PART=3/4 share one run among four processes. Everything happens in a temporary folder. Where core refuses on purpose, it has to
 fail and leave every file as it was; the system's tool isn't run then. On Linux only what both systems share is compared.
 """
-import os, random, shutil, stat, subprocess, sys, tempfile, time
+import grp, hashlib, os, pwd, random, shutil, stat, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -12,6 +12,7 @@ CORE = str(Path(os.environ.get('CORE') or Path(__file__).resolve().parent.parent
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 700
 r = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
 MAC = sys.platform == 'darwin'
+CHOWN = shutil.which('chown', path='/usr/sbin:/usr/bin:/bin')
 PART, PARTS_IN_ALL = map(int, os.environ.get('PART', '0/1').split('/'))
 T = Path(tempfile.mkdtemp(prefix='core-more-')).resolve()
 ENV = {'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'TZ': 'America/Sao_Paulo', 'HOME': str(T/'home'), 'TMPDIR': str(T/'tmp')}
@@ -300,9 +301,123 @@ for _ in range(N):
 if MAC: beside(['xargs', 'sh', '-c', 'echo $#'], X, data=' '.join(map(str, range(12_345))).encode())
 beside(['xargs', '-n', '400', 'echo'], X, data=(b'w' * 90 + b' ') * 3000)
 # What the new ones don't know, they refuse.
-for a in [['realpath', '-e', 'a'], ['realpath', '--relative-to=.', 'a'], ['which'], ['which', '-x', 'ls'], ['cmp', 'a'], ['cmp', '-b', 'a', 'b'], ['cmp', '-n', '1', 'a', 'b'], ['cmp', 'a', 'b', '1'], ['cksum', '-o', '1', 'a'], ['cksum', '-a', 'sha256', 'a'], ['od', '-t', 'f4', 'a'], ['od', '-t', 'x1', '-c', 'a'], ['od', '-t', 'x1z', 'a'], ['od', '-A', 'q', 'a'], ['od', '-N', '0', 'a'], ['od', '-N', '070', 'a'], ['od', '-N', '1k', 'a'], ['od', '-j', '99', 'a'], ['od', '-w8', 'a'],
+for a in [['which'], ['which', '-x', 'ls'], ['cmp', 'a'], ['cmp', '-b', 'a', 'b'], ['cmp', '-n', '1', 'a', 'b'], ['cmp', 'a', 'b', '1'], ['cksum', '-o', '1', 'a'], ['cksum', '-a', 'sha256', 'a'], ['od', '-t', 'f4', 'a'], ['od', '-t', 'x1', '-c', 'a'], ['od', '-t', 'x1z', 'a'], ['od', '-A', 'q', 'a'], ['od', '-N', '0', 'a'], ['od', '-N', '070', 'a'], ['od', '-N', '1k', 'a'], ['od', '-j', '99', 'a'], ['od', '-w8', 'a'],
           ['stat'], ['stat', '-s', 'a'], ['stat', '-f', '%Q', 'a'], ['stat', '-f', '%', 'a'], ['stat', '-f', '%Sz', 'a'], ['stat', '-f', '%Sf', 'a'], ['stat', '-c', '%N', 'a'], ['stat', '-c', '%5s', 'a'], ['stat', '-c', '%', 'a'], ['stat', '-c', '%n', '-f', '%N', 'a'], ['stat', '-c', '%n', '-t', '%Y', 'a'], ['stat', '--printf', '%n', 'a'], ['ls', '-C'], ['ls', '-i'], ['ls', '-n'], ['ls', '--color'], ['ls', '-u'],
-          ['xargs', '-L', '1', 'rm'], ['xargs', '-t', 'rm'], ['xargs', '-d', ',', 'rm'], ['xargs', '-n', '0', 'rm'], ['xargs', '-n', 'x', 'rm'], ['xargs', '-I', '', 'rm'], ['xargs', '-I{}', '-n1', 'rm', '{}'], ['xargs', '-I{}', '{}'], ['xargs', '-P', '-1', 'rm'], ['df', '-i'], ['df', '-T', 'apfs'], ['df', '--total']]: refused(a)
+          ['xargs', '-L', '1', 'rm'], ['xargs', '-t', 'rm'], ['xargs', '-d', ',', 'rm'], ['xargs', '-n', '0', 'rm'], ['xargs', '-n', 'x', 'rm'], ['xargs', '-I', '', 'rm'], ['xargs', '-I{}', '-n1', 'rm', '{}'], ['xargs', '-I{}', '{}'], ['xargs', '-P', '-1', 'rm'], ['df', '-i'], ['df', '-T', 'apfs'], ['df', '--total'],
+          ['realpath', '-E', 'a'], ['realpath', '--relative-to'], ['realpath', '--relative-to=missing', 'a'], ['realpath', '-e', '--relative-to=a', 'd'], ['realpath', '--relative-base=', 'a'], ['realpath', '--zero=1', 'a'], ['pwd', '-x'], ['pwd', 'x'], ['uname', '-o'], ['uname', '-p'], ['uname', 'x'], ['id', '-n'], ['id', '-u', '-g'], ['id', '-r', '-u'], ['id', '-Z'], ['id', 'root', 'root'], ['id', ''],
+          ['nproc', '--ignore=1'], ['nproc', 'x'], ['printenv', '-u', 'A'], ['rmdir'], ['rmdir', '-v', 'none'], ['rmdir', ''], ['rmdir', '.'], ['rmdir', '-p', 'd/sub/deep'], ['rmdir', 'a'], ['rmdir', '--ignore-fail-on-non-empty', 'a'], ['du', '-a'], ['du', '-c'], ['du', '-L', 'd'], ['du', '-x'], ['du', '-s', '-d', '1'], ['du', '-d', '-1'], ['du', '-d', 'x'], ['du', '--apparent-size'],
+          ['chown'], ['chown', '0'], ['chown', '', 'a'], ['chown', ':', 'a'], ['chown', 'root:', 'a'], ['chown', 'no-such-user', 'a'], ['chown', ':no-such-group', 'a'], ['chown', '4294967295', 'a'], ['chown', '-v', '0', 'a'], ['chown', '-L', '-R', '0', 'd'], ['chown', '--reference=a', 'b'], ['b2sum', '-c', 'a'], ['b2sum', '-l', '256', 'a'], ['b2sum', '--tag', 'a'],
+          ['expr'], ['expr', 'index', '=', 'x'], ['expr', '1', '==', '1'], ['expr', '9223372036854775807', '+', '1'], ['expr', *['('] * 5000]]: refused(a)
+
+# realpath from one folder to another: Python knows the way, and GNU's says which paths get it.
+def beyond(path, base): return base != '/' and path != base and not path.startswith(base + '/')
+os.chdir(P)
+FROM = ['.', 'd', 'd/sub', 'ld', 'ld/sub/..', 'none', 'a', 'far', 'missing', 'missing/x', '/', '/tmp', 'out', str(P), str(P/'e')]
+for _ in range(N):
+    q = r.choice(['', '', '/', str(P) + '/']) + '/'.join(r.choice(PARTS) for _ in range(r.randrange(1, 6))) or '.'
+    o, way = r.choice([(['-m'], os.path.realpath), (['-ms'], os.path.abspath), (['-sm'], os.path.abspath), (['-mL'], lambda x: os.path.realpath(os.path.abspath(x))), (['-m', '-s', '-P'], os.path.realpath), (['-e', '-m'], os.path.realpath), (['-P', '--canonicalize-missing', '--logical'], lambda x: os.path.realpath(os.path.abspath(x)))])
+    whole = lambda x: '/' + way(x).lstrip('/')
+    to, base = r.choice([(1, 0), (1, 0), (0, 1), (1, 1)]); to, base = to and r.choice(FROM), base and r.choice(FROM)
+    start, top = whole(to or base), base and whole(base)
+    near = not (base and (beyond(start, top) or beyond(whole(q), top)))
+    paths([*o, *([f'--relative-to={to}'] if to else []), *([f'--relative-base={base}'] if base else [])], os.path.relpath(whole(q), start) if near else whole(q), q)
+    there = os.path.exists(q); paths([r.choice(['-e', '-P']) if there else '-e'], os.path.realpath(q) if there else '', q)
+    flat = '/' + os.path.abspath(q).lstrip('/'); paths(['-L'], os.path.realpath(flat) if os.path.lexists(q) and os.path.exists(flat) else '', q)
+    paths(['-es'], flat if os.path.lexists(q) and os.path.exists(flat) else '', q)
+os.chdir(here)
+p = go([CORE, 'realpath', '-z', '--relative-to', 'd', 'a', 'd/x'], b'', P); note('realpath', p.stdout == b'../a\0x\0' and p.returncode == 0, '-z', p)
+p = go([CORE, 'realpath', '-q', '--relative-to=d', 'missing', 'd/x'], b'', P); note('realpath', p.stdout == b'x\n' and p.returncode == 1 and not p.stderr, '-q goes on', p)
+if GREAL := shutil.which('grealpath') or (None if MAC else 'realpath'):
+    for o in [['-e'], ['-m'], ['-es'], ['-ms'], ['-eL'], ['-mL'], ['-P', '-s', '-e'], ['-s', '-P', '-m'], ['-e', '-z']]:
+        for f in [[], ['--relative-to=d'], ['--relative-to=ld'], ['--relative-to=d/x'], ['--relative-base=d'], ['--relative-base=.', '--relative-to=d'], ['--relative-base=d', '--relative-to=.'], ['--relative-base=/']]:
+            for q in ['a', 'd/x', 'ld', 'ld/sub/../x', 'dead', 'missing', 'd', '.', '/', 'l', 'ld/../a']: beside(['realpath', *o, *f, q], P, b=[GREAL, *o, *f, q], err=True)
+
+# expr: sums as anybody writes them. macOS works out both sides of | and &, and takes what a group matched for a text.
+EXPR = shutil.which('gexpr') if not MAC else '/bin/expr'
+EXPR = EXPR or 'expr'
+def sums(depth, calm=False):
+    """An expression as words. A `calm` one has no mistake in it."""
+    k = r.randrange(9)
+    if depth == 0 or k == 0: return [r.choice(['0', '1', '-3', '7', '12', '-1', '250', '4611686018427387904', *([] if calm else ['abc', 'a', 'B', '', 'x y', '1.5', '--1', *(['007', '-0', '00'] if MAC else [])])])]
+    if k == 1: return ['(', *sums(depth - 1, calm), ')']
+    if k in (2, 3): return [*sums(depth - 1, calm), r.choice(['=', '!=', '<', '<=', '>', '>=']), *sums(depth - 1, calm)]
+    if k in (4, 5): return ['(', *sums(depth - 1, True), r.choice('|&'), *sums(depth - 1, True), ')'] if calm else ['(', *sums(depth - 1), r.choice('|&'), r.choice(['0', '1', '5', '', 'z']), ')']
+    if k == 6: return [*sums(depth - 1, calm), r.choice('+-'), *sums(depth - 1, calm)]
+    if k == 7 and not calm: return [r.choice(['abc', '120', 'aab', '']), ':', r.choice(['a*', '[0-9]*', '.*', 'b', 'a', '[^b]*b', '.', 'x*'])]
+    return [*sums(depth - 1, calm), r.choice(['+', '-'] if calm else '*/%'), *sums(depth - 1, calm)]
+for _ in range(N * 2):
+    a = ['expr', *sums(r.randrange(4))]
+    if not MAC and '4611686018427387904' in a: continue  # GNU's has no largest number.
+    beside(a, T, b=[EXPR, *a[1:]], err=True)
+for a in [['abc', ':', '\\(b\\)'], ['abc', ':', 'a\\(b\\)*'], ['a/b/c', ':', '.*/\\(.*\\)'], ['x007', ':', 'x\\(.*\\)'], ['abab', ':', '\\(ab\\)*'], ['aa', ':', '\\(a\\)\\1'], ['a]b', ':', '[]a]*'], ['a.c', ':', 'a\\.c'], ['aaa', ':', 'a\\{2\\}'], ['a', ':', '['], ['a', ':', '\\('], ['a\nb', ':', '.*'], ['é', ':', '.*'], ['abc', ':', '^a'], ['abc', ':', 'abc$'], ['--', '3', '-', '1'], ['--', '-5'], ['1', '2'], ['1', '+'], ['(', '1'], ['1', ')'], ['7', '/', '0'], ['7', '%', '0'], ['-x'], ['x'], [''],
+          *([['9223372036854775807', '+', '1'], ['-9223372036854775808', '-', '1'], ['-9223372036854775808', '/', '-1'], ['-9223372036854775808', '%', '-1'], ['3037000500', '*', '3037000500'], ['9223372036854775808', '=', '1'], ['99999999999999999999'], ['007'], ['-0'], ['9223372036854775807']] if MAC else
+            [['length', 'hello'], ['length', 'a', '+', '1'], ['index', 'hello', 'lo'], ['index', 'hello', 'z'], ['match', 'hello', 'h.l'], ['substr', 'hello', '2', '3'], ['substr', 'hello', '0', '2'], ['substr', 'hello', 'x', '1'], ['substr', 'hello', '4', '99'], ['+', 'length'], ['length', '+', 'index'], ['length', '=', ], ['1', '|', '1', '/', '0'], ['0', '&', '1', '/', '0'], ['*', '=', '*'], ['length', '(', '12', '+', '3', ')']])]: beside(['expr', *a], T, b=[EXPR, *a], err=True)
+for w in ['', 'a', 'hello', 'x y', '10', '+', '=', '(', ')', ':', '|', 'length', 'é']: p = go([CORE, 'expr', 'length', '+', w], b'', T); note('expr', p.stdout == b'%d\n' % len(w.encode()) and p.returncode == (not w), 'length +', w, p)
+
+# du: blocks, folders in the order the disk has them, and names of one file. GNU's leaves out a folder that was counted before, and rounds up for people.
+U = scene(T/'du'); os.link(U/'big', U/'d/sub/big2'); (U/'d/sub/deep/more').write_bytes(b'm' * 70_000); (U/'d/line\nend').write_text('x')
+for n in [1, 4096, 4097, 1_000_000, 10_200_000]: (U/'full'/f'n{n}').write_bytes(b'\1' * n)
+(U/'thin').touch(); os.truncate(U/'thin', 50_000_000)
+if os.geteuid(): (U/'e/shut').mkdir(mode=0)
+for o in [[], ['-s'], ['-k'], ['-sk'], ['-d', '0'], ['-d1'], ['-kd', '2'], ['-P'], *([['-h'], ['-sh'], ['-hk'], ['-kh']] if MAC else [])]:
+    for w in [[], ['.'], ['d'], ['d', 'full'], ['a'], ['b', 'hard'], ['big', 'd'], ['ld'], ['thin'], ['dead'], ['missing', 'd'], ['none', 'empty'], *([['ld/'], ['d', 'd'], ['e'], ['d/sub', 'd']] if MAC else [])]:
+        if not MAC and (not w or w == ['.']) and os.geteuid(): continue  # GNU's still prints a folder that it can't read.
+        beside(['du', *o, *w], U, b=['/usr/bin/du', *o, *([] if MAC or 'k' in ''.join(o) else ['-B512']), *w], err=True)
+beside(['du', '--max-depth=1', 'd'], U, b=['/usr/bin/du', '-d', '1', *([] if MAC else ['-B512']), 'd'])
+p, q = go([CORE, 'du', '-0', 'd'], b'', U), go([CORE, 'du', 'd'], b'', U); note('du', p.stdout.count(b'\0') == 3 and p.stdout.replace(b'\0', b'\n') == q.stdout, '-0', p, q)
+p = go([CORE, 'du', '-s', 'd', 'big'], b'', U); q = go([CORE, 'du', '-s', 'big'], b'', U); note('du', b'big' not in p.stdout and int(q.stdout.split()[0]) >= 586, 'the second name of a file counts again', p, q)
+beside(['du', '-s', '/usr/share/zoneinfo', '/usr/share/misc'], U, b=['/usr/bin/du', '-s', *([] if MAC else ['-B512']), '/usr/share/zoneinfo', '/usr/share/misc'])
+
+# rmdir, and which folders are left.
+for a in ['rmdir none', 'rmdir d', 'rmdir a', 'rmdir missing', 'rmdir none missing d', 'rmdir -p n1/n2/n3', 'rmdir -p n1/n2/n3/', 'rmdir -p n1//n2//n3', 'rmdir -p full/n4', 'rmdir -p none', 'rmdir -p ./n1/n2/n3', 'rmdir n1/n2/n3 n1/n2', 'rmdir ld', 'rmdir dead', 'rmdir l', 'rmdir -- none', 'rmdir -p @/n1/n2/n3']:
+    def job(a=a.split(' '), i=(nr := nr + 1)):
+        out = []
+        for side, cmd in (('x', [CORE, *a]), ('y', a)):
+            d = scene(T/f'{i}{side}'); (d/'n1/n2/n3').mkdir(parents=True); (d/'full/n4').mkdir(); out.append((go([w.replace('@', str(d)) for w in cmd], b'', d), tree(d)))
+        (p, x), (q, y) = out
+        return a, a, p.returncode == q.returncode and x == y and bool(p.stderr) == bool(q.stderr), p, q, {k for k in {*x} ^ {*y}}
+    jobs.append(job)
+for a, left, status in [('-p --ignore-fail-on-non-empty n1/n2/n3', 0, 0), ('-p --ignore-fail-on-non-empty full/n4', 'full', 0), ('--ignore-fail-on-non-empty full', 'full', 0), ('--ignore-fail-on-non-empty a', 'a', 1), ('--ignore-fail-on-non-empty missing', 0, 1), ('--parents n1/n2/n3', 0, 0)]:
+    d = scene(T/f'gone{nr}'); nr += 1; (d/'n1/n2/n3').mkdir(parents=True); (d/'full/n4').mkdir(); p = go([CORE, 'rmdir', *a.split(' ')], b'', d)
+    note('rmdir', p.returncode == status and bool(p.stderr) == bool(status) and not (d/a.split(' ')[-1] if a[-1] in '34' else d/'missing').exists() and (not left or (d/left).exists()), a, p)
+
+# chown: without root, only a group that one is in can be given.
+MINE = [g for g in os.getgroups() if g != os.getegid()][:2]
+def owners(d): return {str(p.relative_to(d)): (p.lstat().st_uid, p.lstat().st_gid, stat.S_IMODE(p.lstat().st_mode)) for p in d.rglob('*')}
+for g in [os.getegid(), *MINE]:
+    try: name = grp.getgrgid(g).gr_name
+    except KeyError: continue
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    for a in [f':{g} a', f':{name} a b', f'{me}:{name} a', f'{os.geteuid()}:{g} a', f'-R :{g} d', f'-R {me}:{name} d e a', f'-R :{g} ld', f'-Rh :{g} d', f'-h :{g} l', f'-h :{g} dead', f':{g} l', f':{g} ld', f':{g} missing a', f'{me} a', f'-R :{g} .']:
+        def job(a=['chown', *a.split(' ')], i=(nr := nr + 1)):
+            x, y = scene(T/f'{i}x'), scene(T/f'{i}y')
+            p, q = go([CORE, *a], b'', x), go([CHOWN, *a[1:]], b'', y); m, n = owners(x), owners(y)
+            return a, a, p.returncode == q.returncode and m == n and bool(p.stderr) == bool(q.stderr), p, q, {k: (m[k], n[k]) for k in m if m[k] != n[k]}
+        jobs.append(job)
+if os.geteuid(): beside(['chown', '0', 'a'], L, b=[CHOWN, '0', 'a'], err=True)
+
+# Who and where.
+for a in [[], ['-u'], ['-g'], ['-G'], ['-un'], ['-gn'], ['-Gn'], ['-n', '-u']]:
+    for w in [[], ['root'], ['0'], [pwd.getpwuid(os.geteuid()).pw_name], ['daemon'], ['no-such-user'], ['3999999999']]: beside(['id', *a, *w], T, err=True)
+for a in [[], ['-s'], ['-n'], ['-r'], ['-v'], ['-m'], ['-a'], ['-mnrsv'], ['-m', '-s'], ['-rs']]:
+    if MAC or a != ['-a']: beside(['uname', *a], T)
+if not MAC: p = go([CORE, 'uname', '-a'], b'', T); note('uname', p.stdout.decode().split('\n')[0] == ' '.join([*os.uname(), 'GNU/Linux']), p)
+for a in [['HOME'], ['NOPE'], ['PATH'], ['HO'], ['TWO'], ['NONE'], *([] if MAC else [['A=1'], ['HOME', 'NOPE', 'TZ'], ['-0', 'HOME', 'TZ'], ['-0']]), []]: beside(['printenv', *a], T, {**ENV, 'TWO': 'a\nb=c', 'NONE': '', 'A': '1=2'})
+p = go([CORE, 'printenv', '-0', 'HOME', 'NOPE', 'TZ'], b'', T); note('printenv', p.stdout.decode() == f"{ENV['HOME']}\0{ENV['TZ']}\0" and p.returncode == 1, p)
+for a in ([], ['-L'], ['-P'], ['-LP'], ['-PL'], ['-P', '-L']):
+    for said in [None, P/'ld', P/'d', 'ld', f'{P}/./ld', f'{P}/d/../ld', P/'none', P/'missing', f'{P}//ld/', '']:
+        if a or MAC: beside(['pwd', *a], P/'ld', {**ENV, **({} if said is None else {'PWD': str(said)})})  # GNU's says -P if nobody says anything.
+if NPROC := shutil.which('gnproc') or (None if MAC else 'nproc'):
+    for a in [[], ['--all']]:
+        for e in [{}, {'OMP_NUM_THREADS': '3'}, {'OMP_NUM_THREADS': '2,4'}, {'OMP_NUM_THREADS': 'x'}, {'OMP_THREAD_LIMIT': '1'}, {'OMP_NUM_THREADS': '5', 'OMP_THREAD_LIMIT': '4'}, {'OMP_NUM_THREADS': '0'}]: beside(['nproc', *a], T, {**ENV, **e}, b=[NPROC, *a])
+p = go([CORE, 'nproc', '--all'], b'', T); note('nproc', int(p.stdout) == os.cpu_count(), p)
+
+# b2sum: against Python, around the blocks of 128 bytes, and names that would break a line.
+for n in [0, 1, 3, 127, 128, 129, 255, 256, 257, 65_536, 262_143, 262_145, 2_097_153, 5_000_000]:
+    d = r.randbytes(n); (K/f'b2 {n}').write_bytes(d); want = hashlib.blake2b(d).hexdigest().encode()
+    p = go([CORE, 'b2sum', f'b2 {n}'], b'', K); note('b2sum', p.stdout == want + b'  b2 %d\n' % n, n, p); p = go([CORE, 'b2sum'], d, K); note('b2sum', p.stdout == want + b'  -\n', n, 'from a pipe', p)
+(K/'b2\nx\\y').write_text('abc'); p = go([CORE, 'b2sum', 'b2\nx\\y', 'missing'], b'', K); note('b2sum', p.stdout == b'\\' + hashlib.blake2b(b'abc').hexdigest().encode() + b'  b2\\nx\\\\y\n' and p.returncode == 1, p)
+if B2SUM := shutil.which('b2sum') or shutil.which('gb2sum'): beside(['b2sum', 'b2 3', 'b2\nx\\y', '-', 'missing'], K, data=b'abc', b=[B2SUM, 'b2 3', 'b2\nx\\y', '-', 'missing'], err=True)
 
 with ThreadPoolExecutor(6) as ex:
     for a, b, ok, p, q, diff in ex.map(lambda j: j(), jobs[PART::PARTS_IN_ALL]): note(a[0], ok, a, b, p, q, diff)

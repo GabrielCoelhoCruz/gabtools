@@ -24,14 +24,14 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `gabpatch` | Applies a unified or Git diff to all of its files, or to none if a line doesn't fit | `patch`, `git apply` |
 | `gitlook` | Branch, commits ahead of and behind `origin`, changes and last commits in one answer | `git status`, `git diff --stat`, `git log` |
 | `ghlook` | A pull request in one answer: failed checks, reviews, open threads, comments | `gh pr view`, `gh pr checks` |
-| `procs` | Programs by memory or processor time, by a pattern in the command line, and who listens on which port | `ps`, `lsof`, `pgrep` |
+| `procs` | Programs by memory or processor time, by a pattern in the command line, and who listens on which port. `-k` sends signals, `--dry-run` shows to whom, and `--uptime` and `--mem` are about the whole machine | `ps`, `lsof`, `pgrep`, `pkill`, `kill`, `uptime`, `free` |
 | `waitfor` | Waits for a line in a file, a file, a port, a command or the end of a program, and ends right then | `sleep 30; tail`, `until ...; do sleep 5; done` |
 | `weigh` | The largest folders and files | `du` |
 | `onbox` | Runs a command for this git checkout on another machine | `rsync` and `ssh` |
 | `shrink` | Packs and unpacks gzip files, keeps the original | `gzip` |
 | `img` | Size of an image, or a smaller copy | `sips` |
-| `fetch` | Gets a page over https | `curl` |
-| `core` | 47 everyday commands, such as `sort`, `ls`, `cp`, `xargs`, `stat`, `date` and `b3`: see `core --help` | the macOS ones |
+| `fetch` | Gets or sends over http and https, with curl's everyday options, and replaces a file only once all of the new one is there | `curl` |
+| `core` | 57 everyday commands, such as `sort`, `ls`, `cp`, `du`, `xargs`, `stat`, `date` and `b3`: see `core --help` | the macOS ones |
 | `gsh` | A shell for bash scripts that reads the whole script before it runs any of it | `sh` |
 | `agentstat` | Counts tool calls, errors and skills in Claude Code history, and how long agents waited | a script |
 | `web/webcount` | A WebAssembly module of 4 KB that counts lines, words and bytes | |
@@ -53,7 +53,7 @@ Each tool has `--help`.
 
 ## Install
 
-`./install.sh` builds the tools and links them into `~/.local/bin`. For Linux on x86-64, `./linux.sh FOLDER` builds small static files that start faster; it needs Blood 0.0.25, clang, lld and musl. `web/build.sh` builds the WebAssembly module and needs `brew install lld`.
+`./install.sh` builds the tools and links them into `~/.local/bin`. For Linux on x86-64, `./linux.sh FOLDER` builds small static files that start faster; it needs Blood 0.0.25, clang, lld and musl. `fetch` isn't among them, since it uses the system's libcurl: `./install.sh` builds it there with `libcurl4-openssl-dev` or the like. `web/build.sh` builds the WebAssembly module and needs `brew install lld`.
 
 ## Numbers
 
@@ -78,7 +78,7 @@ Linux on an Intel i5-13600K, 24 December 2026. "Blood repo" is the tools in Bloo
 - `gabmd` leaves out raw HTML and links such as `javascript:` unless `--unsafe-html` is given. It has no footnotes.
 - `gabcat` gives a code block inside Markdown one colour.
 - `core rm` never removes `/`, `.`, `..`, the home folder or one above it.
-- `fetch` uses Blood's own TLS, which nobody has audited, and the certificate list in `/etc/ssl/cert.pem`. Don't send secrets with it.
+- `fetch` leaves encryption and certificates to the system's audited libcurl (LibreSSL on macOS, mostly OpenSSL on Linux), no longer to Blood's own TLS, which nobody has audited. It refuses a certificate it can't check unless `-k` is given. Unlike curl it ends with 1 for a status from 400 on, after printing the body, or with 22 and no body for `-f`. With `-o` such a reply, or half of one, leaves the file as it was; on success it replaces the file with a new inode, so a hard link keeps the old text. It follows up to 10 redirects without `-L` too, but not with `-H`, `-d` or `-X`; an `https://` address is never redirected to `http://` (and with `-L`, libcurl drops `Authorization` and `Cookie` on another host, while other custom headers still go along). It reads no `.curlrc` and refuses options it doesn't know.
 - `onbox` keeps files with names like `.env` or `*.pem` here. It goes by the name only. A file deleted here stays on the other machine.
 - `gabpatch` takes no line that is different or in another place, where others shift a hunk or skip lines. It refuses renames, links, submodules, binary files, merges, and names outside the folder or in `.git`. Without `-p` it cuts one folder from the names of a Git diff and none from others. Git's file modes count too. It gives a file a new inode, so a hard link to it keeps the old text.
 - On macOS, `procs` can't see the processes of other users.

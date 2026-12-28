@@ -1,7 +1,118 @@
 namespace fetch
 
-test "headers are printed only when asked for" {
-    let r = http.ClientResponse { status: 200, body: b"hi", url: "https://x" }
-    assert render(r, false).to_str()? == "hi"
-    assert render(r, true).to_str()? == "200 https://x\n\nhi"
+priv fn read(line: Vec<str>) -> Args fails { cli.Usage } { cli.parse_versioned<Args>("fetch", "fetch", line)? }
+
+/// The plan for a call, with no files and no input.
+priv fn planned(line: Vec<str>) -> Request fails { cli.Usage, Refused, std.sys.IoError } {
+    let args = read(line)?
+    provide { std.sys.MemFs, std.sys.Stdio.Null } { plan(args)? }
+}
+
+/// The status a call ends with before anything is sent, or 0 if there is something to send.
+priv fn refusal(line: Vec<str>) -> u8 {
+    try {
+        let _ = planned(line)?
+        0
+    } catch {
+        cli.Usage { code, .. } => code,
+        Refused { status, .. } => status,
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+test "a plain address is a GET that follows redirects and checks certificates" {
+    let r = planned(["https://x.y"])?
+    assert r.url == "https://x.y"
+    assert r.method.is_none() && r.body.is_none()
+    assert r.follow
+    assert !r.head && !r.include && !r.insecure && !r.fail_early && !r.compressed
+    assert r.limit == 0
+}
+
+test "a call that makes no sense ends with 2" {
+    let calls: Vec<Vec<str>> = [
+        [], ["https://a", "https://b"], ["--nope", "https://a"], ["-Z", "https://a"], ["ftp://a"], ["file:///etc/passwd"], ["a.b"], ["https://"], ["http:/"], ["é://aaaaaa"],
+        ["-X", "BREW", "https://a"], ["-X", "get", "https://a"], ["-m", "soon", "https://a"], ["-m", "-1", "https://a"], ["-m", "nan", "https://a"], ["-m", "inf", "https://a"],
+        ["-H", "no colon", "https://a"], ["-H", "a: b\r\nc: d", "https://a"], ["-I", "-d", "x", "https://a"], ["-X", "HEAD", "-d", "x", "https://a"], ["-d", "a", "--data-raw", "b", "https://a"],
+    ]
+    for line in calls { assert refusal(line.clone()) == 2 }
+}
+
+test "http is taken in any case" {
+    assert planned(["HTTP://a"])?.url == "HTTP://a"
+    assert is_https("HttpS://a")
+    assert !is_https("http://a")
+    assert !is_https("https://")
+}
+
+test "short options can stand together, and long ones have curl's names" {
+    let a = read(["-fsSLiko", "f", "https://a"])?
+    assert a.fail && a.silent && a.show_error && a.location && a.include && a.insecure
+    assert a.output == "f"
+    let b = read(["--fail", "--silent", "--show-error", "--location", "--include", "--insecure", "--compressed", "--head", "--output", "f", "--request", "PUT", "--header", "a: b", "--max-time", "3", "https://a"])?
+    assert b.fail && b.silent && b.show_error && b.location && b.include && b.insecure && b.compressed && b.head
+    assert b.output == "f" && b.request == .Some("PUT") && b.header == ["a: b"] && b.max_time == .Some("3")
+}
+
+test "the names from before still work" {
+    let a = read(["--headers", "--out", "f", "https://a"])?
+    assert a.include && a.output == "f"
+}
+
+test "HEAD prints headers and waits for no body" {
+    let calls: Vec<Vec<str>> = [["-I", "https://a"], ["-X", "HEAD", "https://a"]]
+    for line in calls {
+        let r = planned(line)?
+        assert r.head && r.include && r.method.is_none() && r.body.is_none()
+    }
+}
+
+test "data is sent as it is, and joined with &" {
+    let r = planned(["-d", "a=1", "-d", "b=é", "https://a"])?
+    assert r.method.is_none()
+    let .Some(b) = r.body else { fail std.NotFound {} }
+    assert b.to_str()? == "a=1&b=é"
+    assert planned(["-X", "PUT", "-d", "a", "https://a"])?.method == .Some("PUT")
+    let .Some(none) = planned(["-d", "", "https://a"])?.body else { fail std.NotFound {} }
+    assert none.is_empty()
+}
+
+test "an @ names a file for -d only" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("f", "one\r\ntwo\n")?
+        let .Some(b) = plan(read(["-d", "@f", "-d", "x", "https://a"])?)?.body else { fail std.NotFound {} }
+        assert b.to_str()? == "onetwo&x"
+        let .Some(raw) = plan(read(["--data-raw", "@f", "https://a"])?)?.body else { fail std.NotFound {} }
+        assert raw.to_str()? == "@f"
+    }
+    assert refusal(["-d", "@gone", "https://a"]) == 1
+}
+
+test "what is given for one server follows a redirect only with -L" {
+    let calls: Vec<Vec<str>> = [["-d", "a"], ["-H", "a: b"], ["-X", "DELETE"]]
+    for line in calls {
+        assert !planned([line[0].clone(), line[1].clone(), "https://a"])?.follow
+        assert planned([line[0].clone(), line[1].clone(), "-L", "https://a"])?.follow
+    }
+    assert planned(["-I", "https://a"])?.follow
+}
+
+test "what a header looks like" {
+    for good in ["A: b", "a:b", "X-1_y: é", "a:", "a;", "a: b\tc"] { assert is_header(good) }
+    for bad in ["", ":", ": a", "a", "a b: c", "a: b\n", "a: b\r", "a: b\0", "a; b", "é: a", "a : b"] { assert !is_header(bad) }
+}
+
+test "seconds" {
+    assert milliseconds("10")? == 10_000
+    assert milliseconds("0.25")? == 250
+    assert milliseconds("0")? == 0
+    assert milliseconds("0.0001")? == 1
+}
+
+test "a status from 400 on is no answer" {
+    assert (try checked(200, "")).is_ok()
+    assert (try checked(304, "")).is_ok()
+    let .Err(e) = try checked(404, ". f wasn't written") else { fail std.NotFound {} }
+    assert e.why == "the server answered 404. f wasn't written" && e.status == 1
+    assert (try checked(500, "")).is_err()
 }

@@ -1,0 +1,197 @@
+/// What the system knows about itself and whoever asks: `pwd`, `uname`, `id`, `nproc` and `printenv`.
+namespace core
+
+/// The letter of an option that has only a long name.
+const LONG_ONLY: u8 = 1
+
+fn pwd(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "LP", "", [("logical", 'L'), ("physical", 'P')])?
+    if g.rest.len() > 0 { fail Refused { why: "pwd [-L | -P]" } }
+    let said = std.os.env_bytes("PWD") ?? std.bytes.Bytes.new()
+    // What the shell says holds only as long as it is true.
+    let logical = last_of(g, "LP") != 'P' && is_plain(said.view_of()) && same(look(HERE, said.view_of(), 0), look(HERE, ".", 0))
+    let found: Option<std.bytes.Bytes> = if logical { .Some(said) } else { real(".") }
+    let .Some(path) = found else { fail Refused { why: "the current folder has no path" } }
+    c.out.push_bytes(path.view_of())
+    c.out.push_byte('\n')
+}
+
+/// Whether a path starts at `/` and has neither `.` nor `..` in it.
+pub fn is_plain(path: [u8]) -> bool {
+    if path.len() == 0 || path[0] != '/' { return false }
+    let from: u64 = 1
+    while from < path.len() {
+        let to = std.bytes.find_byte(path, from, path.len(), '/')
+        if std.bytes.eq(path[from..to], ".") || std.bytes.eq(path[from..to], "..") { return false }
+        from = to + 1
+    }
+    true
+}
+
+fn uname(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "amnrsv", "", [("all", 'a')])?
+    if g.rest.len() > 0 { fail Refused { why: "uname [-amnrsv]" } }
+    // `struct utsname`: five texts of this size, and on Linux a sixth that isn't asked for.
+    let size: u64 = if std.os.linux() { 65 } else { 256 }
+    let names = std.bytes.Bytes.zeroed(size * 6)
+    try { let _ = Sys.sys_uname(mut names.slice_mut(0, size * 6))? } catch { std.os.Errno { code } => fail Refused { why: reason(code) } }
+    let letters = "snrvm"
+    for k in 0..letters.len() {
+        if !(has(g, 'a') || has(g, letters.byte(k)) || (k == 0 && g.given.is_empty())) { continue }
+        if c.out.len() > 0 { c.out.push_byte(' ') }
+        c.out.push_bytes(names.view_range(k * size, std.bytes.find_byte(names.view_of(), k * size, (k + 1) * size, 0)))
+    }
+    if has(g, 'a') && std.os.linux() { c.out.push_str(" GNU/Linux") }
+    c.out.push_byte('\n')
+}
+
+/// The numbers of a user or a group by name, without a look at whether the name is a number itself. For a user, the
+/// second one is the group they log in with.
+fn id_of(name: [u8], group: bool) -> Option<(u32, u32)> needs { Sys } {
+    let entry = std.bytes.Bytes.zeroed(256)
+    let text = std.bytes.Bytes.zeroed(65_536)
+    let found: u64 = 0
+    let word = c_text(name)
+    let code = if group { Sys.sys_group_named(word.view_of(), mut entry.slice_mut(0, 256), mut text.slice_mut(0, 65_536), mut found) } else { Sys.sys_user_named(word.view_of(), mut entry.slice_mut(0, 256), mut text.slice_mut(0, 65_536), mut found) }
+    // Behind the addresses of the name and the password, on both systems.
+    if code == 0 && found != 0 { .Some((std.bytes.load_u32_le(entry.view_of(), 16), std.bytes.load_u32_le(entry.view_of(), 20))) } else { .None }
+}
+
+/// All groups of a user, the one they log in with first.
+priv fn groups_of(name: [u8], first: u32) -> Vec<u32> needs { Sys } fails { Refused } {
+    let room: u64 = 64
+    while room <= 65_536 {
+        let list = std.bytes.Bytes.zeroed(room * 4)
+        let n = room.to_i32()
+        if Sys.sys_groups_of(c_text(name).view_of(), first, mut list.slice_mut(0, room * 4), mut n) >= 0 { return numbers_in(list.view_range(0, n.to_u64() * 4), [first]) }
+        room *= 2
+    }
+    fail Refused { why: "${show(name)} is in too many groups" }
+}
+
+/// `first` and the numbers in `d`, each once.
+priv fn numbers_in(d: [u8], first: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in first { if !out.contains(n) { out.push(n) } }
+    for k in 0..d.len() / 4 {
+        let n = std.bytes.load_u32_le(d, k * 4)
+        if !out.contains(n) { out.push(n) }
+    }
+    out
+}
+
+/// `501(name)`, or the number alone where it has no name.
+priv fn put_id(mut c: Call, mut people: People, label: str, id: u32, group: bool) needs { Sys } {
+    c.out.push_str(label)
+    c.out.push_u64(id.to_u64())
+    let name = person(mut people, id, group)
+    if name != "" { c.out.push_str("(${name})") }
+}
+
+fn id(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "Ggnu", "", [("groups", 'G'), ("group", 'g'), ("name", 'n'), ("user", 'u')])?
+    let what = last_of(g, "Ggu")
+    for (letter, _v) in g.given { if letter != 'n' && letter != what { fail Refused { why: "id takes one of -u, -g and -G" } } }
+    if g.rest.len() > 1 || (has(g, 'n') && what == 0) { fail Refused { why: "id [-u | -g | -G] [-n] [USER]; -n goes with one of the three" } }
+    let people = People { users: [], groups: [] }
+    // Who started this, and whose rights it has. They differ only for programs that run as someone else.
+    let (user, group, as_user, as_group) = (Sys.sys_getuid(), Sys.sys_getgid(), Sys.sys_geteuid(), Sys.sys_getegid())
+    let groups: Vec<u32> = []
+    if g.rest.len() == 1 {
+        let name = g.rest[0].clone()
+        let found = id_of(name.view_of(), false)
+        if found is .None && (try whole(name.view_of())) is .Ok(n) && n <= 0xffff_fffe {
+            name = own(person(mut people, n.to_u32(), false))
+            if name.len() > 0 { found = id_of(name.view_of(), false) }
+        }
+        let .Some(ids) = found else { return complain(mut c, g.rest[0].view_of(), "no such user") }
+        user = ids.0
+        group = ids.1
+        as_user = user
+        as_group = group
+        if what == 0 || what == 'G' { groups = groups_of(name.view_of(), group)? }
+    } else if what == 0 || what == 'G' {
+        let list = std.bytes.Bytes.zeroed(262_144)
+        let n: i32 = try { Sys.sys_groups(65_536, mut list.slice_mut(0, 262_144))? } catch { std.os.Errno { code } => fail Refused { why: "cannot ask for the groups: ${reason(code)}" } }
+        groups = numbers_in(list.view_range(0, n.to_u64() * 4), [if what == 'G' { group } else { as_group }, as_group])
+    }
+    if what != 0 {
+        let ids: Vec<u32> = if what == 'u' { [as_user] } else if what == 'g' { [as_group] } else { move groups }
+        for k in 0..ids.len() {
+            if k > 0 { c.out.push_byte(' ') }
+            let name = if has(g, 'n') { person(mut people, ids[k], what != 'u') } else { "" }
+            if name == "" { c.out.push_u64(ids[k].to_u64()) } else { c.out.push_str(name) }
+        }
+        c.out.push_byte('\n')
+        return
+    }
+    put_id(mut c, mut people, "uid=", user, false)
+    put_id(mut c, mut people, " gid=", group, true)
+    if as_user != user { put_id(mut c, mut people, " euid=", as_user, false) }
+    if as_group != group { put_id(mut c, mut people, " egid=", as_group, true) }
+    for k in 0..groups.len() { put_id(mut c, mut people, if k == 0 { " groups=" } else { "," }, groups[k], true) }
+    c.out.push_byte('\n')
+}
+
+/// How many processors a list like `0-3,8` in `/sys` names, or 0 if it is none.
+pub fn count_processors(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for part in show(text).trim().split(",") {
+        let ends = part.split("-")
+        let first = whole(ends[0]) catch { Refused { .. } => return 0 }
+        let last = whole(ends[ends.len() - 1]) catch { Refused { .. } => return 0 }
+        if ends.len() > 2 || last < first { return 0 }
+        n += last - first + 1
+    }
+    n
+}
+
+/// The number that OpenMP's variables start with, or 0: `4`, or `4,2` for threads that start threads.
+pub fn read_threads(text: [u8]) -> u64 {
+    let word = show(text).split(",")[0].trim().clone()
+    whole(word) catch { Refused { .. } => 0 }
+}
+
+fn nproc(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
+    let g = given(words, "\x01", "", [("all", LONG_ONLY)])?
+    if g.rest.len() > 0 { fail Refused { why: "nproc [--all]" } }
+    let n: u64 = 0
+    if has(g, LONG_ONLY) {
+        if std.os.target() is .Linux {
+            // musl's `sysconf` leaves out the processors that this program may not use.
+            if (try contents("/sys/devices/system/cpu/possible")) is .Ok(text) {
+                n = count_processors(text.view_of())
+                lines.close(move text)
+            }
+        }
+        // _SC_NPROCESSORS_CONF
+        if n == 0 { n = std.num.max<i64>(Sys.sys_config(if std.os.linux() { 83 } else { 57 }), 1).to_u64() }
+    } else {
+        // As with GNU's, OpenMP's variables hold for others, too.
+        n = read_threads((std.os.env_bytes("OMP_NUM_THREADS") ?? own("")).view_of())
+        if n == 0 { n = std.os.cpu_count() }
+        let most = read_threads((std.os.env_bytes("OMP_THREAD_LIMIT") ?? own("")).view_of())
+        if most > 0 { n = std.num.min(n, most) }
+    }
+    c.out.push_str("${n}\n")
+}
+
+fn printenv(mut c: Call, words: [std.bytes.Bytes]) needs { std.sys.Env } fails { Refused } {
+    let g = given(words, "0", "", [("null", '0')])?
+    let all: Vec<std.bytes.Bytes> = std.os.environ_bytes()
+    let end: u8 = if has(g, '0') { 0 } else { '\n' }
+    if g.rest.is_empty() { for v in all {
+        c.out.push_bytes(v.view_of())
+        c.out.push_byte(end)
+    } }
+    for name in g.rest {
+        let k: u64 = 0
+        while k < all.len() && !(name_len(all[k]) < all[k].len() && std.bytes.eq(all[k].view_range(0, name_len(all[k])), name.view_of())) { k += 1 }
+        if k == all.len() {
+            c.status = 1
+            continue
+        }
+        c.out.push_bytes(all[k].view_range(name.len() + 1, all[k].len()))
+        c.out.push_byte(end)
+    }
+}

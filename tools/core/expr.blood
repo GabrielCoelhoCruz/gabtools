@@ -1,0 +1,205 @@
+/// `expr`: sums, comparisons and matches from the command line.
+///
+/// A number at the end is written without zeros in front, as on macOS. A side of `|` or `&` that doesn't count isn't
+/// worked out, as in GNU's. Texts are bytes, as with `LC_ALL=C`.
+namespace core
+
+/// Parentheses and functions inside each other.
+const NESTED: u64 = 500
+
+/// `written` is true for a word of the command line, and false for what came out of one.
+struct Value { text: std.bytes.Bytes, written: bool }
+
+struct Terms { words: Vec<std.bytes.Bytes>, at: u64, depth: u64 }
+
+/// The operators, from those that bind least to those that bind most.
+const LEVELS: [[str; 6]; 6] = [["|", "", "", "", "", ""], ["&", "", "", "", "", ""], ["=", "!=", "<", "<=", ">", ">="], ["+", "-", "", "", "", ""], ["*", "/", "%", "", "", ""], [":", "", "", "", "", ""]]
+
+priv fn number_value(n: i64) -> Value { Value { text: own("${n}"), written: false } }
+
+/// Whether a text is a whole number, however large.
+priv fn is_whole(text: [u8]) -> bool {
+    let from: u64 = if text.len() > 0 && text[0] == '-' { 1 } else { 0 }
+    for b in text[from..text.len()] { if b < '0' || b > '9' { return false } }
+    text.len() > from
+}
+
+priv fn to_whole(text: [u8]) -> i64 fails { Refused } {
+    if !is_whole(text) { fail Refused { why: "${show(text)} is no whole number" } }
+    let parsed: Option<i64> = try std.num.parse_i64(show(text))
+    let .Some(n) = parsed else { fail Refused { why: "${show(text)} is too large" } }
+    n
+}
+
+/// Empty or zero: what counts as false.
+priv fn is_nothing(text: [u8]) -> bool {
+    if !is_whole(text) { return text.len() == 0 }
+    for b in text { if b != '0' && b != '-' { return false } }
+    true
+}
+
+priv fn calculated(op: str, a: i64, b: i64) -> i64 fails { Refused } {
+    if (op == "/" || op == "%") && b == 0 { fail Refused { why: "division by zero" } }
+    // The one remainder whose division doesn't fit.
+    if op == "%" && b == -1 { return 0 }
+    let n: Option<i64> = match op {
+        "+" => try std.i64.checked_add(a, b)
+        "-" => try std.i64.checked_sub(a, b)
+        "*" => try std.i64.checked_mul(a, b)
+        "/" => try std.i64.checked_div(a, b)
+        _ => try std.i64.checked_rem(a, b)
+    }
+    let .Some(out) = n else { fail Refused { why: "${a} ${op} ${b} is too large" } }
+    out
+}
+
+/// Two whole numbers are compared as such, everything else byte by byte.
+priv fn compared(op: str, a: [u8], b: [u8]) -> bool fails { Refused } {
+    let order = if is_whole(a) && is_whole(b) { to_whole(a)?.cmp(to_whole(b)?) } else { std.bytes.cmp(a, b) }
+    match op {
+        "=" => order is .Equal
+        "!=" => !(order is .Equal)
+        "<" => order is .Less
+        "<=" => !(order is .Greater)
+        ">" => order is .Greater
+        _ => !(order is .Less)
+    }
+}
+
+/// `regex_t` has at most 64 bytes on the systems this is for.
+const REGEX_ROOM: u64 = 256
+
+/// How much of `text` a basic regular expression matches from its start on, or what its first `\(...\)` matched.
+priv fn matched(text: [u8], pattern: [u8]) -> Value needs { Sys } fails { Refused } {
+    let regex = std.bytes.Bytes.zeroed(REGEX_ROOM)
+    let code = Sys.sys_regcomp(mut regex.slice_mut(0, REGEX_ROOM), c_text(pattern).view_of(), 0)
+    if code != 0 { fail Refused { why: "${show(pattern)} is no basic regular expression" } }
+    // Two pairs of places. glibc has four bytes for each, macOS and musl have eight; what stays as it was tells which.
+    let places = std.bytes.Bytes.new()
+    for _k in 0..32 { places.push_byte(0xaa) }
+    let result = Sys.sys_regexec(regex.view_of(), c_text(text).view_of(), 2, mut places.slice_mut(0, 32), 0)
+    Sys.sys_regfree(mut regex.slice_mut(0, REGEX_ROOM))
+    if result > 1 { fail Refused { why: "matching ${show(pattern)} failed" } }
+    let d = places.view_of()
+    let wide = std.bytes.load_u64_le(d, 16) != 0xaaaa_aaaa_aaaa_aaaa
+    let place = [std.bytes.load_u64_le(d, 0).to_i64(), std.bytes.load_u64_le(d, 8).to_i64(), std.bytes.load_u64_le(d, 16).to_i64(), std.bytes.load_u64_le(d, 24).to_i64()]
+    if !wide { for k in 0u64..4 { place[k] = std.bytes.load_u32_le(d, k * 4).to_i32().to_i64() } }
+    if result == 0 && place[0] == 0 {
+        if place[2] < 0 { return number_value(place[1]) }
+        return Value { text: own(text[place[2].to_u64()..place[3].to_u64()]), written: false }
+    }
+    // Only a pattern with a group can refer to it.
+    let again = own(pattern)
+    again.push_str("\\1")
+    let grouped = Sys.sys_regcomp(mut regex.slice_mut(0, REGEX_ROOM), c_text(again.view_of()).view_of(), 0) == 0
+    if grouped { Sys.sys_regfree(mut regex.slice_mut(0, REGEX_ROOM)) }
+    if grouped { Value { text: std.bytes.Bytes.new(), written: false } } else { number_value(0) }
+}
+
+/// The part of `text` from the byte `from`, counted from 1. Nothing if a number is none or points outside.
+priv fn part_of(text: [u8], from: [u8], count: [u8]) -> [u8] fails { Refused } {
+    if !is_whole(from) || !is_whole(count) { return text[0..0] }
+    let (first, n) = (to_whole(from)?, to_whole(count)?)
+    if first < 1 || n < 1 || first.to_u64() > text.len() { return text[0..0] }
+    let start = first.to_u64() - 1
+    text[start..start + std.num.min<u64>(n.to_u64(), text.len() - start)]
+}
+
+/// Where the first byte is that is one of `wanted`, counted from 1, or 0.
+priv fn index_of(text: [u8], wanted: [u8]) -> i64 {
+    for k in 0..text.len() { if std.bytes.find_byte(wanted, 0, wanted.len(), text[k]) < wanted.len() { return (k + 1).to_i64() } }
+    0
+}
+
+priv fn next_is(t: Terms, word: str) -> bool { t.at < t.words.len() && std.bytes.eq(t.words[t.at].view_of(), word) }
+
+priv fn next(mut t: Terms) -> std.bytes.Bytes fails { Refused } {
+    if t.at >= t.words.len() { fail Refused { why: if t.at == 0 { "expr EXPRESSION" } else { "something is missing after ${show(t.words[t.at - 1].view_of())}" } } }
+    t.at += 1
+    t.words[t.at - 1].clone()
+}
+
+/// The name of a function, if one starts here. As the last word it is a text.
+priv fn function(t: Terms) -> str fails { Refused } {
+    if t.at + 1 >= t.words.len() { return "" }
+    for name in ["length", "index", "match", "substr"] {
+        if !next_is(t, name) { continue }
+        // `index = x` compares two texts on macOS, and GNU's looks for `x` in `=`.
+        if t.at + 2 < t.words.len() { for op in ["|", "&", "=", "!=", "<", "<=", ">", ">=", ":"] { if std.bytes.eq(t.words[t.at + 1].view_of(), op) {
+            fail Refused { why: "${name} ${op} can mean two things; + ${name} is the text" }
+        } } }
+        return name.clone()
+    }
+    ""
+}
+
+/// One operand: a word, something in parentheses, or a function. Without `live` nothing is worked out.
+priv fn operand(mut t: Terms, live: bool) -> Value needs { Sys } fails { Refused } {
+    t.depth += 1
+    if t.depth > NESTED { fail Refused { why: "more than ${NESTED} inside each other" } }
+    defer { t.depth -= 1 }
+    if next_is(t, "+") && t.at + 1 < t.words.len() {
+        t.at += 1
+        return Value { text: next(mut t)?, written: true }
+    }
+    let name = function(t)?
+    if name != "" {
+        t.at += 1
+        let text = operand(mut t, live)?.text
+        if name == "length" { return number_value(text.len().to_i64()) }
+        let second = operand(mut t, live)?.text
+        if name == "index" { return number_value(index_of(text.view_of(), second.view_of())) }
+        if name == "match" { return if live { matched(text.view_of(), second.view_of())? } else { number_value(0) } }
+        let third = operand(mut t, live)?.text
+        return Value { text: if live { own(part_of(text.view_of(), second.view_of(), third.view_of())?) } else { std.bytes.Bytes.new() }, written: false }
+    }
+    if next_is(t, "(") {
+        t.at += 1
+        let v = level(mut t, 0, live)?
+        if !next_is(t, ")") { fail Refused { why: "a ) is missing" } }
+        t.at += 1
+        return v
+    }
+    if next_is(t, ")") { fail Refused { why: "a ) has nothing before it" } }
+    Value { text: next(mut t)?, written: true }
+}
+
+/// Everything that binds at least as much as the operators of level `n`, from left to right.
+priv fn level(mut t: Terms, n: u64, live: bool) -> Value needs { Sys } fails { Refused } {
+    if n == LEVELS.len() { return operand(mut t, live)? }
+    let left = level(mut t, n + 1, live)?
+    loop {
+        let op = ""
+        for known in LEVELS[n] { if known != "" && next_is(t, known) { op = known.clone() } }
+        if op == "" { return left }
+        t.at += 1
+        let nothing = is_nothing(left.text.view_of())
+        let goes = live && (n > 1 || nothing == (n == 0))
+        let right = level(mut t, n + 1, goes)?
+        if !live { continue }
+        let (a, b) = (left.text.view_of(), right.text.view_of())
+        left = match n {
+            0 => if !nothing { left.clone() } else if is_nothing(b) { number_value(0) } else { right.clone() }
+            1 => if nothing || is_nothing(b) { number_value(0) } else { left.clone() }
+            2 => number_value(if compared(op, a, b)? { 1 } else { 0 })
+            5 => matched(a, b)?
+            _ => number_value(calculated(op, to_whole(a)?, to_whole(b)?)?)
+        }
+    }
+}
+
+/// What `words` come to, as it is printed.
+fn evaluated(words: [std.bytes.Bytes]) -> std.bytes.Bytes needs { Sys } fails { Refused } {
+    let t = Terms { words: [w.clone() for w in words], at: 0, depth: 0 }
+    let v = level(mut t, 0, true)?
+    if t.at < t.words.len() { fail Refused { why: "${show(t.words[t.at].view_of())} is in the wrong place" } }
+    if v.written && is_whole(v.text.view_of()) { if (try to_whole(v.text.view_of())) is .Ok(n) { return own("${n}") } }
+    v.text.clone()
+}
+
+fn expr(mut c: Call, words: [std.bytes.Bytes]) needs { Sys } fails { Refused } {
+    let out = evaluated(if words.len() > 0 && std.bytes.eq(words[0].view_of(), "--") { words[1..words.len()] } else { words })?
+    c.out.push_bytes(out.view_of())
+    c.out.push_byte('\n')
+    c.status = if is_nothing(out.view_of()) { 1 } else { 0 }
+}

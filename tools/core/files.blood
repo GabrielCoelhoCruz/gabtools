@@ -1,4 +1,4 @@
-/// `touch`, `mkdir`, `mktemp`, `ln`, `readlink`, `realpath` and `chmod`.
+/// `touch`, `mkdir`, `rmdir`, `mktemp`, `ln`, `readlink`, `realpath`, `chmod` and `chown`.
 namespace core
 
 const NOW: i64 = std.os.UTIME_NOW
@@ -110,6 +110,34 @@ fn mkdir(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails
             c.out.push_byte('\n')
         } }
     }
+}
+
+fn rmdir(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "p\x01", "", [("parents", 'p'), ("ignore-fail-on-non-empty", LONG_ONLY)])?
+    if g.rest.is_empty() { fail Refused { why: "rmdir [-p] [--ignore-fail-on-non-empty] FOLDER..." } }
+    for name in g.rest {
+        let path = name.clone()
+        loop {
+            let code: i32 = try { Sys.sys_unlink(HERE, c_text(path.view_of()).view_of(), std.os.AT_REMOVEDIR)? } catch { std.os.Errno { code } => code }
+            if code != 0 {
+                if !(has(g, LONG_ONLY) && (code == std.os.ENOTEMPTY || code == std.os.EEXIST || is_full(path.view_of()))) { complain(mut c, path.view_of(), reason(code)) }
+                break
+            }
+            // Then the folder it was in, up to the first name that was given.
+            let end = folder_part(path.view_of()).len()
+            while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+            if !has(g, 'p') || end == 0 { break }
+            path.truncate(end)
+        }
+    }
+}
+
+/// Whether something is in a folder. No, if it may not be looked at.
+priv fn is_full(path: [u8]) -> bool needs { Sys, std.os.Libc } {
+    let fd: i32 = try { std.os.DirFd.into_raw(open_folder(HERE, path, true)?) } catch { std.os.Errno { .. } => return false }
+    defer close(fd)
+    let quiet = Call { tool: "", out: std.bytes.Bytes.new(), status: 0 }
+    !entries(fd, mut quiet, path).is_empty()
 }
 
 fn mktemp(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
@@ -251,23 +279,87 @@ priv fn real_or_last(path: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.
     .None
 }
 
+/// How `realpath` reads a path. `written` leaves links as they are; `after` then follows them, when `..` is gone. `missing`
+/// takes names that don't exist, and `strict` no link that leads to one, even where links stay.
+@derive(Copy)
+struct Reading { missing: bool, strict: bool, written: bool, after: bool }
+
+const RELATIVE_TO: u8 = 1
+const RELATIVE_BASE: u8 = 2
+
 fn realpath(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
-    let g = given(words, "qsm", "", [("quiet", 'q'), ("no-symlinks", 's'), ("strip", 's'), ("canonicalize-missing", 'm')])?
+    let g = given(words, "qsmeLPz", "\x01\x02", [
+        ("quiet", 'q'), ("no-symlinks", 's'), ("strip", 's'), ("canonicalize-missing", 'm'), ("canonicalize-existing", 'e'), ("logical", 'L'), ("physical", 'P'), ("zero", 'z'), ("relative-to", RELATIVE_TO), ("relative-base", RELATIVE_BASE),
+    ])?
     if g.rest.is_empty() { g.rest.push(own(".")) }
-    let (as_written, missing_too) = (has(g, 's'), has(g, 'm'))
-    for name in g.rest {
-        let path = name.view_of()
-        let found: Option<std.bytes.Bytes> = if missing_too { if as_written { walked(path, false) } else { real_or_missing(path) } } else if as_written && look(HERE, path, NO_FOLLOW).code == 0 { walked(path, false) } else if as_written { .None } else { real(path) }
-        // Without its links, `link/..` can be a name that doesn't exist, though the system finds something there.
-        if as_written && !missing_too && found is .Some(p) && look(HERE, p.view_of(), NO_FOLLOW).code != 0 { found = .None }
-        let .Some(out) = found else {
-            let code = look(HERE, path, 0).code
-            if has(g, 'q') { c.status = 1 } else { complain(mut c, path, reason(if code != 0 { code } else if as_written { std.os.ENOENT } else { std.os.EACCES })) }
-            continue
-        }
-        c.out.push_bytes(out.view_of())
-        c.out.push_byte('\n')
+    let (links, names) = (last_of(g, "LPs"), last_of(g, "em"))
+    let how = Reading { missing: names == 'm', strict: names == 'e', written: links == 's' || links == 'L', after: links == 'L' }
+    let base = value(g, RELATIVE_BASE)
+    let to = (value(g, RELATIVE_TO) ?? (value(g, RELATIVE_BASE) ?? own(""))).clone()
+    let from_there = has(g, RELATIVE_TO) || has(g, RELATIVE_BASE)
+    if from_there { to = try { start_of(to.view_of(), how)? } catch { std.os.Errno { code } => return complain(mut c, to.view_of(), reason(code)) } }
+    if base is .Some(folder) {
+        let whole_base = try { start_of(folder.view_of(), how)? } catch { std.os.Errno { code } => return complain(mut c, folder.view_of(), reason(code)) }
+        // As with GNU's, a start outside the base means whole paths for all.
+        if !is_below(to.view_of(), whole_base.view_of()) { from_there = false }
+        base = .Some(whole_base)
     }
+    for name in g.rest {
+        let out = try { resolved(name.view_of(), how)? } catch { std.os.Errno { code } => {
+            if has(g, 'q') { c.status = 1 } else { complain(mut c, name.view_of(), reason(code)) }
+            continue
+        } }
+        let near = from_there && (if base is .Some(b) { is_below(out.view_of(), b.view_of()) } else { true })
+        c.out.push_bytes((if near { relative(out.view_of(), to.view_of()) } else { out }).view_of())
+        c.out.push_byte(if has(g, 'z') { 0 } else { '\n' })
+    }
+}
+
+priv fn resolved(path: [u8], how: Reading) -> std.bytes.Bytes needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let found: Option<std.bytes.Bytes> = if how.missing { if how.written { walked(path, false) } else { real_or_missing(path) } } else if !how.written { real(path) } else if look(HERE, path, NO_FOLLOW).code == 0 { walked(path, false) } else { .None }
+    // Without its links, `link/..` can be a name that doesn't exist, though the system finds something there.
+    if how.written && !how.missing && found is .Some(p) && look(HERE, p.view_of(), if how.strict { 0 } else { NO_FOLLOW }).code != 0 { found = .None }
+    // macOS finds `file/`, too.
+    if how.strict && look(HERE, path, 0).code != 0 { found = .None }
+    if how.after && found is .Some(p) { found = if how.missing { real_or_missing(p.view_of()) } else { real(p.view_of()) } }
+    if found is .Some(p) { return p }
+    let code = look(HERE, path, 0).code
+    fail std.os.Errno { code: if code != 0 { code } else if how.written { std.os.ENOENT } else { std.os.EACCES } }
+}
+
+/// The folder that other paths are written from. Only `-e` minds if it is a file.
+priv fn start_of(path: [u8], how: Reading) -> std.bytes.Bytes needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let out = resolved(path, how)?
+    if how.strict && look(HERE, out.view_of(), 0).kind != .Folder { fail std.os.Errno { code: std.os.ENOTDIR } }
+    out
+}
+
+/// Whether a whole path is `base` or something in it.
+pub fn is_below(path: [u8], base: [u8]) -> bool {
+    let n = base.len()
+    n == 1 || (path.len() >= n && std.bytes.eq(path[0..n], base) && (path.len() == n || path[n] == '/'))
+}
+
+/// The way from the folder `start` to `path`. Both are whole and without links.
+pub fn relative(path: [u8], start: [u8]) -> std.bytes.Bytes {
+    let a = if path.len() == 1 { path[0..0] } else { path }
+    let b = if start.len() == 1 { start[0..0] } else { start }
+    // Where the part ends that both have.
+    let shared: u64 = 0
+    let i: u64 = 0
+    loop {
+        if (i == a.len() || a[i] == '/') && (i == b.len() || b[i] == '/') { shared = i }
+        if i == a.len() || i == b.len() || a[i] != b[i] { break }
+        i += 1
+    }
+    let out = std.bytes.Bytes.new()
+    for _k in 0..std.bytes.count_byte(b[shared..b.len()], '/') { out.push_str(if out.len() == 0 { ".." } else { "/.." }) }
+    if shared < a.len() {
+        if out.len() > 0 { out.push_byte('/') }
+        out.push_bytes(a[shared + 1..a.len()])
+    }
+    if out.len() == 0 { out.push_byte('.') }
+    out
 }
 
 /// The parts of a path, the last one first.
@@ -427,6 +519,57 @@ priv fn chmod_one(mut c: Call, dir: i32, name: [u8], shown: [u8], text: [u8], ma
 priv fn set_mode(mut c: Call, dir: i32, name: [u8], shown: [u8], mode: u32, was: Seen, itself: bool) needs { Sys, std.os.Libc } {
     if mode == was.mode { return }
     try { let _ = Sys.sys_chmod(dir, c_text(name).view_of(), mode, if itself { NO_FOLLOW } else { 0 })? } catch { std.os.Errno { code } => complain(mut c, shown, reason(code)) }
+}
+
+/// The number that leaves the user or the group as it is.
+const SAME_ID: u32 = 0xffff_ffff
+
+/// A user or a group by name or number. A name that looks like a number is still a name.
+priv fn read_id(text: [u8], group: bool) -> u32 needs { Sys } fails { Refused } {
+    if id_of(text, group) is .Some(ids) { return ids.0 }
+    let n = whole(text) catch { Refused { .. } => std.u64.MAX }
+    if n >= SAME_ID.to_u64() { fail Refused { why: "there is no ${if group { "group" } else { "user" }} ${show(text)}" } }
+    n.to_u32()
+}
+
+/// `USER`, `USER:GROUP` or `:GROUP`.
+fn read_owner(text: [u8]) -> (u32, u32) needs { Sys } fails { Refused } {
+    let end = std.bytes.find_byte(text, 0, text.len(), ':')
+    // `USER:` keeps the group on macOS. For GNU's it is the group that the user logs in with.
+    if end + 1 >= text.len() && (end < text.len() || end == 0) { fail Refused { why: "'${show(text)}' is not USER, USER:GROUP or :GROUP" } }
+    (if end == 0 { SAME_ID } else { read_id(text[0..end], false)? }, if end == text.len() { SAME_ID } else { read_id(text[end + 1..text.len()], true)? })
+}
+
+fn chown(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "Rh", "", [("recursive", 'R'), ("no-dereference", 'h')])?
+    if g.rest.len() < 2 { fail Refused { why: "chown [-Rh] USER[:GROUP] FILE...; or :GROUP" } }
+    let owner = read_owner(g.rest[0].view_of())?
+    for name in g.rest.view_of()[1..g.rest.len()] { chown_one(mut c, HERE, name.view_of(), name.view_of(), owner, has(g, 'R'), has(g, 'h'), 0) }
+}
+
+/// With `deep`, links change themselves and are never followed, as on both systems.
+priv fn chown_one(mut c: Call, dir: i32, name: [u8], shown: [u8], owner: (u32, u32), deep: bool, itself: bool, level: u64) needs { Sys, std.os.Libc } {
+    let flags = if deep || itself { NO_FOLLOW } else { 0 }
+    let s = look(dir, name, flags)
+    if s.code != 0 { return complain(mut c, shown, reason(s.code)) }
+    if deep && s.kind == .Folder {
+        if level >= DEEPEST { return complain(mut c, shown, "is too deep") }
+        let fd: i32 = try { std.os.DirFd.into_raw(open_folder(dir, name, level > 0)?) } catch { std.os.Errno { code } => {
+            complain(mut c, shown, reason(code))
+            -1
+        } }
+        if fd >= 0 {
+            // It has to be the folder that was looked at, not one that took its name since.
+            if !same(s, look_fd(fd)) {
+                close(fd)
+                return complain(mut c, shown, "changed meanwhile")
+            }
+            for (child, _kind) in entries(fd, mut c, shown) { chown_one(mut c, fd, child.view_of(), within(shown, child.view_of()).view_of(), owner, true, itself, level + 1) }
+            close(fd)
+        }
+    }
+    if (owner.0 == SAME_ID || owner.0 == s.user) && (owner.1 == SAME_ID || owner.1 == s.group) { return }
+    try { let _ = Sys.sys_chown(dir, c_text(name).view_of(), owner.0, owner.1, flags)? } catch { std.os.Errno { code } => complain(mut c, shown, reason(code)) }
 }
 
 /// Opens a folder; with `strict` not through a link.

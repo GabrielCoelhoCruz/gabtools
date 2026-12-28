@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Checks `procs` against `ps` and `lsof` on macOS, and against its own reading of /proc on Linux.
 
-It starts programs with known memory, processor time and ports, and looks for them."""
-import os, re, socket, subprocess, sys, time
+It starts programs with known memory, processor time and ports, and looks for them. It sends signals only to `sleep`s
+of its own. The uptime, the load and the memory are compared with what the system's own tools say."""
+import os, re, signal, socket, subprocess, sys, time
 from pathlib import Path
 
 PROCS = os.environ.get('PROCS') or str(Path(__file__).resolve().parent.parent/'bin/procs')
@@ -86,8 +87,8 @@ try:
     mine = [q for q, v in processes().items() if q > 1][:300]
     for q in mine[::10]:
         x = told(q); p = ask(str(q)); y = told(q)
-        # ps shows other marks for signs outside ASCII. One that is hidden shows its path alone.
-        if x and x == y and x.isascii() and len(x) < 900 and not x.startswith('[') and x.count('  ') == 0: check(p.stdout.splitlines()[-1:] and p.stdout.splitlines()[-1].rstrip().endswith(x.rstrip()), 'command line', q, x, p.stdout)
+        # ps shows other marks for signs outside ASCII, and on macOS `\012` for a new line. One that is hidden shows its path alone.
+        if x and x == y and x.isascii() and '\\012' not in x and len(x) < 900 and not x.startswith('[') and x.count('  ') == 0: check(p.stdout.splitlines()[-1:] and p.stdout.splitlines()[-1].rstrip().endswith(x.rstrip()), 'command line', q, x, p.stdout)
     # Parents, in every view that has single processes.
     def parent(pid): return int(subprocess.run(['ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True).stdout or -1)
     kid = subprocess.Popen(['sleep', '31.25'])
@@ -118,6 +119,77 @@ try:
         p = ask('-n', '1', '-f', tag); check('(2 more)' in p.stdout, 'says what it left out', p.stdout)
     finally: [o.kill() for o in odd]; [o.wait() for o in odd]; kid.kill(); kid.wait()
     for a in (['-f', '('], ['-f', 'a', 'b'], ['-q'], ['-x', 'a'], ['-A'], ['-p'], ['-p', ':'], ['-f']): p = ask(*a); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'a mistake', a, p.returncode, p.stdout)
+    # Signals. Only programs started right here ever get one. Everything else is a dry run.
+    def gone(p):
+        try: return p.wait(5)
+        except subprocess.TimeoutExpired: return None
+    def sent(p): return {(m[1], int(m[2])) for m in re.finditer(r'^sent (\S+) to (\d+)  sleep ', p.stdout, re.M)}
+    long = f'6{os.getpid()}'; only = rf'^sleep {long}\.[0-9]+$'; kids = []
+    # Run in the background, this script may have been told to ignore some of the signals, and its programs with it.
+    def heed(): [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP)]
+    def start(tail):
+        k = subprocess.Popen(['sleep', f'{long}.{tail}'], preexec_fn=heed); kids.append(k)
+        for _ in range(100):  # Until it runs its own program.
+            if told(k.pid) == f'sleep {long}.{tail}': break
+            time.sleep(.05)
+        return k
+    try:
+        a, b, c = start(1), start(2), start(3)
+        for w in (['-f', only, '-k', '--dry-run'], ['-k', '--dry-run', *(str(k.pid) for k in (a, b, c))]):
+            p = ask(*w); check(p.returncode == 0 and {int(x) for x in re.findall(r'^would send TERM to (\d+)  sleep ', p.stdout, re.M)} == {a.pid, b.pid, c.pid} and len(p.stdout.splitlines()) == 3, 'dry run', w, p.stdout, p.stderr)
+        p = ask('-q', '-f', only, '-k', '--dry-run'); check(p.returncode == 0 and p.stdout == p.stderr == '', 'quiet dry run', p.stdout)
+        time.sleep(.2); check(all(k.poll() is None for k in (a, b, c)), 'a dry run ended something')
+        # By number, then by pattern. Each signal ends `sleep` with its own number.
+        p = ask('-k', str(a.pid)); check(p.returncode == 0 and sent(p) == {('TERM', a.pid)} and gone(a) == -signal.SIGTERM, 'by number', p.stdout, p.stderr); check(b.poll() is None and c.poll() is None, 'others stay')
+        p = ask('-k', str(a.pid), str(b.pid)); check(p.returncode == 1 and sent(p) == {('TERM', b.pid)} and f'{a.pid}: no such process' in p.stderr and gone(b) == -signal.SIGTERM, 'one of two is gone', p.stdout, p.stderr)
+        p = ask('-k', '--dry-run', str(a.pid)); check(p.returncode == 1 and p.stdout == '' and 'no such process' in p.stderr, 'dry run on nothing', p.stdout, p.stderr)
+        p = ask('-x', '-f', rf'sleep {long}\.3', '-k', '-s', 'sigkill'); check(p.returncode == 0 and sent(p) == {('KILL', c.pid)} and gone(c) == -signal.SIGKILL, 'by pattern', p.stdout, p.stderr)
+        p = ask('-f', only, '-k'); check(p.returncode == 1 and p.stdout == '', 'nothing left to signal', p.stdout)
+        for i, (w, s) in enumerate([('INT', 'SIGINT'), ('hup', 'SIGHUP'), ('SIGQUIT', 'SIGQUIT'), ('usr1', 'SIGUSR1'), ('SigUsr2', 'SIGUSR2'), ('9', 'SIGKILL'), (str(int(signal.SIGUSR1)), 'SIGUSR1')]):
+            k = start(10 + i); p = ask('-k', '--signal', w, str(k.pid)); check(p.returncode == 0 and sent(p) == {(s[3:], k.pid)} and gone(k) == -getattr(signal, s), 'signal', w, p.stdout, p.stderr, k.returncode)
+        k = start(30); p = ask('-k', '-s', 'STOP', str(k.pid)); _, how = os.waitpid(k.pid, os.WUNTRACED); check(p.returncode == 0 and os.WIFSTOPPED(how) and os.WSTOPSIG(how) == signal.SIGSTOP, 'STOP', p.stdout)
+        p = ask('-k', '-s', 'CONT', str(k.pid)); _, how = os.waitpid(k.pid, os.WCONTINUED); check(p.returncode == 0 and os.WIFCONTINUED(how), 'CONT', p.stdout)
+        p = ask('-q', '-f', only, '-k'); check(p.returncode == 0 and p.stdout == p.stderr == '' and gone(k) == -signal.SIGTERM, 'quiet', p.stdout, p.stderr)
+        # What started procs is spared without being asked, and so is procs itself.
+        p = ask('-f', re.escape(me), '-k', '--dry-run'); check(str(os.getpid()) not in re.findall(r' to (\d+) ', p.stdout), 'this script would be signaled', p.stdout)
+        p = subprocess.run(['sh', '-c', f'"{PROCS}" -f {tag}zzz -k --dry-run; exit $?'], capture_output=True, text=True); check(p.returncode == 1 and p.stdout == p.stderr == '', 'the shell itself would be signaled', p.stdout)
+        # Of root there is always a process, and nobody else may signal it.
+        if os.getuid():
+            root = next(int(q) for q, u in (l.split() for l in subprocess.run(['ps', '-axo', 'pid=,uid='], capture_output=True, text=True).stdout.splitlines()) if u == '0' and int(q) > 1)
+            p = ask('-k', '--dry-run', str(root)); check(p.returncode == 1 and p.stdout == '' and f'{root}: not allowed' in p.stderr, 'a process of root', root, p.stdout, p.stderr)
+        # A mistake anywhere stops all of it before a signal goes out.
+        k = start(40); one = str(k.pid)
+        for w in (['0'], ['1'], ['--', '-1'], ['--', f'-{one}'], [f'-{one}'], ['x'], ['4294967297'], ['-s', 'NOPE'], ['-s', '0'], ['-s', '65'], ['-s', 'SIG'], ['-n', '1'], ['-p'], ['-c'], ['-q'], ['-x'], ['-A'], ['-f', only], ['--uptime'], ['--mem']): p = ask('-k', one, *w); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'a mistake with -k', w, p.returncode, p.stdout)
+        for w in (['-k'], ['-k', '-f', ''], ['-k', '-f', 'x*'], ['-k', '-f', 'zz|'], ['-k', '-f', '('], ['-s', 'TERM', one], ['--dry-run', one]): p = ask(*w, *([] if '--dry-run' in w or '-k' not in w else ['--dry-run'])); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'a mistake about -k', w, p.returncode, p.stdout)
+        time.sleep(.2); check(k.poll() is None, 'a mistake sent a signal')
+    finally: [k.kill() for k in kids if k.returncode is None]; [k.wait() for k in kids]
+    # The machine as a whole. Its numbers move meanwhile, so those before and after hold the answer.
+    def up(): return time.time() - int(re.search(r'sec = (\d+)', subprocess.run(['sysctl', '-n', 'kern.boottime'], capture_output=True, text=True).stdout)[1]) if MAC else float(Path('/proc/uptime').read_text().split()[0])
+    def count(): return len(subprocess.run(['ps', '-axo', 'pid='], capture_output=True, text=True).stdout.splitlines())
+    x, load, many = up(), os.getloadavg(), count(); p = ask('--uptime'); y, load2, many2 = up(), os.getloadavg(), count()
+    m = re.fullmatch(r'UPTIME     (?:(\d+)d )?(?:(\d+)h )?(\d+)m\nLOAD       (\d+\.\d\d)  (\d+\.\d\d)  (\d+\.\d\d)  \(1, 5 and 15 minutes\)\nPROCESSES  (\d+), (\d+)( of yours)? running\n', p.stdout); check(p.returncode == 0 and m and bool(m[9]) == MAC, 'uptime', p.stdout, p.stderr)
+    if m:
+        got = int(m[1] or 0) * 1440 + int(m[2] or 0) * 60 + int(m[3]); check(int(x // 60) <= got <= int(y // 60), 'how long it is up', got, x, y)
+        # The system works its loads out anew every 5 s.
+        for i in range(3): lo, hi = sorted((load[i], load2[i])); check(lo - .011 <= float(m[4 + i]) <= hi + .011, 'load', i, m[4 + i], load, load2)
+        check(min(many, many2) * .9 - 10 <= int(m[7]) <= max(many, many2) * 1.1 + 10 and 1 <= int(m[8]) <= int(m[7]), 'how many processes', m[7], m[8], many, many2)
+    def memory():
+        """Total, free, cached, available, swap and free swap in MB."""
+        if MAC:
+            v = lambda k: subprocess.run(['sysctl', '-n', k], capture_output=True, text=True).stdout
+            t = subprocess.run(['vm_stat'], capture_output=True, text=True).stdout; page = int(re.search(r'page size of (\d+)', t)[1]); q = lambda k: int(re.search(rf'^{k}: +(\d+)', t, re.M)[1]) * page / 1e6
+            free, cached = q('Pages free'), q('File-backed pages') + q('Pages purgeable'); s = [float(z) * 1.048576 for z in re.findall(r'([\d.]+)M', v('vm.swapusage'))]; return int(v('hw.memsize')) / 1e6, free, cached, free + cached, s[0], s[2]
+        k = {l.split(':')[0]: int(l.split()[1]) * 1024 / 1e6 for l in open('/proc/meminfo')}; return k['MemTotal'], k['MemFree'], k['Buffers'] + k['Cached'] + k['SReclaimable'], k['MemAvailable'], k['SwapTotal'], k['SwapFree']
+    for w in ('--mem', '--free'):
+        # On a busy machine much can change between two looks.
+        for _ in range(6):
+            x = memory(); p = ask(w); y = memory(); m = re.fullmatch(r' +TOTAL +USED +FREE +CACHED +AVAILABLE\nmemory' + r' +(\d+) MB' * 5 + r'\nswap  ' + r' +(\d+) MB' * 3 + r'\n', p.stdout)
+            if not m: break
+            total, used, free, cached, available, swap, swapped, left = map(int, m.groups()); wrong = [(k, g, i, j) for k, g, i, j in zip(('total', 'free', 'cached', 'available', 'swap', 'free swap'), (total, free, cached, available, swap, left), x, y) if not min(i, j) - x[0] * .02 - 1 <= g <= max(i, j) + x[0] * .02 + 1]
+            if not wrong: break
+        check(p.returncode == 0 and m, 'memory', w, p.stdout, p.stderr)
+        if m: check(not wrong, 'memory beside the system', w, wrong); check(abs(total - x[0]) <= 1 and abs(used + available - total) <= 2 and abs(swapped + left - swap) <= 2, 'memory adds up', p.stdout)
+    for w in (['--uptime', '--mem'], ['--uptime', '-f', 'x'], ['--mem', '-f', 'x'], ['--uptime', '1'], ['--mem', ':'], ['--free', '-c'], ['--uptime', '-n', '3'], ['--mem', '-p'], ['--uptime', '-q'], ['--uptime', '--dry-run'], ['--mem', '-s', 'TERM']): p = ask(*w); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'options that do not go together', w, p.returncode, p.stdout)
     # Ports.
     socks = []
     for fam, host in [(socket.AF_INET, '127.0.0.1'), (socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::1'), (socket.AF_INET6, '::')]:

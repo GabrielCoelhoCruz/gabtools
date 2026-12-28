@@ -3,7 +3,9 @@
 /// Each prints what the macOS tool of that name prints with `LC_ALL=C`. An option it doesn't know ends with
 /// an error, never with a different answer. A few differ on purpose. Like GNU's, `cut` and `uniq` end the last line when
 /// the file doesn't, and `xargs -I` keeps the blanks in a line and has no limit of 255 bytes. `cksum -` reads standard
-/// input. `stat -x` writes the mode 4755 as that, not as 44755, and `ls` is always in one column.
+/// input. `stat -x` writes the mode 4755 as that, not as 44755, and `ls` is always in one column. `expr` doesn't work out
+/// the side of `|` or `&` that doesn't count, as GNU's doesn't, and what `\(...\)` matched can be a number. `nproc`, `b2sum`
+/// and the options of `realpath` that macOS doesn't have are as GNU's.
 namespace core
 
 const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard input)
@@ -27,6 +29,7 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
   tee [-a] FILE...         standard input to the files and on
   md5 [-qr] [-s TEXT]      as macOS prints it
   sha1, sha384, sha512     checksums, as shasum prints them
+  b2sum                    BLAKE2b with 512 bits, as b2sum prints it
   b3                       BLAKE3 on all cores, as b3sum prints it
   cksum                    the CRC of POSIX and the size, on all cores
   cmp [-l | -s] FILE FILE  the first byte that differs, or all of them; status 1 if there is one
@@ -37,14 +40,26 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
   mv [-fnv] FROM... TO
   rm [-rdfv] FILE...       never /, ., .. or the home folder
   mkdir [-pv] [-m MODE], touch [-acmh] [-r FILE | -t TIME], chmod [-Rh] MODE
+  rmdir [-p] [--ignore-fail-on-non-empty] FOLDER...   only empty ones; -p also those they are in
+  chown [-Rh] USER[:GROUP] | :GROUP FILE...   names or numbers; -R never follows a link
   ln [-sfnv] FILE... NAME, readlink [-fn], mktemp [-dqu] [-t NAME | -p FOLDER]
 
-  realpath [-qsm]          -s leaves links as they are, -m takes names that don't exist
+  realpath [-ezqm] [-L | -P | -s] [--relative-to=FOLDER] [--relative-base=FOLDER] [FILE]...
+                           -s leaves links as they are, -L follows them after .. is gone; -m takes names that don't
+                           exist, -e doesn't, which is also the default; --relative-base: only paths in it are relative
 
   ls [-1aAdFhlrRtS]        one name per line, also on a terminal; blocks of 512 bytes
   stat [-Lnx] [-f FORMAT [-t TIMEFORMAT] | -c FORMAT] FILE...   -f as on macOS, -c as GNU's
   df [-hkP] [FILE]...      space on the disks, in blocks of 512 bytes
+  du [-0hkPs] [-d N | --max-depth=N] [FILE]...   space that folders take, in blocks of 512 bytes; a file with
+                           two names counts once
   which [-as] NAME...      where in PATH a command is
+
+  pwd [-L | -P]            the current folder, as the shell says or without links
+  uname [-amnrsv], nproc [--all], printenv [-0] [NAME]...
+  id [-u | -g | -G] [-n] [USER]
+  expr EXPRESSION          | & = != < <= > >= + - * / % : ( ), length, index, match, substr; + WORD is a text;
+                           status 1 for 0 or nothing, 2 for a mistake or more than 64 bits
 
   date [-u] [-r SECONDS|FILE] [-v SHIFT] [-j -f FORMAT TIME] [-I | -R | +FORMAT]
   sleep TIME...            seconds, or with s, m, h or d
