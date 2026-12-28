@@ -321,6 +321,69 @@ priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<
     sh.status = status
 }
 
+/// Whether these are only names and `name=text` for variables that nothing special is known about.
+priv fn are_plain(sh: Shell, items: Vec<Named>) -> bool {
+    for x in items {
+        let .Set { set } = x else {
+            if x is .Word { word: .Text { text, plain: true, .. } } && is_whole_name(text) && sh.names.index_of_str_opt(text) is .Some(slot) && slot < sh.vars.len() && is_ordinary(sh, slot) { continue }
+            return false
+        }
+        if set.add || set.sub.len() > 0 || set.value is .Many { .. } { return false }
+        if !is_ordinary(sh, set.slot) { return false }
+    }
+    items.len() > 0
+}
+
+priv fn is_ordinary(sh: Shell, slot: u64) -> bool {
+    let kind = sh.vars[slot].kind
+    // What a list further out is doesn't matter to a new one.
+    !sh.vars[slot].fixed && sh.vars[slot].marks == 0 && (kind == .Text || kind == .Unset || kind == .Number || ((kind == .List || kind == .Table) && !shopt_on(sh, "localvar_inherit") && !is_local(sh, slot)))
+}
+
+/// `local a=$1 b=2`, which nearly all functions start with. All values are read before a name means something new.
+priv fn declare_plain(mut sh: Shell, code: Code, items: Vec<Named>, fds: Fds) needs { World } fails { Stop } {
+    if items.len() == 1 && items[0] is .Set { set } {
+        let text = text_for(mut sh, code, set, fds)?
+        put_plain(mut sh, set.slot, text, fds)?
+    } else if items.len() == 1 { name_plain(mut sh, items[0]) } else {
+        let from = sh.spare.len()
+        for x in items {
+            let text = if x is .Set { set } { text_for(mut sh, code, set, fds)? } else { "" }
+            sh.spare.push(text)
+        }
+        for i in 0..items.len() { if items[i] is .Set { set } {
+            let text = std.mem.take(mut sh.spare[from + i])
+            put_plain(mut sh, set.slot, text, fds)?
+        } else { name_plain(mut sh, items[i]) } }
+        sh.spare.truncate(from)
+    }
+    sh.status = 0
+}
+
+@inline
+priv fn text_for(mut sh: Shell, code: Code, set: Set, fds: Fds) -> str needs { World } fails { Stop } {
+    match set.value {
+        .Number { text, .. } => text.clone()
+        .One { word } => expand_one(mut sh, code, word, fds)?
+        _ => ""
+    }
+}
+
+@inline
+priv fn put_plain(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { World } fails { Stop } {
+    if !is_local(sh, slot) { make_local(mut sh, slot) }
+    put_text(mut sh, slot, move text, fds)?
+    sh.vars[slot].said = true
+}
+
+/// `local a`
+priv fn name_plain(mut sh: Shell, x: Named) {
+    let .Word { word: .Text { text, .. } } = x else { return }
+    let slot = slot_now(mut sh, text)
+    if !is_local(sh, slot) { make_local(mut sh, slot) }
+    sh.vars[slot].said = true
+}
+
 @cold
 priv fn trace_declare(mut sh: Shell, how: Builtin, flags: str, on: str, off: str, ready: Vec<(Option<Set>, str)>, fds: Fds) needs { World } {
     let words: Vec<str> = [named(how)]

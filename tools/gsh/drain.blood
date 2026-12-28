@@ -194,7 +194,7 @@ priv fn calm_ask(sh: Shell, a: Ask, mut u: Uses) -> bool {
         .Or { pair } => calm_ask(sh, pair[0], mut u) && calm_ask(sh, pair[1], mut u)
         .Not { of } => calm_ask(sh, of[0], mut u)
         .One { op, word } => (op == "-n" || op == "-z") && calm_word(sh, word, false, mut u)
-        .Two { left, op, right } => {
+        .Two { left, op, right, .. } => {
             if number_test(op) is .Some(_) { return calm_number(sh, left, mut u) && calm_number(sh, right, mut u) }
             (op == "=" || op == "==" || op == "!=" || op == "<" || op == ">") && calm_word(sh, left, false, mut u) && calm_word(sh, right, false, mut u)
         }

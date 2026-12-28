@@ -960,6 +960,19 @@ priv fn waits_for(fd: i32, micros: i64) -> bool needs { Os } {
 priv fn read(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     // Usually the whole line was read ahead already and nothing in it is special.
     let quick: u64 = if argv.len() > 1 && argv[1] == "-r" { 2 } else { 1 }
+    if fds.read == HERE && quick < argv.len() && !argv[quick].starts_with("-") {
+        let text = std.mem.replace(mut sh.here.text, std.bytes.Bytes.new())
+        let end = std.bytes.find_byte(text.view_of(), sh.here.at, text.len(), '\n')
+        let line = text.view_range(sh.here.at, end)
+        let simple = end < text.len() && (quick == 2 || std.bytes.find_byte(line, 0, line.len(), '\\') == line.len()) && std.bytes.find_byte(line, 0, line.len(), 0) == line.len()
+        let done: Result<(), Stop> = if simple { try share_out(mut sh, code, line, [], argv, quick, fds) } else { .Ok(()) }
+        sh.here.text = move text
+        if simple {
+            sh.here.at = end + 1
+            done?
+            return 0
+        }
+    }
     if quick < argv.len() && sh.ahead.fd == fds.read && sh.ahead.fd >= 0 && !argv[quick].starts_with("-") {
         let raw = quick == 2
         let text = std.mem.replace(mut sh.ahead.text, std.bytes.Bytes.new())

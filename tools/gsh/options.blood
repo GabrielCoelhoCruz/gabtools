@@ -113,6 +113,7 @@ priv fn note_traps(mut sh: Shell) {
         if t.signal == ON_ERR { sh.stern = true }
         if t.signal == ON_DEBUG { sh.traced = true }
     } }
+    note_odd(mut sh)
 }
 
 /// `$-`
@@ -140,6 +141,10 @@ priv fn padded(text: str, n: u64) -> str { if text.len() >= n { text.clone() } e
 @inline(never)
 priv fn set(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     if argv.len() < 2 { return if emit(mut sh, fds.write, all_vars(sh)) { 0 } else { 1 } }
+    if argv[1] == "--" {
+        new_args(mut sh, argv, 2)
+        return 0
+    }
     let s = set_words(argv)
     if s.wrong is .Some(why) {
         complain(mut sh, fds, why)
@@ -147,13 +152,18 @@ priv fn set(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     }
     for (on, c) in s.flags { turn(mut sh, c, on) }
     if s.list { let _ = emit(mut sh, fds.write, show_long(sh, s.plain)) }
-    if s.from != std.u64.MAX {
-        let args: Vec<str> = [sh.args[0].clone()]
-        for x in argv[s.from..] { args.push(x.clone()) }
-        sh.args = args
-        if sh.calls == 0 { sh.replaced = true }
-    }
+    if s.from != std.u64.MAX { new_args(mut sh, argv, s.from) }
     0
+}
+
+/// The words from number `from` on are the arguments now.
+priv fn new_args(mut sh: Shell, argv: Vec<str>, from: u64) {
+    keep_args(mut sh)
+    let args: Vec<str> = Vec.with_capacity(argv.len())
+    args.push(sh.args[0].clone())
+    for x in argv[from..] { args.push(x.clone()) }
+    sh.args = args
+    if sh.calls == 0 { sh.replaced = true }
 }
 
 // shopt
@@ -308,7 +318,10 @@ priv fn wake(mut sh: Shell, slot: u64) needs { World } {
             sh.pids = true
             sh.copies = true
         }
-        if name == "_" { sh.under = true }
+        if name == "_" {
+            sh.under = true
+            sh.odd = true
+        }
         if name == "SHELLOPTS" || name == "PPID" || name == "BASHOPTS" { sh.vars[slot].fixed = true }
     } }
 }

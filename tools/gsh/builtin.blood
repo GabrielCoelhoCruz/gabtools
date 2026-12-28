@@ -70,7 +70,7 @@ priv fn is_builtin(name: str) -> bool { builtin_named(name) is .Some(_) }
 priv fn misused(b: Builtin, a: [str]) -> Option<str> {
     match b {
         .Refused => .Some("`${a[0]}` isn't supported")
-        .Set => set_words(a).unknown
+        .Set => if a.len() > 1 && a[1] == "--" { .None } else { set_words(a).unknown }
         .Shopt => {
             let (letters, from) = shopt_words(a)
             if !letters.contains("s") || letters.contains("o") { return .None }
@@ -326,6 +326,7 @@ priv fn change_folder(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { Wor
         // Behind a link, .. can lead elsewhere than the text says.
         full = here()
     }
+    if sh.past_folders.len() == sh.folder_mark { sh.past_folders.push(sh.folder.clone()) }
     sh.folder = full.clone()
     put_text(mut sh, OLDPWD, old, fds)?
     put_text(mut sh, PWD, full.clone(), fds)?
@@ -703,6 +704,7 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             one_word(mut sh, argv, fds)?
             let n = if argv.len() < 2 { 1 } else { whole(argv[1]) ?? -1 }
             if n < 0 || n.to_u64() > sh.args.len() - 1 { status = 1 } else {
+                keep_args(mut sh)
                 // $0 stays in front.
                 let own = sh.args[0].clone()
                 sh.args.drop_front(n.to_u64())

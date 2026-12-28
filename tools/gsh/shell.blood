@@ -279,6 +279,8 @@ pub struct Shell {
     physical: bool = false
     /// Whether something wants to know of each command: `set -x` or a trap for DEBUG.
     traced: bool = false
+    /// Whether any of `traced`, `under`, `spells` and `final` is on, so that a command has one thing to look at.
+    odd: bool = false
     /// Whether something wants to know of each failure: `set -e` or a trap for ERR.
     stern: bool = false
     /// How many texts and `$( )` the command that runs is inside of, for the trace.
@@ -346,6 +348,16 @@ pub struct Shell {
     under: bool = false
     last_word: str = ""
     from_input: bool = false
+    /// The arguments and folders from before the subshells around this one, for those that changed them. Each is kept if there are
+    /// as many as `args_mark` and `folder_mark` say.
+    past_args: Vec<Vec<str>>
+    args_mark: u64 = 0xffff_ffff_ffff_ffff
+    past_folders: Vec<str>
+    folder_mark: u64 = 0xffff_ffff_ffff_ffff
+    /// Values of a `local` that wait for the last one of them.
+    spare: Vec<str>
+    /// Whether another shell left functions in the environment.
+    visited: bool = false
     /// How many subshells this one is in.
     apart: u64 = 0
     /// The pattern of the word that is being read that fits no file, with `shopt -s failglob`.
@@ -379,6 +391,9 @@ priv fn new_var() -> Var { Var { kind: .Unset, exported: false, fixed: false, te
 /// Every name has a variable, used or not.
 @inline
 priv fn fit(mut sh: Shell) { if sh.vars.len() < sh.names.len() { fit_now(mut sh) } }
+
+/// Whether the next command has to look at more than itself.
+priv fn note_odd(mut sh: Shell) { sh.odd = sh.traced || sh.under || sh.spells || sh.final }
 
 priv fn fit_now(mut sh: Shell) {
     let more = sh.names.len() - sh.vars.len()
@@ -681,19 +696,26 @@ priv fn spot_of(mut sh: Shell, code: Code, slot: u64, sub: Subscript, fds: Fds) 
 /// The same for reading, where one that can't be is only complained about.
 priv fn spot_seen(mut sh: Shell, code: Code, slot: u64, sub: Subscript, fds: Fds) -> Option<Spot> needs { World } fails { Stop } {
     let spot = spot_of(mut sh, code, slot, sub, fds)?
-    let bad = match spot {
-        .Key { text } => text == ""
-        .At { n } => n < 0
-    }
-    if !bad { return .Some(spot) }
+    if is_spot(spot) { return .Some(spot) }
     report(mut sh, fds, "${name_of(sh, slot)} has no such element")?
     .None
 }
 
 /// The same for writing, where it's an error.
 priv fn spot_set(mut sh: Shell, code: Code, slot: u64, sub: Subscript, fds: Fds) -> Spot needs { World } fails { Stop } {
-    if spot_seen(mut sh, code, slot, sub, fds)? is .Some(spot) { return spot }
+    let spot = spot_of(mut sh, code, slot, sub, fds)?
+    if is_spot(spot) { return spot }
+    report(mut sh, fds, "${name_of(sh, slot)} has no such element")?
     fail Stop.Line { far: false }
+}
+
+/// Whether there can be such an element.
+@inline
+priv fn is_spot(spot: Spot) -> bool {
+    match spot {
+        .Key { text } => text != ""
+        .At { n } => n >= 0
+    }
 }
 
 priv fn read_spot(sh: Shell, slot: u64, spot: Spot) -> Option<str> {
@@ -872,9 +894,9 @@ priv fn end_locals(mut sh: Shell, mark: u64) { while sh.locals.len() > mark { if
         keep(mut sh, a.slot)
         continue
     }
-    let function = sh.vars[a.slot].function
+    // The functions of a name are nobody's own.
+    a.var.function = sh.vars[a.slot].function
     put_back(mut sh, a)
-    sh.vars[a.slot].function = function
 } } }
 
 /// Lets what a variable is now outlast the call it stands in front of.
@@ -904,18 +926,21 @@ priv fn end_some(mut sh: Shell, from: u64, to: u64) {
     while later.try_pop() is .Some(a) { sh.locals.push(a) }
 }
 
-priv fn put_back(mut sh: Shell, a: Aside) {
+priv fn put_back(mut sh: Shell, move a: Aside) {
     if sh.vars[a.slot].exported || a.var.exported { sh.env_old = true }
-    sh.vars[a.slot] = a.var.clone()
-    if a.slot <= OPTIND || a.var.marks & WATCHED != 0 { changed(mut sh, a.slot) }
+    let slot = a.slot
+    sh.vars[slot] = move a.var
+    if slot <= OPTIND || sh.vars[slot].marks & WATCHED != 0 { changed(mut sh, slot) }
 }
 
 /// What a subshell can change besides variables.
-struct Rest { args: Vec<str>, folder: str, flags: u64, shopts: u64, trapped: u64, stack: u64, seed: i64, rolled: i64, born: i64, busy: u64, fed: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64, tells: bool, floor: u64, word: str, bare: u64, leaves: bool }
+struct Rest { args: u64, args_mark: u64, folders: u64, folder_mark: u64, flags: u64, shopts: u64, trapped: u64, stack: u64, seed: i64, rolled: i64, born: i64, busy: u64, fed: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64, tells: bool, floor: u64, word: str, bare: u64, leaves: bool }
 
 priv fn enter_subshell(mut sh: Shell) -> Rest needs { World } {
     if sh.jobs.len() > 0 { sh.outer_jobs = sh.jobs.clone() }
-    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), flags: sh.flags, shopts: sh.shopts, trapped: sh.trapped, stack: sh.stack.len(), seed: sh.seed, rolled: sh.rolled, born: sh.born, busy: sh.busy, fed: sh.fed, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose, tells: sh.tells, floor: sh.floor, word: if sh.under { sh.last_word.clone() } else { "" }, bare: sh.bare, leaves: sh.leaves }
+    let r = Rest { args: sh.past_args.len(), args_mark: sh.args_mark, folders: sh.past_folders.len(), folder_mark: sh.folder_mark, flags: sh.flags, shopts: sh.shopts, trapped: sh.trapped, stack: sh.stack.len(), seed: sh.seed, rolled: sh.rolled, born: sh.born, busy: sh.busy, fed: sh.fed, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose, tells: sh.tells, floor: sh.floor, word: if sh.under { sh.last_word.clone() } else { "" }, bare: sh.bare, leaves: sh.leaves }
+    sh.args_mark = r.args
+    sh.folder_mark = r.folders
     sh.floor = sh.locals.len()
     if sh.traps.len() > 0 {
         r.traps = sh.traps.clone()
@@ -940,7 +965,7 @@ priv fn leave_traps(mut sh: Shell) {
 }
 
 /// Undoes what a subshell did.
-priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
+priv fn leave_subshell(mut sh: Shell, mut r: Rest) needs { World } {
     // The variables that a `local` in here put aside come first. The journal has what they were before the subshell.
     while sh.locals.len() > r.locals { if sh.locals.try_pop() is .Some(a) && a.slot < OPTIONS { put_back(mut sh, a) } }
     while sh.journal.len() > r.journal { if sh.journal.try_pop() is .Some(a) { put_back(mut sh, a) } }
@@ -966,13 +991,17 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
         for j in sh.jobs { if j.sub && j.code < 0 { r.jobs.push(j) } }
         sh.loose = r.loose + sh.loose
     }
-    if r.folder != sh.folder { let _ = enter(r.folder) }
+    while sh.past_folders.len() > r.folders { if sh.past_folders.try_pop() is .Some(x) {
+        let _ = enter(x)
+        sh.folder = x
+    } }
+    while sh.past_args.len() > r.args { if sh.past_args.try_pop() is .Some(x) { sh.args = x } }
+    sh.args_mark = r.args_mark
+    sh.folder_mark = r.folder_mark
     let traps = sh.traps.len() > 0 || r.traps.len() > 0
     if sh.outer_jobs.len() > 0 { sh.outer_jobs = [] }
-    sh.args = move r.args
-    sh.folder = move r.folder
-    sh.jobs = move r.jobs
-    sh.traps = move r.traps
+    sh.jobs = std.mem.take(mut r.jobs)
+    sh.traps = std.mem.take(mut r.traps)
     if sh.flags != r.flags { all_flags(mut sh, r.flags) }
     if sh.shopts != r.shopts {
         sh.shopts = r.shopts
@@ -990,6 +1019,9 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
     }
     if sh.guarded { child_ended(mut sh, true) }
 }
+
+/// Before a subshell changes the arguments it came with, they are put aside. Those of a function end with it anyway.
+priv fn keep_args(mut sh: Shell) { if sh.past_args.len() == sh.args_mark { sh.past_args.push(sh.args.clone()) } }
 
 priv fn enter(folder: str) -> bool needs { Os } {
     let path = std.bytes.Bytes.new()

@@ -173,10 +173,17 @@ priv fn dollar_quoted(text: str) -> str {
 
 @inline(never)
 priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
-    let g = given_options(argv, "", "v")
-    if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
-    let into = g.value("v")
-    let k = g.from
+    let into: Option<str> = .None
+    let k: u64 = 1
+    if argv.len() > 3 && argv[1] == "-v" && !argv[3].starts_with("-") {
+        into = .Some(argv[2].clone())
+        k = 3
+    } else if argv.len() > 1 && argv[1].starts_with("-") {
+        let g = given_options(argv, "", "v")
+        if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
+        into = g.value("v")
+        k = g.from
+    }
     if k >= argv.len() {
         complain(mut sh, fds, "printf needs a format")
         return 2

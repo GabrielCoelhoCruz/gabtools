@@ -1126,6 +1126,32 @@ echo next $?
 '''
 # What only bash 5 has, and what gsh once refused.
 NEW = r'''
+set -- a b c; (shift; echo $@; set -- x y; echo $@; (shift; echo $@); echo $@); echo $@; y=$(set -- 1 2; shift; echo $@); echo $y $@
+
+set -- a b; f() { (set -- z; echo $@; shift; echo $#); echo $@; set -- q r s; (shift 2; echo $@); echo $@; }; (f 1 2; echo $@; shift; echo $@); echo $@; x=$(f 7); echo "$x" $@
+
+mkdir -p d/e; q() { echo ${PWD##*/} ${OLDPWD##*/}; }; (cd d; q; (cd e; q; cd ..; q); q; x=$(cd e; q; cd /; pwd); echo "$x"; q); cd d; (cd ..; ls -d d; cd d/e; q); q; f() { cd e; (cd ..; q; ls); q; }; (f; q; ls); q; ls
+
+echo 'echo $@; set -- n m; echo $@; shift; echo $@' > s; set -- a b c; (. ./s k l; echo $@); echo $@; (. ./s; echo $@); echo $@; f() { . ./s o; echo $@; }; (f 5 6; echo $@); echo $@; (. ./s p; set -- t; echo $@); echo $@
+
+set -- a b; (trap 'echo $@' EXIT; set -- c; f() { set -- d; exit 3; }; f); echo $? $@; x=$(trap 'echo $@' EXIT; shift; f() { shift; exit 2; }; f 1 2); echo $? $x $@
+
+set -- a b; (set -o errexit; f() { shift; false; echo no; }; f 1 2 3); echo $? $@; for i in 1 2; do (shift $i; echo $# $@); done; echo x | { shift; echo $@; }; echo $@
+
+f() { local a=1 b=$a c; echo "$a|$b|${c-unset}"; local a=2 a=3 b="$a$a"; echo "$a|$b"; }; a=9 b=(1 2); f; echo $a ${b[@]}; g() { local b=5; b+=6; echo $b ${#b[@]}; local d=(1 2) e=$b; echo ${d[1]} $e; }; g; echo ${b[@]}
+
+f() { local x=1; ((x++)); local y=$((x*2)) z="$x $y"; echo $x $y $z; unset x; local x; echo "${x-none}"; }; x=7; f; echo $x; readonly r=1; h() { local r=2; echo "no $r"; }; h; echo $?; k() { local IFS=:; local v="$*" w=$*; echo "$v" "$w"; }; k 1 2 3
+
+a+=(1 2); a+=(3 "4 5"); echo ${#a[@]} "${a[3]}"; b=x; b+=(y); echo ${b[@]} ${#b[@]}; c=("${a[@]}" z); echo ${#c[@]} ${c[4]}; c=("${c[@]:1}"); echo ${#c[@]} "${!c[@]}"; d[5]=q; d+=(r s); echo ${!d[@]}; e=(); e+=(); echo ${#e[@]}; declare -i n=(1+1 2+2); n+=(3+3); echo ${n[@]}; declare -u t=(ab cd); t+=(ef); echo ${t[@]}
+
+[[ a5 == a*5 ]]; echo $?; [[ xaay == x+(a)y ]]; echo $?; p='x@(a|b)y'; [[ xby == $p ]]; echo $?; [[ 'x(' == x\( ]]; echo $?; [[ xby == "$p" ]]; echo $?; [[ abc != a@(x|b)c ]]; echo $?; case 'a|b' in "a|b") echo y;; esac; q='(-)'; case 'a(-)' in a"$q") echo y2;; esac; echo "${q/"("/x}" "${q//[-(]/y}"
+
+[ $(echo 5) -lt 6 ] && echo l; [ -f /etc/passwd ] && echo f; true() { echo mine; return 4; }; true; echo $?; unset -f true; true; echo $?; :() { echo colon $#; }; : a; :; unset -f :; x=3; until [ $x -le 0 ]; do x=$((x-1)); done; echo $x; test() { echo t; }; test 1 -lt 2; unset -f test; echo $LINENO
+
+env 'BASH_FUNC_f%%=() {  echo hi $1
+}' "$SELF" -c 'f 3; g() { f $1; }; echo $LINENO
+g 4; type -t f; "$SELF" -c "f 5"'; echo $?
+
 select x in a; do echo; done
 
 coproc ls

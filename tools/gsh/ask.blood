@@ -28,7 +28,7 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
             if op == "-R" { return is_ref(sh, text) }
             about(sh, op, own_file(sh, op, text, fds))
         }
-        .Two { left, op, right } => {
+        .Two { left, op, right, grouped } => {
             let x = expand_one(mut sh, code, left, fds)?
             if op == "=~" {
                 let pattern = expand_regex(mut sh, code, right, fds)?
@@ -37,7 +37,7 @@ priv fn answer(mut sh: Shell, code: Code, a: Ask, fds: Fds) -> bool needs { Worl
             }
             if op == "=" || op == "==" || op == "!=" {
                 if sh.traced { return trace_pattern(mut sh, code, x, op, right, fds)? }
-                let hit = fits(mut sh, code, right, x, true, fds)?
+                let hit = fits(mut sh, code, right, x, grouped, fds)?
                 return hit == (op != "!=")
             }
             let y = expand_one(mut sh, code, right, fds)?
@@ -295,7 +295,7 @@ priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { 
 
 struct BadTest { why: str }
 
-const LETTERS: [str; 22] = ["-u", "-g", "-k", "-O", "-G", "-N", "-z", "-n", "-e", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-t", "-p", "-S", "-b", "-c"]
+const LETTERS: [str; 22] = ["-f", "-d", "-n", "-z", "-e", "-x", "-s", "-r", "-w", "-L", "-t", "-h", "-p", "-S", "-u", "-g", "-k", "-O", "-G", "-N", "-b", "-c"]
 
 /// [ ] with any number of words. How many there are decides what they mean.
 priv fn tested(mut sh: Shell, code: Code, a: [str], fds: Fds) -> bool needs { World } fails { BadTest, Stop } {

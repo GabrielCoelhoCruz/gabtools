@@ -12,7 +12,7 @@ priv fn new_list() -> List { List { cells: [], straight: 0, gaps: 0 } }
 
 priv fn list_of(move texts: Vec<str>) -> List {
     let cells: Vec<Cell> = Vec.with_capacity(texts.len())
-    for t in texts { cells.push(Cell { at: cells.len().to_i64(), text: t.clone() }) }
+    for t in move texts { cells.push(Cell { at: cells.len().to_i64(), text: t }) }
     List { straight: cells.len(), gaps: 0, cells }
 }
 

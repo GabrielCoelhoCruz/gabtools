@@ -297,6 +297,7 @@ priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Wo
     if own {
         args = [sh.args[0].clone()]
         for a in argv[at + 1..] { args.push(a.clone()) }
+        keep_args(mut sh)
         std.mem.swap(mut args, mut sh.args)
     }
     sh.replaced = false
@@ -317,7 +318,10 @@ priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Wo
     }
     let done: Result<(), Stop> = if tested { try run_looked_at(mut sh, text, argv[at], 1, file, fds) } else { try run_late(mut sh, text, argv[at], 1, file, fds, false) }
     if sh.spells { sh.command = command }
-    if sh.traps.len() > 0 && (done is .Ok(_) || done is .Err(.Return { .. })) { run_hook(mut sh, ON_RETURN, fds)? }
+    if sh.traps.len() > 0 && (done is .Ok(_) || done is .Err(.Return { .. })) {
+        let hook = try run_hook(mut sh, ON_RETURN, fds)
+        if hook is .Err(_) { done = hook }
+    }
     if hidden.len() > 0 {
         sh.traps.retain { t => t.signal != ON_DEBUG }
         for t in move hidden { sh.traps.push(t) }

@@ -46,7 +46,7 @@ priv fn push_pattern(mut pattern: str, text: str, quoted: bool) {
     let from: u64 = 0
     if quoted { for i in 0..d.len() {
         let c = d[i]
-        if c == '*' || c == '?' || c == '[' || c == ']' || c == '\\' || c == '&' || c == '-' || c == '!' || c == '^' || c == '(' || c == ')' || c == '|' || (i == 0 && (c == '#' || c == '%') && pattern == "") {
+        if is_in(WILD, c) || (i == 0 && (c == '#' || c == '%') && pattern == "") {
             if i > from { pattern.push(text[from..i]) }
             pattern.push_byte('\\')
             from = i
@@ -170,8 +170,20 @@ priv fn expand(mut sh: Shell, code: Code, words: [Word], fds: Fds) -> Vec<str> n
 }
 
 /// One word that is never cut, as behind `=` and `>`.
+@inline
 priv fn expand_one(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
     if plainly(sh, w, false) is .Some(x) { return x }
+    expand_long(mut sh, code, w, fds)?
+}
+
+@inline(never)
+priv fn expand_long(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
+    if sh.usual || sh.ifs != "" {
+        // Nothing asks for `whole_word`.
+        let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false }
+        expand_into(mut sh, code, w, mut f, fds)?
+        return move f.plain
+    }
     let was = sh.whole_word
     sh.whole_word = !sh.apiece
     defer { sh.whole_word = was }
@@ -189,13 +201,12 @@ priv fn expand_pattern(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str need
 
 /// Whether a text fits a word as a pattern. Without quotes and variables, the word's own text is that pattern.
 priv fn fits(mut sh: Shell, code: Code, w: Word, text: str, groups: bool, fds: Fds) -> bool needs { World } fails { Stop } {
-    let odd = groups || sh.any_case
     if w is .Text { text: own, quoted, plain } {
         if plain { return own == text || (sh.any_case && std.text.lower(own) == std.text.lower(text)) }
-        if !quoted { return if odd { matches_as(own, text, groups, sh.any_case) } else { matches(own, text) } }
+        if !quoted { return if groups || sh.any_case { matches_as(own, text, groups, sh.any_case) } else { matches(own, text) } }
     }
     let pattern = expand_pattern(mut sh, code, w, fds)?
-    if odd { matches_as(pattern, text, groups, sh.any_case) } else { matches(pattern, text) }
+    if groups || sh.any_case { matches_as(pattern, text, groups, sh.any_case) } else { matches(pattern, text) }
 }
 
 /// A word behind =~, in which what was quoted stands for itself.
@@ -248,9 +259,15 @@ priv fn expand_into(mut sh: Shell, code: Code, word: Word, mut f: Fields, fds: F
 priv fn add_text_part(mut sh: Shell, mut f: Fields, text: str, quoted: bool) needs { std.sys.Fs } { if f.inner { add_value(mut sh, mut f, text, quoted) } else { add(mut f, text, quoted) } }
 
 priv fn add_var(mut sh: Shell, mut f: Fields, slot: u64, quoted: bool, fds: Fds) needs { World } fails { Stop } {
-    let text = read_now(mut sh, slot, fds)?
-    if text is .None && sh.strict { unset_name(mut sh, fds, slot)? }
-    add_value(mut sh, mut f, text ?? "", quoted)
+    match sh.vars[slot].kind {
+        .Text => add_value(mut sh, mut f, sh.vars[slot].text.clone(), quoted)
+        .Number => add_value(mut sh, mut f, "${sh.vars[slot].n}", quoted)
+        _ => {
+            let text = read_now(mut sh, slot, fds)?
+            if text is .None && sh.strict { unset_name(mut sh, fds, slot)? }
+            add_value(mut sh, mut f, text ?? "", quoted)
+        }
+    }
 }
 
 priv fn expand_part(mut sh: Shell, code: Code, part: Part, mut f: Fields, fds: Fds) needs { World } fails { Stop } {
@@ -324,7 +341,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         }
         _ => {
             // ${!name} can mean ${list[@]} or $@ as well.
-            if through_many(mut sh, code, of, fds)? is .Some(other) { return expand_param(mut sh, code, other, op, colon, words, sums, fixed, quoted, mut f, fds)? }
+            if (of is .Through { .. } || of is .ThroughItem { .. } || of is .ThroughPlace { .. }) && through_many(mut sh, code, of, fds)? is .Some(other) { return expand_param(mut sh, code, other, op, colon, words, sums, fixed, quoted, mut f, fds)? }
             let one = read_of(mut sh, code, of, fds)?
             set = one is .Some(_)
             if one is .None && sh.strict && op != .Else && op != .Keep && op != .Must && op != .Then {
@@ -336,8 +353,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         }
     }
     // Several empty ones are nothing for * if nothing stands between them.
-    let nothing = list.is_empty() || (list[0] == "" && (list.len() == 1 || (join && quoted && sh.ifs == "" && std.text.join(list, "") == "")))
-    let there = set && !(colon && nothing)
+    let there = set && !(colon && (list.is_empty() || (list[0] == "" && (list.len() == 1 || (join && quoted && sh.ifs == "" && std.text.join(list, "") == "")))))
     match op {
         .Plain => ()
         .Count => {
@@ -392,6 +408,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
             for i in 0..list.len() { list[i] = if list[i] == "" && new_kind(op) { filled(sh, op, pattern, new, set) } else if odd { group_reshape(op, list[i], pattern, new, sh.any_case) } else { reshape(op, list[i], pattern, new) } }
         }
     }
+    if !many && list.len() == 1 { return add_value(mut sh, mut f, list[0], quoted) }
     if many && join && (quoted || (sh.whole_word && sh.ifs == "" && f.split)) { return add(mut f, std.text.join(list, joint(sh)), true) }
     if many && join && sh.ifs == "" && list.len() > 0 && (of is .Keys { .. } || of is .Names { .. }) { return add(mut f, std.text.join(list, if of is .Keys { .. } { " " } else { "" }), true) }
     // An operator with a pattern joins as * does.
@@ -605,7 +622,7 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
         let total = letters(sh, text).to_i64()
         if from < 0 { from += total }
         if from < 0 || from > total {
-            list = if of is .Every { .. } { [] } else { [""] }
+            if of is .Every { .. } { list.clear() } else { list[0] = "" }
             return ()
         }
         let to = if count is .Some(n) { if n < 0 { total + n } else if n > total - from { total } else { from + n } } else { total }

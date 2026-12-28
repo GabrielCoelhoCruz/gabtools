@@ -78,7 +78,8 @@ pub enum Ask {
     Or { pair: Vec<Ask> },
     Not { of: Vec<Ask> },
     One { op: str, word: Word },
-    Two { left: Word, op: str, right: Word },
+    /// `grouped`: the right side may have a pattern such as @(a|b).
+    Two { left: Word, op: str, right: Word, grouped: bool },
 }
 
 @derive(Copy, Eq)
@@ -113,7 +114,11 @@ pub enum Body {
 
 /// `text`: how bash writes it, if something in the script asks for that.
 /// `last`: a program here ends a subshell and could take its place, see `run_last`.
-pub struct Command { body: Body, redirects: Vec<Redirect>, line: u64 = 0, text: str = "", last: u8 = 0 }
+/// `easy`: 1 is nothing but `:`, `true` or a `[ ]` with a `Quick`, for `at_once`, 2 only sets variables and 3 is a (( )).
+/// More than any `last`, and added to it for commands that are part of the shell.
+const OWN: u8 = 4
+
+pub struct Command { body: Body, redirects: Vec<Redirect>, line: u64 = 0, text: str = "", last: u8 = 0, easy: u8 = 0 }
 
 @derive(Copy, Eq)
 pub enum Link { Always, And, Or }
@@ -231,6 +236,8 @@ priv fn signs(d: [u8]) -> [u64; 4] {
 }
 
 const ENDS: [u64; 4] = signs(" \t\n;&|<>()")
+/// What means something in a pattern.
+const WILD: [u64; 4] = signs("*?[]\\&-!^()|")
 const NAMES: [u64; 4] = signs("_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 /// How the words in `KEYS` start.
 const STARTS: [u64; 4] = signs("tefdcsiwu}[{")
@@ -353,7 +360,10 @@ priv fn check_script(mut sh: Shell, from: u64, line: u64, file: u64) fails { Syn
     let _ = got?
     if p.asks.execs { sh.execs = true }
     if p.asks.copies { sh.copies = true }
-    if p.asks.spells { sh.spells = true }
+    if p.asks.spells {
+        sh.spells = true
+        sh.odd = true
+    }
 }
 
 /// What an earlier text defined may be gone again, as after a subshell or `unset -f`, or was never reached. Then a name means
@@ -659,6 +669,7 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
 }
 
 /// The same as `skip_lines` between commands. What `shopt` changed counts from here on.
+@inline
 priv fn end_line(mut p: Parser) fails { Syntax } {
     skip_lines(mut p)?
     if p.depth <= 1 { p.glob = p.later }
@@ -808,18 +819,18 @@ priv fn read_function(mut p: Parser, name: str) -> Body fails { Syntax } {
 
 /// `key`: what the first word means.
 priv fn read_command(mut p: Parser, key: Key) -> Command fails { Syntax } {
+    if !p.asks.spells || p.check { return read_plain(mut p, key)? }
     let from = p.at
     let c = read_plain(mut p, key)?
-    if p.asks.spells && !p.check {
-        c.text = text_between(p.src, from, p.at)
-        // Behind these the redirections aren't shown.
-        let close: str = if c.body is .Test { .. } { "]]" } else { "))" }
-        if c.redirects.len() > 0 && (c.body is .Test { .. } || c.body is .Sum { .. }) { while c.text.len() > 2 && !c.text.ends_with(close) { c.text = c.text[0..c.text.floor_char_boundary(c.text.len() - 1)].clone() } }
-    }
+    c.text = text_between(p.src, from, p.at)
+    // Behind these the redirections aren't shown.
+    let close: str = if c.body is .Test { .. } { "]]" } else { "))" }
+    if c.redirects.len() > 0 && (c.body is .Test { .. } || c.body is .Sum { .. }) { while c.text.len() > 2 && !c.text.ends_with(close) { c.text = c.text[0..c.text.floor_char_boundary(c.text.len() - 1)].clone() } }
     c
 }
 
 /// The same without its text.
+@inline(always)
 priv fn read_plain(mut p: Parser, key: Key) -> Command fails { Syntax } {
     let line = p.line
     if key == .Time { return read_timed(mut p)? }
@@ -899,7 +910,8 @@ priv fn read_plain(mut p: Parser, key: Key) -> Command fails { Syntax } {
         if !read_redirect(mut p, mut redirects)? { break }
     }
     if redirects.is_empty() { p.shut = p.at }
-    Command { body, redirects, line }
+    let easy: u8 = if redirects.is_empty() && body is .Sum { .. } { 3 } else { 0 }
+    Command { body, redirects, line, easy }
 }
 
 /// Marks the last command of a subshell or a function, if it's a plain one that nothing looks at.
@@ -909,7 +921,9 @@ priv fn mark_last(mut list: Vec<Item>, how: u8) {
     if list[n].not || list[n].behind || list[n].stages.len() != 1 { return }
     if !(list[n].stages[0].body is .Simple { .. }) { return }
     if list[n].link != .Always { for i in 1..n { if list[i].link == .Always { return } } }
-    list[n].stages[0].last = how
+    // Most that are part of the shell have no use for it, unless a function took their name.
+    let own = list[n].stages[0].body is .Simple { head: .Known { builtin: .Some(b), .. }, .. } && harmless(b)
+    list[n].stages[0].last = if own { how + OWN } else { how }
 }
 
 /// The name in `coproc NAME { commands; }`, or nothing. In front of a plain command there is none.
@@ -1106,7 +1120,7 @@ priv fn read_ask(mut p: Parser) -> Ask fails { Syntax } {
     if op == "=" || op == "==" || op == "!=" { p.glob = true }
     let right = if op == "=~" { read_regex(mut p)? } else { read_filled_word(mut p)? }
     p.glob = glob
-    .Two { left, op, right }
+    .Two { left, op, grouped: !(right is .Text { text, .. }) || text.contains("("), right }
 }
 
 /// The word behind =~, in which ( ) and | are plain letters.
@@ -1308,7 +1322,8 @@ priv fn read_simple(mut p: Parser) -> Command fails { Syntax } {
         // It could be anything, `exec` as well.
         for r in redirects { if r.name > 0 { p.asks.execs = true } }
     }
-    Command { body: .Simple { sets, words, head, quick }, redirects, line }
+    let easy: u8 = if !redirects.is_empty() { 0 } else if words.is_empty() { 2 } else if sets.is_empty() && head is .Known { builtin: .Some(b), .. } && (quick.len() > 0 || (words.len() == 1 && (b == .Colon || b == .True))) { 1 } else { 0 }
+    Command { body: .Simple { sets, words, head, quick }, redirects, line, easy }
 }
 
 /// `shopt -s extglob` and `set +B` change how the text behind them is read.
