@@ -1,0 +1,349 @@
+/// Changes written in each style.
+namespace dif
+
+const RED: str = "\x1b[31m"
+const GREEN: str = "\x1b[32m"
+priv const CYAN: str = "\x1b[36m"
+priv const BOLD: str = "\x1b[1m"
+const PLAIN: str = "\x1b[0m"
+
+/// One of two files: what it is called, and whether it is only there in name.
+pub struct Side { name: std.bytes.Bytes, missing: bool = false }
+
+/// How a side is called in what is written.
+pub fn called(o: Asked, s: Side, second: bool) -> [u8] from { o, s } {
+    let k: u64 = if second { 1 } else { 0 }
+    if k < o.labels.len() { o.labels[k].view_of() } else { s.name.view_of() }
+}
+
+priv fn put_colored(mut out: std.bytes.Bytes, o: Asked, color: str, text: [u8]) {
+    if o.color { out.push_str(color) }
+    out.push_bytes(text)
+    if o.color { out.push_str(PLAIN) }
+}
+
+/// Writes line `i` behind `front`, and says so if it has no end.
+priv fn put_line(mut out: std.bytes.Bytes, o: Asked, d: [u8], starts: Vec<u64>, i: u64, front: str, color: str) {
+    let line = line_at(d, starts, i)
+    let colored = o.color && color != ""
+    if colored { out.push_str(color) }
+    if o.bare && line.is_empty() && front.ends_with(" ") { out.push_str(front[0..std.num.min<u64>(front.len() - 1, if front == "  " { 0 } else { 1 })]) } else { out.push_str(front) }
+    out.push_bytes(line)
+    if colored { out.push_str(PLAIN) }
+    out.push_byte('\n')
+    if starts[i] + line.len() == starts[i + 1] { out.push_str("\\ No newline at end of file\n") }
+}
+
+/// The two lines that name the files. One that isn't there has the time that `patch` takes for that.
+priv fn put_names(mut out: std.bytes.Bytes, o: Asked, a: Side, b: Side) {
+    let context = o.style == .Context
+    for second in [false, true] {
+        let s = if second { b } else { a }
+        let line = own(if context != second { if context { "*** " } else { "+++ " } } else { "--- " })
+        if (if second { o.labels.len() > 1 } else { o.labels.len() > 0 }) { line.push_bytes(called(o, s, second)) } else {
+            push_name(mut line, s.name.view_of())
+            if s.missing { line.push_str(if context { "\tThu Jan  1 00:00:00 1970" } else { "\t1970-01-01 00:00:00.000000000 +0000" }) }
+        }
+        put_colored(mut out, o, BOLD, line.view_of())
+        out.push_byte('\n')
+    }
+}
+
+/// Looks for the line that names the function a change is in, and remembers how far it looked.
+priv struct Titles { seen: u64 = 0, last: Option<u64> = .None, work: gabsed.Work = gabsed.Work.new() }
+
+/// A letter, `_` or `$` at the start of a line begins a function in C, and in most languages like it.
+priv fn names_function(line: [u8]) -> bool { line.len() > 0 && (std.text.is_ascii_alpha(line[0]) || line[0] == '_' || line[0] == '$') }
+
+/// The last line before `to` that names a function, cut to 40 bytes and with a blank in front.
+priv fn Titles.above(mut t: Titles, o: Asked, d: [u8], starts: Vec<u64>, to: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if !o.functions && o.titles.is_empty() { return out }
+    let i = to
+    while i > t.seen {
+        i -= 1
+        let line = line_at(d, starts, i)
+        if (o.functions && names_function(line)) || matches(o.titles, line, mut t.work) {
+            t.last = .Some(i)
+            break
+        }
+    }
+    t.seen = to
+    if t.last is .Some(k) {
+        let line = line_at(d, starts, k)
+        let from: u64 = 0
+        while from < line.len() && is_blank(line[from]) { from += 1 }
+        let end = std.num.min<u64>(from + 40, line.len())
+        while end > from && is_blank(line[end - 1]) { end -= 1 }
+        out.push_byte(' ')
+        out.push_bytes(line[from..end])
+    }
+    out
+}
+
+/// The lines that a group shows: its changes and what stands around them.
+@derive(Copy)
+priv struct Shown { a: u64, a_end: u64, b: u64, b_end: u64 }
+
+priv fn shown(o: Asked, c: Changes, from: u64, to: u64) -> Shown {
+    let (first, last) = (c.all[from], c.all[to - 1])
+    let before = std.num.min<u64>(o.around, std.num.min<u64>(first.a, first.b))
+    let after = std.num.min<u64>(o.around, std.num.min<u64>(c.left.len() - 1 - last.a_end, c.right.len() - 1 - last.b_end))
+    Shown { a: first.a - before, a_end: last.a_end + after, b: first.b - before, b_end: last.b_end + after }
+}
+
+fn unified(mut out: std.bytes.Bytes, o: Asked, c: Changes, a: [u8], b: [u8]) {
+    let titles = Titles {}
+    for (from, to) in groups(c.all, o.around) {
+        let s = shown(o, c, from, to)
+        let line = own("@@ -")
+        push_range(mut line, s.a, s.a_end)
+        line.push_str(" +")
+        push_range(mut line, s.b, s.b_end)
+        line.push_str(" @@")
+        put_colored(mut out, o, CYAN, line.view_of())
+        out.push_bytes(titles.above(o, a, c.left, s.a).view_of())
+        out.push_byte('\n')
+        let at = s.a
+        for x in c.all[from..to] {
+            for i in at..x.a { put_line(mut out, o, a, c.left, i, " ", "") }
+            for i in x.a..x.a_end { put_line(mut out, o, a, c.left, i, "-", RED) }
+            for i in x.b..x.b_end { put_line(mut out, o, b, c.right, i, "+", GREEN) }
+            at = x.a_end
+        }
+        for i in at..s.a_end { put_line(mut out, o, a, c.left, i, " ", "") }
+    }
+}
+
+priv fn push_range(mut out: std.bytes.Bytes, from: u64, to: u64) {
+    out.push_u64(if to > from { from + 1 } else { from })
+    if to != from + 1 {
+        out.push_byte(',')
+        out.push_u64(to - from)
+    }
+}
+
+/// The first and the last line, or only one of them if there is no other, or the line before if there is none.
+priv fn push_ends(mut out: std.bytes.Bytes, from: u64, to: u64) {
+    if to > from + 1 {
+        out.push_u64(from + 1)
+        out.push_byte(',')
+    }
+    out.push_u64(to)
+}
+
+fn context(mut out: std.bytes.Bytes, o: Asked, c: Changes, a: [u8], b: [u8]) {
+    let titles = Titles {}
+    for (from, to) in groups(c.all, o.around) {
+        let s = shown(o, c, from, to)
+        out.push_str("***************")
+        out.push_bytes(titles.above(o, a, c.left, s.a).view_of())
+        out.push_byte('\n')
+        for second in [false, true] {
+            let (d, starts, color, start, end) = if second { (b, c.right.view_of(), GREEN, s.b, s.b_end) } else { (a, c.left.view_of(), RED, s.a, s.a_end) }
+            let line = own(if second { "--- " } else { "*** " })
+            push_ends(mut line, start, end)
+            line.push_str(if second { " ----" } else { " ****" })
+            put_colored(mut out, o, CYAN, line.view_of())
+            out.push_byte('\n')
+            let there = false
+            for x in c.all[from..to] { if (if second { x.b_end > x.b } else { x.a_end > x.a }) { there = true } }
+            // A side without a change of its own would only repeat the other.
+            if !there { continue }
+            let at = start
+            let all = starts.to_vec()
+            for x in c.all[from..to] {
+                let (x_from, x_to) = if second { (x.b, x.b_end) } else { (x.a, x.a_end) }
+                let front = if x.a_end > x.a && x.b_end > x.b { "! " } else if second { "+ " } else { "- " }
+                for i in at..x_from { put_line(mut out, o, d, all, i, "  ", color) }
+                for i in x_from..x_to { put_line(mut out, o, d, all, i, front, color) }
+                at = x_to
+            }
+            for i in at..end { put_line(mut out, o, d, all, i, "  ", color) }
+        }
+    }
+}
+
+fn normal(mut out: std.bytes.Bytes, o: Asked, c: Changes, a: [u8], b: [u8]) {
+    for x in c.all {
+        if x.idle { continue }
+        let line = std.bytes.Bytes.new()
+        push_ends(mut line, x.a, x.a_end)
+        line.push_byte(if x.a == x.a_end { 'a' } else if x.b == x.b_end { 'd' } else { 'c' })
+        push_ends(mut line, x.b, x.b_end)
+        put_colored(mut out, o, CYAN, line.view_of())
+        out.push_byte('\n')
+        for i in x.a..x.a_end { put_line(mut out, o, a, c.left, i, "< ", RED) }
+        if x.a_end > x.a && x.b_end > x.b { out.push_str("---\n") }
+        for i in x.b..x.b_end { put_line(mut out, o, b, c.right, i, "> ", GREEN) }
+    }
+}
+
+/// A script for `ed`, from the last change to the first, so that the numbers of the lines before stay right.
+fn ed(mut out: std.bytes.Bytes, c: Changes, b: [u8]) {
+    for k in 0..c.all.len() {
+        let x = c.all[c.all.len() - 1 - k]
+        if x.idle { continue }
+        push_ends(mut out, x.a, x.a_end)
+        if x.b == x.b_end { out.push_str("d\n"); continue }
+        out.push_str(if x.a == x.a_end { "a\n" } else { "c\n" })
+        let typing = true
+        for i in x.b..x.b_end {
+            let line = line_at(b, c.right, i)
+            if !typing { out.push_str("a\n") }
+            typing = !std.bytes.eq(line, ".")
+            // A line with only a dot would end the text, so it goes in with two and loses one after that.
+            if typing {
+                out.push_bytes(line)
+                out.push_byte('\n')
+            } else { out.push_str("..\n.\ns/.//\n") }
+        }
+        if typing { out.push_str(".\n") }
+    }
+}
+
+/// The format of RCS: only the numbers of what goes, and what comes as it is.
+fn rcs(mut out: std.bytes.Bytes, c: Changes, b: [u8]) {
+    for x in c.all {
+        if x.idle { continue }
+        if x.a_end > x.a { out.push_str("d${x.a + 1} ${x.a_end - x.a}\n") }
+        if x.b_end > x.b {
+            out.push_str("a${x.a_end} ${x.b_end - x.b}\n")
+            out.push_bytes(b[c.right[x.b]..c.right[x.b_end]])
+        }
+    }
+}
+
+/// Two columns: where the second starts, and how much of a line fits into each.
+@derive(Copy)
+priv struct Columns { half: u64, second: u64, wide: bool }
+
+priv fn Columns.new(o: Asked) -> Columns {
+    // The second column starts at a tab stop, with a mark and a blank on each side of it in front.
+    let second = (o.width + 11) / 16 * 8
+    let half = if second < 3 || o.width <= second { 0 } else { std.num.min<u64>(second - 3, o.width - second) }
+    Columns { half, second: if half == 0 { o.width } else { second }, wide: o.wide }
+}
+
+/// Goes on to a column, with tabs as far as they reach.
+priv fn go_to(mut out: std.bytes.Bytes, at: u64, to: u64) {
+    let k = at
+    while (k / 8 + 1) * 8 <= to {
+        out.push_byte('\t')
+        k = (k / 8 + 1) * 8
+    }
+    while k < to {
+        out.push_byte(' ')
+        k += 1
+    }
+}
+
+/// Writes what fits of a line into a column that starts at `left`, and says how far it got.
+priv fn Columns.put(z: Columns, mut out: std.bytes.Bytes, line: [u8], left: u64) -> u64 {
+    // Where the line is, and where the writing is. They part when the column is full.
+    let (at, wrote) = (0u64, 0u64)
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        let size: u64 = 1
+        if c == '\t' {
+            let next = (at / 8 + 1) * 8
+            if wrote == at && next < z.half {
+                out.push_byte('\t')
+                wrote = next
+            }
+            at = next
+        } else if c == '\r' {
+            out.push_byte('\r')
+            go_to(mut out, 0, left)
+            at = 0
+            wrote = 0
+        } else if c == 8 {
+            if at > 0 {
+                at -= 1
+                if at < z.half {
+                    if wrote > at { out.push_byte(8) } else { for _k in wrote..at { out.push_byte(' ') } }
+                    wrote = at
+                }
+            }
+        } else {
+            let room: u64 = if c >= ' ' && c < 127 { 1 } else { 0 }
+            // These take no room, but in a full column they would show.
+            let shows = c == 11 || c == 12 || (c >= 128 && z.wide)
+            if c >= 128 && z.wide {
+                let long: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+                if i + long <= line.len() { if (try std.bytes.validate_utf8(line[i..i + long])) is .Ok(_) {
+                    let letter = std.text.from_utf8_lossy(line[i..i + long])
+                    room = std.text.str_width(letter)
+                    shows = false
+                    size = long
+                } }
+            }
+            if at + room <= z.half && !(shows && at == z.half) {
+                out.push_bytes(line[i..i + size])
+                wrote = at + room
+            }
+            at += room
+        }
+        i += size
+    }
+    wrote
+}
+
+/// One row. `mark` stands between the columns.
+priv fn Columns.row(z: Columns, mut out: std.bytes.Bytes, o: Asked, left: Option<([u8], bool)>, mark: u8, right: Option<([u8], bool)>) {
+    let color = if !o.color { "" } else if mark == '<' { RED } else if mark == '>' { GREEN } else { "" }
+    out.push_str(color)
+    let ended = false
+    let at: u64 = 0
+    if left is .Some((line, end)) {
+        ended = end
+        at = z.put(mut out, line, 0)
+    }
+    let sign = mark
+    if mark == '|' { if left is .Some((_, x)) { if right is .Some((_, y)) { if x != y { sign = if x { '/' } else { '\\' } } } } }
+    if sign != ' ' {
+        let middle = (z.half + z.second - 1) / 2
+        go_to(mut out, at, middle)
+        out.push_byte(sign)
+        at = middle + 1
+    }
+    if right is .Some((line, end)) {
+        ended = ended || end
+        if line.len() > 0 {
+            go_to(mut out, at, z.second)
+            let _ = z.put(mut out, line, z.second)
+        }
+    }
+    if ended { out.push_byte('\n') }
+    if color != "" { out.push_str(PLAIN) }
+}
+
+fn side_by_side(mut out: std.bytes.Bytes, o: Asked, c: Changes, a: [u8], b: [u8]) {
+    let z = Columns.new(o)
+    let (i, j) = (0u64, 0u64)
+    let (rows_a, rows_b) = (c.left.len() - 1, c.right.len() - 1)
+    for k in 0..c.all.len() + 1 {
+        let x = if k < c.all.len() { c.all[k] } else { Change { a: rows_a, a_end: rows_a, b: rows_b, b_end: rows_b, idle: false } }
+        // What doesn't count goes on as if it were equal.
+        if x.idle { continue }
+        while i < x.a || j < x.b {
+            let (l, r) = (i < x.a, j < x.b)
+            if !o.only_changes { if l && r && !o.left_column { z.row(mut out, o, row_of(a, c.left, i), ' ', row_of(b, c.right, j)) } else if l { z.row(mut out, o, row_of(a, c.left, i), '(', .None) } else if !o.left_column { z.row(mut out, o, .None, ')', row_of(b, c.right, j)) } }
+            if l { i += 1 }
+            if r { j += 1 }
+        }
+        while i < x.a_end || j < x.b_end {
+            let (l, r) = (i < x.a_end, j < x.b_end)
+            z.row(mut out, o, if l { row_of(a, c.left, i) } else { .None }, if l && r { '|' } else if l { '<' } else { '>' }, if r { row_of(b, c.right, j) } else { .None })
+            if l { i += 1 }
+            if r { j += 1 }
+        }
+    }
+}
+
+/// A line and whether it has an end.
+priv fn row_of(d: [u8], starts: Vec<u64>, i: u64) -> Option<([u8], bool)> from { d } {
+    let line = line_at(d, starts, i)
+    .Some((line, starts[i] + line.len() < starts[i + 1]))
+}

@@ -12,6 +12,11 @@ pub fn open(path: str) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { 
 priv fn open_whole(path: str) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
+    whole(fd)?
+}
+
+/// The whole of a file that is open.
+pub fn whole(fd: std.os.Fd) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let size = std.sys.Fs.stat_fd(fd)?
     if size.kind is .File && size.len >= LARGE {
         let mapped = try { std.os.mmap_ro_fd(fd.borrow(), size.len)? } catch { std.os.Errno { .. } => std.ReadMap.empty() }

@@ -1,16 +1,35 @@
-/// `dif`: what changed between two files, as a unified diff. It ends with 0 if they are the same, 1 if not.
+/// `dif`: what changed between two files or two folders, as a unified diff or in the other styles of `diff`. It ends with
+/// 0 if they are the same, 1 if not and 2 if something went wrong.
 namespace dif
 
-@derive(cli.Command)
-pub struct Args {
-    @cli.Command(short: "s", help: "Only count the changed lines")
-    short: bool,
-    @cli.Command(short: "U", help: "Unchanged lines around a change", default: "3")
-    around: u64,
-    @cli.Command(help: "Write unchanged empty lines without the blank in front")
-    suppress_blank_empty: bool,
-    @cli.Command(positional: true, help: "OLD NEW")
-    paths: Vec<str>,
+/// Something that can't be read, and why.
+pub struct Lost { why: str }
+
+/// What there is to say about two files or folders, and the status that goes with it.
+pub struct Answer { out: std.bytes.Bytes, errors: std.bytes.Bytes, status: u8 }
+
+pub fn Answer.new() -> Answer { Answer { out: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), status: 0 } }
+
+fn Answer.lose(mut w: Answer, name: [u8], why: str) {
+    w.errors.push_str("dif: ")
+    w.errors.push_bytes(name)
+    w.errors.push_str(": ${why}\n")
+    w.status = 2
+}
+
+/// The whole of a file. `-` is standard input.
+fn open(path: [u8]) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Lost } {
+    try {
+        if std.bytes.eq(path, "-") { return lines.input()? }
+        let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer { let _ = std.os.DirFd.into_raw(move here) }
+        let fd = here.open_at_bytes(path, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        lines.whole(fd)?
+    } catch {
+        std.os.Errno { code } => { fail Lost { why: std.os.Errno { code }.message() } }
+        std.sys.IoError { kind, .. } => { fail Lost { why: if kind is .IsDir { "Is a directory" } else if kind is .Denied { "Permission denied" } else { "it can't be read" } } }
+    }
 }
 
 pub fn count(old: [u8], new: [u8]) -> str {
@@ -29,32 +48,168 @@ pub fn without_blanks(d: [u8]) -> std.bytes.Bytes {
     out
 }
 
+/// A zero byte near the start marks a file that isn't text. `diff` looks at the first 4096 bytes.
+priv fn is_binary(d: [u8]) -> bool {
+    let near = std.num.min<u64>(d.len(), 4_096)
+    std.bytes.find_byte(d, 0, near, 0) < near
+}
+
+/// Whether the last line has no end.
+priv fn is_open(d: [u8]) -> bool { d.len() > 0 && d[d.len() - 1] != '\n' }
+
+priv fn say_differ(mut w: Answer, o: Asked, a: Side, b: Side, what: str, how: str) {
+    w.out.push_str(what)
+    w.out.push_bytes(called(o, a, false))
+    w.out.push_str(" and ")
+    w.out.push_bytes(called(o, b, true))
+    w.out.push_str(how)
+}
+
+/// Compares two texts and writes what `o` asks for. `nested` says that they are from folders, so each needs a heading.
+pub fn compare(mut w: Answer, o: Asked, a: Side, b: Side, old: [u8], new: [u8], nested: bool) { compare_texts(mut w, o, a, b, old, new, nested, false) }
+
+/// `cut` says that the carriage returns are gone already.
+priv fn compare_texts(mut w: Answer, o: Asked, a: Side, b: Side, old: [u8], new: [u8], nested: bool, cut: bool) {
+    let same = std.bytes.eq(old, new)
+    let binary = !o.text && (is_binary(old) || is_binary(new))
+    if o.cut_cr && !cut && !binary {
+        let (x, y) = (without_cr(old), without_cr(new))
+        return compare_texts(mut w, o, a, b, x.view_of(), y.view_of(), nested, true)
+    }
+    let columns = o.style == .Side && !o.brief && !o.count
+    if same && (!columns || binary) {
+        if o.say_same { say_differ(mut w, o, a, b, "Files ", " are identical\n") }
+        return
+    }
+    if binary {
+        w.status = 1
+        return say_differ(mut w, o, a, b, if o.brief { "Files " } else { "Binary files " }, " differ\n")
+    }
+    if o.brief && !o.folds() && !o.skips() {
+        w.status = 1
+        return say_differ(mut w, o, a, b, "Files ", " differ\n")
+    }
+    // The usual case has a way of its own, which looks only at what lies between the first and the last change.
+    let usual = !o.folds() && !o.skips() && !o.minimal && !o.color
+    if o.count && usual {
+        w.status = 1
+        w.out.push_str(count(old, new))
+        return if nested { put_counted(mut w.out, o, a, b) }
+    }
+    if usual && o.style == .Unified && !o.functions && o.titles.is_empty() && !o.brief {
+        w.status = 1
+        if nested { put_heading(mut w.out, o, a, b) }
+        put_names(mut w.out, o, a, b)
+        let text = diff.format_unified_raw(old, new, "", "", o.around)
+        // Its own first two lines name nothing.
+        let body = text.view_range(10, text.len())
+        if o.bare {
+            let bare = without_blanks(body)
+            w.out.push_bytes(bare.view_of())
+        } else { w.out.push_bytes(body) }
+        return
+    }
+    let c = changes_of(o, old, new)
+    let differs = c.all.any { x => !x.idle }
+    w.status = if differs { 1 } else { 0 }
+    // A script for ed can't say that the last line has no end.
+    if o.style == .Ed && !o.brief && !o.count {
+        if is_open(old) { w.lose(called(o, a, false), "No newline at end of file\n") }
+        if is_open(new) { w.lose(called(o, b, true), "No newline at end of file\n") }
+        if !differs && w.status == 2 { return }
+    }
+    if !differs && !columns {
+        if o.say_same { say_differ(mut w, o, a, b, "Files ", " are identical\n") }
+        return
+    }
+    if o.brief { return say_differ(mut w, o, a, b, "Files ", " differ\n") }
+    if o.count {
+        let (more, less) = (0u64, 0u64)
+        for x in c.all { if !x.idle { more += x.b_end - x.b; less += x.a_end - x.a } }
+        w.out.push_str("+${more} -${less}\n")
+        return if nested { put_counted(mut w.out, o, a, b) }
+    }
+    if nested { put_heading(mut w.out, o, a, b) }
+    match o.style {
+        .Unified => {
+            put_names(mut w.out, o, a, b)
+            unified(mut w.out, o, c, old, new)
+        }
+        .Context => {
+            put_names(mut w.out, o, a, b)
+            context(mut w.out, o, c, old, new)
+        }
+        .Normal => normal(mut w.out, o, c, old, new)
+        .Side => side_by_side(mut w.out, o, c, old, new)
+        .Rcs => rcs(mut w.out, c, new)
+        .Ed => ed(mut w.out, c, new)
+    }
+    if columns && !differs && o.say_same { say_differ(mut w, o, a, b, "Files ", " are identical\n") }
+}
+
+/// Counts in a folder need the name: `+2 -1 new/name`.
+priv fn put_counted(mut out: std.bytes.Bytes, o: Asked, a: Side, b: Side) {
+    out.truncate(out.len() - 1)
+    out.push_byte(' ')
+    out.push_bytes(if b.missing { called(o, a, false) } else { called(o, b, true) })
+    out.push_byte('\n')
+}
+
+/// The line in front of each file of a folder, by which tools tell them apart.
+priv fn put_heading(mut out: std.bytes.Bytes, o: Asked, a: Side, b: Side) {
+    out.push_str("diff")
+    out.push_bytes(o.typed.view_of())
+    out.push_byte(' ')
+    push_name(mut out, called(o, a, false))
+    out.push_byte(' ')
+    push_name(mut out, called(o, b, true))
+    out.push_byte('\n')
+}
+
+/// Reads two files and compares them. Both are tried, so that nobody has to come back for the second one's trouble.
+pub fn compare_files(mut w: Answer, o: Asked, a: Side, b: Side, nested: bool) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let old = text_or_none(mut w, a)
+    defer lines.close(move old)
+    let new = text_or_none(mut w, b)
+    defer lines.close(move new)
+    if w.status == 0 { compare(mut w, o, a, b, old.view_of(), new.view_of(), nested) }
+}
+
+priv fn text_or_none(mut w: Answer, s: Side) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if s.missing { return std.ReadMap.empty() }
+    try { open(s.name.view_of())? } catch { Lost { why } => {
+        w.lose(s.name.view_of(), why)
+        std.ReadMap.empty()
+    } }
+}
+
+/// Prints an answer. False: nobody reads it any more.
+fn tell(w: Answer) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let open = w.out.is_empty() || std.sys.Stdio.write_out_or_broken_pipe(w.out.view_of())?
+    if !w.errors.is_empty() { std.sys.Stdio.write_err_bytes(w.errors.view_of())? }
+    open
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("dif", "dif 0.2.0", std.os.args())?
-        if args.paths.len() != 2 {
-            std.sys.Stdio.eprintln("dif: name two files")
-            return 2
+        let words = std.os.args_bytes()
+        let o = provide { std.os.Libc } { read_words(words.view_of(), std.sys.Stdio.is_tty(1), gabsed.is_wide())? }
+        if o.show != "" {
+            std.sys.Stdio.write_out(o.show)?
+            return 0
         }
-        provide { std.os.Libc } {
-            let old_text = lines.open(args.paths[0])?
-            defer lines.close(move old_text)
-            let new_text = lines.open(args.paths[1])?
-            defer lines.close(move new_text)
-            let (old, new) = (old_text.view_of(), new_text.view_of())
-            if std.bytes.eq(old, new) { return 0 }
-            if args.short { std.sys.Stdio.write_out(count(old, new))? } else {
-                let text = diff.format_unified(old, new, args.paths[0], args.paths[1], args.around)
-                if args.suppress_blank_empty { text = without_blanks(text.view_of()) }
-                let _ = std.sys.Stdio.write_out_or_broken_pipe(text.view_of())?
-            }
-        }
-        1
+        if o.paths.len() != 2 { fail Wrong { why: "name two files or two folders; see dif --help" } }
+        let folders: Option<Pair> = .None
+        let status = provide { std.os.Libc } { compare_named(o, mut folders)? }
+        if folders is .Some(p) { provide { std.os.Libc, std.tasks.PoolTasks } { compare_folders(o, p)? } } else { status }
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("dif: cannot read ${path}")
+        Wrong { why } => {
+            std.sys.Stdio.eprintln("dif: ${why}")
             2
         }
-        u => cli.report(u),
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("dif: can't write")
+            2
+        }
     }
 }
