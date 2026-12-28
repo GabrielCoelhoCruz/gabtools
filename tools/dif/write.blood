@@ -34,19 +34,42 @@ priv fn put_line(mut out: std.bytes.Bytes, o: Asked, d: [u8], starts: Vec<u64>, 
     if starts[i] + line.len() == starts[i + 1] { out.push_str("\\ No newline at end of file\n") }
 }
 
-/// The two lines that name the files. One that isn't there has the time that `patch` takes for that.
+/// The name of a side for the line above its changes. One that isn't there has the time that `patch` takes for that.
+priv fn title_of(o: Asked, s: Side, second: bool) -> std.bytes.Bytes {
+    if (if second { o.labels.len() > 1 } else { o.labels.len() > 0 }) { return own(called(o, s, second)) }
+    let out = std.bytes.Bytes.new()
+    push_name(mut out, s.name.view_of())
+    if s.missing { out.push_str(if o.style == .Context { "\tThu Jan  1 00:00:00 1970" } else { "\t1970-01-01 00:00:00.000000000 +0000" }) }
+    out
+}
+
+/// The two lines that name the files.
 priv fn put_names(mut out: std.bytes.Bytes, o: Asked, a: Side, b: Side) {
     let context = o.style == .Context
     for second in [false, true] {
-        let s = if second { b } else { a }
         let line = own(if context != second { if context { "*** " } else { "+++ " } } else { "--- " })
-        if (if second { o.labels.len() > 1 } else { o.labels.len() > 0 }) { line.push_bytes(called(o, s, second)) } else {
-            push_name(mut line, s.name.view_of())
-            if s.missing { line.push_str(if context { "\tThu Jan  1 00:00:00 1970" } else { "\t1970-01-01 00:00:00.000000000 +0000" }) }
-        }
+        let title = title_of(o, if second { b } else { a }, second)
+        line.push_bytes(title.view_of())
         put_colored(mut out, o, BOLD, line.view_of())
         out.push_byte('\n')
     }
+}
+
+/// Whether a name would end its line.
+priv fn breaks(name: [u8]) -> bool { name.any { b => b == '\n' || b == '\r' } }
+
+/// A plain unified diff by the library's own way, which looks only at what lies between the first and the last change.
+fn plain_unified(o: Asked, a: Side, b: Side, old: [u8], new: [u8]) -> std.bytes.Bytes {
+    let (x, y) = (title_of(o, a, false), title_of(o, b, true))
+    // The library would put a name with a line end in quotes. A label is written as it was given.
+    if breaks(x.view_of()) || breaks(y.view_of()) {
+        let out = std.bytes.Bytes.new()
+        put_names(mut out, o, a, b)
+        let text = diff.format_unified_raw(old, new, "", "", o.around)
+        out.push_bytes(text.view_range(10, text.len()))
+        return out
+    }
+    diff.format_unified_raw(old, new, x.view_of(), y.view_of(), o.around)
 }
 
 /// Looks for the line that names the function a change is in, and remembers how far it looked.

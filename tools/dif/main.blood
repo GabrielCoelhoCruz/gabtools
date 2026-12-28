@@ -89,7 +89,7 @@ priv fn compare_texts(mut w: Answer, o: Asked, a: Side, b: Side, old: [u8], new:
         w.status = 1
         return say_differ(mut w, o, a, b, "Files ", " differ\n")
     }
-    // The usual case has a way of its own, which looks only at what lies between the first and the last change.
+    // The usual case has a way of its own.
     let usual = !o.folds() && !o.skips() && !o.minimal && !o.color
     if o.count && usual {
         w.status = 1
@@ -98,15 +98,13 @@ priv fn compare_texts(mut w: Answer, o: Asked, a: Side, b: Side, old: [u8], new:
     }
     if usual && o.style == .Unified && !o.functions && o.titles.is_empty() && !o.brief {
         w.status = 1
-        if nested { put_heading(mut w.out, o, a, b) }
-        put_names(mut w.out, o, a, b)
-        let text = diff.format_unified_raw(old, new, "", "", o.around)
-        // Its own first two lines name nothing.
-        let body = text.view_range(10, text.len())
-        if o.bare {
-            let bare = without_blanks(body)
-            w.out.push_bytes(bare.view_of())
-        } else { w.out.push_bytes(body) }
+        let text = plain_unified(o, a, b, old, new)
+        if o.bare { text = without_blanks(text.view_of()) }
+        // A large text isn't copied again.
+        if !nested { w.out = move text } else {
+            put_heading(mut w.out, o, a, b)
+            w.out.push_bytes(text.view_of())
+        }
         return
     }
     let c = changes_of(o, old, new)
