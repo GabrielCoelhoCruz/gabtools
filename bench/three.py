@@ -40,6 +40,7 @@ if not os.path.exists('small'):
     for i in range(40): Path(f'small.new/f{i}.txt').write_text(''.join(f'line {j} of {i} value={j*i%97}\n' for j in range(60)))
     Path('functions.sh').write_text(''.join(f'f{i}() {{\n  local a=$1\n  if [ "$a" = x ]; then\n    echo "f{i} $a"\n  fi\n}}\n' for i in range(3300))+'f7 x\n')
     Path('commands.sh').write_text(''.join(f'a{i%50}=v{i}\n: $a{i%50} word\n' for i in range(10000))+'echo $a7\n'); os.rename('small.new', 'small')
+Path('sourced.sh').write_text('i=$((i+1))\n')
 # git tools that take care don't trust a repository of somebody else, and hand the call over.
 if os.getuid() == 0: subprocess.run(['chown', '-R', '0:0', 'gitrepo'], check=True)
 if not os.path.exists('t.toml'):
@@ -145,6 +146,9 @@ J = {
  'shell: $(/bin/true) 100 times': (sh('for i in $(seq 100); do x=$(/bin/true); done; echo $?'), None),
  'shell: $(basename)': (sh('for i in $(seq 100); do x=$(basename /a/b/$i.txt); done; echo $x'), None),
  'shell: cat into while read': (sh('cat two | { n=0; while read -r a b; do n=$((n+1)); done; echo $n; }'), None),
+ 'shell: eval, 5,000 times': (sh('i=0; while [ $i -lt 5000 ]; do eval "v=$i; i=\\$((i+1))"; done; echo $v'), None),
+ 'shell: source, 1,000 times': (sh('i=0; while [ $i -lt 1000 ]; do . ./sourced.sh; done; echo $i'), None),
+ 'shell: read <(echo), 200 times': (more('for ((i=0;i<200;i++)); do read x < <(echo $i); done; echo $x'), None),
  'shell: a script with 3,300 functions': (file('functions.sh'), None),
  'shell: a script with 20,000 commands': (file('commands.sh'), None),
  # Reading ahead on a shared pipe can lose lines to another reader, so gsh buffers only when the loop drains to EOF without external commands.
