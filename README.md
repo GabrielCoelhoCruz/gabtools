@@ -83,7 +83,7 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "
 - `gabpatch` takes no line that is different or in another place, where others shift a hunk or skip lines. It refuses renames, links, submodules, binary files, merges, and names outside the folder or in `.git`. Without `-p` it cuts one folder from the names of a Git diff and none from others. Git's file modes count too. It gives a file a new inode, so a hard link to it keeps the old text.
 - `core sha256sum -c` and its like read lists as GNU's do, but a line without a file name is never one of a list, and `b2sum` knows sums of 512 bits only.
 - On macOS, `procs` can't see the processes of other users.
-- `waitfor` finds a line that was there before it started, as `grep` does. It notices a file that was written again, except one that also grew, kept its first and last 64 KB and changed only between them. `-p NAME` compares plain text, not a pattern, and leaves out command lines with `waitfor` in them. It gives up after 540 seconds with status 124, because many agents end a command after 600.
+- `waitfor` finds a line that was there before it started, as `grep` does. `waitfor FILE` waits until the file has text in it, and says so if it stays empty. It notices a file that was written again, except one that also grew, kept its first and last 64 KB and changed only between them. `-p NAME` compares plain text, not a pattern, and leaves out command lines with `waitfor` in them. It gives up after 540 seconds with status 124, because many agents end a command after 600.
 - `shrink` writes files over 1 MB as several gzip members, which every gunzip joins.
 
 ## Work on it
