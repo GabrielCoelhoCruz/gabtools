@@ -4,8 +4,10 @@
 Runs on Linux, where all of them build: three.py [--runs N] [--only WORD,WORD] [--json FILE]. Binaries: $MINE, $SITE, $MARIA.
 Output goes to a file in memory: through a pipe, the reader would be the slowest part. The answers of the first round are
 compared, and that round isn't counted. In every other one, status and size must stay the same. Sides take turns.
+With CONTAINER=1 it adds an authority of its own to the system's list, for the job over https. Only do that in a container that
+is thrown away after it. The job about ports needs `ss`.
 """
-import argparse, collections, sqlite3, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, time
+import argparse, atexit, collections, sqlite3, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
 from pathlib import Path
 a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); A = a.parse_args()
 M, S, R = (os.environ.get(k, d) for k, d in (('MINE', '/w/mine'), ('SITE', '/w/site'), ('MARIA', '/w/maria')))
@@ -38,6 +40,7 @@ if not os.path.exists('small'):
     for i in range(40): Path(f'small.new/f{i}.txt').write_text(''.join(f'line {j} of {i} value={j*i%97}\n' for j in range(60)))
     Path('functions.sh').write_text(''.join(f'f{i}() {{\n  local a=$1\n  if [ "$a" = x ]; then\n    echo "f{i} $a"\n  fi\n}}\n' for i in range(3300))+'f7 x\n')
     Path('commands.sh').write_text(''.join(f'a{i%50}=v{i}\n: $a{i%50} word\n' for i in range(10000))+'echo $a7\n'); os.rename('small.new', 'small')
+Path('sourced.sh').write_text('i=$((i+1))\n')
 # git tools that take care don't trust a repository of somebody else, and hand the call over.
 if os.getuid() == 0: subprocess.run(['chown', '-R', '0:0', 'gitrepo'], check=True)
 if not os.path.exists('t.toml'):
@@ -143,14 +146,55 @@ J = {
  'shell: $(/bin/true) 100 times': (sh('for i in $(seq 100); do x=$(/bin/true); done; echo $?'), None),
  'shell: $(basename)': (sh('for i in $(seq 100); do x=$(basename /a/b/$i.txt); done; echo $x'), None),
  'shell: cat into while read': (sh('cat two | { n=0; while read -r a b; do n=$((n+1)); done; echo $n; }'), None),
+ 'shell: eval, 5,000 times': (sh('i=0; while [ $i -lt 5000 ]; do eval "v=$i; i=\\$((i+1))"; done; echo $v'), None),
+ 'shell: source, 1,000 times': (sh('i=0; while [ $i -lt 1000 ]; do . ./sourced.sh; done; echo $i'), None),
+ 'shell: read <(echo), 200 times': (more('for ((i=0;i<200;i++)); do read x < <(echo $i); done; echo $x'), None),
  'shell: a script with 3,300 functions': (file('functions.sh'), None),
  'shell: a script with 20,000 commands': (file('commands.sh'), None),
  # Reading ahead on a shared pipe can lose lines to another reader, so gsh buffers only when the loop drains to EOF without external commands.
  'shell: its own input from a pipe': ({k: ['sh', '-c', 'cat two | "$0" "$@"', *v] for k, v in sh('n=0; while read a b; do n=$((n+1)); done; echo $n').items()}, None),
 }
+# Small commands, the system and the web. What runs, listens and serves here was started for the race.
+if not os.path.exists('many'):
+    for i in range(3000): os.makedirs(f'many.new/{i%60}', exist_ok=True); Path(f'many.new/{i%60}/{i}.txt').write_text('x'*(i%5000))
+    Path('bit').write_bytes(random.Random(5).randbytes(960)); Path('5mb').write_bytes(random.Random(6).randbytes(5 << 20)); Path('50mb').write_bytes(random.Random(7).randbytes(50 << 20))
+    Path('names').write_text(''.join(f'w{i}\n' for i in range(3000))); shutil.copy('log', 'log2'); os.rename('many.new', 'many')
+KIDS = []; atexit.register(lambda: [k.kill() for k in KIDS])
+SERVER = """import http.server, ssl, sys
+class H(http.server.SimpleHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'; disable_nagle_algorithm = True
+    def log_message(self, *a): pass
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+if len(sys.argv) > 2: c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(sys.argv[2]+'.pem', sys.argv[2]+'.key'); s.socket = c.wrap_socket(s.socket, server_side=True)
+print(s.server_address[1], flush=True); s.serve_forever()"""
+def serve(*a): p = subprocess.Popen([sys.executable, '-c', SERVER, 'race-server', *a], stdout=subprocess.PIPE, text=True); KIDS.append(p); return p.stdout.readline().strip()
+PORT = serve(); KIDS += [subprocess.Popen(['sleep', '99999']) for _ in range(300)]
+def web(u, *o): return {k: [t, '-s', *o, u] for k, t in (('usual', 'curl'), ('maria', R+'/burl/out/curl'), ('mine', M+'/fetch'))}
+def system(usual, words): return {'usual': usual, 'maria': [R+'/bin/bproc', *usual], 'mine': [M+'/procs', *words]}
+def fed(n, *w): return {k: ['sh', '-c', f'"$0" "$@" < {n}', *v] for k, v in core(*w).items()}
+# The bytes without the places in front, and the names without the headings: each writes those in its own way.
+dumped = lambda o: b' '.join(b' '.join(l.split()[1:]) for l in o.splitlines()).split()
+listed = lambda o: [l.split()[-1] for l in o.splitlines() if l and not l.startswith(b'total') and not l.endswith(b':')]
+J |= {
+ 'uname': (core('uname', '-s'), None), 'stat of one file': (core('stat', '-c', '%s %n', 'bit'), None), 'realpath': (core('realpath', 'many/1/../2'), None), 'expr': (core('expr', '6', '*', '7'), None),
+ 'od, 960 bytes': (core('od', '-A', 'x', '-t', 'x1', 'bit'), dumped), 'xargs, 30 times': (fed('names', 'xargs', '-n', '100', 'echo'), None),
+ 'ls -lR, 3,000 files': (core('ls', '-lR', 'many'), listed), 'du, 3,000 files': (core('du', '-sk', 'many'), None),
+ 'cksum, 50 MB': (core('cksum', '50mb'), None), 'b2sum, 50 MB': (core('b2sum', '50mb'), None), 'cmp, two equal files': ({k: ['sh', '-c', '"$0" "$@" && echo same', *v] for k, v in core('cmp', 'log', 'log2').items()}, None),
+ 'who listens on a port': (system(['ss', '-ltnp', f'sport = :{PORT}'], [':'+PORT]), lambda o: PORT.encode() in o), 'find a program by its words': (system(['pgrep', '-af', 'race-server'], ['-f', 'race-server']), lambda o: b'race-server' in o),
+ 'memory in use': (system(['free'], ['--mem']), lambda o: b'wap' in o), 'uptime and load': (system(['uptime'], ['--uptime']), lambda o: len(re.findall(rb'\d+\.\d\d', o))),
+ 'small file over http': (web(f'http://127.0.0.1:{PORT}/bit'), None), '5 MB over http to a file': (web(f'http://127.0.0.1:{PORT}/5mb', '-o', Z+'/got'), lambda o: made('got', lambda b: hashlib.md5(b).hexdigest())),
+ '50 MB over http to a file': (web(f'http://127.0.0.1:{PORT}/50mb', '-o', Z+'/got'), lambda o: made('got', lambda b: hashlib.md5(b).hexdigest())),
+}
+if os.environ.get('CONTAINER'):
+    ssl = lambda *a: subprocess.run(['openssl', *a], check=True, capture_output=True, cwd=Z)
+    ssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=race authority', '-keyout', 'ca.key', '-out', 'ca.pem'); Path(Z+'/ext').write_text('subjectAltName=DNS:localhost\n')
+    ssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-keyout', 'web.key', '-out', 'web.csr'); ssl('x509', '-req', '-in', 'web.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-days', '2', '-extfile', 'ext', '-out', 'web.pem')
+    shutil.copy(Z+'/ca.pem', '/usr/local/share/ca-certificates/race.crt'); subprocess.run(['update-ca-certificates'], check=True, capture_output=True)
+    J['small file over https'] = (web(f'https://localhost:{serve(Z+"/web")}/bit'), None)
+MOVING = ('git summary', 'memory in use', 'uptime and load', 'find a program by its words')  # their size may change
 OUT = '/dev/shm/three.out'
 class Ran: pass
-FILES = ('pack a 36 MB log', 'unpack it', '4000x3000 PNG to a small JPEG')  # they write files and print little or nothing
+FILES = ('pack a 36 MB log', 'unpack it', '4000x3000 PNG to a small JPEG', '5 MB over http to a file', '50 MB over http to a file')  # they write files and print little or nothing
 def go(c):
     with open(OUT, 'wb') as f, open(OUT+'.err', 'wb') as e:
         u = resource.getrusage(resource.RUSAGE_CHILDREN); t = time.perf_counter(); code = subprocess.run(c, stdout=f, stderr=e, stdin=subprocess.DEVNULL).returncode; w = time.perf_counter()-t; v = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -170,7 +214,7 @@ for name, (sides, view) in J.items():
                 p.stdout = open(OUT, 'rb').read(); p.stderr = open(OUT+'.err', 'rb').read(); firsts[k] = (p.returncode, p.size); answers[k] = (p.returncode if not name.startswith('diff,') else p.returncode == 1, (view or (lambda o: hashlib.md5(o).hexdigest()))(p.stdout) if p.stdout or name in FILES else 'EMPTY '+p.stderr.decode()[:150], len(p.stdout), found(p.stdout) if name.startswith('search') else '')
             else:
                 X[k].append((w, c))
-                if (p.returncode, p.size) != firsts[k] and 'summary' not in name: changed.append((k, firsts[k], (p.returncode, p.size)))
+                if (p.returncode, p.size) != firsts[k] and name not in MOVING: changed.append((k, firsts[k], (p.returncode, p.size)))
     m = {k: (st.median(x[0] for x in v), min(x[0] for x in v), max(x[0] for x in v), st.median(x[1] for x in v)) for k, v in X.items()}
     ref = answers.get('usual') or answers.get('bash') or next(iter(answers.values())); wrong = [k for k, x in answers.items() if x[:2] != ref[:2]]; bad += bool(wrong or changed or 'EMPTY' in str(ref[1]) or not ref[0] in (0, True)); out[name] = {k: dict(zip(('median', 'min', 'max', 'cpu'), map(lambda x: round(x, 2), v))) for k, v in m.items()}
     best = min((m[k][0], k) for k in m if k != 'mine') if 'mine' in m and len(m) > 1 else None

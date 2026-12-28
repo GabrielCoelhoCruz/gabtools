@@ -444,7 +444,7 @@ priv fn step_over(d: [u8], i: u64) -> u64 {
         while k < d.len() && d[k] != c { k = if c != '\'' { step_over(d, k) } else { k + 1 } }
         return std.num.min(k + 1, d.len())
     }
-    if c == '$' && i + 1 < d.len() && (d[i + 1] == '{' || d[i + 1] == '(') {
+    if i + 1 < d.len() && ((c == '$' && d[i + 1] == '{') || ((c == '$' || c == '<' || c == '>') && d[i + 1] == '(')) {
         let open = d[i + 1]
         let close: u8 = if open == '{' { '}' } else { ')' }
         let depth: u64 = 1

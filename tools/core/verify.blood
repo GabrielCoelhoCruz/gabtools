@@ -1,0 +1,156 @@
+/// `sha256sum` and the others that are called as GNU's, and their `-c`, which checks files against a list of sums.
+namespace core
+
+/// A file and the sum it should have, in small letters.
+pub struct Wanted { sum: str, name: std.bytes.Bytes }
+
+/// What stands between sum and name in a list: `Wide` is a blank and then a blank or `*`, `Narrow` a single blank, as
+/// `md5 -r` prints it. A list keeps to one, or a name that starts with a blank could stand for another file.
+@derive(Copy, Eq)
+pub enum Gap { Open, Wide, Narrow }
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn is_digit(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// How many digits of a sum `d` starts with.
+priv fn digits_at(d: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < d.len() && is_digit(d[n]) { n += 1 }
+    n
+}
+
+/// Reads a line such as `SUM  NAME` or `SHA256 (NAME) = SUM`. `size` is how many digits the sum has.
+pub fn read_wanted(line: [u8], size: u64, label: str, mut gap: Gap) -> Option<Wanted> {
+    let at: u64 = 0
+    while at < line.len() && is_blank(line[at]) { at += 1 }
+    let marked = at < line.len() && line[at] == '\\'
+    if marked { at += 1 }
+    let d = line[at..line.len()]
+    let (sum, name) = ((0u64, 0u64), (0u64, 0u64))
+    if d.len() > label.len() && std.bytes.eq(d[0..label.len()], label) {
+        let open = label.len()
+        if d[open] == ' ' { open += 1 }
+        if open >= d.len() || d[open] != '(' { return .None }
+        let .Some(shut) = std.bytes.rfind_byte(d, ')') else { return .None }
+        let k = shut + 1
+        while k < d.len() && is_blank(d[k]) { k += 1 }
+        if k >= d.len() || d[k] != '=' { return .None }
+        k += 1
+        while k < d.len() && is_blank(d[k]) { k += 1 }
+        if d.len() - k != size { return .None }
+        sum = (k, d.len())
+        name = (open + 1, shut)
+    } else {
+        if d.len() < size + 2 || digits_at(d) != size || !is_blank(d[size]) { return .None }
+        sum = (0, size)
+        let from = size + 1
+        let wide = d.len() - from > 1 && (d[from] == ' ' || d[from] == '*')
+        if gap == .Wide && !wide { return .None }
+        if gap == .Open { gap = if wide { .Wide } else { .Narrow } }
+        name = (if gap == .Wide { from + 1 } else { from }, d.len())
+    }
+    let text = d[sum.0..sum.1]
+    if digits_at(text) != size { return .None }
+    let low: Vec<u8> = [if b >= 'A' && b <= 'F' { b + 32 } else { b } for b in text]
+    let own_name = std.bytes.Bytes.new()
+    if marked { if !unescape(d[name.0..name.1], mut own_name) { return .None } } else { own_name.push_bytes(d[name.0..name.1]) }
+    .Some(Wanted { sum: std.text.from_utf8_lossy(low), name: move own_name })
+}
+
+/// Takes back what `escaped` does. False for a `\` in front of anything else.
+priv fn unescape(d: [u8], mut out: std.bytes.Bytes) -> bool {
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '\\' {
+            out.push_byte(d[i])
+            i += 1
+            continue
+        }
+        if i + 1 == d.len() { return false }
+        match d[i + 1] { 'n' => out.push_byte('\n'), 'r' => out.push_byte('\r'), '\\' => out.push_byte('\\'), _ => return false }
+        i += 2
+    }
+    true
+}
+
+/// `md5sum`, `sha1sum`, `sha256sum`, `sha384sum`, `sha512sum` and `b2sum`.
+fn gnu_sums(mut c: Call, kind: Sum, size: u64, label: str, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let g = given(words, "c", "", [("check", 'c'), ("quiet", 'Q'), ("status", 'S')])?
+    let (quiet, silent) = (has(g, 'Q'), has(g, 'S'))
+    if !has(g, 'c') {
+        if quiet || silent { fail Refused { why: "--quiet and --status go with -c" } }
+        return print_sums(mut c, kind, true, move g)
+    }
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    for list in g.rest {
+        try {
+            let d = contents(list.view_of())?
+            defer lines.close(move d)
+            check_list(mut c, kind, size, label, d.view_of(), list.view_of(), quiet, silent)?
+        } catch {
+            std.os.Errno { code } => complain(mut c, list.view_of(), reason(code))
+            _ => ?
+        }
+    }
+}
+
+priv fn check_list(mut c: Call, kind: Sum, size: u64, label: str, d: [u8], list: [u8], quiet: bool, silent: bool) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let gap: Gap = .Open
+    let (read, odd, wrong, lost) = (0u64, 0u64, 0u64, 0u64)
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..if end > at && d[end - 1] == '\r' { end - 1 } else { end }]
+        at = end + 1
+        if line.len() > 0 && line[0] == '#' { continue }
+        let .Some(w) = read_wanted(line, size, label, mut gap) else {
+            if kind == .Blake2b && is_shorter(line, size, label) { fail Refused { why: "only sums of 512 bits are supported" } }
+            odd += 1
+            continue
+        }
+        read += 1
+        let verdict = "OK"
+        try {
+            let file = contents(w.name.view_of())?
+            defer lines.close(move file)
+            if sum_of(file.view_of(), kind) != w.sum {
+                wrong += 1
+                verdict = "FAILED"
+            }
+        } catch { std.os.Errno { code } => {
+            complain(mut c, w.name.view_of(), reason(code))
+            lost += 1
+            verdict = "FAILED open or read"
+        } }
+        if silent || (quiet && verdict == "OK") { continue }
+        put_checked_name(mut c.out, w.name.view_of())
+        c.out.push_str(": ${verdict}\n")
+        // Large files take a while, and somebody may be watching.
+        flush(mut c)?
+    }
+    if read == 0 { return complain(mut c, list, "no properly formatted checksum lines found") }
+    if wrong + lost > 0 { c.status = 1 }
+    if silent { return }
+    let warnings = ""
+    if odd > 0 { warnings.push("core ${c.tool}: WARNING: ${odd} ${if odd == 1 { "line is" } else { "lines are" }} improperly formatted\n") }
+    if lost > 0 { warnings.push("core ${c.tool}: WARNING: ${lost} listed ${if lost == 1 { "file" } else { "files" }} could not be read\n") }
+    if wrong > 0 { warnings.push("core ${c.tool}: WARNING: ${wrong} computed ${if wrong == 1 { "checksum" } else { "checksums" }} did NOT match\n") }
+    let _ = try put(2, warnings)
+}
+
+/// Whether a line has a BLAKE2b sum of fewer bits, which GNU's checks. To pass over it would be to call it right.
+pub fn is_shorter(line: [u8], size: u64, label: str) -> bool {
+    let at: u64 = 0
+    while at < line.len() && (is_blank(line[at]) || line[at] == '\\') { at += 1 }
+    let d = line[at..line.len()]
+    if d.len() > label.len() && std.bytes.eq(d[0..label.len()], label) { return d[label.len()] == '-' }
+    let n = digits_at(d)
+    n >= 2 && n < size && n % 2 == 0 && n < d.len() && is_blank(d[n])
+}
+
+priv fn put_checked_name(mut out: std.bytes.Bytes, name: [u8]) {
+    let shown = escaped(name)
+    if shown is .Some(_) { out.push_byte('\\') }
+    out.push_bytes((shown ?? own(name)).view_of())
+}

@@ -1,0 +1,67 @@
+{
+ "look": {
+  "mine": 1711601,
+  "usual": 6589088,
+  "name": "rg"
+ },
+ "files": {
+  "mine": 1198898,
+  "usual": 3020288,
+  "name": "fd"
+ },
+ "gsh": {
+  "mine": 817200,
+  "usual": 667584,
+  "name": "bash"
+ },
+ "dif": {
+  "mine": 798832,
+  "usual": 122176,
+  "name": "diff"
+ },
+ "weigh": {
+  "mine": 1099746,
+  "usual": 69968,
+  "name": "du"
+ },
+ "shrink": {
+  "mine": 1066067,
+  "usual": 89376,
+  "name": "gzip"
+ },
+ "fetch": {
+  "mine": 767250,
+  "usual": 272624,
+  "name": "curl"
+ },
+ "gabjq": {
+  "mine": 1992546,
+  "usual": 734352,
+  "name": "jq"
+ },
+ "gabsed": {
+  "mine": 1264627,
+  "usual": 88032,
+  "name": "sed"
+ },
+ "gabawk": {
+  "mine": 1563635,
+  "usual": 154112,
+  "name": "awk"
+ },
+ "pick": {
+  "mine": 933617,
+  "usual": 5563650,
+  "name": "fzf"
+ },
+ "gabcat": {
+  "mine": 1133715,
+  "usual": 6430352,
+  "name": "bat"
+ },
+ "gabsql": {
+  "mine": 1397203,
+  "usual": 1635552,
+  "name": "sqlite3"
+ }
+}

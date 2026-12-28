@@ -71,26 +71,15 @@ priv fn list_folder(mut c: Call, path: [u8], how: Listing, called: bool, mut abo
         let cursor = std.os.DirCursor.new()
         let buf = std.bytes.Bytes.new()
         if how.dots { for dot in [".", ".."] { names.push(Name { text: own(dot), kind: FOLDER, st: std.sys.zero_stat() }) } }
-        while cursor.next(dir, mut buf, 262_144)? is .Some(e) {
-            if !how.hidden && buf.byte(e.name_off) == '.' { continue }
-            names.push(Name { text: own(buf.view_range(e.name_off, e.name_off + e.name_len)), kind: e.dtype, st: std.sys.zero_stat() })
-        }
+        try {
+            while cursor.next(dir, mut buf, 32_768)? is .Some(e) {
+                if !how.hidden && buf.byte(e.name_off) == '.' { continue }
+                names.push(Name { text: own(buf.view_range(e.name_off, e.name_off + e.name_len)), kind: e.dtype, st: std.sys.zero_stat() })
+            }
+        } catch { std.os.Errno { code } => complain(mut c, path, reason(code)) }
+        // From the open folder, so that the system doesn't walk the whole path again for each name.
+        ask_each(mut c, dir.borrow().raw_fd(), path, mut names, how)
     } catch { std.os.Errno { code } => complain(mut c, path, reason(code)) }
-    let asks = how.long || how.order != 0
-    let gone: Vec<std.bytes.Bytes> = []
-    for n in mut names {
-        // The folder alone doesn't say which files are programs.
-        if !asks && n.kind != 0 && !(how.marks && n.kind == 8) { continue }
-        let (st, code) = ask(HERE, within(path, n.text.view_of()).view_of(), NO_FOLLOW)
-        if code != 0 {
-            complain(mut c, within(path, n.text.view_of()).view_of(), reason(code))
-            gone.push(n.text.clone())
-            continue
-        }
-        n.st = st
-        n.kind = kind_of(st)
-    }
-    if !gone.is_empty() { names.retain { n => !gone.any({ g => std.bytes.eq(g.view_of(), n.text.view_of()) }) } }
     let order = put_names(mut c, path, names, how, true, mut people)?
     if !names.is_empty() { above = true }
     if c.out.len() > BLOCK { flush(mut c)? }
@@ -103,6 +92,25 @@ priv fn list_folder(mut c: Call, path: [u8], how: Listing, called: bool, mut abo
         if std.os.target() is .MacOs { if far_away(ask(HERE, below.view_of(), NO_FOLLOW).0) { continue } }
         list_folder(mut c, below.view_of(), how, true, mut above, mut people)?
     }
+}
+
+/// Fills in what the list needs to know of each name, and drops those that are gone.
+priv fn ask_each(mut c: Call, dir: i32, path: [u8], mut names: Vec<Name>, how: Listing) needs { Sys, std.os.Libc } {
+    let asks = how.long || how.order != 0
+    let gone: Vec<std.bytes.Bytes> = []
+    for n in mut names {
+        // The folder alone doesn't say which files are programs.
+        if !asks && n.kind != 0 && !(how.marks && n.kind == 8) { continue }
+        let (st, code) = ask(dir, n.text.view_of(), NO_FOLLOW)
+        if code != 0 {
+            complain(mut c, within(path, n.text.view_of()).view_of(), reason(code))
+            gone.push(n.text.clone())
+            continue
+        }
+        n.st = st
+        n.kind = kind_of(st)
+    }
+    if !gone.is_empty() { names.retain { n => !gone.any({ g => std.bytes.eq(g.view_of(), n.text.view_of()) }) } }
 }
 
 priv fn far_away(st: std.sys.CStat) -> bool { std.sys.stat_flags(st) & 0x4000_0000 != 0 }
@@ -137,6 +145,8 @@ priv fn put_names(mut c: Call, folder: [u8], names: Vec<Name>, how: Listing, ins
     }
     if inside { c.out.push_str("total ${sum}\n") }
     let today = now().sec
+    // Files that were unpacked together have the same time, and working out a date takes longer than all else here.
+    let (last, stamp) = (0i64, std.bytes.Bytes.new())
     for i in 0..order.len() {
         let n = names[order[i]]
         let path = if inside { within(folder, n.text.view_of()) } else { n.text.clone() }
@@ -150,7 +160,11 @@ priv fn put_names(mut c: Call, folder: [u8], names: Vec<Name>, how: Listing, ins
         put_wide(mut c.out, rows[i][3], widths[3], true)
         // The time of day for the last half year, and the year for what is older, or not yet.
         let t = std.sys.stat_mtime(n.st).sec
-        c.out.push_bytes(time_text(t, if t + 182 * 86_400 > today && t <= today { " %b %e %H:%M " } else { " %b %e  %Y " })?.view_of())
+        if i == 0 || t != last {
+            stamp = time_text(t, if t + 182 * 86_400 > today && t <= today { " %b %e %H:%M " } else { " %b %e  %Y " })?
+            last = t
+        }
+        c.out.push_bytes(stamp.view_of())
         put_name(mut c.out, n.text.view_of(), how.screen)
         if how.marks { c.out.push_str(mark_of(std.sys.stat_mode(n.st).to_u32())) }
         if n.kind == 10 {
@@ -171,6 +185,8 @@ priv fn hex(n: u64) -> std.bytes.Bytes {
 /// What stands behind the permissions: `@` for attributes, `+` for a list of further rights, `%` for a file that is only
 /// in the cloud. On Linux only `+` is known.
 priv fn more_rights(path: [u8], st: std.sys.CStat) -> str needs { Sys, std.os.Libc } {
+    // On Linux a link has no list of its own.
+    if std.os.target() is .Linux && kind_of(st) == 10 { return " " }
     let name = c_text(path)
     if std.os.target() is .MacOs {
         if far_away(st) { return "%" }
@@ -181,6 +197,6 @@ priv fn more_rights(path: [u8], st: std.sys.CStat) -> str needs { Sys, std.os.Li
         let _ = Sys.sys_acl_free(acl)
         return "+"
     }
-    if std.os.target() is .Linux { for kind in ["system.posix_acl_access", "system.posix_acl_default"] { if (Sys.sys_attribute(name.view_of(), c_text(kind).view_of(), 0, 0) ?? 0) > 0 { return "+" } } }
+    if std.os.target() is .Linux && (Sys.sys_attribute_names(name.view_of(), 0, 0) ?? 0) > 0 { for kind in ["system.posix_acl_access", "system.posix_acl_default"] { if (Sys.sys_attribute(name.view_of(), c_text(kind).view_of(), 0, 0) ?? 0) > 0 { return "+" } } }
     " "
 }

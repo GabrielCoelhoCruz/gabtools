@@ -73,8 +73,10 @@ struct Aside { slot: u64, var: Var }
 /// holds all of it.
 struct Ahead { fd: i32, text: std.bytes.Bytes, at: u64 }
 
+/// `sub`: it's a `<( )`, which only `wait` without -n knows. `seen`: some `wait` gave its status already.
+/// `kept`: the script read its number in `$!`, so it can still ask for the status.
 @derive(Copy)
-struct Job { pid: i32, code: i32 }
+struct Job { pid: i32, code: i32, sub: bool, seen: bool, kept: bool }
 
 /// Signal 0 is EXIT.
 struct Trap { signal: i32, action: str }
@@ -155,6 +157,9 @@ pub struct Shell {
     /// Whether the script asks for PIPESTATUS, and its number.
     pipes: bool
     pipe_slot: u64
+    /// While nobody asks: whether PIPESTATUS would now be something else than `$?`, and what. A file for `source` can ask.
+    multi: bool
+    codes: Vec<u8>
     pid: i32
     /// The level of the process itself.
     base: u64
@@ -163,6 +168,35 @@ pub struct Shell {
     /// How many places of 32 bits C needs for a number in the answers to =~, or 0 before the first one.
     wide: u64
     compiled: Vec<Compiled>
+    /// What the texts read so far give a value and which functions they have, and what the parser knows about names.
+    given: Vec<str>
+    defined: Vec<str>
+    meanings: Vec<Meaning>
+    /// How many names `supply` has seen.
+    supplied: u64
+    /// The line of the last `eval`.
+    line: u64
+    /// The names of the files that were read, the script's first, and which of them the running functions and `source` are in.
+    files: Vec<str>
+    frames: Vec<u64>
+    /// Whether `frames` is kept up to date, which starts with the first text that needs it.
+    tracks: bool
+    /// Whether the script asks for BASH_SOURCE, and its number.
+    tells: bool
+    tell_slot: u64
+    /// How many `source` run inside of each other, and whether `set` gave new arguments outside of functions.
+    sourced: u64
+    replaced: bool
+    /// The files that stand for a `<( )` until the command that has it ends, and how many may have ended without the shell
+    /// having taken note.
+    subs: Vec<i32>
+    loose: u64
+    /// Whether something looks at the status of the command whose words are being read, so that -e doesn't count in its `<( )`.
+    /// `quiet`: the same for all commands of an `eval` or `source`.
+    looked: bool
+    quiet: bool
+    /// Files from whoever started the shell that its arguments name, for programs.
+    kept: Vec<i32>
 }
 
 // The first names, in the order `new_shell` gives them.
@@ -566,6 +600,15 @@ priv fn end_locals(mut sh: Shell, mark: u64) { while sh.locals.len() > mark { if
     sh.vars[a.slot].function = function
 } } }
 
+/// The same for those from `from` to `to`, and leaves the ones behind them.
+@inline(never)
+priv fn end_some(mut sh: Shell, from: u64, to: u64) {
+    let later: Vec<Aside> = []
+    while sh.locals.len() > to { if sh.locals.try_pop() is .Some(a) { later.push(a) } }
+    end_locals(mut sh, from)
+    while later.try_pop() is .Some(a) { sh.locals.push(a) }
+}
+
 priv fn put_back(mut sh: Shell, a: Aside) {
     if sh.vars[a.slot].exported || a.var.exported { sh.env_old = true }
     sh.vars[a.slot] = a.var.clone()
@@ -573,10 +616,10 @@ priv fn put_back(mut sh: Shell, a: Aside) {
 }
 
 /// What a subshell can change besides variables.
-struct Rest { args: Vec<str>, folder: str, careful: bool, strict: bool, literal: bool, pipefail: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64 }
+struct Rest { args: Vec<str>, folder: str, careful: bool, strict: bool, literal: bool, pipefail: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64, tells: bool }
 
 priv fn enter_subshell(mut sh: Shell) -> Rest needs { World } {
-    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, literal: sh.literal, pipefail: sh.pipefail, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest }
+    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, literal: sh.literal, pipefail: sh.pipefail, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose, tells: sh.tells }
     if sh.traps.len() > 0 {
         r.traps = sh.traps.clone()
         // Only what is ignored stays so.
@@ -594,7 +637,16 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
     while sh.journal.len() > r.journal { if sh.journal.try_pop() is .Some(a) { put_back(mut sh, a) } }
     sh.level -= 1
     sh.lacking = false
+    // BASH_SOURCE went back to nothing if a text in here was the first to ask for it.
+    if sh.tells && !r.tells { tell(mut sh) }
     sh.nest = r.nest
+    sh.replaced = r.replaced
+    sh.looked = false
+    if sh.subs.len() > r.subs { end_subs(mut sh, r.subs) }
+    if sh.loose > 0 || r.loose > 0 {
+        for j in sh.jobs { if j.sub && j.code < 0 { r.jobs.push(j) } }
+        sh.loose = r.loose + sh.loose
+    }
     if r.folder != sh.folder { let _ = enter(r.folder) }
     let traps = sh.traps.len() > 0 || r.traps.len() > 0
     sh.args = move r.args

@@ -249,6 +249,10 @@ priv fn expand_part(mut sh: Shell, code: Code, part: Part, mut f: Fields, fds: F
             let text = capture(mut sh, code, list, fds)?
             add_value(mut sh, mut f, text, quoted)
         }
+        .Sub { list, out } => {
+            let n = name_sub(mut sh, code, list, out, fds)?
+            add(mut f, "/dev/fd/${n}", true)
+        }
         .Var { slot, quoted } => add_var(mut sh, mut f, slot, quoted, fds)?
         .Param { of, op, colon, words, sums, fixed, quoted } => expand_param(mut sh, code, of, op, colon, words, sums, fixed, quoted, mut f, fds)?
     }
@@ -372,7 +376,11 @@ priv fn read_of(mut sh: Shell, code: Code, of: Of, fds: Fds) -> Option<str> need
             '?' => .Some("${sh.status}")
             '#' => .Some("${sh.args.len() - 1}")
             '$' => .Some("${sh.pid}")
-            _ => if sh.last > 0 { .Some("${sh.last}") } else { .None }
+            _ => {
+                let last = sh.last
+                for j in mut sh.jobs { if j.pid == last { j.kept = true } }
+                if last > 0 { .Some("${last}") } else { .None }
+            }
         }
         .Item { slot, sub } => {
             let spot = spot_of(mut sh, code, slot, sub, fds)?

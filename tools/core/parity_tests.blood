@@ -16,7 +16,7 @@ priv fn ran(words: [str]) -> str needs { Sys, std.os.Libc, std.sys.Env, std.task
         "id" => id(mut c, list)?
         "nproc" => nproc(mut c, list)?
         "printenv" => printenv(mut c, list)?
-        "b2sum" => sums(mut c, .Blake2b, list)?
+        "b2sum" => gnu_sums(mut c, .Blake2b, 128, "BLAKE2b", list)?
         _ => expr(mut c, list)?
     }
     "${show(c.out.view_of()).replace("\n", "|").replace("\0", "|")}${c.status}"
@@ -109,6 +109,34 @@ priv fn sequence(n: u64, seed: u64) -> std.bytes.Bytes {
 
 test "b2sum marks names that would break a line" {
     assert escaped("plain") is .None && escaped("a\nb\\c\r") is .Some(x) && show(x.view_of()) == "a\\nb\\\\c\\r"
+}
+
+test "BLAKE2b sums that are shorter" {
+    for (line, want) in [("BLAKE2b-256 (a) = 00", true), ("  BLAKE2b-8 (a) = 00", true), ("\\BLAKE2b-256 (a) = 00", true), ("0011  a", true), (" 0011  a", true), ("\\0011  a", true), ("BLAKE2b (a) = 00", false), ("BLAKE2b", false), ("001  a", false), ("0011", false), ("", false), ("word  a", false)] { assert is_shorter(line, 128, "BLAKE2b") == want }
+}
+
+/// The name that a line of a list of MD5 sums gives, or `!`.
+priv fn listed(line: str, mut gap: Gap) -> str {
+    let .Some(w) = read_wanted(line, 32, "MD5", mut gap) else { return "!" }
+    if w.sum == "900150983cd24fb0d6963f7d28e17f72" { show(w.name.view_of()) } else { "?" }
+}
+
+test "lists of sums, as md5sum -c reads them" {
+    let sum = "900150983cd24fb0d6963f7d28e17f72"
+    for (line, want) in [("${sum}  a b", "a b"), ("${sum} *a", "a"), ("  ${sum}  a", "a"), ("900150983CD24FB0D6963F7D28E17F72  a", "a"), ("${sum}   a", " a"), ("MD5 (a)b) = ${sum}", "a)b"), ("MD5(a)=${sum}", "a"),
+        ("\\${sum}  a\\nb\\\\", "a\nb\\"), ("\\${sum}  a\\x", "!"), ("\\${sum}  a\\", "!"), ("${sum}", "!"), ("${sum} ", "!"), ("${sum}a", "!"), ("${sum}0  a", "!"), ("90015098  a", "!"), ("", "!"), (" ", "!"),
+        ("MD5 (a) = 9001", "!"), ("MD5 (a = ${sum}", "!"), ("MD5 a", "!"), ("MD5 ", "!"), ("SHA1 (a) = ${sum}", "!")] {
+        let gap: Gap = .Open
+        assert listed(line, mut gap) == want
+    }
+    // A list keeps to the blanks it started with.
+    let gap: Gap = .Open
+    assert listed("${sum} a", mut gap) == "a" && gap == .Narrow && listed("${sum}  a", mut gap) == " a"
+    // A line that is no sum says nothing about them.
+    gap = .Open
+    assert listed("${sum[1..32]}  a", mut gap) == "!" && gap == .Open && listed("${sum}  a", mut gap) == "a"
+    gap = .Open
+    assert listed("${sum}  a", mut gap) == "a" && gap == .Wide && listed("${sum} a", mut gap) == "!"
 }
 
 test "paths from one folder to another" {

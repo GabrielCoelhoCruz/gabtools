@@ -306,7 +306,7 @@ for a in [['which'], ['which', '-x', 'ls'], ['cmp', 'a'], ['cmp', '-b', 'a', 'b'
           ['xargs', '-L', '1', 'rm'], ['xargs', '-t', 'rm'], ['xargs', '-d', ',', 'rm'], ['xargs', '-n', '0', 'rm'], ['xargs', '-n', 'x', 'rm'], ['xargs', '-I', '', 'rm'], ['xargs', '-I{}', '-n1', 'rm', '{}'], ['xargs', '-I{}', '{}'], ['xargs', '-P', '-1', 'rm'], ['df', '-i'], ['df', '-T', 'apfs'], ['df', '--total'],
           ['realpath', '-E', 'a'], ['realpath', '--relative-to'], ['realpath', '--relative-to=missing', 'a'], ['realpath', '-e', '--relative-to=a', 'd'], ['realpath', '--relative-base=', 'a'], ['realpath', '--zero=1', 'a'], ['pwd', '-x'], ['pwd', 'x'], ['uname', '-o'], ['uname', '-p'], ['uname', 'x'], ['id', '-n'], ['id', '-u', '-g'], ['id', '-r', '-u'], ['id', '-Z'], ['id', 'root', 'root'], ['id', ''],
           ['nproc', '--ignore=1'], ['nproc', 'x'], ['printenv', '-u', 'A'], ['rmdir'], ['rmdir', '-v', 'none'], ['rmdir', ''], ['rmdir', '.'], ['rmdir', '-p', 'd/sub/deep'], ['rmdir', 'a'], ['rmdir', '--ignore-fail-on-non-empty', 'a'], ['du', '-a'], ['du', '-c'], ['du', '-L', 'd'], ['du', '-x'], ['du', '-s', '-d', '1'], ['du', '-d', '-1'], ['du', '-d', 'x'], ['du', '--apparent-size'],
-          ['chown'], ['chown', '0'], ['chown', '', 'a'], ['chown', ':', 'a'], ['chown', 'root:', 'a'], ['chown', 'no-such-user', 'a'], ['chown', ':no-such-group', 'a'], ['chown', '4294967295', 'a'], ['chown', '-v', '0', 'a'], ['chown', '-L', '-R', '0', 'd'], ['chown', '--reference=a', 'b'], ['b2sum', '-c', 'a'], ['b2sum', '-l', '256', 'a'], ['b2sum', '--tag', 'a'],
+          ['chown'], ['chown', '0'], ['chown', '', 'a'], ['chown', ':', 'a'], ['chown', 'root:', 'a'], ['chown', 'no-such-user', 'a'], ['chown', ':no-such-group', 'a'], ['chown', '4294967295', 'a'], ['chown', '-v', '0', 'a'], ['chown', '-L', '-R', '0', 'd'], ['chown', '--reference=a', 'b'], ['b2sum', '--quiet', 'a'], ['sha256sum', '--strict', 'a'], ['md5sum', '-b', 'a'], ['b2sum', '-l', '256', 'a'], ['b2sum', '--tag', 'a'],
           ['expr'], ['expr', 'index', '=', 'x'], ['expr', '1', '==', '1'], ['expr', '9223372036854775807', '+', '1'], ['expr', *['('] * 5000]]: refused(a)
 
 # realpath from one folder to another: Python knows the way, and GNU's says which paths get it.
@@ -417,6 +417,29 @@ for n in [0, 1, 3, 127, 128, 129, 255, 256, 257, 65_536, 262_143, 262_145, 2_097
     d = r.randbytes(n); (K/f'b2 {n}').write_bytes(d); want = hashlib.blake2b(d).hexdigest().encode()
     p = go([CORE, 'b2sum', f'b2 {n}'], b'', K); note('b2sum', p.stdout == want + b'  b2 %d\n' % n, n, p); p = go([CORE, 'b2sum'], d, K); note('b2sum', p.stdout == want + b'  -\n', n, 'from a pipe', p)
 (K/'b2\nx\\y').write_text('abc'); p = go([CORE, 'b2sum', 'b2\nx\\y', 'missing'], b'', K); note('b2sum', p.stdout == b'\\' + hashlib.blake2b(b'abc').hexdigest().encode() + b'  b2\\nx\\\\y\n' and p.returncode == 1, p)
+# The names of GNU, and -c. Every list is one that could be met: sums that are right, wrong or cut, both kinds of blanks, names
+# that would break a line, files that are gone, remarks, Windows' line ends.
+SUMS = {'md5sum': 'MD5', 'sha1sum': 'SHA1', 'sha256sum': 'SHA256', 'sha384sum': 'SHA384', 'sha512sum': 'SHA512', 'b2sum': 'BLAKE2b'}
+def digest(t, d): return {'b2sum': hashlib.blake2b}.get(t, getattr(hashlib, t[:-3], None))(d).hexdigest()
+(K/'c1').write_bytes(b'one'); (K/'c2').write_bytes(b''); (K/' c3').write_bytes(b'three'); (K/'c\n4').write_bytes(b'four'); (K/'c)5').write_bytes(b'five')
+real = lambda t: (shutil.which('g' + t) or (None if MAC else shutil.which(t)))
+for t, label in SUMS.items():
+    h = {n: digest(t, (K/n).read_bytes()) for n in ('c1', 'c2', ' c3', 'c\n4', 'c)5')}; no = '0' * len(h['c1'])
+    p = go([CORE, t, 'c1', 'c2', 'c\n4', 'gone'], b'', K); note(t, p.stdout.decode() == f"{h['c1']}  c1\n{h['c2']}  c2\n\\{h['c\n4']}  c\\n4\n" and p.returncode == 1, p)
+    rows = [f"{h['c1']}  c1", f"{h['c1']} *c1", f"{h['c2']}  c2", f"{h['c1'].upper()}  c1", f"{h[' c3']}   c3", f"\\{h['c\n4']}  c\\n4", f"\\{h['c1']}  c\\x", f"{label} (c1) = {h['c1']}", f"{label} (c)5) = {h['c)5']}", f"{label}(c1)= {h['c1']}", f"{label} (c1) = {no}", f"{no}  c1", f"{no}  gone", f"{h['c1']} c1", f"{h['c1']}c1", f"{h['c1'][:-1]}  c1", f"{h['c1']}0  c1", '# c1', '', ' ', 'nonsense', f"  {h['c1']}  c1", f"{h['c1']}\tc1", f"{h['c1']}  c1\r", h['c1'], h['c1'] + ' ', h['c1'] + '  ', f"{h['c1']}  folder"]
+    (K/'folder').mkdir(exist_ok=True)
+    lists = [[x] for x in rows] + [r.choices(rows, k=r.randint(2, 7)) for _ in range(60)]
+    # b2sum knows shorter sums, too. core says that it doesn't. And GNU's looks for a file without a name where a line has none.
+    # To core that is no line of a list, as it is to GNU's others.
+    if t == 'b2sum': lists = [x for x in lists if not {rows[15], h['c1'] + ' '} & set(x)]
+    for k, x in enumerate(lists):
+        name = f'{t}-{k}'; (K/name).write_text('\n'.join(x) + ('' if k % 5 == 0 else '\n'), newline='')
+        for o in ([], ['--quiet'], ['--status']) if k < len(rows) or k % 6 == 0 else ([],):
+            if real(t): beside([t, '-c', *o, name], K, b=[real(t), '-c', *o, name])
+    (K/'list').write_text(f"{h['c1']}  c1\n{no}  c2\n"); p = go([CORE, t, '-c', 'list'], b'', K); note(t, p.stdout == b'c1: OK\nc2: FAILED\n' and p.returncode == 1 and b'1 computed checksum did NOT match' in p.stderr, p)
+    p = go([CORE, t, '--check'], f"{h['c1']}  c1\n".encode(), K); note(t, p.stdout == b'c1: OK\n' and p.returncode == 0 and p.stderr == b'', p)
+for x in (f"BLAKE2b-256 (c2) = {'0' * 64}", f" {'0' * 64}  c2", f"\\{'0' * 64}  c2"):
+    (K/'list').write_text(f"{digest('b2sum', b'one')}  c1\n{x}\n"); p = go([CORE, 'b2sum', '-c', '--status', 'list'], b'', K); note('b2sum', p.returncode == 2 and b'512' in p.stderr, x, p)
 if B2SUM := shutil.which('b2sum') or shutil.which('gb2sum'): beside(['b2sum', 'b2 3', 'b2\nx\\y', '-', 'missing'], K, data=b'abc', b=[B2SUM, 'b2 3', 'b2\nx\\y', '-', 'missing'], err=True)
 
 with ThreadPoolExecutor(6) as ex:

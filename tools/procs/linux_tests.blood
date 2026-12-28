@@ -30,3 +30,54 @@ test "a list is shared out without gaps" {
         assert next == n
     }
 }
+
+/// One socket in the kernel's answer.
+priv fn heard(family: u8, port: u64, address: [u8], inode: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(88)
+    b.push_u16_le(20)
+    b.push_u16_le(2)
+    b.push_u64_le(0)
+    b.push_byte(family)
+    b.push_byte(10)
+    b.push_u16_le(0)
+    b.push_u16_be(port.to_u16())
+    b.push_u16_le(0)
+    b.push_bytes(address)
+    while b.len() < 84 { b.push_byte(0) }
+    b.push_u32_le(inode)
+    b
+}
+
+test "what the kernel answers about sockets" {
+    assert diag_question(10, 8_080).len() == 72 && diag_question(10, 8_080).view_range(24, 26) == [0x1f, 0x90]
+    let mapped: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 127, 0, 0, 1]
+    let own: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let every: [u8; 16] = [0; 16]
+    for (family, address, open) in [(2u8, [127u8, 0, 0, 1], false), (2u8, [0u8, 0, 0, 0], true), (2u8, [10u8, 0, 0, 1], true)] {
+        let out: Vec<Ear> = []
+        assert read_diag(heard(family, 8_080, address, 77).view_of(), mut out) == .More && out.len() == 1 && out[0].port == 8_080 && out[0].inode == 77 && out[0].open == open
+    }
+    for (address, open) in [(mapped, false), (own, false), (every, true)] {
+        let out: Vec<Ear> = []
+        assert read_diag(heard(10, 443, address, 5).view_of(), mut out) == .More && out[0].open == open && out[0].port == 443
+    }
+    // Two in one piece, then the end of the list.
+    let all = heard(2, 1, [0, 0, 0, 0], 1)
+    all.push_bytes(heard(2, 65_535, [0, 0, 0, 0], 4_294_967_295).view_of())
+    for n in [20u32, 3, 0, 0, 0] { all.push_u32_le(n) }
+    let out: Vec<Ear> = []
+    assert read_diag(all.view_of(), mut out) == .Done && out.len() == 2 && out[1].port == 65_535 && out[1].inode == 4_294_967_295
+    // Cut off, a refusal, nothing at all, a length that leads nowhere, and a list that changed on the way.
+    assert read_diag(all.view_range(0, 100), mut out) == .Bad && read_diag([], mut out) == .Bad
+    let failed = std.bytes.Bytes.new()
+    for n in [20u32, 3, 0, 0, 4_294_967_284] { failed.push_u32_le(n) }
+    assert read_diag(failed.view_of(), mut out) == .Bad
+    let bad = std.bytes.Bytes.new()
+    for n in [20u32, 2, 0, 0, 0] { bad.push_u32_le(n) }
+    assert read_diag(bad.view_of(), mut out) == .Bad && read_diag([0; 16], mut out) == .Bad
+    let changed = heard(2, 1, [0, 0, 0, 0], 1)
+    let flags = changed.slice_mut(6, 7)
+    flags[0] = 0x12
+    assert read_diag(changed.view_of(), mut out) == .Bad
+}

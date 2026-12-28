@@ -10,8 +10,8 @@ priv fn why(script: str) -> str {
 }
 
 test "what isn't known is refused with its line" {
-    assert why("echo a\neval b") == "2: `eval` isn't supported" && why("eval() { :; }; eval b") == ""
-    assert why("select x in a; do b; done").contains("`select`") && why("cat <(ls)").contains("isn't supported") && why("echo $$RANDOM").contains("RANDOM")
+    assert why("echo a\nlet b") == "2: `let` isn't supported" && why("let() { :; }; let b") == ""
+    assert why("select x in a; do b; done").contains("`select`") && why("cat <(alias a)").contains("isn't supported") && why("echo $$RANDOM").contains("RANDOM")
     assert why("echo 'a\nb").starts_with("1: a '") && why("if true; then").contains("missing") && why("a | ").contains("missing")
     assert why("a && ").contains("missing") && why("echo )").contains("doesn't belong") && why("cat <<E\na").contains("`E` is missing")
     assert why("a; b && c || d | e > f 2>&1; ( g ); { h; }; for i in 1; do i; done & f() { j; }; case x in y) ;; esac") == "" && why("") == "" && why("# x\n\n") == ""
@@ -26,9 +26,9 @@ test "sums are checked while the script is read" {
 priv fn said(script: str) -> str needs { std.sys.Env, World } {
     let sh = new_shell(["gsh", "one", "two words"])
     sh.src = std.bytes.of_str(script)
-    let fine = try check_script(mut sh, 0)
+    let fine = try check_script(mut sh, 0, 1, 0)
     if fine is .Err(_) { return "refused" }
-    supply(mut sh, false)
+    supply(mut sh, 0)
     let p = new_parser()
     p.end = script.len()
     share(mut sh, mut p)
@@ -84,7 +84,7 @@ test "patterns in long texts are settled in one pass, with the same result" {
 priv fn drained(script: str) -> bool needs { std.sys.Env, World } {
     let sh = new_shell(["gsh"])
     sh.src = std.bytes.of_str(script)
-    let fine = try check_script(mut sh, 0)
+    let fine = try check_script(mut sh, 0, 1, 0)
     if fine is .Err(_) { return false }
     let p = new_parser()
     p.end = script.len()

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Scripts in `gsh` beside bash: output, status and files have to be equal, or gsh has to refuse before it runs anything."""
+"""Scripts in `gsh` beside bash: output, status and files have to be equal, or gsh has to refuse before it runs anything.
+
+gsh_check.py [SEED [K/N]]   K/N: only the Kth of N parts, so that several can run at the same time. Most of it needs bash 5."""
 import atexit, os, random, re, shlex, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -81,9 +83,6 @@ REFUSE = r'''
 touch ran; select x in a; do echo; done
 touch ran; time ls
 touch ran; coproc ls
-touch ran; eval echo
-touch ran; source f
-touch ran; . f
 touch ran; alias a=b
 touch ran; shopt -s nullglob
 touch ran; mapfile -t a
@@ -97,7 +96,6 @@ touch ran; echo ${x@Q}
 touch ran; kill %1
 touch ran; trap 'echo' ERR
 touch ran; trap 'echo' DEBUG
-touch ran; wait -n
 touch ran; jobs
 touch ran; echo $RANDOM
 touch ran; echo ${SECONDS}
@@ -130,8 +128,6 @@ touch ran; case x in x echo;; esac
 touch ran; f() { echo
 touch ran; f() echo
 touch ran; echo a |& cat
-touch ran; cat <(ls)
-touch ran; echo >(ls)
 touch ran; echo ~root
 touch ran; echo $"a"
 touch ran; x=(1 2
@@ -139,11 +135,16 @@ touch ran; echo ${x
 touch ran; echo ${x!}
 touch ran; [[ a = ]]
 touch ran; [[ a = b
-touch ran; return
 touch ran; local x=1
 touch ran; { trap 'if' EXIT; }
 touch ran; printf '%(%Y)T' 1
 touch ran; exec
+touch ran; cat <(alias a=b)
+touch ran; cat <(ls
+touch ran; [[ a <(b) ]]
+touch ran; wait -q
+touch ran; wait -p 1x
+touch ran; echo a >&>(cat)
 touch ran; exec < f
 touch ran; echo 0> # f
 touch ran; 10> f
@@ -462,6 +463,8 @@ wait; f() { local -r c=1; declare d=2; declare -g e=3; echo $c $d; }; f; echo "[
 
 (echo ${n:?gone}) 2>/dev/null; echo $?; (set -u; echo $n) 2>/dev/null; echo $?; x=$(echo ${n:?gone}) 2>/dev/null; echo $?; echo ${n:?x} | cat; echo $?
 
+false; for x in 1 2; do echo $?; done; false; for x in; do :; done; echo $?; for x in a $(exit 3); do echo $?; done; false; case x in x) echo $?;; esac; false; case x in y) ;; esac; echo $?; false; case x in x) ;; esac; echo $?; false; case x in x) ;;& x) echo $?;; esac; case x in x) false;;& x) ;; esac; echo $?; false; for ((i=0;i<2;i++)); do echo $?; done; false; for ((;0;)); do :; done; echo $?; false; for ((;;)); do echo $?; break; done
+
 readonly r=1; r=2 true; echo $?; unset r; echo $?; export r=5; echo $?; echo $r
 
 f() { return 3; }; f && echo a || echo b; f; echo $?; if f; then echo x; else echo $?; fi; while f; do :; done; echo $?
@@ -496,6 +499,141 @@ OPTIND=1; while getopts "ab:" o -ab x -b y z; do echo $o $OPTARG $OPTIND; done; 
 
 set -e; ! (exit 3); echo a; if ! (exit 2); then echo b; fi; while ! true; do :; done; { (exit 5); } || echo c; f() { (exit 6); echo x; }; f && echo d; x=$( (exit 7); echo y); echo $x; f; echo no
 '''
+# Texts that only exist while the script runs, <( ) and `wait -n`. For bash 5 only: 3.2 counts lines and ends differently.
+LATE = r'''
+false; eval; echo $?; false; eval ''; echo $?; false; eval '# c'; echo $?; false; eval 'echo $?'; eval -- echo x; eval -x 2>/dev/null; echo $?; eval 'if' 2>/dev/null; echo $?; eval 'echo a; )' 2>/dev/null | cat | wc -l | tr -d ' '; eval "echo a" "b;" echo c
+
+echo $LINENO
+eval echo "\$LINENO
+" "
+"
+eval 'echo $LINENO
+echo $LINENO'; eval \
+ 'echo $LINENO'
+f() { eval '
+echo $LINENO'; }; f; eval 'g() {
+ echo $LINENO
+}'; g; if true; then
+  x=$(eval 'echo $LINENO'); fi; echo $x $LINENO
+
+eval 'f() { echo "$1 $x"; }'; x=1; f a; eval 'x=2; f b'; f() { echo old; eval 'f() { echo new; }'; f; }; f; f; eval "eval \"eval 'echo deep'\""; e=eval; $e 'echo late'; command eval 'echo c'; eval 'a() { b; }'; eval 'b() { echo b1; }'; a; eval 'b() { echo b2; }'; a; unset -f b; a 2>/dev/null; echo $?
+
+f() { eval 'local y=1; echo $y; return 5'; echo no; }; f; echo "$? [$y]"; for i in 1 2 3; do eval "[ $i = 2 ] && continue; echo $i"; done; for i in 1 2; do for j in 1 2; do eval 'break 2'; done; echo no; done; echo $i $j; eval break 2>/dev/null; echo $?; (eval 'exit 4'; echo no); echo $?; eval 'exit 3'; echo no
+
+x=1 eval 'echo $x; x=2; echo $x'; echo "[$x]"; f() { x=1 eval 'local x=3 y=4; echo $x'; echo "[$x][$y]"; }; f; v=a:b:c; IFS=: eval 'l=($v)'; echo ${#l[@]}; IFS=: eval 'set -- $v'; echo $#; echo "$*"; A=5 eval 'sh -c "echo \$A"'; echo "[$A]"
+
+eval 'cat | tr a b' <<< aaa; eval 'echo e >&2' 2>/dev/null; eval 'echo x; echo y >&2' > f 2>&1; cat f; { eval 'read a; read b'; read c; echo $a $b $c; } < <(seq 5); seq 5 | eval 'read a; cat'; eval 'echo p' | tr p q; x=$(eval 'echo in; exit 3'); echo "$? $x"; eval 'sleep 0.1; echo behind' & wait; eval 'false & wait $!'; echo $?
+
+if eval 'false; echo on'; then echo y; fi; eval 'false || true'; ! eval false; echo $?; set -e; eval 'false && true'; echo after; eval 'false' || echo or; f() { eval 'false; echo in f'; }; f || echo no; if command eval 'false; echo t'; then echo y; fi; eval 'echo last; false; echo no'; echo no
+
+set -e; eval 'if' 2>/dev/null; echo no
+
+set -e; . ./none 2>/dev/null || echo caught; . ./none 2>/dev/null; echo no
+
+set -u; eval 'echo ${a:-d}'; eval 'echo $nope' 2>/dev/null; echo no
+
+set -o pipefail; eval 'false | true'; echo $?; set +o pipefail; eval 'set -o pipefail'; false | true; echo $?; eval 'set -f'; echo *; eval 'set -e'; false; echo no
+
+trap 'echo bye' EXIT; eval 'trap "echo ev; exit 6" EXIT'; trap 'eval "echo usr"; x=1' HUP; eval 'kill -HUP $$'; echo "$x"; (eval 'trap "echo sub" EXIT'; echo in); eval 'exit 2'
+
+eval 'cat <<E
+a $((1+1)) $(echo b)
+E
+cat <<"E"
+$x
+E
+'; f=$(eval 'g() { cat <<E
+arg $1
+E
+}; g 1'); echo "$f"; eval 'h() { cat <<E
+later $1
+E
+}'; h 2; h 3
+
+false | true; eval 'echo ${PIPESTATUS[@]}'; eval 'false | true | false'; echo ${PIPESTATUS[@]}; true | false | true; eval 'echo "${PIPESTATUS[1]}"'
+
+n=0; f() { n=$((n+1)); [ $n -lt 300 ] && eval f; }; f; echo $n; for i in 1 2 3; do eval "v_$i=$((i*i))"; eval "echo \$v_$i"; eval "g$i() { echo g$i \$1; }"; done; g1 a; g3 b; eval 'declare -A m; m[k]=v; l=(1 2 3)'; echo ${m[k]} ${#l[@]}; eval 'readonly r=1'; (r=2) 2>/dev/null; echo $?; x='$y'; y=z; eval "echo $x"; eval echo '$x'; eval echo \$x
+
+printf 'echo "$# $1 ${0##*/}" | tr -d gbahs; shift; return 3\necho no\n' > r; . ./r; echo $?; set -- a b c; . ./r; echo $? $#; . ./r x y; echo $? $# $1; source ./r z; echo $? $#; f() { . ./r; echo "$? $#"; . ./r q; echo "$? $# $1"; }; f 1 2 3; echo $#; echo 'return' > e; false; . ./e; echo $?; : > e; false; . ./e; echo $?; (exit 5); . -- ./e; echo $?
+
+echo 'set -- X Y; echo $#' > s; set -- 1 2 3; . ./s; echo $# $1; set -- 1 2 3; . ./s q; echo $# $1; f() { . ./s q; echo $# $1; }; f 1 2 3; echo 'g' > b; g() { set -- z; }; set -- 1 2 3; . ./b q; echo $# $1; echo '. ./s; echo $1' > n; . ./n q; echo $# $1; (. ./s q); set -- 1 2 3; echo ':' > c; . ./c p; echo $#; h() { :; }; echo '. ./s; h' > m; . ./m q; echo $# $1; echo '. ./s; . ./c' > o; . ./o q; echo $# $1; echo '. ./s r' > i; . ./i q; echo $# $1
+
+for w in ./none /tmp ''; do . $w 2>/dev/null; echo $?; done; . -x 2>/dev/null; echo $?; mkdir d; echo 'echo path $1' > d/pf; echo 'echo cwd' > nopath; echo 'echo not me' > pf; PATH=$PWD/d:$PATH; . pf 1; . nopath; source pf; . nofile 2>/dev/null; echo $?; printf 'echo a\nif\n' > bad; . ./bad >/dev/null 2>&1; echo $?; printf 'echo no end' > ne; . ./ne; printf 'x="a\0b"\n' > z; . ./z; echo $x
+
+echo 'echo "[${BASH_SOURCE[@]}] ${#BASH_SOURCE[@]}"; [[ "${BASH_SOURCE[0]}" == "$0" ]] && echo main || echo sourced; (return 0 2>/dev/null) && echo so; g() { echo "g ${BASH_SOURCE[@]}"; }; g' > lib; . ./lib; g; f() { g; . ./lib; echo "f ${BASH_SOURCE[@]}"; }; f; eval 'h() { echo "h $BASH_SOURCE"; g; }; h'; echo "[${BASH_SOURCE[0]}]"; printf '. ./lib\ng\nh() { g; }; h\necho "${BASH_SOURCE[0]} $BASH_SOURCE"\n' > main; "$SELF" main; mkdir q; cp lib q; (cd q; . lib; x=$(. ./lib); echo "$x"); echo ${#BASH_SOURCE[@]}
+
+echo 'echo "${BASH_SOURCE[@]}"; k() { echo "k ${BASH_SOURCE[@]}"; }' > a; printf 'f() { g; eval "echo \\${#BASH_""SOURCE[@]}"; }\ng() { [ $n ] && . ./a; :; }\nf; n=1; f; k; f\n' > m; "$SELF" m; (f() { x=$(. ./a); echo "$x"; . ./a; k; }; f; k)
+
+(return 0 2>/dev/null) && echo so; return 2>/dev/null; echo $?; return 5 2>/dev/null; echo $?; f() { (return 3); echo $?; return 4; }; f; echo $?; echo 'f() { return 7; }; f; echo $?; return 2' > r; . ./r; echo $?; for i in 1 2; do . ./r > /dev/null; done; echo $?
+
+echo 'break; echo no' > b; for i in 1 2; do . ./b; echo no; done; echo $i; echo 'echo c; continue; echo no' > c; for i in 1 2; do . ./c; echo no; done; echo 'exit 7' > x; (. ./x; echo no); echo $?; f() { echo 'local l=5; m=6' > l; . ./l; echo $l $m; }; f; echo "[$l] $m"; echo 'x=1; y=$(echo $x); export Z=9' > v; . ./v; echo $x $y; sh -c 'echo $Z'; echo '. ./x' > w; . ./w; echo no
+
+echo 'read v; echo "got $v"' > s; . ./s < <(echo in); echo piped | . ./s; . ./s <<E
+here
+E
+source /dev/stdin <<< 'echo stdin $x; y=1'; echo $y; echo 'echo piped2' | source /dev/stdin; . <(echo 'echo sub; z=3'); echo $z; . <(declare_f() { echo 'k() { echo kk; }'; }; declare_f); k; . ./s < f 2>/dev/null; echo $?; . ./s <<< x > o; cat o; echo 'echo $LINENO
+f() { echo $LINENO; }
+f' > l; . ./l; . ./l
+
+echo <(true) <(true) >(true) a<(true)b 5<(true); echo "<(x)" ${x:-<(true)} "${x:-<(true)}" '<(x)' \<\(x\); x=<(echo hi); echo $x; cat $x 2>/dev/null; echo $?; a=(<(true) <(true)); echo ${a[@]}; case <(true) in /dev/fd/*) echo m;; esac; echo <(true)<(true); echo <(true){a,b} | tr -d 0-9; IFS=/; echo <(true); set -- <(true); echo $#
+
+cat <(echo a) <(echo b); cat <(echo a) - <<< b; paste -d, <(seq 3) <(seq 4 6) <(seq 7 9); diff <(printf '1\n2\n') <(printf '1\n3\n'); echo $?; cat < <(echo c); cat 0< <(echo zero); cat <(cat <(cat <(echo deep))); cat <(echo {a,b}) <(f() { echo fn; }; f) <(case y in y) echo cy;; esac) <(cat <<E
+doc
+E
+); [ -e <(true) ] && echo e; [[ -p <(true) ]] && echo p; comm -12 <(sort <<< 'b
+a') <(printf 'a\nc\n'); echo $(cat <(echo cap) | tr a b); head -n1 <(yes)
+
+while read x; do echo "l $x"; done < <(seq 3); echo "[$x]"; n=0; while IFS=: read -r u v; do n=$((n+v)); w=$u; done < <(printf 'a:2\nb:4\n'); echo $n $w; while read x; do [ $x = 3 ] && break; read y; echo $x $y; done < <(seq 9); read y < <(echo q; echo r); echo $y; { read a; cat; } < <(seq 3); { read a; (read b; echo $b); head -n1; } < <(seq 3); while read x; do while read y; do echo $x$y; done < <(seq 2); done < <(seq 2); if grep -q 2 <(seq 3); then echo has; fi
+
+f() { cat $1; cat $2; echo $#; }; f <(echo a) <(echo b); g() { while read l; do echo "$1:$l"; done < "$2"; }; g x <(seq 2); g y <(seq 2) | cat; h() { f <(echo i) $1; }; h <(echo o); for i in <(echo 1) <(echo 2); do cat $i; done; f() { local v=<(echo L); cat $v 2>/dev/null; echo $?; }; f; "$SELF" -c 'cat "$1" "$2"; cat < "$1"; echo $?' x <(echo s) <(echo t); sh -c 'cat $0' <(echo sh); "$SELF" -c '/bin/echo "$1"' x /dev/fd/9; echo 'echo "from $1"' > w; "$SELF" <(cat w) a; (cat <(echo sub)); cat <(echo bg) & wait
+
+echo z > >(cat); wait; echo a | tee >(sed s/a/b/ > o1) >(sed s/a/c/ > o2) | cat; sleep 0.2; cat o1 o2; { echo out; echo err >&2; } > >(sed s/^/O/ > o3) 2> >(sed s/^/E/ > o4); wait; sleep 0.1; cat o3 o4; x=$(echo hi > >(sleep 0.1; cat)); echo "[$x]"; x=$({ cat <(echo e >&2); } 2>&1); echo "[$x]"; (exit 9) > >(cat); echo $?; seq 5 > >(while read x; do s=$s$x; done; echo $s > o5); wait; sleep 0.1; cat o5; f() { cat; }; echo fn > >(f); wait; sleep 0.1; echo hi | tee >(cat > o6) | tr h H; sleep 0.1; cat o6
+
+cat <(exit 3); echo $?; wait $!; echo $?; p=$!; cat <(true); [ $p = $! ] && echo same || echo other; sleep 0.05 & q=$!; [ $q = $! ] && echo same; (exit 4) & cat <(exit 5); r=$!; wait $r; echo $?; wait $r; echo $?; wait; echo $?; wait $r 2>/dev/null; echo $?; : <(sleep 0.3; echo t > tt); wait; ls tt; : <(sleep 0.3; echo u > uu); sleep 0 & wait; ls uu; x=$(cat <(exit 6); wait $!; echo $?); echo $x
+
+set -e; cat <(false; echo no); echo go; set -o pipefail; cat <(exit 4) | cat; echo on; cat <(trap 'echo t' EXIT; echo b); trap 'echo main' EXIT; cat <(echo c); x=1; cat <(x=2; set -- q; cd /; echo $x); echo $x $#; cat <(return 3 2>/dev/null; echo r); cat <(echo a | cat | cat; exit 1; echo no); cat <(set +e; false; echo y); : <(sleep 3); echo quick
+
+set -e; if cat <(false; echo a); then :; fi; cat <(false; echo b) || true; ! cat <(false; echo c); f() { cat <(false; echo d); }; f || true; if cat < <(false; echo no); then :; fi; if { (false; echo e) & wait; }; then :; fi; W='while read a; do echo $a; done < <(false; echo w)'; if eval "$W"; then :; fi; eval "g() { $W; }; g" || :; if g; then :; fi; eval "$W"; if eval 'eval "$W"; cat < <(false; echo x)'; then :; fi; cat <(false; echo no) && echo f; echo 'cat <(false; echo g); false; echo h' > s; if . ./s; then echo i; fi; (. ./s; echo no); echo no
+
+(sleep 0.3; exit 2) & (sleep 0.05; exit 1) & wait -n; echo $?; wait -n; echo $?; wait -n; echo $?; (exit 3) & p=$!; (exit 4) & q=$!; wait -n $q; echo $?; wait $p; echo $?; wait -n; echo $?; wait $q; echo $?; wait -n $p; echo $?; wait; echo $?; wait -n 1 2>/dev/null; echo $?; (exit 5) & wait -n 1 $! 2>/dev/null; echo $?; (exit 6) & p=$!; wait $p; wait -n; echo $?
+
+(exit 3) & p=$!; wait -n -p v; echo $?; [ $v = $p ] && echo ok; wait -n -p v; echo "$? [${v-unset}]"; (exit 4) & wait -p v $!; echo $?; [ $v = $! ] && echo ok; wait -p v; echo "$? [${v-unset}]"; (exit 1) & wait -npv; echo ${v:+set}; wait -f; echo $?; v=1; wait -p v 1 2>/dev/null; echo "$? [${v-u}]"; (exit 2) & (exit 3) & wait -fnp 'v' $!; echo $?; wait -- $!; echo $?
+
+trap 'echo T' TERM; (sleep 0.2; kill -TERM $$; sleep 0.2) & p=$!; sleep 0.8 & wait -n; echo $?; wait -n; echo $?; wait -n; echo $?; wait -n; echo $?
+
+: <(sleep 0.1; exit 3); wait -n; echo $?; (sleep 0.2; exit 5) & wait -n; echo $?; : <(exit 7); wait -n $! 2>/dev/null; echo $?; sleep 0.2 | { (exit 2) & wait -n; echo $?; }; (true & wait -n; echo $?); true & (wait -n; echo $?)
+
+f() { (exit 6) & wait -n; }; f; echo $?; r=0; for i in 1 2 3 4 5 6; do (exit $i) & done; while wait -n; s=$?; [ $s != 127 ]; do r=$((r+s)); done; echo $r; n=0; for i in 1 2 3 4 5 6 7 8; do [ $n -ge 3 ] && { wait -n; n=$((n-1)); }; { sleep 0.0$i; echo $i >> jobs; } & n=$((n+1)); done; wait; sort jobs | tr -d '\n'; rm jobs; set -e; (exit 2) & wait -n; echo no
+
+cat <(exit 7); p=$!; cat <(exit 3); q=$!; cat <(exit 4); wait $p; echo $?; wait $q; echo $?; wait $p; echo $?; true & p=$!; wait -p x $p 1 2>/dev/null; echo "$? ${x-unset}"; wait -p x 1 $p 2>/dev/null; [ "$x" = $p ] && echo ok
+
+sleep 0.05 & p=$!; sleep 0.2; sleep 0.1 & q=$!; wait -np a; [ "$a" = $p ] && echo p; wait -np a; [ "$a" = $q ] && echo q; wait -n; echo $?
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; echo 'x=$?; echo "[${PIPESTATUS[@]}] $x"' > rs2; true | false; . ./rs; false; . ./rs; true | false | true; { . ./rs; }; true | false; if . ./rs; then :; fi; false | true; x=1; . ./rs; echo
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; true | false; eval '. ./rs'
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; false | true; for i in 1; do . ./rs; done
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; true | false; f() { . ./rs; }; f; false; . ./rs
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; ! false; . ./rs
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; false | true; [[ a = a ]]; . ./rs
+
+echo 'x=$?; echo "[${PIPESTATUS[@]}] $x"' > rs; true | false; . ./rs
+
+echo 'echo "[${PIPESTATUS[@]}]"' > rs; false; ( . ./rs ); echo a | cat; . ./rs
+
+echo a
+command eval 'echo $LINENO
+echo $LINENO'
+command \
+ eval 'echo $LINENO'; command -- eval 'echo $LINENO'; command echo b; command printf '%s\n' c; echo 'read x; echo "$x"' > f; command . ./f <<< d; echo() { command echo "[$1]"; }; echo e
+'''
+# What bash runs and gsh doesn't know, in a text that only exists by then. Nothing of that text may run and nothing behind it.
+LATE_REFUSED = ["eval 'touch no; alias a=b'", "eval 'touch no; f() { shopt -s x; }'", "x='select y in a; do :; done'; eval \"touch no; $x\"", "eval 'touch no; echo $RANDOM' || :", "echo 'touch no; mapfile a' > ran2; . ./ran2", "echo 'touch no; exec 3< f' > ran2; source ./ran2 a b", ". <(echo 'touch no; let x=1')", "f() { eval \"eval 'touch no; declare -i x'\"; }; f", "eval 'touch no; cat <(coproc a)'",
+                "eval 'touch no; command shopt -s nullglob'", "echo 'touch no; command -- let x=1' > ran2; . ./ran2", "(eval 'let() { :; }'); eval 'touch no; let x=1'", "eval 'let() { :; }'; unset -f let; eval 'touch no; let x=1'", "(eval 'RANDOM=5'); eval 'touch no; echo $RANDOM'"]
 # Input from a pipe that others read as well: whatever the shell doesn't use has to be there for the next one, and nobody
 # may get what somebody else got.
 SHARED = r'''
@@ -547,7 +685,7 @@ def large(n, end):
                      f'  elif [[ $a == y* ]]; then f{(i*7+1)%n} x <<< "$b"; fi\n  cat <<E\nhere {i} $a\nE\n  h{i}() {{ echo "h{i} $1 $LINENO"; }}\n}}\n')
     return 'touch ran; h=0\n'+''.join(one(i)+(f'f{i//2} x {i}\n' if i % 97 == 3 else '') for i in range(n))+end
 LARGE = [large(700, 'f7 x; f8 y; f8 y; g=f600; $g x; f699 yy; (f5 x; f5() { echo five; }; f5); f5 x; echo $h\nf9() { echo nine; }; f9 | cat; x=$(f10 x); echo "$x"; f11 x & wait; trap "f12 x" EXIT\n')]
-LARGE_REFUSED = [large(700, 'last() {\n  echo $((1+))\n}\n'), large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { eval x; }\n')]
+LARGE_REFUSED = [large(700, 'last() {\n  echo $((1+))\n}\n'), large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { let x; }\n')]
 def fuzz(r):
     """A script of random steps with lists, texts, patterns and pipes, in the places where the shell takes shortcuts."""
     v = lambda: r.choice('stu'); n = lambda: r.randrange(-3, 40) if r.random() < .9 else r.randrange(3000)
@@ -584,10 +722,44 @@ def loop(r):
     script += f'while {r.choice(["read x", "read x", "read -r x s", "IFS= read -r x", "read x || [ -n \"$x\" ]", "read x && [ \"$x\" != 4 ]", "read -a l"])}; do {"; ".join(step() for _ in range(r.randrange(1, 4)))}; done; echo "$? $n|$m|$s|$x|$y|${{l[@]}}|${{#t[@]}}"'
     if 'set -u' in script: text, script = re.sub(r'\\| ', '', text), script.replace('b c', 'bc')
     return f'printf %s {shlex.quote(text)} | {{ "$SELF" -c {shlex.quote(script)} 2>/dev/null; echo "rc $?"; cat; }}\n'
+def late(r):
+    """A script that puts random commands into eval, files for source, functions, <( ) and $( ), inside of each other."""
+    # bash loses its way behind a << in $( ) and <( ) inside of others, so there is none.
+    # No $LINENO, which bash counts in its own way in a $( ) or <( ) of several lines, and no ((, which gsh always takes for a sum.
+    names = iter(range(10**6)); quote = shlex.quote; doc = 'cat <<E\n$x here\nE\n:'
+    def small(fn, loop):
+        n = r.randrange(9)
+        return r.choice([f'x={n}', f'x=$((x+{n}))', 'y="$y$x"', 'echo "$x|$y|$#|$1"', 'echo "$x|$y|$#|$1"', 'echo "$?"', 'false', 'true', f'(exit {n})', f'set -- $x {n}', 'shift', '[ $x = 3 ] && echo three', 'echo ${#BASH_SOURCE[@]}', 'read z; echo "z$z"', 'unset y', f'l+=({n}); echo ${{#l[@]}}', doc]
+            + ([f'return {n}', '[ $x -gt 5 ] && return', f'local x={n}', 'local y'] if fn else ['f 2>/dev/null', f'return {n} 2>/dev/null']) + (['break', 'continue', '[ $x = 2 ] && break'] if loop else []) + ([f'exit {n}'] if r.random() < .1 else []))
+    def some(d, fn, loop): return r.choice(['; ', '\n', '\n\n']).join(step(d, fn, loop) for _ in range(r.randrange(1, 4)))
+    def sub(*a): return some(*a).replace(doc, ':')
+    def step(d, fn=False, loop=False):
+        k = r.randrange(26) if d < 3 else 25
+        if k < 4: return ('x=7 ' if r.random() < .1 and not fn else '')+f'eval {quote(some(d+1, fn, loop))}'
+        if k < 7: f = f's{next(names)}'; return f'printf %s {quote(some(d+1, fn, loop))} > {f}; {r.choice([".", "source"])} ./{f}{r.choice(["", "", " p q"])}'
+        if k == 7: return f'cat <( {sub(d+1, fn, False)}\n)'
+        if k == 8: return f'while read a; do x=$((x+1)); echo "$a"; done < <( {sub(d+1, fn, False)}\n)'
+        if k == 9: return f'while read a; do\n{some(d+1, fn, True)}\ndone < <(seq {r.randrange(1, 4)})'
+        if k == 10: return f'f() {{\n{some(d+1, True, False)}\n}}; f {r.randrange(9)}'
+        if k == 11: return f'eval {quote("f() { "+some(d+1, True, False)+chr(10)+"}")}; f a b'
+        if k == 12: return f'x=$( {sub(d+1, fn, False)}\n); echo "$? $x"; x=1'
+        if k == 13: return f'( {sub(d+1, fn, False)}\n); echo $?'
+        if k == 14: return f'if eval {quote(some(d+1, fn, loop))}; then echo aye; else echo "no $?"; fi'
+        if k == 15: return f'for x in 1 2; do {some(d+1, fn, True)}\ndone'
+        if k == 16: return f'. <( {sub(d+1, fn, False)}\n) >/dev/null 2>&1; echo "$x"' if r.random() < .3 else f'. <(printf %s {quote(some(d+1, fn, loop))})'
+        # Only outside of everything: elsewhere bash keeps the pipe open until what is around it ends, and `wait` never does.
+        if k == 17 and d == 0: return f'{{ {some(9, fn, loop)}\n}} > >(cat > o{(n := next(names))}); wait; cat o{n}'
+        # Both run at the same time, so they can't share an input or a file that f writes.
+        if k == 18: return f'cat <( {sub(d+1, fn, False)}\n) <( {sub(d+1, fn, False)}\n) < /dev/null | cat'.replace('read z', ':').replace('f 2>/dev/null', ':')
+        if k == 19: return f'( {sub(d+1, fn, False)}\nexit {r.randrange(9)}) > o{(n := next(names))} < /dev/null & wait {"-n" if d == 0 else "$!"}; echo $?; cat o{n}'
+        return small(fn, loop)
+    # Only commands outside of functions call the f that is there, so none calls itself for ever.
+    return r.choice(['', '', '', 'set -e; ', 'set -o pipefail; '])+'x=1; y=; f() { echo "f$#"; }; set -- one two\n'+'\n'.join(some(0, False, False) for _ in range(3))+'\necho "$?|$x|$y|$#|${l[*]}"\n'
 def go(shell, script, home):
     d = tempfile.mkdtemp(dir=home); cwd = os.path.join(d, 'w'); os.mkdir(cwd)
     f = Path(d, 'script'); f.write_text(script); start = ['-c', script] if len(script) < 100_000 else [str(f)]
-    p = subprocess.run([shell, *start], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30, env={**os.environ, 'SELF': shell})
+    try: p = subprocess.run([shell, *start], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30, env={**os.environ, 'SELF': shell})
+    except subprocess.TimeoutExpired: return f'{shell} took too long', b'', {}, b''
     files = {str(f.relative_to(cwd)): f.read_bytes() if f.is_file() else None for f in sorted(Path(cwd).rglob('*'))}
     return p.returncode, p.stdout.replace(cwd.encode(), b'CWD'), files, p.stderr
 home = os.path.realpath(tempfile.mkdtemp()); atexit.register(shutil.rmtree, home, True)
@@ -595,12 +767,15 @@ if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'
 version = subprocess.run([BASH, '--version'], capture_output=True, text=True).stdout.split('\n')[0]; five = 'version 3' not in version
 paragraphs = lambda block: [p.replace('\n~~\n', '\n\n')+'\n' for p in block.strip('\n').split('\n\n')]
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else random.randrange(10**6); r = random.Random(seed); print('seed', seed)
-jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)] if five else [])
+jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)] if five else [])
+# K/N as a second argument runs the Kth of N parts, for several of them at the same time.
+if len(sys.argv) > 2: part, parts = map(int, sys.argv[2].split('/')); jobs = jobs[part-1::parts]
 def one(s): return s, go(BASH, s, home), go(GSH, s, home)
 with ThreadPoolExecutor(6) as ex: res = list(ex.map(one, jobs)); ref = list(ex.map(lambda s: (s, go(GSH, s, home)), [l for l in REFUSE.split('\n') if l]+LARGE_REFUSED))
 strip = lambda f: {k: (v if v is None or b'No such' not in v and b'no such' not in v else b'?') for k, v in f.items()}
 bad = [(s, a, b) for s, a, b in res if a[0:2] != b[0:2] or strip(a[2]) != strip(b[2])]
 ran = [(s, x) for s, x in ref if x[0] != 2 or 'ran' in x[2]]
+for l in LATE_REFUSED: s = f'touch ran; {l}; touch no2\n'; x = go(GSH, s, home); ref.append((s, x)); ran += [(s, x)] if x[0] != 2 or 'ran' not in x[2] or 'no' in x[2] or 'no2' in x[2] or b'None of it' not in x[3] else []
 print(version); print(f'{len(res)} scripts, {len(bad)} different; {len(ref)} refused, {len(ran)} not as they should')
 for s, a, b in bad: print('---', s.strip()[-1500:], '\n bash', a[:2], '\n gsh ', b[:2], b[3][:200], '' if strip(a[2]) == strip(b[2]) else (a[2], b[2]))
 for s, x in ran: print('--- not refused:', s[-300:], x)

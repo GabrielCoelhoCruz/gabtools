@@ -348,7 +348,7 @@ priv fn finish(done: (str, bool), quiet: bool) -> u8 needs { std.sys.Stdio } fai
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     try {
-        let args = cli.parse_versioned<Args>("procs", "procs 0.4.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("procs", "procs 0.4.1", std.os.args())?
         if args.uptime || args.mem {
             let text = ""
             if std.os.target() is .Linux { provide { Files, std.os.Libc } {
@@ -407,11 +407,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys
             }
         }
         let all: Vec<Process> = []
+        let words: Vec<Vec<str>> = []
         let ports: Vec<Listener> = []
         let hidden: u64 = 0
         let wants_ports = word.starts_with(":")
         if std.os.target() is .Linux {
-            provide { Files, std.os.Libc, std.tasks.PoolTasks } { if wants_ports { ports = linux_listeners(port) } else { all = linux_processes() } }
+            provide { Files, std.os.Libc, std.tasks.PoolTasks } {
+                if wants_ports { ports = linux_listeners(port) } else if pattern is .Some(m) {
+                    let found = linux_find(m, args.exact)
+                    std.mem.swap(mut all, mut found.0)
+                    std.mem.swap(mut words, mut found.1)
+                } else { all = linux_processes() }
+            }
         }
         if std.os.target() is .MacOs { provide { Kernel } { hidden = mac_look(wants_ports, port, mut all, mut ports) } }
         if wants_ports {
@@ -432,14 +439,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys
         if pattern is .Some(m) {
             let me = std.sys.Process.pid().to_u64()
             let above: Vec<u64> = []
-            let words: Vec<Vec<str>> = []
-            let pids = [p.pid for p in all]
-            if std.os.target() is .Linux { provide { Files } {
-                words = linux_commands(pids)
-                if args.exclude_ancestors || args.kill { above = linux_above(me) }
-            } }
+            if std.os.target() is .Linux { provide { Files } { if args.exclude_ancestors || args.kill { above = linux_above(me) } } }
             if std.os.target() is .MacOs { provide { Kernel } {
-                words = mac_commands(pids)
+                words = mac_commands([p.pid for p in all])
                 if args.exclude_ancestors || args.kill { above = mac_above(me) }
             } }
             let found = pick(all, words, spared(me, above, args), m, args.exact)

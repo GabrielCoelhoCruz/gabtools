@@ -31,7 +31,7 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `shrink` | Packs and unpacks gzip files, keeps the original | `gzip` |
 | `img` | Size of an image, or a smaller copy | `sips` |
 | `fetch` | Gets or sends over http and https, with curl's everyday options, and replaces a file only once all of the new one is there | `curl` |
-| `core` | 57 everyday commands, such as `sort`, `ls`, `cp`, `du`, `xargs`, `stat`, `date` and `b3`: see `core --help` | the macOS ones |
+| `core` | 62 everyday commands, such as `sort`, `ls`, `cp`, `du`, `xargs`, `stat`, `date` and `b3`: see `core --help` | the macOS ones |
 | `gsh` | A shell for bash scripts that reads the whole script before it runs any of it | `sh` |
 | `agentstat` | Counts tool calls, errors and skills in Claude Code history, and how long agents waited | a script |
 | `web/webcount` | A WebAssembly module of 4 KB that counts lines, words and bytes | |
@@ -53,42 +53,43 @@ Each tool has `--help`.
 
 ## Install
 
-`./install.sh` builds the tools and links them into `~/.local/bin`. For Linux on x86-64, `./linux.sh FOLDER` builds small static files that start faster; it needs Blood 0.0.25, clang, lld and musl. `fetch` isn't among them, since it uses the system's libcurl: `./install.sh` builds it there with `libcurl4-openssl-dev` or the like. `web/build.sh` builds the WebAssembly module and needs `brew install lld`.
+`./install.sh` builds the tools and links them into `~/.local/bin`. For Linux on x86-64, `./linux.sh FOLDER` builds small static files that start faster; it needs Blood 0.0.25, clang, lld and musl. `fetch` also needs cmake, ninja, the headers of a C++ library and, the first time, the network: `linux/fetch/libs.sh` builds libcurl, AWS-LC and zlib from pinned sources. A security fix in one of them needs a new build; that file says how, and `fetch --version` shows what is inside. `./install.sh` on Linux uses the system's libcurl instead and needs `libcurl4-openssl-dev` or the like. `web/build.sh` builds the WebAssembly module and needs `brew install lld`.
 
 ## Numbers
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs. gabtools is fastest at searching a 36 MB file, 1.7 ms beside 6.3 ms for ripgrep, at finding files by name, replacing with a pattern, counting by a field, taking one field of each JSON record, joining two SQLite tables, turning Markdown into HTML and counting to 300,000 in a shell. Sorting words is level with the Blood repository's tool, and Maria's grep is a little faster in 40 small files.">
+  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs. gabtools is fastest at searching a 36 MB file, 5.2 ms beside 17.8 ms for ripgrep, at searching 40 small files, replacing with a pattern, counting by a field, joining two SQLite tables, turning Markdown into HTML, sorting words and counting to 300,000 in a shell. Maria's tools are a little faster at finding files by name and at taking one field of each JSON record.">
 </picture>
 
-Fastest in 62 of 78 jobs, level in 12, behind in 4. [All numbers](docs/numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
+Fastest in 79 of 100 jobs, level in 9, behind in 12. All 12 are behind Maria's tools: clearly in `eval` in a loop, finding a program by its words, the uptime and a small file over https, and by less than 10 in 100 or a tenth of a millisecond in the rest. [All numbers](docs/numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
 
-Linux on an Intel i5-13600K, 24 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. "Maria" is [Maria's tools](https://github.com/maria-rcks), which don't run on macOS. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.
+Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. "Maria" is [Maria's tools](https://github.com/maria-rcks), which don't run on macOS. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.
 
 ## Known differences
 
 - `look` counts matching lines, leaves out binary files, and follows `.gitignore`. `-a` searches everything but binary files.
 - `tally` compares whole lines. `uniq` stops at a zero byte.
 - `core` refuses options it doesn't know. `bench/core_check.py` makes random calls beside the macOS tools. `cut` and `uniq` end a last line that the file leaves open, as GNU's do.
-- `gsh` refuses what it doesn't know, such as `eval`, `source`, `select` and `<( )`, before it runs anything. `bench/gsh_check.py` compares it with bash. It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces, since it leaves nothing for others anyway. Other loops, such as one with `break` or `echo` in it, are slower there than in Maria's shell. Don't use it as `/bin/sh`.
+- `gsh` refuses what it doesn't know, such as `select`, `alias`, `mapfile` and `exec` with only a redirection, before it runs anything. Text that only exists while the script runs, for `eval` or in a file for `source`, is checked at that moment: if something in it isn't known, none of it runs and the script ends with status 2. A mistake in such a text, such as a wrong sum, also stops all of it, where bash runs the rest. `bench/gsh_check.py` compares it with bash. It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces, since it leaves nothing for others anyway. Other loops, such as one with `break` or `echo` in it, are slower there than in Maria's shell. Don't use it as `/bin/sh`.
 - `gabsed`, `gabawk` and `gabjq` refuse what they don't know in the same way. In a group with `|`, `gabsed` takes the longest choice, as POSIX and macOS do, and GNU's the first. `gabawk` counts bytes, not letters.
 - `gabsql` reads one `SELECT`. It refuses window functions, JSON functions, UTF-16 databases and a few more. A sum of decimals over a join can differ from SQLite's in the last digits.
 - `gabtoml` writes dates, `inf` and `nan` as text in JSON. `fmt` ends lines with `\n`.
 - `gabmd` leaves out raw HTML and links such as `javascript:` unless `--unsafe-html` is given. It has no footnotes.
 - `gabcat` gives a code block inside Markdown one colour.
 - `core rm` never removes `/`, `.`, `..`, the home folder or one above it.
-- `fetch` leaves encryption and certificates to the system's audited libcurl (LibreSSL on macOS, mostly OpenSSL on Linux), no longer to Blood's own TLS, which nobody has audited. It refuses a certificate it can't check unless `-k` is given. Unlike curl it ends with 1 for a status from 400 on, after printing the body, or with 22 and no body for `-f`. With `-o` such a reply, or half of one, leaves the file as it was; on success it replaces the file with a new inode, so a hard link keeps the old text. It follows up to 10 redirects without `-L` too, but not with `-H`, `-d` or `-X`; an `https://` address is never redirected to `http://` (and with `-L`, libcurl drops `Authorization` and `Cookie` on another host, while other custom headers still go along). It reads no `.curlrc` and refuses options it doesn't know.
+- `fetch` leaves encryption and certificates to libcurl: the system's on macOS (LibreSSL), and on Linux one built in with AWS-LC. It takes TLS 1.2 or newer, checks certificates against the system's list, or on Linux against `SSL_CERT_FILE` and `SSL_CERT_DIR` alone if they are set, and refuses a certificate it can't check unless `-k` is given. The Linux build speaks HTTP/1.1, unpacks gzip and deflate, and doesn't convert names such as `é.com`. Unlike curl it ends with 1 for a status from 400 on, after printing the body, or with 22 and no body for `-f`. With `-o` such a reply, or half of one, leaves the file as it was; on success it replaces the file with a new inode, so a hard link keeps the old text. It follows up to 10 redirects without `-L` too, but not with `-H`, `-d` or `-X`; an `https://` address is never redirected to `http://` (and with `-L`, libcurl drops `Authorization` and `Cookie` on another host, while other custom headers still go along). It reads no `.curlrc` and refuses options it doesn't know.
 - `onbox` keeps files with names like `.env` or `*.pem` here. It goes by the name only. A file deleted here stays on the other machine.
 - `gabpatch` takes no line that is different or in another place, where others shift a hunk or skip lines. It refuses renames, links, submodules, binary files, merges, and names outside the folder or in `.git`. Without `-p` it cuts one folder from the names of a Git diff and none from others. Git's file modes count too. It gives a file a new inode, so a hard link to it keeps the old text.
+- `core sha256sum -c` and its like read lists as GNU's do, but a line without a file name is never one of a list, and `b2sum` knows sums of 512 bits only.
 - On macOS, `procs` can't see the processes of other users.
 - `waitfor` finds a line that was there before it started, as `grep` does. It notices a file that was written again, except one that also grew, kept its first and last 64 KB and changed only between them. `-p NAME` compares plain text, not a pattern, and leaves out command lines with `waitfor` in them. It gives up after 540 seconds with status 124, because many agents end a command after 600.
 - `shrink` writes files over 1 MB as several gzip members, which every gunzip joins.
 
 ## Work on it
 
-`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), the other `bench/*_check.py` (`tree_check.py` needs a folder, and `agentstat_check.py` only prints the reference that `bench/bench.py` compares with). `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` walks folders, with every worker working as it goes. `linux/memory.c` is the memory for the static build. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.
+`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), the other `bench/*_check.py` (`tree_check.py` needs a folder, and `agentstat_check.py` only prints the reference that `bench/bench.py` compares with). `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` walks folders, with every worker working as it goes. `linux/memory.c` is the memory for the static build, and `linux/steps.c` finds the functions that a start needs, which `linux.sh` puts next to each other. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE). The Linux build of `fetch` contains other projects' code: see [THIRD-PARTY.md](THIRD-PARTY.md).

@@ -4,7 +4,8 @@
 // Names become numbers here, so that a loop doesn't look them up again.
 namespace gsh
 
-pub struct Syntax { line: u64, why: str }
+/// `wrong`: bash refuses it as well, so it isn't only a part that is missing here.
+pub struct Syntax { line: u64, why: str, wrong: bool = false }
 
 /// Nearly all words are one text or one variable, which need no list. `plain`: it stays as it is, without files to find.
 pub enum Word {
@@ -20,6 +21,8 @@ pub enum Part {
     Param { of: Of, op: Op, colon: bool, words: Vec<Word>, sums: Vec<Sum>, fixed: Vec<str>, quoted: bool },
     Run { list: Vec<Item>, quoted: bool },
     Math { sum: Sum, quoted: bool },
+    /// `<( )`, or `>( )` if `out`: the name of a file from which one reads what the commands write, or the other way round.
+    Sub { list: Vec<Item>, out: bool },
     /// `~` at the start of a word.
     Home,
     /// `{1..9}` that is a word of its own.
@@ -80,8 +83,9 @@ pub enum Side { Number { n: i64, text: str }, Text { text: str }, Slot { slot: u
 
 pub struct Quick { left: Side, op: Compare, right: Side }
 
-/// What a command's first word is, if that is known before it runs. `slot` is its name's number, for functions.
-pub enum Head { Late, Known { slot: u64, builtin: Option<Builtin> } }
+/// What a command's first word is, if that is known before it runs. `slot` is its name's number, for functions. The lines of
+/// `eval` count from its own. `Passed` is `command`, which can stand in front of `eval`.
+pub enum Head { Late, Known { slot: u64, builtin: Option<Builtin> }, Eval { slot: u64, line: u64 }, Passed { slot: u64, line: u64 } }
 
 pub enum Body {
     Simple { sets: Vec<Set>, words: Vec<Word>, head: Head, quick: Vec<Quick> },
@@ -117,6 +121,8 @@ pub struct Function {
     to: u64
     line: u64
     last: u64
+    /// The number of the file it stands in.
+    file: u64
     text: Vec<u8>
     /// The number of the first function behind it. Those inside of it come right after it.
     next: u64
@@ -152,6 +158,7 @@ struct Parser {
     waiting: Vec<Waiting>
     /// How many functions this is inside of.
     within: u64
+    file: u64
     /// Text that is read while the script already runs.
     late: bool
     depth: u64
@@ -210,7 +217,7 @@ priv fn is_in(set: [u64; 4], c: u8) -> bool { (set[(c >> 6).to_u64()] >> (c & 63
 const NEVER: [str; 13] = ["RANDOM", "SRANDOM", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME", "FUNCNAME", "BASHPID", "BASH_COMMAND", "BASH_SUBSHELL", "BASH_LINENO", "SHELLOPTS", "BASHOPTS", "DIRSTACK"]
 const FROM_BASH: [str; 13] = ["BASH", "BASH_VERSION", "BASH_VERSINFO", "PPID", "GROUPS", "HOSTNAME", "HOSTTYPE", "MACHTYPE", "OSTYPE", "SHLVL", "COLUMNS", "LINES", "_"]
 
-priv fn new_parser() -> Parser { Parser { src: [], at: 0, end: 0, line: 1, names: Map.new(), code: Code { heres: [] }, functions: [], next: 0, check: false, lines: false, inside: 0, waiting: [], within: 0, late: false, depth: 0, literal: false, asked: [], given: [], refused: [], defined: [], meanings: [] } }
+priv fn new_parser() -> Parser { Parser { src: [], at: 0, end: 0, line: 1, names: Map.new(), code: Code { heres: [] }, functions: [], next: 0, check: false, lines: false, inside: 0, waiting: [], within: 0, file: 0, late: false, depth: 0, literal: false, asked: [], given: [], refused: [], defined: [], meanings: [] } }
 
 /// Reads the action of a trap, which has no functions or here-documents.
 priv fn parse_late(src: str, mut names: Map<str, u64>) -> Vec<Item> fails { Syntax } {
@@ -229,19 +236,51 @@ priv fn share(mut sh: Shell, mut p: Parser) {
     std.mem.swap(mut p.names, mut sh.names)
     std.mem.swap(mut p.src, mut sh.src)
     std.mem.swap(mut p.functions, mut sh.functions)
+    std.mem.swap(mut p.meanings, mut sh.meanings)
 }
 
-/// Finds out whether something is wrong with the script that starts at `from`.
-priv fn check_script(mut sh: Shell, from: u64) fails { Syntax } {
+/// Finds out whether something is wrong with the text that stands behind `from`. What earlier texts gave a value or a
+/// function counts for it too.
+priv fn check_script(mut sh: Shell, from: u64, line: u64, file: u64) fails { Syntax } {
     let p = new_parser()
     p.check = true
     p.at = from
     p.end = sh.src.len()
+    p.line = line
+    p.file = file
+    p.within = std.num.min(sh.calls, 1)
     p.next = sh.functions.len()
+    let functions = sh.functions.len()
+    let given = sh.given.len()
+    let defined = sh.defined.len()
     share(mut sh, mut p)
+    std.mem.swap(mut p.given, mut sh.given)
+    std.mem.swap(mut p.defined, mut sh.defined)
     let got = try read_all(mut p)
+    std.mem.swap(mut p.given, mut sh.given)
+    std.mem.swap(mut p.defined, mut sh.defined)
     share(mut sh, mut p)
+    if got is .Ok(_) { if gone(sh, p, given, defined) is .Some(e) { got = .Err(e) } }
+    if got is .Err(_) {
+        sh.functions.truncate(functions)
+        sh.given.truncate(given)
+        sh.defined.truncate(defined)
+    }
     let _ = got?
+}
+
+/// What an earlier text defined may be gone again, as after a subshell or `unset -f`, or was never reached. Then a name means
+/// what it does in bash, which this shell doesn't know. What the new text has itself comes after `given` and `defined`.
+priv fn gone(sh: Shell, p: Parser, given: u64, defined: u64) -> Option<Syntax> {
+    for (name, line) in p.asked {
+        let slot = sh.names.index_of_str_opt(name) ?? sh.vars.len()
+        if !sh.given[given..].any({ x => x == name }) && (slot >= sh.vars.len() || sh.vars[slot].kind == .Unset) { return .Some(Syntax { line, why: "$$${name} isn't supported" }) }
+    }
+    for (name, line) in p.refused {
+        let slot = sh.names.index_of_str_opt(name) ?? sh.vars.len()
+        if !sh.defined[defined..].any({ x => x == name }) && (slot >= sh.vars.len() || sh.vars[slot].function == 0) { return .Some(Syntax { line, why: "`${name}` isn't supported" }) }
+    }
+    .None
 }
 
 /// How many commands of a script are read before they run.
@@ -279,9 +318,11 @@ priv fn build(mut sh: Shell, at: u64) -> Box<Ready> fails { Syntax } {
     p.end = sh.functions[at].to
     std.mem.swap(mut p.names, mut sh.names)
     std.mem.swap(mut p.functions, mut sh.functions)
+    std.mem.swap(mut p.meanings, mut sh.meanings)
     let got = try read_body(mut p, at)
     std.mem.swap(mut p.names, mut sh.names)
     std.mem.swap(mut p.functions, mut sh.functions)
+    std.mem.swap(mut p.meanings, mut sh.meanings)
     if !own { std.mem.swap(mut p.src, mut sh.src) }
     fit(mut sh)
     let body = got?
@@ -303,8 +344,8 @@ priv fn read_body(mut p: Parser, at: u64) -> Command fails { Syntax } {
 
 priv fn read_all(mut p: Parser) -> Vec<Item> fails { Syntax } {
     let list = read_list(mut p)?
-    if !at_end(p) { fail Syntax { line: p.line, why: "`${next_text(p)}` doesn't belong here" } }
-    if p.waiting.len() > 0 { fail Syntax { line: p.line, why: "the text for << is missing" } }
+    if !at_end(p) { fail Syntax { wrong: true, line: p.line, why: "`${next_text(p)}` doesn't belong here" } }
+    if p.waiting.len() > 0 { fail Syntax { wrong: true, line: p.line, why: "the text for << is missing" } }
     for (name, line) in p.asked { if !p.given.contains(name) { fail Syntax { line, why: "$$${name} isn't supported" } } }
     for (name, line) in p.refused { if !p.defined.contains(name) { fail Syntax { line, why: "`${name}` isn't supported" } } }
     list
@@ -342,6 +383,14 @@ priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 @inline
 priv fn ends_word(c: u8) -> bool { is_in(ENDS, c) }
+
+/// Whether `<(` or `>(` stands at a place, which is part of a word.
+@inline
+priv fn is_sub(p: Parser, at: u64) -> bool { at + 1 < p.end && p.src[at + 1] == '(' && (p.src[at] == '<' || p.src[at] == '>') }
+
+/// Whether a word can't go on at a place.
+@inline
+priv fn closes(p: Parser, at: u64) -> bool { at >= p.end || (is_in(ENDS, p.src[at]) && !is_sub(p, at)) }
 
 priv fn known(list: [str], w: str) -> bool {
     for x in list { if x == w { return true } }
@@ -475,7 +524,7 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
         let c = peek(p, 0)
         let key = key_here(p)
         if at_end(p) || c == ')' || (c == ';' && (peek(p, 1) == ';' || peek(p, 1) == '&')) || key == .Stop {
-            if link != .Always { fail Syntax { line: p.line, why: "a command is missing after && or ||" } }
+            if link != .Always { fail Syntax { wrong: true, line: p.line, why: "a command is missing after && or ||" } }
             p.depth -= 1
             return out
         }
@@ -505,7 +554,7 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
                 chain.reverse()
                 out.push(Item { link: .Always, not: false, behind: true, stages: [Command { body: .Group { apart: false, body: chain }, redirects: [] }] })
             }
-        } else if !at_end(p) && c != '\n' && c != ')' { fail Syntax { line: p.line, why: "`${next_text(p)}` doesn't belong here" } }
+        } else if !at_end(p) && c != '\n' && c != ')' { fail Syntax { wrong: true, line: p.line, why: "`${next_text(p)}` doesn't belong here" } }
     }
 }
 
@@ -547,7 +596,7 @@ priv fn read_pipe(mut p: Parser) -> bool fails { Syntax } {
 
 priv fn expect(mut p: Parser, w: str) fails { Syntax } {
     skip_lines(mut p)?
-    if peek_word(p) != w { fail Syntax { line: p.line, why: "`${w}` is missing" } }
+    if peek_word(p) != w { fail Syntax { wrong: true, line: p.line, why: "`${w}` is missing" } }
     p.at += w.len()
 }
 
@@ -555,7 +604,7 @@ priv fn expect(mut p: Parser, w: str) fails { Syntax } {
 priv fn read_filled(mut p: Parser) -> Vec<Item> fails { Syntax } {
     let line = p.line
     let list = read_list(mut p)?
-    if list.is_empty() { fail Syntax { line, why: "a command is missing" } }
+    if list.is_empty() { fail Syntax { wrong: true, line, why: "a command is missing" } }
     list
 }
 
@@ -592,7 +641,7 @@ priv fn read_function(mut p: Parser, name: str) -> Body fails { Syntax } {
     }
     let line = p.line
     let before = p.waiting.len()
-    p.functions.push(Function { from: p.at, to: 0, line, last: 0, text: if p.inside > 0 { p.src.clone() } else { [] }, next: 0, open: [], late: [], ready: [] })
+    p.functions.push(Function { from: p.at, to: 0, line, last: 0, file: p.file, text: if p.inside > 0 { p.src.clone() } else { [] }, next: 0, open: [], late: [], ready: [] })
     p.within += 1
     let body = read_command(mut p, key_here(p))?
     p.within -= 1
@@ -603,7 +652,7 @@ priv fn read_function(mut p: Parser, name: str) -> Body fails { Syntax } {
         if p.waiting[i].owner == 0 { p.waiting[i].owner = at + 1 }
         p.functions[at].open.push(p.waiting[i].clone())
     }
-    if body.body is .Simple { .. } || body.body is .Declare { .. } || body.body is .Function { .. } { fail Syntax { line, why: "a function's body goes into { }" } }
+    if body.body is .Simple { .. } || body.body is .Declare { .. } || body.body is .Function { .. } { fail Syntax { wrong: true, line, why: "a function's body goes into { }" } }
     .Function { slot, at }
 }
 
@@ -611,7 +660,7 @@ priv fn read_function(mut p: Parser, name: str) -> Body fails { Syntax } {
 priv fn read_command(mut p: Parser, key: Key) -> Command fails { Syntax } {
     let line = p.line
     if key == .Never { fail Syntax { line, why: "`${peek_word(p)}` isn't supported" } }
-    if key == .Stop { fail Syntax { line, why: "`${peek_word(p)}` doesn't belong here" } }
+    if key == .Stop { fail Syntax { wrong: true, line, why: "`${peek_word(p)}` doesn't belong here" } }
     let named = function_name(p)
     let body: Body = if named > 0 {
         let w = piece(p, p.at, p.at + named)
@@ -623,13 +672,13 @@ priv fn read_command(mut p: Parser, key: Key) -> Command fails { Syntax } {
         p.at += 8
         skip_blanks(mut p)
         let name = peek_word(p)
-        if name == "" { fail Syntax { line, why: "`function` needs a name" } }
+        if name == "" { fail Syntax { wrong: true, line, why: "`function` needs a name" } }
         p.at += name.len()
         skip_blanks(mut p)
         if peek(p, 0) == '(' {
             p.at += 1
             skip_blanks(mut p)
-            if peek(p, 0) != ')' { fail Syntax { line, why: "`)` is missing" } }
+            if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
             p.at += 1
         }
         read_function(mut p, name)?
@@ -642,7 +691,7 @@ priv fn read_command(mut p: Parser, key: Key) -> Command fails { Syntax } {
         p.at += 2
         let ask = read_or(mut p)?
         skip_lines(mut p)?
-        if peek_word(p) != "]]" { fail Syntax { line: p.line, why: "`]]` is missing" } }
+        if peek_word(p) != "]]" { fail Syntax { wrong: true, line: p.line, why: "`]]` is missing" } }
         p.at += 2
         .Test { ask }
     } else if key == .Open {
@@ -658,7 +707,7 @@ priv fn read_command(mut p: Parser, key: Key) -> Command fails { Syntax } {
     } else {
         p.at += 1
         let body = read_filled(mut p)?
-        if peek(p, 0) != ')' { fail Syntax { line, why: "`)` is missing" } }
+        if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
         p.at += 1
         .Group { apart: true, body }
     }
@@ -715,7 +764,7 @@ priv fn read_for(mut p: Parser) -> Body fails { Syntax } {
             if !is_blank(p.src.view_range(from, p.at)) { one.push(sum) }
             three.push(move one)
             if i < 2 {
-                if peek(p, 0) != ';' { fail Syntax { line, why: "`for ((` needs two `;`" } }
+                if peek(p, 0) != ';' { fail Syntax { wrong: true, line, why: "`for ((` needs two `;`" } }
                 p.at += 1
             }
         }
@@ -732,7 +781,7 @@ priv fn read_for(mut p: Parser) -> Body fails { Syntax } {
         return .Count { first: three[0].clone(), cond: three[1].clone(), step: three[2].clone(), body }
     }
     let name = peek_word(p)
-    if !is_whole_name(name) { fail Syntax { line, why: "`for` needs a name" } }
+    if !is_whole_name(name) { fail Syntax { wrong: true, line, why: "`for` needs a name" } }
     p.at += name.len()
     let slot = give(mut p, name)
     skip_lines(mut p)?
@@ -742,7 +791,7 @@ priv fn read_for(mut p: Parser) -> Body fails { Syntax } {
         p.at += 2
         loop {
             skip_blanks(mut p)
-            if at_end(p) || ends_word(peek(p, 0)) { break }
+            if closes(p, p.at) { break }
             read_words(mut p, mut over, true)?
         }
     }
@@ -770,7 +819,7 @@ priv fn read_case(mut p: Parser) -> Body fails { Syntax } {
             if peek(p, 0) != '|' { break }
             p.at += 1
         }
-        if peek(p, 0) != ')' { fail Syntax { line: p.line, why: "`)` is missing after a pattern of `case`" } }
+        if peek(p, 0) != ')' { fail Syntax { wrong: true, line: p.line, why: "`)` is missing after a pattern of `case`" } }
         p.at += 1
         let body = read_list(mut p)?
         let next: Next = .Leave
@@ -789,7 +838,7 @@ priv fn read_case(mut p: Parser) -> Body fails { Syntax } {
 
 /// A word that has to be there.
 priv fn read_filled_word(mut p: Parser) -> Word fails { Syntax } {
-    if at_end(p) || ends_word(peek(p, 0)) { fail Syntax { line: p.line, why: "a word is missing" } }
+    if closes(p, p.at) { fail Syntax { wrong: true, line: p.line, why: "a word is missing" } }
     read_word(mut p, "")?
 }
 
@@ -826,17 +875,17 @@ priv fn read_ask(mut p: Parser) -> Ask fails { Syntax } {
         p.at += 1
         let of = read_or(mut p)?
         skip_lines(mut p)?
-        if peek(p, 0) != ')' { fail Syntax { line, why: "`)` is missing in [[ ]]" } }
+        if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing in [[ ]]" } }
         p.at += 1
         return of
     }
     let w = peek_word(p)
-    if w == "]]" || w == "" { fail Syntax { line, why: "[[ ]] is missing a word" } }
+    if w == "]]" || (w == "" && !is_sub(p, p.at)) { fail Syntax { wrong: true, line, why: "[[ ]] is missing a word" } }
     if known(ONES, w) {
         if w == "-a" || w == "-o" { fail Syntax { line, why: "`${w}` isn't supported in [[ ]]" } }
         p.at += w.len()
         skip_blanks(mut p)
-        if peek_word(p) == "]]" { fail Syntax { line, why: "`${w}` needs a word behind it" } }
+        if peek_word(p) == "]]" { fail Syntax { wrong: true, line, why: "`${w}` needs a word behind it" } }
         return .One { op: w, word: read_filled_word(mut p)? }
     }
     let left = read_filled_word(mut p)?
@@ -847,7 +896,7 @@ priv fn read_ask(mut p: Parser) -> Ask fails { Syntax } {
     if !known(TWOS, op) { fail Syntax { line, why: "`${op}` isn't supported in [[ ]]" } }
     p.at += op.len()
     skip_blanks(mut p)
-    if peek_word(p) == "]]" || at_end(p) || peek(p, 0) == '\n' { fail Syntax { line, why: "`${op}` needs a word behind it" } }
+    if peek_word(p) == "]]" || at_end(p) || peek(p, 0) == '\n' { fail Syntax { wrong: true, line, why: "`${op}` needs a word behind it" } }
     let from = p.at
     let right = if op == "=~" { read_regex(mut p)? } else { read_filled_word(mut p)? }
     if (op == "=" || op == "==" || op == "!=") && peek(p, 0) == '(' && p.at > from { fail Syntax { line, why: "patterns such as @(a|b) aren't supported" } }
@@ -950,8 +999,8 @@ priv fn read_set(mut p: Parser) -> Option<Set> fails { Syntax } {
         loop {
             skip_lines(mut p)?
             if peek(p, 0) == ')' { break }
-            if at_end(p) { fail Syntax { line: p.line, why: "`)` is missing after a list" } }
-            if ends_word(peek(p, 0)) { fail Syntax { line: p.line, why: "`${next_text(p)}` doesn't belong in a list" } }
+            if at_end(p) { fail Syntax { wrong: true, line: p.line, why: "`)` is missing after a list" } }
+            if closes(p, p.at) { fail Syntax { wrong: true, line: p.line, why: "`${next_text(p)}` doesn't belong in a list" } }
             if peek(p, 0) == '[' {
                 let end = matching(p, p.at)
                 if end + 1 < p.end && p.src[end + 1] == '=' {
@@ -980,7 +1029,7 @@ priv fn read_subscript(mut p: Parser) -> Subscript fails { Syntax } {
     p.at += 1
     let line = p.line
     let g = gather(mut p, ']')?
-    if peek(p, 0) != ']' { fail Syntax { line, why: "`]` is missing" } }
+    if peek(p, 0) != ']' { fail Syntax { wrong: true, line, why: "`]` is missing" } }
     p.at += 1
     subscript_of(g, mut p.names)
 }
@@ -999,8 +1048,8 @@ priv fn read_simple(mut p: Parser) -> Command fails { Syntax } {
         if at_end(p) { break }
         if read_redirect(mut p, mut redirects)? { continue }
         let c = peek(p, 0)
-        if c == '(' { fail Syntax { line: p.line, why: "`(` doesn't belong here" } }
-        if ends_word(c) { break }
+        if c == '(' { fail Syntax { wrong: true, line: p.line, why: "`(` doesn't belong here" } }
+        if closes(p, p.at) { break }
         if words.is_empty() || declaring {
             if read_set(mut p)? is .Some(set) {
                 if declaring { items.push(.Set { set }) } else { sets.push(set) }
@@ -1013,15 +1062,18 @@ priv fn read_simple(mut p: Parser) -> Command fails { Syntax } {
             for w in more { items.push(.Word { word: w.clone() }) }
             continue
         }
+        let second = words.len() == 1
         read_words(mut p, mut words, true)?
+        // As in bash, the lines of an `eval` count from the end of its first argument, and those of `command eval` too.
+        if second { head = head_at(head, p.line) }
         if words.len() > 0 && head is .Late && words[0] is .Text { text, plain: true, .. } {
             let (slot, builtin) = meaning(mut p, text)
-            head = .Known { slot, builtin }
+            head = head_of(slot, builtin, line)
             known_as = builtin
             if words.len() == 1 && builtin is .Some(b) && declares(b) { declaring = true }
         }
     }
-    if words.is_empty() && sets.is_empty() && redirects.is_empty() { fail Syntax { line, why: "a command is missing" } }
+    if words.is_empty() && sets.is_empty() && redirects.is_empty() { fail Syntax { wrong: true, line, why: "a command is missing" } }
     if declaring {
         if sets.len() > 0 { fail Syntax { line, why: "a value in front of `${literal(words[0]) ?? ""}` isn't supported" } }
         return Command { body: read_declared(mut p, literal(words[0]) ?? "", items, line)?, redirects }
@@ -1076,9 +1128,11 @@ priv fn read_untied(mut p: Parser, mut lane: Lane) -> Option<Head> fails { Synta
             p.at += 1
             break
         }
-        if ends_word(c) { return .None }
+        if closes(p, p.at) { return .None }
         if lane.words.len() > first {
+            let second = lane.words.len() == first + 1
             read_words(mut p, mut lane.words, true)?
+            if second { head = head_at(head, p.line) }
             continue
         }
         if read_set(mut p)? is .Some(set) {
@@ -1089,11 +1143,17 @@ priv fn read_untied(mut p: Parser, mut lane: Lane) -> Option<Head> fails { Synta
         if lane.words.len() > first && lane.words[first] is .Text { text, plain: true, .. } {
             let (slot, builtin) = meaning(mut p, text)
             if builtin is .Some(b) && declares(b) { return .None }
-            head = .Known { slot, builtin }
+            head = head_of(slot, builtin, p.line)
         }
     }
     .Some(head)
 }
+
+priv fn head_of(slot: u64, builtin: Option<Builtin>, line: u64) -> Head { if builtin == .Some(.Eval) { .Eval { slot, line } } else if builtin == .Some(.Command) { .Passed { slot, line } } else { .Known { slot, builtin } } }
+
+/// The same with another line, for those that have one.
+@inline
+priv fn head_at(head: Head, line: u64) -> Head { match head { .Eval { slot, .. } => .Eval { slot, line }, .Passed { slot, .. } => .Passed { slot, line }, _ => head } }
 
 priv fn declares(b: Builtin) -> bool { b == .Export || b == .Local || b == .Readonly || b == .Declare }
 
@@ -1156,7 +1216,7 @@ priv fn skim(mut p: Parser) -> bool {
             let inside = p.within > 0 || p.late
             declaring = declares(b)
             if declaring && (sets || (b == .Local && !inside)) { return false }
-            if !declaring && !harmless(b) && !late_only(b) && !(b == .Return && inside) { return false }
+            if !declaring && !harmless(b) && !late_only(b) { return false }
         }
         named = true
         i = end
@@ -1167,7 +1227,7 @@ priv fn skim(mut p: Parser) -> bool {
 }
 
 /// Builtins whose words are only looked at when they run.
-priv fn late_only(b: Builtin) -> bool { b == .Exit || b == .Break || b == .Continue || b == .Shift || b == .Getopts }
+priv fn late_only(b: Builtin) -> bool { b == .Exit || b == .Break || b == .Continue || b == .Shift || b == .Getopts || b == .Return || b == .Eval || b == .Source }
 
 /// The end of `> file`, `>> file`, `< file`, `>&1` or `>&2`, or 0.
 priv fn skim_redirect(mut p: Parser, from: u64) -> u64 {
@@ -1258,7 +1318,7 @@ priv fn literal(w: Word) -> Option<str> {
 
 priv fn read_declared(mut p: Parser, name: str, items: Vec<Named>, line: u64) -> Body fails { Syntax } {
     let how = builtin_named(name) ?? .Declare
-    if how == .Local && p.within == 0 && !p.late { fail Syntax { line, why: "`local` only works in a function" } }
+    if how == .Local && p.within == 0 && !p.late { fail Syntax { wrong: true, line, why: "`local` only works in a function" } }
     let flags = ""
     let rest: Vec<Named> = []
     for x in items {
@@ -1272,7 +1332,7 @@ priv fn read_declared(mut p: Parser, name: str, items: Vec<Named>, line: u64) ->
             continue
         }
         if x is .Word { word } && literal(word) is .Some(w) {
-            if !is_whole_name(w) { fail Syntax { line, why: "`${w}` is no name" } }
+            if !is_whole_name(w) { fail Syntax { wrong: true, line, why: "`${w}` is no name" } }
             if known(FROM_BASH, w) { p.given.push(w) }
         }
         rest.push(x.clone())
@@ -1315,7 +1375,7 @@ priv fn read_redirect(mut p: Parser, mut into: Vec<Redirect>) -> bool fails { Sy
     while is_digit(peek(p, digits)) { digits += 1 }
     let sign = peek(p, digits)
     let both = c == '&' && peek(p, 1) == '>'
-    if !both && sign != '<' && sign != '>' { return false }
+    if !both && ((sign != '<' && sign != '>') || peek(p, digits + 1) == '(') { return false }
     if digits > 1 || (digits == 1 && c > '2') { fail Syntax { line, why: "only 0, 1 and 2 can be redirected" } }
     p.at += if both { 1 } else { digits }
     let sign = peek(p, 0)
@@ -1339,12 +1399,11 @@ priv fn read_redirect(mut p: Parser, mut into: Vec<Redirect>) -> bool fails { Sy
         into.push(Redirect { fd, way: .Here, to: .Parts { parts: [] }, here: p.code.heres.len() - 1 })
         return true
     }
-    if sign == '<' && (next == '>' || next == '(' || next == '&') { fail Syntax { line, why: "`<${std.text.from_utf8_lossy([next])}` isn't supported" } }
-    if next == '(' { fail Syntax { line, why: "`>(` isn't supported" } }
+    if sign == '<' && (next == '>' || next == '&') { fail Syntax { line, why: "`<${std.text.from_utf8_lossy([next])}` isn't supported" } }
     let way: Way = if both { if next == '>' { .BothAppend } else { .Both } } else if sign == '<' { .Read } else if next == '>' { .Append } else if next == '&' { .Same } else { .Write }
     p.at += if next == '>' || next == '&' || (next == '|' && way == .Write) { 2 } else { 1 }
     skip_blanks(mut p)
-    if at_end(p) || ends_word(peek(p, 0)) { fail Syntax { line, why: "a file name is missing" } }
+    if closes(p, p.at) { fail Syntax { wrong: true, line, why: "a file name is missing" } }
     let from = p.at
     let to = read_word(mut p, "")?
     if way == .Same && literal(to) != .Some("1") && literal(to) != .Some("2") { fail Syntax { line, why: "only >&1 and >&2 are supported" } }
@@ -1372,11 +1431,11 @@ priv fn read_delimiter(mut p: Parser) -> (str, bool) fails { Syntax } {
                 end.push_byte(peek(p, 0))
                 p.at += 1
             }
-            if at_end(p) { fail Syntax { line: p.line, why: "the text for << is missing" } }
+            if at_end(p) { fail Syntax { wrong: true, line: p.line, why: "the text for << is missing" } }
             p.at += 1
         } else { end.push_byte(c) }
     }
-    if p.at == from { fail Syntax { line: p.line, why: "<< needs a word that ends the text" } }
+    if p.at == from { fail Syntax { wrong: true, line: p.line, why: "<< needs a word that ends the text" } }
     (std.text.from_utf8_lossy(end), quoted)
 }
 
@@ -1431,7 +1490,7 @@ priv fn short_word(mut p: Parser) -> Option<Word> fails { Syntax } {
     let end = from
     while end < p.end && !is_in(LONGER, p.src[end]) { end += 1 }
     if end > from {
-        if end < p.end && !ends_word(p.src[end]) { return .None }
+        if !closes(p, end) { return .None }
         p.at = end
         return .Some(.Text { quoted: p.literal, plain: true, text: piece(p, from, end) })
     }
@@ -1441,7 +1500,7 @@ priv fn short_word(mut p: Parser) -> Option<Word> fails { Syntax } {
         let to = from + 2
         while to < p.end && is_name(p.src[to], false) { to += 1 }
         let after = if quoted { to + 1 } else { to }
-        if (!quoted || (to < p.end && p.src[to] == '"')) && (after == p.end || ends_word(p.src[after])) {
+        if (!quoted || (to < p.end && p.src[to] == '"')) && closes(p, after) {
             if !in_capitals(p.src[from + 1]) {
                 p.at = after
                 return .Some(.Var { slot: slot_at(mut p, from + 1, to), quoted: quoted || p.literal })
@@ -1455,7 +1514,7 @@ priv fn short_word(mut p: Parser) -> Option<Word> fails { Syntax } {
     } else if quoted {
         let to = from
         while to < p.end && !is_in(QUOTED, p.src[to]) { to += 1 }
-        if to < p.end && p.src[to] == '"' && (to + 1 == p.end || ends_word(p.src[to + 1])) {
+        if to < p.end && p.src[to] == '"' && closes(p, to + 1) {
             p.line += std.bytes.count_byte(p.src.view_range(from, to), '\n')
             p.at = to + 1
             return .Some(.Text { text: piece(p, from, to), quoted: true, plain: true })
@@ -1471,7 +1530,7 @@ priv fn read_word(mut p: Parser, stops: str) -> Word fails { Syntax } {
         // Others are plain up to their end but for signs such as * and =.
         let end = p.at
         while end < p.end && !is_in(SPECIAL, p.src[end]) { end += 1 }
-        if end > p.at && (end == p.end || ends_word(p.src[end])) {
+        if end > p.at && closes(p, end) {
             let from = p.at
             p.at = end
             let text = piece(p, from, end)
@@ -1489,11 +1548,17 @@ priv fn read_word(mut p: Parser, stops: str) -> Word fails { Syntax } {
     let seen = p.at > 0 && p.src[p.at - 1] == '='
     loop {
         if at_end(p) {
-            if inner { fail Syntax { line, why: "`}` is missing" } }
+            if inner { fail Syntax { wrong: true, line, why: "`}` is missing" } }
             break
         }
         let c = peek(p, 0)
-        if inner { if stops.byte(0) == c || (stops.len() > 1 && stops.byte(1) == c) { break } } else if ends_word(c) { break }
+        if inner { if stops.byte(0) == c || (stops.len() > 1 && stops.byte(1) == c) { break } } else if closes(p, p.at) { break }
+        if !p.literal && is_sub(p, p.at) {
+            flush(mut parts, mut text, false)
+            read_sub(mut p, mut parts)?
+            home = false
+            continue
+        }
         if c == '~' && home {
             let after = peek(p, 1)
             let ends = after == '/' || after == 0 || ends_word(after) || after == '}' || after == ':'
@@ -1519,6 +1584,17 @@ priv fn read_word(mut p: Parser, stops: str) -> Word fails { Syntax } {
     flush(mut parts, mut text, p.literal)
     if parts.is_empty() { return .Text { text: "", quoted: inner || value, plain: true } }
     word_of(move parts)
+}
+
+/// `<( )` and `>( )`.
+priv fn read_sub(mut p: Parser, mut parts: Vec<Part>) fails { Syntax } {
+    let line = p.line
+    let out = peek(p, 0) == '>'
+    p.at += 2
+    let list = read_list(mut p)?
+    if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
+    p.at += 1
+    parts.push(.Sub { list, out })
 }
 
 /// A word made of these parts.
@@ -1548,7 +1624,7 @@ priv fn read_special(mut p: Parser, mut parts: Vec<Part>, mut text: str) fails {
     flush(mut parts, mut text, p.literal)
     if c == '\'' {
         let end = std.bytes.find_byte(p.src, p.at + 1, p.end, '\'')
-        if end == p.end { fail Syntax { line, why: "a ' isn't closed" } }
+        if end == p.end { fail Syntax { wrong: true, line, why: "a ' isn't closed" } }
         parts.push(.Text { text: piece(p, p.at + 1, end), quoted: true })
         p.line += std.bytes.count_byte(p.src.view_range(p.at, end), '\n')
         p.at = end + 1
@@ -1559,7 +1635,7 @@ priv fn read_special(mut p: Parser, mut parts: Vec<Part>, mut text: str) fails {
         read_quoted(mut p, mut parts, false)?
         p.literal = was
     } else if c == '\\' {
-        if p.at + 1 >= p.end { fail Syntax { line, why: "nothing follows the \\" } }
+        if p.at + 1 >= p.end { fail Syntax { wrong: true, line, why: "nothing follows the \\" } }
         let next = peek(p, 1)
         if p.literal && next != '"' && next != '\\' && next != '$' && next != '`' && next != '}' {
             parts.push(.Text { text: "\\", quoted: true })
@@ -1582,7 +1658,7 @@ priv fn read_escaped(mut p: Parser, mut out: std.bytes.Bytes) fails { Syntax } {
     let line = p.line
     let from = p.at
     while !at_end(p) && peek(p, 0) != '\'' { p.at += if peek(p, 0) == '\\' { 2 } else { 1 } }
-    if at_end(p) { fail Syntax { line, why: "a $$' isn't closed" } }
+    if at_end(p) { fail Syntax { wrong: true, line, why: "a $$' isn't closed" } }
     p.line += std.bytes.count_byte(p.src.view_range(from, p.at), '\n')
     let d = p.src.view_range(from, p.at)
     let i: u64 = 0
@@ -1601,7 +1677,7 @@ priv fn read_backticks(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails 
     let text = std.bytes.Bytes.new()
     p.at += 1
     loop {
-        if at_end(p) { fail Syntax { line, why: "a ` isn't closed" } }
+        if at_end(p) { fail Syntax { wrong: true, line, why: "a ` isn't closed" } }
         let c = peek(p, 0)
         p.at += 1
         if c == '`' { break }
@@ -1615,7 +1691,7 @@ priv fn read_backticks(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails 
     let was = p.literal
     p.literal = false
     let list = read_list(mut p)?
-    if !at_end(p) || p.waiting.len() > 0 { fail Syntax { line, why: "`${next_text(p)}` doesn't belong in ` `" } }
+    if !at_end(p) || p.waiting.len() > 0 { fail Syntax { wrong: true, line, why: "`${next_text(p)}` doesn't belong in ` `" } }
     p.literal = was
     leave_text(mut p, move o)
     parts.push(.Run { list, quoted })
@@ -1627,7 +1703,7 @@ priv fn read_quoted(mut p: Parser, mut parts: Vec<Part>, here: bool) fails { Syn
     let text = ""
     let first = parts.len()
     loop {
-        if at_end(p) && !here { fail Syntax { line, why: "a \" isn't closed" } }
+        if at_end(p) && !here { fail Syntax { wrong: true, line, why: "a \" isn't closed" } }
         let c = peek(p, 0)
         if at_end(p) || (c == '"' && !here) {
             // Quotes around nothing are still a word.
@@ -1669,7 +1745,7 @@ priv fn read_dollar(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails { S
         p.literal = false
         let list = read_list(mut p)?
         p.literal = was
-        if peek(p, 0) != ')' { fail Syntax { line, why: "`)` is missing" } }
+        if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
         p.at += 1
         parts.push(.Run { list, quoted })
     } else if c == '{' {
@@ -1822,11 +1898,11 @@ priv fn is_blank(d: [u8]) -> bool {
 priv fn read_sum(mut p: Parser, until: u8) -> Sum fails { Syntax } {
     let line = p.line
     let g = gather(mut p, until)?
-    try { compile(g, mut p.names)? } catch { BadMath { why } => fail Syntax { line, why } }
+    try { compile(g, mut p.names)? } catch { BadMath { why } => fail Syntax { wrong: true, line, why } }
 }
 
 priv fn close_sum(mut p: Parser) fails { Syntax } {
-    if peek(p, 0) != ')' || peek(p, 1) != ')' { fail Syntax { line: p.line, why: "`))` is missing" } }
+    if peek(p, 0) != ')' || peek(p, 1) != ')' { fail Syntax { wrong: true, line: p.line, why: "`))` is missing" } }
     p.at += 2
 }
 
@@ -1843,7 +1919,7 @@ priv fn gather(mut p: Parser, until: u8) -> Gathered fails { Syntax } {
     let was = p.literal
     p.literal = false
     loop {
-        if at_end(p) { fail Syntax { line, why: "a sum isn't closed" } }
+        if at_end(p) { fail Syntax { wrong: true, line, why: "a sum isn't closed" } }
         let c = peek(p, 0)
         let next = peek(p, 1)
         if quote == 0 && round == 0 && square == 0 {

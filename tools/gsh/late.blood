@@ -1,0 +1,246 @@
+// Texts that only exist while the script runs: those of `eval` and of files that `source` reads. They go behind the
+// script in `sh.src`, are read twice as the script is, and leave again unless they have functions.
+namespace gsh
+
+/// Fills in what bash knows by itself, if a text asks for it. The newest one starts at `from`.
+priv fn supply(mut sh: Shell, from: u64) needs { World } {
+    if sh.names.len() == sh.supplied { return }
+    if !sh.pipes && (sh.names.contains("eval") || sh.names.contains("source") || sh.names.contains(".")) {
+        // '...' may hide the name from the first reading, and later the statuses are gone.
+        if std.bytes.find(sh.src, from, sh.src.len(), "PIPESTATUS") < sh.src.len() { let _ = slot_of(mut sh.names, "PIPESTATUS") }
+    }
+    fit(mut sh)
+    sh.supplied = sh.names.len()
+    if sh.names.index_of_str_opt("UID") is .Some(i) && sh.vars[i].kind == .Unset { preset(mut sh, i, "${Os.getuid()}") }
+    if sh.names.index_of_str_opt("EUID") is .Some(i) && sh.vars[i].kind == .Unset { preset(mut sh, i, "${Os.geteuid()}") }
+    if !sh.tells && sh.names.index_of_str_opt("BASH_SOURCE") is .Some(i) {
+        track(mut sh)
+        sh.tells = true
+        sh.tell_slot = i
+        tell(mut sh)
+    }
+    if !sh.pipes && sh.names.index_of_str_opt("PIPESTATUS") is .Some(i) {
+        sh.pipes = true
+        sh.pipe_slot = i
+        // What ran before this text was read.
+        if from > 0 {
+            touch(mut sh, i)
+            sh.vars[i].kind = .List
+            sh.vars[i].items = list_of(if sh.multi { ["${c}" for c in sh.codes] } else { ["${sh.status}"] })
+        }
+    }
+}
+
+/// From now on the shell knows in which file it is. Until here all functions came from the script itself.
+priv fn track(mut sh: Shell) {
+    if sh.tracks { return }
+    sh.tracks = true
+    for _i in 0..sh.calls { sh.frames.push(0) }
+}
+
+@inline(never)
+priv fn enter_file(mut sh: Shell, file: u64) {
+    sh.frames.push(file)
+    if sh.tells { tell(mut sh) }
+}
+
+@inline(never)
+priv fn leave_file(mut sh: Shell) {
+    let _ = sh.frames.try_pop()
+    if sh.tells { tell(mut sh) }
+}
+
+/// Brings BASH_SOURCE up to date.
+@inline(never)
+priv fn tell(mut sh: Shell) {
+    let files: Vec<str> = []
+    let i = sh.frames.len()
+    while i > 0 {
+        i -= 1
+        files.push(sh.files[sh.frames[i]].clone())
+    }
+    let slot = sh.tell_slot
+    touch(mut sh, slot)
+    sh.vars[slot].kind = if files.is_empty() { .Unset } else { .List }
+    sh.vars[slot].items = list_of(move files)
+}
+
+/// Runs what stands in `sh.src` from a place on, after it was checked. `functions`: the number of its first function. Gives
+/// whether there was anything.
+priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, tested: bool) -> bool needs { World } fails { Stop } {
+    let p = new_parser()
+    p.at = from
+    p.end = sh.src.len()
+    p.line = line
+    p.next = functions
+    p.within = std.num.min(sh.calls, 1)
+    p.lines = true
+    let lane = Lane { sets: [], words: [], commands: [] }
+    let some = false
+    loop {
+        let read = try next_commands(mut sh, mut p, mut lane)
+        if read is .Err(e) {
+            // The check should have found it.
+            complain(mut sh, fds, "line ${e.line}: ${e.why}. What stands before it was run")
+            fail Stop.Exit { code: 2 }
+        }
+        let .Ok(list) = read else { return some }
+        if list.is_empty() && lane.commands.is_empty() { return some }
+        some = true
+        let nest = sh.nest
+        if list.is_empty() { run_lane(mut sh, p.code, lane, fds, tested)? } else { run_list(mut sh, p.code, list, fds, tested)? }
+        sh.nest = nest
+    }
+}
+
+/// How many of the lists in `DEEPEST` the stack of an `eval` or `source` is worth.
+const LATE_NEST: u64 = 2
+
+/// Checks a text and runs it. `name` stands in front of what is wrong with it.
+@inline(never)
+priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    let from = sh.src.len()
+    let functions = sh.functions.len()
+    sh.src.push_bytes(text)
+    let fine = try check_script(mut sh, from, line, file)
+    if fine is .Err(e) {
+        sh.src.truncate(from)
+        fit(mut sh)
+        complain(mut sh, fds, "${name}: line ${e.line}: ${e.why}. None of it was run")
+        sh.status = 2
+        // Without a part that bash has, what comes next can't be trusted.
+        if !e.wrong { fail Stop.Exit { code: 2 } }
+        return ()
+    }
+    supply(mut sh, from)
+    sh.nest += LATE_NEST
+    if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
+    let quiet = sh.quiet
+    sh.quiet = quiet || tested
+    let done = try run_rest(mut sh, from, line, functions, fds, tested)
+    sh.quiet = quiet
+    if sh.functions.len() == functions { sh.src.truncate(from) }
+    let some = done?
+    if !some { sh.status = 0 }
+    sh.nest -= LATE_NEST
+}
+
+/// Whether the first argument is an option, which neither of the two has.
+priv fn has_option(mut sh: Shell, argv: Vec<str>, fds: Fds) -> bool needs { World } {
+    if argv.len() < 2 || !argv[1].starts_with("-") || argv[1] == "-" || argv[1] == "--" { return false }
+    complain(mut sh, fds, "${argv[0]}: ${argv[1]}: no such option")
+    sh.status = 2
+    true
+}
+
+@inline(never)
+priv fn eval(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    if has_option(mut sh, argv, fds) { return () }
+    let from: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
+    track(mut sh)
+    let file = if sh.frames.is_empty() { 0 } else { sh.frames[sh.frames.len() - 1] }
+    let line = sh.line
+    if argv.len() == from + 1 { return run_late(mut sh, argv[from], "eval", line, file, fds, tested)? }
+    run_late(mut sh, std.text.join(argv[from..].to_vec(), " "), "eval", line, file, fds, tested)?
+}
+
+@inline(never)
+priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    if has_option(mut sh, argv, fds) { return () }
+    let at: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
+    if at >= argv.len() {
+        complain(mut sh, fds, "${argv[0]} needs a file")
+        sh.status = 2
+        return ()
+    }
+    let path = find_text(sh, argv[at])
+    let read = read_text(mut sh, path, fds)
+    if read is .Err(why) {
+        complain(mut sh, fds, "${argv[at]}: ${why}")
+        sh.status = 1
+        return ()
+    }
+    let .Ok(text) = read else { return () }
+    track(mut sh)
+    let file = sh.files.len()
+    for i in 0..sh.files.len() { if sh.files[i] == path { file = i } }
+    if file == sh.files.len() { sh.files.push(path.clone()) }
+    // Its own arguments last as long as it runs, unless it sets others outside of functions. bash forgets that they were set
+    // when another file starts or a function ends.
+    let own = at + 1 < argv.len()
+    let args: Vec<str> = []
+    if own {
+        args = [sh.args[0].clone()]
+        for a in argv[at + 1..] { args.push(a.clone()) }
+        std.mem.swap(mut args, mut sh.args)
+    }
+    sh.replaced = false
+    let nest = sh.nest
+    sh.sourced += 1
+    enter_file(mut sh, file)
+    let done = try run_late(mut sh, text, argv[at], 1, file, fds, tested)
+    sh.sourced -= 1
+    leave_file(mut sh)
+    if own {
+        if !sh.replaced || sh.calls > 0 { sh.args = move args }
+        sh.replaced = false
+    }
+    match done {
+        .Err(.Return { code }) => {
+            sh.status = code
+            sh.nest = nest
+        }
+        _ => done?
+    }
+}
+
+/// The file that `source` means: a name without / is looked for in PATH first.
+priv fn find_text(sh: Shell, name: str) -> str needs { World } {
+    if name.contains("/") { return name.clone() }
+    for dir in (read_slot(sh, PATH) ?? "/usr/bin:/bin").split(":") {
+        let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && !(s.kind is .Dir) && about(sh, "-r", full) { return full }
+    }
+    name.clone()
+}
+
+/// The number of the open file in /dev/fd/N and /dev/stdin.
+priv fn sub_number(path: str) -> Option<i32> {
+    if path == "/dev/stdin" { return .Some(0) }
+    if !path.starts_with("/dev/fd/") { return .None }
+    let .Some(n) = plain_number(path[8..]) else { return .None }
+    if n >= 0 && n < 65_536 { .Some(n.to_i32()) } else { .None }
+}
+
+/// All of a file, or what is wrong with it.
+priv fn read_text(mut sh: Shell, path: str, fds: Fds) -> Result<Vec<u8>, str> needs { World } {
+    // The shell's own input may be another one than the process has.
+    let open = sub_number(path) ?? -1
+    let fd = open
+    if open == 0 {
+        settle(mut sh)
+        fd = fds.read
+    } else if open < 0 {
+        fd = try { std.os.Libc.open(path, std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { code } => return .Err(not_opened(code)) }
+    }
+    let text = std.bytes.Bytes.new()
+    let most: u64 = 16_384
+    let got: i64 = 0
+    loop {
+        let at = text.len()
+        text.resize(at + most, 0)
+        got = Os.read(fd, mut text.slice_mut(at, at + most))
+        text.truncate(at + std.num.max(got, 0).to_u64())
+        if got <= 0 { break }
+        if most < 1_048_576 { most *= 2 }
+    }
+    if open < 0 { let _ = Os.close(fd) }
+    if got < 0 { return .Err("cannot read it, or it's a folder") }
+    // Zero bytes are passed over, and bytes that are no UTF-8 kept as everywhere.
+    if std.bytes.find_byte(text.view_of(), 0, text.len(), 0) < text.len() {
+        let clean = std.bytes.Bytes.new()
+        for c in text.view_of() { if c != 0 { clean.push_byte(c) } }
+        text = clean
+    }
+    if std.bytes.is_valid_utf8(text.view_of()) { .Ok(std.bytes.Bytes.into_vec(text)) } else { .Ok(std.bytes.of_str(text_of(text))) }
+}

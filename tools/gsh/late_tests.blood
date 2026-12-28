@@ -1,0 +1,129 @@
+// Texts that only exist while the script runs. What can go wrong: a part of one runs although another part isn't known; the
+// text leaves something behind or takes something with it (its place in `sh.src`, functions, arguments, locals, loops, the
+// status); `return` and `break` stop at the wrong place; -e, lines and BASH_SOURCE are those of somebody else.
+namespace gsh
+
+/// The same as `said`, with a file whose name is in F.
+priv fn told(file: str, script: str) -> str needs { std.sys.Env, World } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("gsh")?
+    let path = "${dir.path()}/f"
+    let made = try std.sys.write_text(path, file)
+    let text = said("F=${path}; ${script}")
+    dir.close()?
+    made?
+    text
+}
+
+test "eval and source are read, and a script with them isn't refused" { assert why("eval b; source f; . f; return; eval 'select'") == "" && why("f() { return 1; }; (return 0)") == "" }
+
+test "eval runs in this shell" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("eval 'x=1; f() { echo $$1$$x; }'; f a; x=2; eval f b; eval \"eval 'f c'\"") == "a1\nb2\nc2"
+        assert said("false; eval; echo $$?; false; eval '# c'; echo $$?; false; eval 'echo $$?'; eval '(exit 4)'; echo $$?") == "0\n0\n1\n4"
+        assert said("f() { eval 'local y=1; return 5'; echo no; }; f; echo \"$$?[$$y]\"; for i in 1 2 3; do eval '[ $$i = 2 ] && continue; echo $$i'; done") == "5[]\n1\n3"
+        assert said("v=a:b; IFS=: eval 'l=($$v)'; echo $${#l[@]}; f() { x=1 eval 'local x=3 y=4'; echo \"[$$x][$$y]\"; }; f; echo \"[$$y]\"") == "2\n[][4]\n[]"
+        assert said("echo $$LINENO\neval 'echo $$LINENO\necho $$LINENO'\necho $$LINENO") == "1\n3\n4\n4"
+        assert said("if eval 'false; echo on'; then echo yes; fi; eval 'false || echo or'; (set -e; eval false; echo no); echo $$?") == "on\nyes\nor\n1"
+    }
+}
+
+test "nothing of a text runs if something in it isn't known, and what bash refuses too doesn't end the script" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("echo a; eval 'echo b; alias c=d' 2>/dev/null; echo no") == "a" && said("(eval 'echo b; echo $$RANDOM' 2>/dev/null); echo $$?") == "2"
+        assert said("eval 'echo b; if' 2>/dev/null; echo $$?; eval 'f() { echo b; }; )' 2>/dev/null; echo $$?; f 2>/dev/null; echo $$?") == "2\n2\n127"
+        assert told("echo b\nshopt -s x", "echo a; . $$F 2>/dev/null; echo no")? == "a"
+        // A function or a value that is there by then is fine.
+        assert said("let() { echo my $$1; }; eval 'let 5'; HOSTNAME=h; eval 'echo $$HOSTNAME'") == "my 5\nh"
+    }
+}
+
+test "a text leaves nothing behind unless it has functions" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let sh = new_shell(["gsh"])
+        for text in ["x=1", "eval 'y=2'", "if", "a() { :; }; )", "eval 'b; )'"] {
+            let done = try run_late(mut sh, text, "eval", 1, 0, Fds { read: 0, write: MEMORY, errors: MEMORY }, false)
+            assert done is .Ok(_) && sh.src.is_empty() && sh.functions.is_empty() && sh.nest == 0
+        }
+        let _ = try run_late(mut sh, "eval 'c() { x=$$1; }'", "eval", 1, 0, TERMINAL, false)
+        let _ = try run_late(mut sh, "c 7", "eval", 1, 0, TERMINAL, false)
+        assert sh.functions.len() == 1 && read_slot(sh, slot_now(mut sh, "x")) == .Some("7")
+    }
+}
+
+test "source: arguments, return, BASH_SOURCE and files that aren't there" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert told("echo $$# $$1; shift; return 3; echo no", ". $$F p q; echo $$? $$# $$1; source $$F; echo $$? $$#")? == "2 p\n3 2 one\n2 one\n3 1"
+        // As in bash, new arguments stay if they were set outside of functions.
+        assert told("set -- z; echo $$1", ". $$F p; echo $$1; f() { . $$F p; echo $$1; }; f mine")? == "z\nz\nz\nmine"
+        assert told("[[ $${BASH_SOURCE[0]} == \"$$0\" ]] || echo sourced; (return 0 2>/dev/null) && echo so; g() { echo $${#BASH_SOURCE[@]}; }", ". $$F; g; f() { g; . $$F; }; f")? == "sourced\nso\n1\n2\nsourced\nso"
+        // Its name is first seen inside of the $( ), and it still has a value behind it.
+        assert told("if [ $$# = 1 ]; then eval 'echo $${#BASH_SOURCE[@]}'; else y=$$(. $$F 1); eval 'echo $$y $${#BASH_SOURCE[@]}'; fi", ". $$F")? == "2 1"
+        assert told("echo a; break; echo no", "for i in 1 2; do . $$F; echo no; done; . /no/such 2>/dev/null; echo $$?; . 2>/dev/null; echo $$?; . / 2>/dev/null; echo $$?; return 2>/dev/null; echo $$?")? == "a\n1\n2\n1\n2"
+        assert told("", "false; . $$F; echo $$?; . /dev/stdin <<< 'echo in'; echo 'echo pipe' | . /dev/stdin; . <(echo 'x=5'); echo $$x")? == "0\nin\npipe\n5"
+    }
+}
+
+// `<( )`: words such as a<(b), 5<(b) and x=<(b) are read wrong; a pipe stays open, so that somebody waits for its end; a
+// process stays behind as a zombie; the wrong end is closed; $! or `wait` takes the wrong one.
+
+/// How many files this process has open among the first ones.
+priv fn open_files() -> u64 needs { Os } {
+    let n: u64 = 0
+    for i: i32 in 0..100 { if Os.dup2(i, i) >= 0 { n += 1 } }
+    n
+}
+
+test "<( ) and >( ) as words" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let before = open_files()
+        assert said("cat <(echo a) <(echo b); f() { cat $$1; }; f <(echo c); while read x; do echo \"<$$x>\"; done < <(echo d; echo e)") == "a\nb\nc\n<d>\n<e>"
+        assert said("echo x | tee >(cat > /dev/null) | cat; echo y > >(cat); wait; echo '<(z)' \"<(z)\" \"$${q:-<(z)}\"") == "x\ny\n<(z) <(z) <(z)"
+        assert said("case a<(:)b in a/dev/fd/*b) echo in;; esac; x=<(:); case $$x in /dev/fd/*) echo set;; esac; for i in <(echo f); do cat $$i; done; cat <(cat <(echo deep)); cat <(echo {a,b})") == "in\nset\nf\ndeep\na b"
+        assert said("cat <(exit 3); wait $$!; echo $$?; for ((i=0;i<40;i++)); do : <(:) >(:); done; echo $$i; head -n1 <(yes)") == "3\n40\ny"
+        assert open_files() == before
+        assert why("echo <(ls").contains("missing") && why("cat <(").contains("missing") && why("[[ a <(b) ]]") != ""
+    }
+}
+
+test "no <( ) is left as a zombie" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let sh = new_shell(["gsh"])
+        let done = try run_late(mut sh, "for i in 1 2 3 4 5 6 7 8; do : <(:); (: <(:)); done; wait; : <(:); wait $$!; : <(:); wait $$!", "eval", 1, 0, TERMINAL, false)
+        sweep(mut sh)
+        // The two that `$!` was read of stay, so that `wait` can still be asked.
+        assert done is .Ok(_) && sh.jobs.len() == 2 && sh.loose == 0 && sh.subs.is_empty()
+    }
+}
+
+test "wait -n gives each job once, the first to end first" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("(sleep 0.5; exit 2) & (sleep 0.05; exit 1) & wait -n; echo $$?; wait -n; echo $$?; wait -n; echo $$?; wait; echo $$?") == "1\n2\n127\n0"
+        assert said("(exit 3) & p=$$!; (exit 4) & q=$$!; wait -n $$q; echo $$?; wait $$p; echo $$?; wait -n; echo $$?; wait $$q; echo $$?") == "4\n3\n127\n4"
+        assert said("(exit 3) & p=$$!; wait -n -p v; echo $$?; [ $$v = $$p ] && echo ok; wait -np v; echo \"$$?[$${v-un}]\"; (exit 4) & wait -p v $$!; echo $$?; [ $$v = $$! ] && echo ok") == "3\nok\n127[un]\n4\nok"
+        assert said("sleep 0.1 | { (exit 2) & wait -n; echo $$?; }; true & (wait -n; echo $$?); : <(:); wait -n; echo $$?; wait -n; echo $$?") == "2\n127\n0\n127"
+        assert said("true & p=$$!; wait -p x $$p 1 2>/dev/null; echo \"$$? $${x-gone}\"") == "127 gone"
+    }
+}
+
+test "the status of a <( ) stays for whoever read its number" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("cat <(exit 7); p=$$!; cat <(exit 3); q=$$!; wait $$p; echo $$?; wait $$q; echo $$?") == "7\n3"
+    }
+}
+
+test "command eval, command shopt and functions that are gone again" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("echo a\ncommand eval 'echo $$LINENO\necho $$LINENO'") == "a\n2\n3" && said("command \\\n eval 'echo $$LINENO'") == "2"
+        for text in ["eval 'echo no; command shopt -s x'", "(eval 'let() { :; }'); eval 'echo no; let x=1'", "(eval 'RANDOM=5'); eval 'echo no; echo $$RANDOM'"] {
+            assert said("${text} 2>/dev/null; echo no") == ""
+        }
+    }
+}
+
+test "PIPESTATUS that only a sourced file asks for" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let asks = "echo $${PIPESTATUS[@]}"
+        assert told(asks, "false | true | false; . $$F")? == "1 0 1" && told(asks, "true | false; false; . $$F")? == "1"
+        assert told(asks, "! false; . $$F")? == "1" && told(asks, "false | true; . $$F; . $$F")? == "1 0\n0"
+    }
+}

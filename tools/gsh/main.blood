@@ -1,7 +1,8 @@
 /// `gsh`: a small shell for scripts, with the parts of bash that scripts use most.
 ///
 /// It reads the whole script first. If there is something in it that it doesn't know, it says where and runs
-/// nothing, so a script is never left half done for a missing feature.
+/// nothing, so a script isn't left half done for a missing feature. A text that only exists while the script runs, for `eval`
+/// or `source`, is read the same way at that moment: none of it runs if something in it isn't known, and the script ends.
 namespace gsh
 
 const HELP: str = r#"gsh -c 'COMMANDS' [NAME [ARGUMENT]...]
@@ -13,10 +14,12 @@ Knows: programs, pipes, && || ! ; &  > >> >| < 2> 2>&1 &> &>> << <<- <<<  'quote
        functions, if, case, while, until, for, for (( )), { }, ( ), (( )), [[ ]] with patterns and =~
        $NAME, lists and tables (declare -A), $? $# $@ $* $1 $$ $!, $(commands), $((sums)), {a,b} {1..9}
        ${NAME} with :- - := = :? ? :+ + # ## % %% / // ^ ^^ , ,, :from:count, ${#NAME}, ${!NAME}, ${!LIST[@]}
-       * ? [a-z] [[:alpha:]] in file names, ~, IFS
+       * ? [a-z] [[:alpha:]] in file names, ~, IFS, <(commands) >(commands)
        : true false echo printf pwd cd exit export local readonly declare unset set (-e -u -f -o pipefail) read (-r -a)
-       test [ break continue return shift exec wait kill trap getopts command
-Refuses before it runs anything: eval, source, alias, select, time, coproc, <( ), |&, files beyond 0, 1 and 2, shopt,
+       test [ break continue return shift exec wait (-n -p) kill trap getopts command
+       eval source .   whose text is read when they run: if there is something in it that gsh doesn't know, none of it runs
+       and the script ends with 2
+Refuses before it runs anything: alias, select, time, coproc, |&, files beyond 0, 1 and 2, shopt,
        mapfile, let, declare -i and -n, traps for ERR and DEBUG, $RANDOM and other names that bash fills in
 "#
 
@@ -28,7 +31,7 @@ priv fn here() -> str needs { Os } {
 
 priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, Os, std.sys.Process } {
     let none = std.sys.PipePair { read: -1, write: -1 }
-    let sh = Shell { names: Map.new(), vars: [], src: [], functions: [], args, status: 0, folder: here(), careful: false, strict: false, literal: false, pipefail: false, loops: 0, calls: 0, deep: 0, nest: 0, level: 0, journal: [], locals: [], started: 0, found: Map.new(), env: [], env_old: true, memory: std.bytes.Bytes.new(), spill: -1, alone: false, alive: none, peek: none, piped: false, own: -1, forks: 0, ahead: Ahead { fd: -1, text: std.bytes.Bytes.new(), at: 0 }, drain: -1, here: Ahead { fd: HERE, text: std.bytes.Bytes.new(), at: 0 }, atoms: [], ifs: " \t\n", usual: true, jobs: [], last: 0, traps: [], guarded: false, held: 0, mask: std.sys.SigSet { words: [0; 16] }, letter: 0, lacking: false, ignored: 0, frame: 0, ran: false, pipes: false, pipe_slot: 0, pid: std.sys.Process.pid().to_i32(), base: 0, leaving: -1, wide: 0, compiled: [] }
+    let sh = Shell { names: Map.new(), vars: [], src: [], functions: [], args, status: 0, folder: here(), careful: false, strict: false, literal: false, pipefail: false, loops: 0, calls: 0, deep: 0, nest: 0, level: 0, journal: [], locals: [], started: 0, found: Map.new(), env: [], env_old: true, memory: std.bytes.Bytes.new(), spill: -1, alone: false, alive: none, peek: none, piped: false, own: -1, forks: 0, ahead: Ahead { fd: -1, text: std.bytes.Bytes.new(), at: 0 }, drain: -1, here: Ahead { fd: HERE, text: std.bytes.Bytes.new(), at: 0 }, atoms: [], ifs: " \t\n", usual: true, jobs: [], last: 0, traps: [], guarded: false, held: 0, mask: std.sys.SigSet { words: [0; 16] }, letter: 0, lacking: false, ignored: 0, frame: 0, ran: false, pipes: false, pipe_slot: 0, multi: false, codes: [], pid: std.sys.Process.pid().to_i32(), base: 0, leaving: -1, wide: 0, compiled: [], given: [], defined: [], meanings: [], supplied: 0, line: 1, files: ["environment"], frames: [], tracks: false, tells: false, tell_slot: 0, sourced: 0, replaced: false, subs: [], loose: 0, looked: false, quiet: false, kept: [] }
     for n in FIRST { let _ = slot_of(mut sh.names, n) }
     fit(mut sh)
     for (k, v) in std.sys.Env.vars() {
@@ -41,6 +44,7 @@ priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, Os, std.sys
     preset(mut sh, OPTIND, "1")
     preset(mut sh, PWD, sh.folder)
     sh.vars[PWD].exported = true
+    if !std.os.linux() { for a in sh.args { if sub_number(a) is .Some(n) && n > 2 && n < 200 && !sh.kept.contains(n) && Os.dup2(n, n) >= 0 { sh.kept.push(n) } } }
     sh
 }
 
@@ -49,51 +53,20 @@ priv fn preset(mut sh: Shell, slot: u64, text: str) {
     sh.vars[slot].kind = .Text
 }
 
-/// Fills in what bash knows by itself, if the script asks for it.
-priv fn supply(mut sh: Shell, file: bool) needs { Os } {
-    fit(mut sh)
-    if sh.names.index_of_str_opt("UID") is .Some(i) { preset(mut sh, i, "${Os.getuid()}") }
-    if sh.names.index_of_str_opt("EUID") is .Some(i) { preset(mut sh, i, "${Os.geteuid()}") }
-    if sh.names.index_of_str_opt("BASH_SOURCE") is .Some(i) && file { preset(mut sh, i, sh.args[0]) }
-    if sh.names.index_of_str_opt("PIPESTATUS") is .Some(i) {
-        sh.pipes = true
-        sh.pipe_slot = i
-    }
-}
-
 /// Runs what stands in `sh.src` from a place on, and gives whether the shell is to end.
-priv fn run_script(mut sh: Shell, from: u64, file: bool) -> bool needs { World } {
-    let p = new_parser()
-    p.at = from
-    p.end = sh.src.len()
-    p.next = sh.functions.len()
-    p.lines = true
-    let fine = try check_script(mut sh, from)
-    supply(mut sh, file)
+priv fn run_script(mut sh: Shell, from: u64) -> bool needs { World } {
+    let functions = sh.functions.len()
+    let fine = try check_script(mut sh, from, 1, 0)
+    supply(mut sh, from)
     if fine is .Err(e) {
         complain(mut sh, TERMINAL, "line ${e.line}: ${e.why}. Nothing was run")
         sh.status = 2
         return false
     }
-    let lane = Lane { sets: [], words: [], commands: [] }
-    loop {
-        let read = try next_commands(mut sh, mut p, mut lane)
-        if read is .Err(e) {
-            // The check should have found it.
-            complain(mut sh, TERMINAL, "line ${e.line}: ${e.why}. What stands before it was run")
-            sh.status = 2
-            return true
-        }
-        let .Ok(list) = read else { return false }
-        if list.is_empty() && lane.commands.is_empty() { return false }
-        let nest = sh.nest
-        let done = if list.is_empty() { try run_lane(mut sh, p.code, lane, TERMINAL) } else { try run_list(mut sh, p.code, list, TERMINAL, false) }
-        sh.nest = nest
-        if done is .Err(.Exit { code: status }) {
-            sh.status = status
-            return true
-        }
-    }
+    let done = try run_rest(mut sh, from, 1, functions, TERMINAL, false)
+    let .Err(.Exit { code }) = done else { return false }
+    sh.status = code
+    true
 }
 
 /// The last things a shell does. It leaves at once: nobody needs its memory piece by piece.
@@ -135,7 +108,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             if first == "-n" {
                 let sh = new_shell([])
                 sh.src = script
-                let read = try check_script(mut sh, 0)
+                let read = try check_script(mut sh, 0, 1, 0)
                 let .Err(e) = read else { return 0 }
                 let _ = put(2, "gsh: line ${e.line}: ${e.why}\n")
                 return 2
@@ -144,7 +117,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         }
         let sh = new_shell(args)
         sh.src = script
-        let _ = run_script(mut sh, 0, first != "-c" && first != "")
+        if first == "" { sh.files = ["main"] } else if first != "-c" {
+            sh.files = [first]
+            sh.frames = [0]
+        }
+        let _ = run_script(mut sh, 0)
         leave(mut sh)
     }
 }
@@ -164,7 +141,7 @@ priv fn talk() -> u8 needs { std.sys.Env, World } {
         }
         let from = sh.src.len()
         for c in std.bytes.of_str(std.text.from_utf8_lossy(line.view_of())) { sh.src.push(c) }
-        if !got || run_script(mut sh, from, false) { return leave(mut sh) }
+        if !got || run_script(mut sh, from) { return leave(mut sh) }
         settle(mut sh)
     }
 }

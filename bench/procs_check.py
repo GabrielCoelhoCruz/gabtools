@@ -167,12 +167,12 @@ try:
     def up(): return time.time() - int(re.search(r'sec = (\d+)', subprocess.run(['sysctl', '-n', 'kern.boottime'], capture_output=True, text=True).stdout)[1]) if MAC else float(Path('/proc/uptime').read_text().split()[0])
     def count(): return len(subprocess.run(['ps', '-axo', 'pid='], capture_output=True, text=True).stdout.splitlines())
     x, load, many = up(), os.getloadavg(), count(); p = ask('--uptime'); y, load2, many2 = up(), os.getloadavg(), count()
-    m = re.fullmatch(r'UPTIME     (?:(\d+)d )?(?:(\d+)h )?(\d+)m\nLOAD       (\d+\.\d\d)  (\d+\.\d\d)  (\d+\.\d\d)  \(1, 5 and 15 minutes\)\nPROCESSES  (\d+), (\d+)( of yours)? running\n', p.stdout); check(p.returncode == 0 and m and bool(m[9]) == MAC, 'uptime', p.stdout, p.stderr)
+    m = re.fullmatch(r'UPTIME     (?:(\d+)d )?(?:(\d+)h )?(\d+)m\nLOAD       (\d+\.\d\d)  (\d+\.\d\d)  (\d+\.\d\d)  \(1, 5 and 15 minutes\)\nPROCESSES  (\d+), (\d+)(?:( of yours) running| running threads?)\n', p.stdout); check(p.returncode == 0 and m and bool(m[9]) == MAC, 'uptime', p.stdout, p.stderr)
     if m:
         got = int(m[1] or 0) * 1440 + int(m[2] or 0) * 60 + int(m[3]); check(int(x // 60) <= got <= int(y // 60), 'how long it is up', got, x, y)
         # The system works its loads out anew every 5 s.
         for i in range(3): lo, hi = sorted((load[i], load2[i])); check(lo - .011 <= float(m[4 + i]) <= hi + .011, 'load', i, m[4 + i], load, load2)
-        check(min(many, many2) * .9 - 10 <= int(m[7]) <= max(many, many2) * 1.1 + 10 and 1 <= int(m[8]) <= int(m[7]), 'how many processes', m[7], m[8], many, many2)
+        check(min(many, many2) * .9 - 10 <= int(m[7]) <= max(many, many2) * 1.1 + 10 and 1 <= int(m[8]) <= (int(m[7]) if MAC else 99999), 'how many processes', m[7], m[8], many, many2)
     def memory():
         """Total, free, cached, available, swap and free swap in MB."""
         if MAC:

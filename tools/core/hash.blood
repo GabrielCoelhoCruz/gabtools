@@ -79,15 +79,17 @@ pub fn escaped(name: [u8]) -> Option<std.bytes.Bytes> {
     if out.len() == name.len() { .None } else { .Some(out) }
 }
 
-/// Lines as `shasum`, `b2sum` and `b3sum` print them.
-fn sums(mut c: Call, kind: Sum, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
-    let g = given(words, "", "", [])?
+/// Lines as `shasum` and `b3sum` print them.
+fn sums(mut c: Call, kind: Sum, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } { print_sums(mut c, kind, false, given(words, "", "", [])?) }
+
+/// `gnu` is for names that would break a line: GNU's tools mark them.
+fn print_sums(mut c: Call, kind: Sum, gnu: bool, move g: Given) needs { Sys, std.os.Libc, std.tasks.Tasks } {
     if g.rest.is_empty() { g.rest.push(own("-")) }
     for name in g.rest {
         try {
             let d = contents(name.view_of())?
             defer lines.close(move d)
-            let shown: Option<std.bytes.Bytes> = if kind == .Blake2b { escaped(name.view_of()) } else { .None }
+            let shown: Option<std.bytes.Bytes> = if gnu { escaped(name.view_of()) } else { .None }
             if shown is .Some(_) { c.out.push_byte('\\') }
             c.out.push_str(sum_of(d.view_of(), kind))
             c.out.push_str("  ")
