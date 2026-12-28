@@ -347,6 +347,7 @@ priv fn joint(sh: Shell) -> str {
 }
 
 priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, words: Vec<Word>, sums: Vec<Sum>, fixed: Vec<str>, quoted: bool, mut f: Fields, fds: Fds) needs { World } fails { Stop } {
+    if sh.strict && op == .Count { counts_there(mut sh, of, fds)? }
     let list: Vec<str> = []
     let set = false
     let many = false
@@ -385,7 +386,7 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
             if (of is .Through { .. } || of is .ThroughItem { .. } || of is .ThroughPlace { .. }) && through_many(mut sh, code, of, fds)? is .Some(other) { return expand_param(mut sh, code, other, op, colon, words, sums, fixed, quoted, mut f, fds)? }
             let one = read_of(mut sh, code, of, fds)?
             set = one is .Some(_)
-            if one is .None && sh.strict && op != .Else && op != .Keep && op != .Must && op != .Then {
+            if one is .None && sh.strict && !(op == .Count && of is .Item { .. }) && op != .Else && op != .Keep && op != .Must && op != .Then {
                 complain(mut sh, fds, "${shown_of(sh, of)} isn't set")
                 sh.broken = true
                 fail Stop.Exit { code: missing(sh) }
@@ -483,6 +484,22 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         }
         add_value(mut sh, mut f, list[i], quoted)
     }
+}
+
+/// With `set -u` ${#a[@]} and ${#a[1]} need a list that got its values, even if it has none by now.
+@inline(never)
+priv fn counts_there(mut sh: Shell, of: Of, fds: Fds) needs { World } fails { Stop } {
+    let named: u64 = match of {
+        .Every { slot, .. } => slot
+        .Item { slot, .. } => slot
+        _ => return ()
+    }
+    let slot = real(mut sh, named)
+    let kind = sh.vars[slot].kind
+    if (kind == .List || kind == .Table) && !sh.vars[slot].bare { return () }
+    complain(mut sh, fds, "${name_of(sh, named)} isn't set")
+    sh.broken = true
+    fail Stop.Exit { code: 1 }
 }
 
 priv fn shown_of(sh: Shell, of: Of) -> str {

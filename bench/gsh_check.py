@@ -1126,6 +1126,62 @@ echo next $?
 '''
 # What only bash 5 has, and what gsh once refused.
 NEW = r'''
+set -u; echo ${#a[@]}; echo on
+
+set -u; echo ${#a[*]}; echo on
+
+set -u; a=(); echo ${#a[@]} "${a[@]}"; declare -a b; echo "${#b[@]}"; echo on
+
+set -u; declare -A b; echo "${#b[@]}"; echo on
+
+set -u; a=x; echo ${#a[@]}; a=(1); unset 'a[0]'; echo ${#a[@]}; echo on
+
+set -u; echo ${#a[3]}; echo on
+
+set -u; a=(1); echo ${#a[3]}; echo on
+
+set -u; echo ${#a}; echo on
+
+set -u; echo "${a[@]}" "${a[*]}" ${!a[@]}; echo on
+
+set -u; f() { local n=${#args[@]}; echo $n; }; f; echo on
+
+set -u; f() { local -a l; echo ${#l[@]}; l+=(1); echo ${#l[@]}; }; f; for x in "${none[@]}"; do echo $x; done; (( ${#none[@]} > 0 )) && echo y; echo on
+
+set -u; [ ${#none[@]} -gt 0 ] || echo n; echo on
+
+set -u; echo ${a[@]:1}; echo ${a[@]/x/y}; echo ${a[@]-d} ${#@} $#; echo on
+
+set -u; declare -n r=q; echo ${#r[@]}; echo on
+
+(set -u; echo ${#a[@]}; echo no); echo $?; set -u; x=$(echo ${#a[@]}; echo no) || echo "f $?"; if [ "${#b[@]}" -eq 0 ]; then echo zero; fi; echo on
+
+set -u; a=(1); unset 'a[0]'; echo ${#a[@]}; echo on
+
+set -u; a=x; echo ${#a[0]}; echo ${#a[3]}; echo on
+
+set -u; declare -A m=([k]=v); echo ${#m[z]}; echo ${#m[@]}; unset 'm[k]'; echo ${#m[@]}; echo on
+
+set -u; declare -a a; echo ${#a[0]}; echo on
+
+set -u; a+=(); echo ${#a[@]}; read -a b <<< ""; echo ${#b[@]}; mapfile -t c < /dev/null; echo ${#c[@]}; echo on
+
+set -u; declare -a a=(); declare -n r=a; echo ${#r[@]}; a=(1 2); echo ${#r[@]}; echo on
+
+set -u; unset a; a[2]=x; unset 'a[2]'; echo ${#a[@]}; unset a; echo ${#a[@]}; echo on
+
+set -u; IFS=; echo ${#DIRSTACK[@]} ${#GROUPS[@]}; x=y; echo ${#x[*]}; echo on
+
+set -u; ( : ${#a[@]} ); echo $?; echo "$(( ${#a[@]} + 1 ))"; echo on
+
+set -u; : "${a[0]}"; echo on
+
+set -u; : "${#a[0]}"; echo on
+
+set -u; declare -a a; a=(); echo ${#a[@]}; declare -p a; declare -A t; t=(); echo ${#t[@]}; declare -a c; c[1]=x; unset 'c[1]'; echo ${#c[@]}; declare -a d; d+=(); echo ${#d[@]}; declare -a e; read -a e <<< ''; echo ${#e[@]}; mapfile -t e < /dev/null; echo ${#e[@]}; declare -a g; echo ${g[@]}; echo on; echo ${#g[@]}
+
+declare -a a; declare -p a; a=(); declare -p a; f() { local -a l; declare -p l; l=(); declare -p l; }; f; declare -A t; t[x]=; unset 't[x]'; declare -p t; declare -a a; declare -p a
+
 touch ab abc 'a[b]' 'a*c' ']x' x1; b='['; e=']'; s='*'; q='?'; echo a$b"b"$e; echo a${b}b$e*; echo $b"ab"$e*; echo "a"$s; echo "a$s"; echo a"*"$s; echo a$q; echo $b$b; echo a$b$e; v='a\*'; echo $v; echo $v"c"; w='a\'; echo $w*; echo $w"*c"; echo $w$s; echo "$w"$s
 
 n=5; m=; u='x y'; t=' z '; set -- $n$m a$n "$n$m" $m$m "$m$m" $m"" a$u b"$u"c $t$n $n$t. "$t$n"; echo $#; printf '<%s>' "$@"; echo; IFS=5; set -- a$n b$n$n. "c$n" $u$n; echo $#; printf '<%s>' "$@"; echo; IFS=; set -- a$u $m$m $n$u; echo $#; printf '<%s>' "$@"; unset IFS; echo; set -- $nope$m a$nope "$nope$m"; echo $#
