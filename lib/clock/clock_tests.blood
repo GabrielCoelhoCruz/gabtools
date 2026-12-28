@@ -52,8 +52,12 @@ test "times are read as strptime does" {
     assert f.time == Time { year: 2015, month: 2, day: 5, hour: 23, minute: 51, second: 47, weekday: 4, yearday: 63 }
     assert must(read("5 mar 2015 11:05 pm", "%d %b %Y %I:%M %p")).time.seconds() == 1_425_596_700
     assert must(read("64 2015", "%j %Y")).time.month == 2
+    // The next year and the one before.
+    for (text, shape, want) in [("2023 366", "%Y %j", "2024-01-01"), ("2023 53 6", "%Y %U %w", "2024-01-06"), ("2023 0 0", "%Y %U %w", "2022-12-25"), ("2024 366", "%Y %j", "2024-12-31")] {
+        assert shown("%F", must(read(text, shape)).time.seconds()) == want
+    }
     assert must(read("1/2/70", "%D")).time.seconds() == 86_400
     assert must(read("77", "%s")).stamp == .Some(77)
     assert must(read("2015-03-05 more", "%Y-%m-%d")).end == 10
-    for (text, shape) in [("2015-13-05", "%Y-%m-%d"), ("2015", "%Y-%m"), ("x", "%d"), ("", "%Y")] { assert read(text, shape) is .None }
+    for (text, shape) in [("2015-13-05", "%Y-%m-%d"), ("2015", "%Y-%m"), ("x", "%d"), ("", "%Y"), ("+0560", "%z")] { assert read(text, shape) is .None }
 }

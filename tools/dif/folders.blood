@@ -60,17 +60,24 @@ priv fn unlike(a: [u8], x: Seen, b: [u8], y: Seen) -> Item {
     .Said { w }
 }
 
-priv fn link_text(path: [u8]) -> str needs { std.os.Libc } fails { std.os.Errno } {
-    let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
-    defer { let _ = std.os.DirFd.into_raw(move here) }
+/// The library reads links by names in UTF-8 only.
+@target(os: "linux", os: "macos")
+shareable extern service Links {
+    fn read(dir: i32, @ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+}
+
+/// Where a link leads, byte by byte.
+priv fn link_text(path: [u8]) -> std.bytes.Bytes needs { Links, std.os.Libc } fails { std.os.Errno } {
+    let name = own(path)
+    name.push_byte(0)
     let room = [0u8; 4096]
-    let n = std.os.readlinkat(here, std.text.from_utf8_lossy(path), mut room)?
-    std.text.from_utf8_lossy(room[0..n])
+    let n = Links.read(std.os.AT_FDCWD, name.view_of(), mut room)?
+    own(room[0..n.to_u64()])
 }
 
 /// Decides what to do with two paths that both should be there. `folders` are those they are in, or nothing if the paths
 /// were named themselves.
-priv fn meet(o: Asked, a: Side, b: Side, folders: Option<Pair>) -> Item needs { std.os.Libc } {
+priv fn meet(o: Asked, a: Side, b: Side, folders: Option<Pair>) -> Item needs { Links, std.os.Libc } {
     let (x, y) = (if a.missing { nothing(0) } else { see(a.name.view_of(), o.links) }, if b.missing { nothing(0) } else { see(b.name.view_of(), o.links) })
     if x.code != 0 || y.code != 0 {
         let w = Answer.new()
@@ -90,7 +97,7 @@ priv fn meet(o: Asked, a: Side, b: Side, folders: Option<Pair>) -> Item needs { 
     if x.about.kind is .Symlink && y.about.kind is .Symlink {
         if alone { return only_in(folders, a, b) }
         return try {
-            if link_text(a.name.view_of())? == link_text(b.name.view_of())? {
+            if std.bytes.eq(link_text(a.name.view_of())?.view_of(), link_text(b.name.view_of())?.view_of()) {
                 let w = Answer.new()
                 if o.say_same { say_differ(mut w, o, a, b, "Files ", " are identical\n") }
                 .Said { w }
@@ -111,7 +118,8 @@ priv fn meet(o: Asked, a: Side, b: Side, folders: Option<Pair>) -> Item needs { 
     let readable = (x.about.kind is .File && y.about.kind is .File) || (top && !(x.about.kind is .Symlink | .Dir) && !(y.about.kind is .Symlink | .Dir))
     if !readable { return if alone { only_in(folders, a, b) } else { unlike(a.name.view_of(), x, b.name.view_of(), y) } }
     // One file under two names has nothing to compare, and may not even be readable.
-    if !alone && same_file(x, y) && (o.style != .Side || o.brief || o.count) && !o.say_same { return .Said { w: Answer.new() } }
+    // Standard input may have been read in part, so it isn't the same as the file it comes from.
+    if !alone && same_file(x, y) && a.is_input() == b.is_input() && (o.style != .Side || o.brief || o.count) && !o.say_same { return .Said { w: Answer.new() } }
     .Files { pair: Pair { a: a.clone(), b: b.clone() } }
 }
 
@@ -174,7 +182,7 @@ priv fn length_of(s: Side) -> u64 {
 }
 
 /// Goes through two folders by the names in them.
-priv fn read_pair(o: Asked, p: Pair, roots: (u64, u64), top: bool) -> Vec<Item> needs { std.os.Libc } {
+priv fn read_pair(o: Asked, p: Pair, roots: (u64, u64), top: bool) -> Vec<Item> needs { Links, std.os.Libc } {
     let w = Answer.new()
     let (l, r) = (listed(o, p.a, top, mut w), listed(o, p.b, top, mut w))
     // What is missing in a folder that can't be read isn't known.
@@ -228,7 +236,7 @@ priv const FEW: u64 = 12
 /// How many files are compared before their answers are printed.
 priv const BATCH: u64 = 4_096
 
-fn compare_folders(o: Asked, top: Pair) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+fn compare_folders(o: Asked, top: Pair) -> u8 needs { Links, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     let roots = (length_of(top.a), length_of(top.b))
     let nodes: Vec<Vec<Item>> = [read_pair(o, top, roots, true)]
     let level: Vec<u64> = [0]
@@ -288,9 +296,9 @@ priv fn answer(o: Asked, nodes: Vec<Vec<Item>>, step: (u64, u64)) -> Answer need
 }
 
 /// Finds out what the two names are and compares them, unless both are folders. Then it says which.
-fn compare_named(o: Asked, mut folders: Option<Pair>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+fn compare_named(o: Asked, mut folders: Option<Pair>) -> u8 needs { Links, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let (a, b) = (Side { name: o.paths[0].clone() }, Side { name: o.paths[1].clone() })
-    let (x, y) = (see(a.name.view_of(), false), see(b.name.view_of(), false))
+    let (x, y) = (see(a.name.view_of(), o.links), see(b.name.view_of(), o.links))
     if x.is_folder() != y.is_folder() && x.code == 0 && y.code == 0 {
         // A file and a folder: the file of that name in the folder.
         let file = if x.is_folder() { b.name.clone() } else { a.name.clone() }

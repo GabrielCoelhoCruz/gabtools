@@ -10,6 +10,9 @@ const PLAIN: str = "\x1b[0m"
 /// One of two files: what it is called, and whether it is only there in name.
 pub struct Side { name: std.bytes.Bytes, missing: bool = false }
 
+/// Whether it is standard input.
+pub fn Side.is_input(s: Side) -> bool { std.bytes.eq(s.name.view_of(), "-") }
+
 /// How a side is called in what is written.
 pub fn called(o: Asked, s: Side, second: bool) -> [u8] from { o, s } {
     let k: u64 = if second { 1 } else { 0 }

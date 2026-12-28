@@ -58,6 +58,8 @@ fn one_sum(d: [u8], kind: Sum) -> str needs { std.tasks.Tasks } {
 
 /// The whole of a file: mapped if it is large, so nothing is copied.
 fn contents(name: [u8]) -> std.ReadMap needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    // A list of sums can hold any byte, and the system would open what stands in front of this one.
+    if std.bytes.find_byte(name, 0, name.len(), 0) < name.len() { fail std.os.Errno { code: std.os.ENOENT } }
     let fd = open_in(name)?
     defer close(fd)
     let about = look_fd(fd)

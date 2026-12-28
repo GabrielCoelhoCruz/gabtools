@@ -1192,7 +1192,7 @@ priv fn Machine.known_number(mut m: Machine, p: Program, d: [u8], which: Known, 
         .MakeTime => {
             let t = m.borrow()
             m.text(p, d, first, mut t)?
-            let x = seconds_at(t.view_of(), count == 2 && m.yes(p, d, p.lists[(from + 1).to_u64()])?)
+            let x = seconds_at(t.view_of(), count == 2 && m.truth(p, d, p.lists[(from + 1).to_u64()])?)
             m.give_back(move t)
             x
         }
@@ -1275,22 +1275,13 @@ priv fn Machine.known_text(mut m: Machine, p: Program, d: [u8], which: Known, fr
     m.give_back(move t)
 }
 
-/// Whether an argument says yes: a number that isn't 0, or a text.
-priv fn Machine.yes(mut m: Machine, p: Program, d: [u8], e: u32) -> bool needs { World } fails { Stop } {
-    let t = m.borrow()
-    m.text(p, d, e, mut t)?
-    let said = !t.is_empty() && !std.bytes.eq(t.view_of(), "0")
-    m.give_back(move t)
-    said
-}
-
 /// `strftime([format [, seconds [, utc]]])`. Without a format, or with an empty one, that is `%c`, as mawk has it.
 priv fn Machine.write_time(mut m: Machine, p: Program, d: [u8], from: u32, count: u32, mut out: std.bytes.Bytes) needs { World } fails { Stop } {
     let shape = m.borrow()
     if count > 0 { m.text(p, d, p.lists[from.to_u64()], mut shape)? }
     if shape.is_empty() { shape.push_str("%c") }
     let x = if count > 1 { m.number(p, d, p.lists[(from + 1).to_u64()])?.trunc() } else { (std.sys.Clock.wall().ns / 1_000_000_000).to_f64() }
-    let utc = count > 2 && m.yes(p, d, p.lists[(from + 2).to_u64()])?
+    let utc = count > 2 && m.truth(p, d, p.lists[(from + 2).to_u64()])?
     if !(x > -clock.FAR.to_f64() && x < clock.FAR.to_f64()) { fail Stop { why: "strftime can't write a time so far away" } }
     let seconds = x.to_i64()
     let place = clock.Place { zone: "GMT", offset: 0, stamp: seconds }
@@ -1320,8 +1311,9 @@ priv fn seconds_at(text: [u8], utc: bool) -> f64 needs { Zones } {
         if less || (at < text.len() && text[at] == '+') { at += 1 }
         let start = at
         let x: i64 = 0
-        while at < text.len() && std.text.is_ascii_digit(text[at]) && at < start + 9 {
-            x = x * 10 + (text[at] - '0').to_i64()
+        while at < text.len() && std.text.is_ascii_digit(text[at]) {
+            // As much as C takes, and the rest of a longer number isn't the next one.
+            x = std.num.min<i64>(x * 10 + (text[at] - '0').to_i64(), 2_000_000_000)
             at += 1
         }
         if at == start { break }

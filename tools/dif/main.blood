@@ -165,11 +165,44 @@ priv fn put_heading(mut out: std.bytes.Bytes, o: Asked, a: Side, b: Side) {
 
 /// Reads two files and compares them. Both are tried, so that nobody has to come back for the second one's trouble.
 pub fn compare_files(mut w: Answer, o: Asked, a: Side, b: Side, nested: bool) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if !nested && o.brief && !o.folds() && !o.skips() && !o.cut_cr && !a.missing && !b.missing && !(a.is_input() && b.is_input()) && !(is_plain(a) && is_plain(b)) {
+        // Trouble shows up again below, where both sides are read whole.
+        let same: Option<bool> = try { .Some(streams_equal(a.name.view_of(), b.name.view_of())?) } catch { std.os.Errno { .. } => .None, std.sys.IoError { .. } => .None }
+        if same is .Some(s) { return compare(mut w, o, a, b, "", if s { "" } else { "\n" }, nested) }
+    }
     let old = text_or_none(mut w, a)
     defer lines.close(move old)
+    // What standard input holds can only be read once.
+    if a.is_input() && b.is_input() && w.status == 0 { return compare(mut w, o, a, b, old.view_of(), old.view_of(), nested) }
     let new = text_or_none(mut w, b)
     defer lines.close(move new)
     if w.status == 0 { compare(mut w, o, a, b, old.view_of(), new.view_of(), nested) }
+}
+
+priv fn is_plain(s: Side) -> bool needs { std.os.Libc } { !s.is_input() && see(s.name.view_of(), false).about.kind is .File }
+
+/// Closes a file, but leaves standard input open for who reads it after this.
+priv fn let_go(move fd: std.os.Fd) needs { std.os.Libc } { if fd.borrow().raw_fd() == 0 { let _ = std.os.into_raw(move fd) } else { std.os.close_quiet(move fd) } }
+
+/// Reads two files side by side until they differ, so that one without an end doesn't fill the memory.
+priv fn streams_equal(a: [u8], b: [u8]) -> bool needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let here = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    defer { let _ = std.os.DirFd.into_raw(move here) }
+    let left = if std.bytes.eq(a, "-") { std.os.from_raw(0) } else { here.open_at_bytes(a, std.os.O_RDONLY, 0)? }
+    defer let_go(move left)
+    let right = if std.bytes.eq(b, "-") { std.os.from_raw(0) } else { here.open_at_bytes(b, std.os.O_RDONLY, 0)? }
+    defer let_go(move right)
+    let (x, y) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    while true {
+        if x.is_empty() { let _ = std.sys.Fs.read_some(left, mut x)? }
+        if y.is_empty() { let _ = std.sys.Fs.read_some(right, mut y)? }
+        let n = std.num.min<u64>(x.len(), y.len())
+        if n == 0 { return x.len() == y.len() }
+        if !std.bytes.eq(x.view_range(0, n), y.view_range(0, n)) { return false }
+        x = own(x.view_range(n, x.len()))
+        y = own(y.view_range(n, y.len()))
+    }
+    true
 }
 
 priv fn text_or_none(mut w: Answer, s: Side) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
@@ -197,8 +230,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         if o.paths.len() != 2 { fail Wrong { why: "name two files or two folders; see dif --help" } }
         let folders: Option<Pair> = .None
-        let status = provide { std.os.Libc } { compare_named(o, mut folders)? }
-        if folders is .Some(p) { provide { std.os.Libc, std.tasks.PoolTasks } { compare_folders(o, p)? } } else { status }
+        let status = provide { Links, std.os.Libc } { compare_named(o, mut folders)? }
+        if folders is .Some(p) { provide { Links, std.os.Libc, std.tasks.PoolTasks } { compare_folders(o, p)? } } else { status }
     } catch {
         Wrong { why } => {
             std.sys.Stdio.eprintln("dif: ${why}")

@@ -197,7 +197,7 @@ pub fn read_words(words: [std.bytes.Bytes], is_tty: bool, wide: bool) -> Asked n
                 continue
             }
             if std.bytes.find_byte("UCWIxXSFL", 0, 9, c) == 9 {
-                if std.bytes.find_byte("enyqswbZEiBrNPadphv", 0, 19, c) == 19 { fail Wrong { why: "there is no option -${text_of(w[k - 1..k])}; see dif --help" } }
+                if std.bytes.find_byte("enyqswbZEiBrNPadphvV", 0, 20, c) == 20 { fail Wrong { why: "there is no option -${text_of(w[k - 1..k])}; see dif --help" } }
                 o.set(c, "", false, is_tty, mut around)?
                 continue
             }

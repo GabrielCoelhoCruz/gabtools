@@ -40,7 +40,9 @@ priv fn time_from(mut r: Run, doc: Doc, v: Value) -> Option<clock.Time> {
         if !is_number(all[i]) { return .None }
         let x = to_f64(r.h, doc, all[i]).trunc()
         // As much as C takes.
-        n[i] = if x > -2_000_000_000.0 && x < 2_000_000_000.0 { x.to_i64() } else if x < 0.0 { -2_000_000_000 } else { 2_000_000_000 }
+        let shift: f64 = if i == 0 { 1900.0 } else { 0.0 }
+        let (low, high) = (-2_147_483_648.0 + shift, 2_147_483_647.0 + shift)
+        n[i] = if x > low && x < high { x.to_i64() } else if x < 0.0 { low.to_i64() } else { high.to_i64() }
     }
     .Some(clock.Time { year: n[0], month: n[1], day: n[2], hour: n[3], minute: n[4], second: n[5], weekday: n[6], yearday: n[7] })
 }

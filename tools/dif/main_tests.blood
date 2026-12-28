@@ -71,7 +71,7 @@ test "names are quoted where a line needs it" {
 }
 
 test "folders are compared by their names" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, Links, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("dif")?
         defer t.close_quiet()
         let at = t.path().clone()

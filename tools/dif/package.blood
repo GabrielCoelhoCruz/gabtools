@@ -2,7 +2,7 @@ Package {
     name: "dif"
     version: "0.3.0"
     entry: "dif.main"
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi { symbols: ["readlinkat"] }
     deps: [
         Dep { name: "lines", caps: [.Fs] }
         Dep { name: "tree", caps: [.Fs, .Env], allow_ffi: true }

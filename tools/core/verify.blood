@@ -231,7 +231,52 @@ fn shasum(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.t
     }
 }
 
-/// Checks the files in a list whose sums may be of several kinds: how long one is says which.
+/// A line of a list as Perl's `shasum` reads it. Without a `kind` the sum is one that isn't built in.
+pub struct Listed { sum: str, name: std.bytes.Bytes, kind: Option<Sum> }
+
+/// Reads `SUM  NAME` or `SHA256 (NAME) = SUM`. In the second form the sum can have any length, and one that is too short is wrong.
+pub fn read_perls(line: [u8]) -> Option<Listed> {
+    let at: u64 = 0
+    while at < line.len() && is_blank(line[at]) { at += 1 }
+    let marked = at < line.len() && line[at] == '\\'
+    if marked { at += 1 }
+    let d = line[at..line.len()]
+    let kind: Option<Sum> = .None
+    let (sum, name) = ((0u64, 0u64), (0u64, 0u64))
+    let size = digits_at(d)
+    if size > 0 {
+        let known = size == 56
+        for (_n, k, long, _label) in SHA { if size == long { kind = .Some(k); known = true } }
+        // `U` is for a text with any line ends and `^` for one of bits.
+        if !known || d.len() < size + 3 || !is_blank(d[size]) || std.bytes.find_byte(" *U^", 0, 4, d[size + 1]) == 4 { return .None }
+        if d[size + 1] == 'U' || d[size + 1] == '^' { kind = .None }
+        sum = (0, size)
+        name = (size + 2, d.len())
+    } else {
+        let open = std.bytes.find_byte(d, 0, d.len(), ' ')
+        let known = false
+        for (_n, k, _long, label) in SHA { if std.bytes.eq(d[0..open], label) { kind = .Some(k); known = true } }
+        for label in ["SHA224", "SHA512/224", "SHA512/256"] { if std.bytes.eq(d[0..open], label) { known = true } }
+        if !known || open + 1 >= d.len() || d[open + 1] != '(' { return .None }
+        // The last `) = ` with a sum behind it: a name can hold one, too.
+        let shut = d.len()
+        while shut > open + 3 {
+            shut -= 1
+            if shut + 4 < d.len() && std.bytes.eq(d[shut..shut + 4], ") = ") && digits_at(d[shut + 4..d.len()]) > 0 {
+                sum = (shut + 4, shut + 4 + digits_at(d[shut + 4..d.len()]))
+                name = (open + 2, shut)
+                break
+            }
+        }
+        if sum.1 == 0 { return .None }
+    }
+    let low: Vec<u8> = [if b >= 'A' && b <= 'F' { b + 32 } else { b } for b in d[sum.0..sum.1]]
+    let own_name = std.bytes.Bytes.new()
+    if marked { if !unescape(d[name.0..name.1], mut own_name) { return .None } } else { own_name.push_bytes(d[name.0..name.1]) }
+    .Some(Listed { sum: std.text.from_utf8_lossy(low), name: move own_name, kind })
+}
+
+/// Checks the files in a list whose sums may be of several kinds.
 priv fn check_mixed(mut c: Call, d: [u8], list: [u8], g: Given) needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
     let (quiet, silent, skips) = (has(g, 'q'), has(g, 's'), has(g, 'M'))
     let (read, odd, wrong, lost, done) = (0u64, 0u64, 0u64, 0u64, 0u64)
@@ -243,19 +288,23 @@ priv fn check_mixed(mut c: Call, d: [u8], list: [u8], g: Given) needs { Sys, std
         at = end + 1
         row += 1
         if line.len() > 0 && line[0] == '#' { continue }
-        let found: Option<(Wanted, Sum)> = .None
-        for (_n, kind, size, label) in SHA {
-            // Two bytes stand between sum and name, never one.
-            let gap: Gap = .Wide
-            if read_wanted(line, size, label, mut gap) is .Some(w) { found = .Some((w, kind)) }
-        }
-        let .Some((w, kind)) = found else {
+        let .Some(w) = read_perls(line) else {
             odd += 1
             if has(g, 'w') { warnings.push("core shasum: ${show(list)}: ${row}: improperly formatted SHA checksum line\n") }
             continue
         }
         read += 1
         let verdict = "OK"
+        let .Some(kind) = w.kind else {
+            // Passed over, it could hide a wrong sum.
+            complain(mut c, w.name.view_of(), "a kind of sum that core shasum doesn't know")
+            lost += 1
+            if !silent {
+                c.out.push_bytes(w.name.view_of())
+                c.out.push_str(": FAILED open or read\n")
+            }
+            continue
+        }
         try {
             let file = contents(w.name.view_of())?
             defer lines.close(move file)

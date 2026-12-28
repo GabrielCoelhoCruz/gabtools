@@ -565,7 +565,7 @@ def dates():
     texts = ["2015-03-05T23:51:47Z", "2015-03-05T23:51:47.123Z", "2015-03-05", "2015-3-5T1:2:3Z", "2015-02-31T00:00:00Z", "2015-13-01T00:00:00Z", *([] if mac else [" 2015-03-05T23:51:47Z"]), "2015-03-05T23:51:47Z ", "2015-03-05T24:00:00Z", "x", "", "2015-03-05T23:51:60Z", *([] if mac else ["15-03-05T23:51:47Z"])]
     all_kinds = "\n".join([*map(json.dumps, texts), "null", "true", "[]", "{}", "[1]", "[2015,2,5,23,51]", '["a",2,5,23,51,47,4,63]', "[2015,14,35,23,51,47,4,63]", "[2015,-3,5,23,51,-47,4,63]", "[2015.9,2.9,5,23,51,47.9,4,63]", "1e18", "-1e18", "[1960,0,1,0,0,0,0,0]"]).encode()
     out += [(["-c"], "try %s catch ." % f, all_kinds) for f in ["fromdate", "todate", "gmtime", "localtime", "mktime", "strftime(\"%F\")", "strflocaltime(\"%F\")", "strptime(\"%Y-%m-%dT%H:%M:%SZ\")", "strptime(\"%Y-%m-%dT%H:%M:%SZ\")|mktime", "strptime(\"%Y-%m-%d\")", "strptime(5)"]]
-    out += [(["-c", "-n"], f, b"") for f in ["[now|type]", "now|todate|length", "now - (now|gmtime|mktime) | . >= 0 and . < 2", "0|strftime(\"%Y\", \"%m\")", "0|try strftime(\"\") catch .", "date", "dateadd(\"seconds\"; 1)", "datesub(\"seconds\"; 1)", "[1425599621|strftime(\"%Y\", \"%H\")]"]]
+    out += [(["-c", "-n"], f, b"") for f in ["[now|type]", "now|todate|length", "now - (now|gmtime|mktime) | . >= 0 and . < 2", "0|strftime(\"%Y\", \"%m\")", "0|try strftime(\"\") catch .", "66269537032780800|gmtime|mktime", *([] if mac else ["\"+0560\"|try strptime(\"%z\") catch .", "\"2015-03-05 +0530\"|strptime(\"%F %z\")|., mktime"]), "date", "dateadd(\"seconds\"; 1)", "datesub(\"seconds\"; 1)", "[1425599621|strftime(\"%Y\", \"%H\")]"]]
     return out
 
 def main():

@@ -157,6 +157,9 @@ def call(tool, i):
 def ask(tool):
     with ThreadPoolExecutor(6) as ex: return list(ex.map(lambda i: call(tool, i), range(len(CASES))))
 usual = ask(AWK); mine = ask(TOOL)
+# mawk has no flag for UTC in mktime, and takes only a number for one. gawk takes what counts as true.
+flags = subprocess.run([TOOL, '{print strftime("%H", 0, $1), mktime("1970 1 1 0 0 0", $1)} END{print mktime("1970 01 01 00 00 0000000001", 1), strftime("%H", 0, "x"), strftime("%H", 0, "")}'], input=b'0.0\n00\n-0\n1\nx\n', capture_output=True, env=ENV).stdout
+if flags != b'19 18000\n' * 3 + b'00 0\n' * 2 + b'1 00 19\n': print('the flag for UTC', flags); sys.exit(1)
 if KIND == 'macOS':
     import time; os.environ['TZ'] = 'America/New_York'; time.tzset(); wrong = 0
     for _ in range(200):

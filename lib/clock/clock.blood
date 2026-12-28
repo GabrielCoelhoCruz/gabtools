@@ -258,6 +258,8 @@ pub fn read(text: [u8], shape: [u8]) -> Option<Found> {
     if r.short_year is .Some(y) { t.year = if r.century is .Some(c) { c * 100 + y } else if y < 69 { 2000 + y } else { 1900 + y } } else if r.century is .Some(c) { t.year = c * 100 + floor(t.year, 100).1 }
     if r.has_yearday && !(r.has_month && r.has_day) {
         let from_start = utc((days_to(t.year, 0) + t.yearday) * 86_400)
+        // Day 366 of a short year is in the next.
+        if !r.has_month && !r.has_day { t.year = from_start.year }
         if !r.has_month { t.month = from_start.month }
         if !r.has_day { t.day = from_start.day }
         r.has_month = true
@@ -268,6 +270,8 @@ pub fn read(text: [u8], shape: [u8]) -> Option<Found> {
         let shift = if monday { 1 } else { 0 }
         let day = floor(7 - (first - shift), 7).1 + (week - 1) * 7 + floor(t.weekday - shift, 7).1
         let from_start = utc((days_to(t.year, 0) + day) * 86_400)
+        // The first and the last week can reach into another year.
+        t.year = from_start.year
         t.month = from_start.month
         t.day = from_start.day
         r.has_day = true
@@ -430,7 +434,10 @@ priv fn Reading.one(mut r: Reading, text: [u8], c: u8) -> bool {
             if r.at + 2 > text.len() || !std.text.is_ascii_digit(text[r.at]) || !std.text.is_ascii_digit(text[r.at + 1]) { return false }
             r.at += 2
             let more = r.at + (if r.at < text.len() && text[r.at] == ':' { 1 } else { 0 })
-            if more + 2 <= text.len() && std.text.is_ascii_digit(text[more]) && std.text.is_ascii_digit(text[more + 1]) { r.at = more + 2 }
+            if more + 2 <= text.len() && std.text.is_ascii_digit(text[more]) && std.text.is_ascii_digit(text[more + 1]) {
+                if text[more] > '5' { return false }
+                r.at = more + 2
+            }
         }
         'Z' => while r.at < text.len() && !is_gap(text[r.at]) { r.at += 1 }
         'c' => return r.all(text, "%a %b %e %H:%M:%S %Y")
