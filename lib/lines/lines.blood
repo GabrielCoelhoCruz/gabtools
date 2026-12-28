@@ -246,6 +246,9 @@ pub fn sorted(d: [u8], parts: Vec<Part>, order: Order, look: Look) -> Vec<std.by
 /// More workers than this only wait for the one who prints, and each touches memory of its own.
 priv const WRITERS: u64 = 8
 
+/// About how many bytes may wait to be printed.
+priv const WAITING: u64 = 8_388_608
+
 /// One bucket's text: the first `size` bytes of `text`.
 priv struct Ready { number: u64, size: u64, text: std.bytes.Bytes }
 
@@ -263,15 +266,18 @@ pub fn print_sorted(d: [u8], parts: Vec<Part>, order: Order, look: Look) needs {
     }
     let done: std.sync.Channel<Ready> = std.sync.Channel.unbounded()
     // Texts go round between those who write and the one who prints. A worker takes one before it takes a bucket, so the
-    // bucket that is printed next always has one.
+    // bucket that is printed next always has one. Small ones may wait in larger number, so that nobody stops when the
+    // printing is held up for a moment.
     let idle: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.unbounded()
-    for _i in 0..workers + 2 { let _ = idle.send(std.bytes.Bytes.new()) }
+    let made = std.sync.Atomic.new<u64>(0)
+    let most = workers + std.num.max<u64>(WAITING / (d.len() / count + 1), 2)
     let taken = std.sync.Atomic.new<u64>(0)
     let ended = std.tasks.run_workers(workers + 1) { w =>
         if w == 0 { print_in_order(done, idle, count) } else {
             let desk = Desk { rows: [], spare: [] }
             loop {
-                let got: Option<std.bytes.Bytes> = try idle.recv()
+                let used: Option<std.bytes.Bytes> = idle.try_recv().ok()
+                let got: Option<std.bytes.Bytes> = if used is .Some(_) { move used } else if made.fetch_add(1, .Relaxed) < most { .Some(std.bytes.Bytes.new()) } else { try idle.recv() }
                 let .Some(text) = got else { break }
                 let k = taken.fetch_add(1, .Relaxed)
                 if k >= count {
