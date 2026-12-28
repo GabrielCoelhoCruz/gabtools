@@ -499,6 +499,12 @@ set -e; ! (exit 3); echo a; if ! (exit 2); then echo b; fi; while ! true; do :; 
 # Input from a pipe that others read as well: whatever the shell doesn't use has to be there for the next one, and nobody
 # may get what somebody else got.
 SHARED = r'''
+false; :; echo $?; false; true; echo $?; false || true; echo $?; set -e; ! :; echo $?; : > f; ls; x=5 :; echo "[$x]"; if :; then echo y; fi; while true; do break; done; true | false || :; echo $?; true() { echo mine; return 3; }; true || echo $?; unset -f true; true; echo $?; :() { echo colon; }; :; echo ${PIPESTATUS[0]}
+
+x=$(sh -c '(sleep 0.2; echo late) & echo first'); echo "$x"; x=$(sh -c 'echo out; echo err >&2' 2>&1); echo "$x"; x=$(sh -c 'echo out; echo err >&2' 2>/dev/null); echo "$x"; x=$(nosuch 2>/dev/null); echo "$?[$x]"; x=$(sh -c 'printf "a\n\n\n"; exit 3'); echo "$?[$x]"; x=$(seq 50000); echo ${#x}; x=$(A=5 sh -c 'echo $A'); echo $x; x=$(sh -c 'echo in' > f); echo "[$x]$(cat f)"; x=$(echo $(sh -c 'echo deep') $(cat f)); echo $x; x=$(sh -c "echo $(sh -c 'echo one') two"); echo $x; seq 3 | { x=$(cat); echo $x; }; f() { sh -c 'echo prog'; echo more; }; x=$(f); echo $x; set -e; x=$(false); echo no
+
+x='a  b *c'; for i in $x 'q r'$x"s"; do echo "<$i>"; done; x=$(printf ' a\tb\n\nc '); for i in $x; do echo "<$i>"; done; set -- p$x $x; echo $# "$1" "$2" "$5"; y='e\f g'; for i in $x$x $y; do echo "<$i>"; done; for i in $(seq 3)4; do echo $i; done; IFS=:; for i in $x a:b; do echo "<$i>"; done
+
 printf 'a\nb\nc\n' | "$SELF" -c 'read x; head -n 1; read y; echo "$x|$y"'; seq 9 | "$SELF" -c 'read x; sh -c "read y; echo \$y"; read z; echo $x $z; (read q; echo $q); w=$(read v; echo $v); echo $w; cat'
 
 seq 9 | { "$SELF" -c 'read x; echo $x'; "$SELF" -c 'read x; read y; echo $x$y'; cat; }; seq 9 | { "$SELF" -c 'while read x; do [ $x = 4 ] && exit 3; done'; echo $?; cat; }; seq 9 | { "$SELF" -c 'while read x; do [ $x = 4 ] && break; done; read y; echo $x $y'; cat; }

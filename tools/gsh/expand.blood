@@ -54,6 +54,18 @@ priv fn add_value(mut sh: Shell, mut f: Fields, text: str, quoted: bool) needs {
     if quoted || !f.split { return add(mut f, text, quoted) }
     let d: [u8] = text
     let at: u64 = 0
+    if sh.usual && !f.open && !f.special && is_literal(d) {
+        // Without files to find, words between blanks can go straight to the others. The last one may go on behind this.
+        loop {
+            while at < d.len() && parts_words(sh, d[at]) { at += 1 }
+            let end = at
+            while end < d.len() && !parts_words(sh, d[end]) { end += 1 }
+            if end == d.len() { break }
+            f.done.push(text[at..end].clone())
+            f.spaced = true
+            at = end
+        }
+    }
     while at < d.len() {
         let end = at
         while end < d.len() && !parts_words(sh, d[end]) { end += 1 }

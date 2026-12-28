@@ -132,8 +132,11 @@ priv fn capture(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str nee
     // As in bash, -e doesn't reach into $( ).
     let careful = sh.careful
     sh.careful = false
+    let alone = sh.alone
+    sh.alone = list.len() == 1 && list[0].stages.len() == 1 && !list[0].behind && stage_of(sh, list[0].stages[0]) is .Program
     let status = apart(mut sh, code, list, Fds { read: fds.read, write: MEMORY, errors }, false)
     sh.careful = careful
+    sh.alone = alone
     if sh.alive.read >= 0 {
         let _ = Os.close(sh.alive.write)
         let one = std.bytes.Bytes.zeroed(1)
@@ -259,8 +262,8 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
         .For { slot, over, given, body } => {
             let list: Vec<str> = if given { expand(mut sh, code, over, fds)? } else { sh.args[1..].to_vec() }
             sh.status = 0
-            for x in list {
-                put_text(mut sh, slot, x.clone(), fds)?
+            for x in move list {
+                put_text(mut sh, slot, x, fds)?
                 if !turn(mut sh, code, body, fds, tested)? { break }
             }
         }
@@ -546,6 +549,11 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
     if head is .Known { slot, builtin: b } {
         builtin = b
         function = sh.vars[slot].function
+        // `:` and `true` alone, as in `while :` and `|| true`.
+        if function == 0 && words.len() == 1 && redirects.is_empty() && sets.is_empty() && b is .Some(plain) && (plain == .Colon || plain == .True) {
+            sh.status = 0
+            return ()
+        }
         if function == 0 && quick.len() > 0 && redirects.is_empty() && sets.is_empty() && quick_answer(sh, quick[0]) is .Some(yes) {
             sh.status = if yes { 0 } else { 1 }
             return ()
@@ -570,6 +578,8 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
 }
 
 priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, builtin: Option<Builtin>, function: u64, fds: Fds, tested: bool, staged: bool) needs { World } fails { Stop } {
+    let alone = sh.alone
+    sh.alone = false
     if argv.is_empty() {
         for set in sets { assign_set(mut sh, code, set, fds)? }
         if !sh.ran { sh.status = 0 }
@@ -579,6 +589,7 @@ priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, b
         let given: Vec<str> = []
         for set in sets { if set.value is .One { word } { given.push("${name_of(sh, set.slot)}=${expand_one(mut sh, code, word, fds)?}") } else if set.value is .Number { text, .. } { given.push("${name_of(sh, set.slot)}=${text}") } }
         settle(mut sh)
+        if alone && fds.write == MEMORY && sh.spill < 0 { return collect(mut sh, argv, given, fds) }
         let pid = start(mut sh, argv, given, fds)
         if pid < 0 { sh.status = (0 - pid).to_u8() } else if staged { sh.started = pid } else { sh.status = reap(pid) }
         return ()
@@ -598,6 +609,28 @@ priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, b
     let done: Result<(), Stop> = if function > 0 { try call(mut sh, function - 1, move argv, fds, tested) } else { try run_builtin(mut sh, code, builtin ?? .Colon, argv, fds) }
     if sh.locals.len() > mark { end_locals(mut sh, mark) }
     done?
+}
+
+/// Runs a program and takes what it writes from a pipe, up to the point where nobody has it open any more.
+@inline(never)
+priv fn collect(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) needs { World } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    if !open_pipe(mut ends) { return no_pipe(mut sh, outer) }
+    let fds = Fds { read: outer.read, write: ends.write, errors: if outer.errors == MEMORY { ends.write } else { outer.errors } }
+    let pid = start(mut sh, argv, given, fds)
+    let _ = Os.close(ends.write)
+    // Most programs write little here.
+    let most: u64 = 4_096
+    loop {
+        let at = sh.memory.len()
+        sh.memory.resize(at + most, 0)
+        let n = Os.read(ends.read, mut sh.memory.slice_mut(at, at + most))
+        sh.memory.truncate(at + std.num.max(n, 0).to_u64())
+        if n <= 0 { break }
+        if n.to_u64() == most && most < 65_536 { most *= 4 }
+    }
+    let _ = Os.close(ends.read)
+    sh.status = if pid < 0 { (0 - pid).to_u8() } else { reap(pid) }
 }
 
 priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {

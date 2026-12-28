@@ -113,6 +113,9 @@ pub struct Shell {
     memory: std.bytes.Bytes
     /// The file that took over from `memory` when a program had to write to it, or -1.
     spill: i32
+    /// Whether the command that runs next is all there is in a `$( )`, so that a program can write to a pipe instead of a
+    /// file: the shell has nothing else to do until nobody can write there any more.
+    alone: bool
     /// A pipe that commands behind the shell hold open while they may still write to a `$( )`.
     alive: std.sys.PipePair
     /// The pipe through which the shell looks into others, or -1.
