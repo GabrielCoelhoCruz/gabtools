@@ -190,13 +190,11 @@ test "looking for a word first finds the same lines as the pattern alone" {
     let patterns: Vec<str> = ["fn [a-z]+_quiet", "needle", "needle$", "^needle", "needle\\s+in", "needle\\b", "\\bneedle", "(needle)?", "needle|quiet", "(needle|quiet)s", "need( )?le", "needle{0}", "(?i)needle", "[^x]needle", "needle\\ncd", "a\\n_quiet", "\\Aneedle", "needle\\z", "_quiet.*_quiet", "nee.*dle", "needle.", ".needle", "x?needle"]
     for p in patterns {
         let f = matcher(p, false, false)?
-        let alone = matcher(p, false, false)?
-        alone.word = ""
-        alone.plain = false
+        let alone = Finder { m: .Some(regex.Matcher.compile(regex_text(p, false, false), regex.CompileOptions { budget: .Runtime })?), word: "", pair: f.pair }
         let (total, hits) = search(text, f, 100, 80)
         let (want, same) = search(text, alone, 100, 80)
         assert total == want && [h.line for h in hits] == [h.line for h in same]
     }
-    assert matcher("fn [a-z]+_quiet", false, false)?.word == "_quiet" && !matcher("fn [a-z]+_quiet", false, false)?.plain
-    assert matcher("needle", false, false)?.plain && matcher("a.b", true, false)?.word == "a.b" && matcher("needle", false, true)?.word == ""
+    assert matcher("fn [a-z]+_quiet", false, false)?.word == "_quiet" && matcher("fn [a-z]+_quiet", false, false)?.m is .Some(_)
+    assert matcher("needle", false, false)?.m is .None && matcher("a.b", true, false)?.word == "a.b" && matcher("needle", false, true)?.word == ""
 }

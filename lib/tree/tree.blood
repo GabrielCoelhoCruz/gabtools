@@ -217,6 +217,11 @@ priv const MANY: u64 = 12
 /// How many workers are worth it.
 pub fn workers() -> u64 needs { std.tasks.Tasks } { std.num.min<u64>(std.tasks.Tasks.width(), 16) }
 
+/// Reading names is work for the kernel, which has locks of its own, so half of them do it with less effort.
+priv fn Walk.helpers(w: Walk) -> u64 needs { std.tasks.Tasks } {
+    if w.options.sizes || w.options.batch > 0 { workers() } else { std.num.max<u64>(workers() / 2, 1) }
+}
+
 /// A walk through `roots`. Those that are no folders are left out.
 pub fn Walk.new(roots: Vec<str>, move options: Options) -> Walk needs { std.sys.Fs } {
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
@@ -249,7 +254,7 @@ pub fn Walk.run<T: std.Portable>(w: Walk, work: |u64| -> T from {}) -> Vec<T> ne
     let _ = w.open.fetch_add(1, .AcqRel)
     let out = [work(0)]
     w.helped.store(true, .Release)
-    if w.open.fetch_sub(1, .AcqRel) > 1 { out.append_move(std.tasks.run_workers(workers(), work)) }
+    if w.open.fetch_sub(1, .AcqRel) > 1 { out.append_move(std.tasks.run_workers(w.helpers(), work)) }
     out
 }
 

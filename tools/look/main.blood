@@ -119,32 +119,31 @@ pub fn regex_text(pattern: str, fixed: bool, ignore_case: bool) -> str {
 /// What is searched for. Most patterns have a word in them that every match must hold, and looking for that is quicker
 /// than running the pattern. Then only the lines with it are tried.
 pub struct Finder {
-    m: regex.Matcher
+    /// None if the word is all there is to the pattern.
+    m: Option<regex.Matcher>
     /// The word, or nothing if there is none.
     word: str
     pair: regex.FastLitPair
-    /// Whether the word is all there is to the pattern.
-    plain: bool
 }
 
 /// Shorter words are in too many lines to be of use.
 priv const SHORTEST: u64 = 4
 
 pub fn Finder.new(pattern: str, fixed: bool, ignore_case: bool) -> Finder fails { regex.Refused } {
-    let parsed = regex.parse_runtime(regex_text(pattern, fixed, ignore_case))?
-    let m = regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?
     let plain = !ignore_case && pattern != "" && !pattern.contains("\n")
     if !fixed { for c in pattern.chars() { if is_special(c) { plain = false } } }
-    let word: str = if plain { pattern.clone() } else { "" }
-    // What a match only looks at may lie outside of its line, and the ends of the whole text aren't those of a line.
+    if plain { return Finder { m: .None, word: pattern.clone(), pair: regex.fast_lit_pair_new(pattern) } }
+    let parsed = regex.parse_runtime(regex_text(pattern, fixed, ignore_case))?
+    let word = ""
+    // What a match only looks at may lie outside of its line, and the ends of the whole text aren't those of a line. The
+    // library lists words of which each match holds one, so only a single one is in all of them.
     let about = parsed.info()
-    // The library lists words of which each match holds one, so only a single one is in all of them.
-    if !plain && !about.has_lookaround && !parsed.has_text_anchor() && about.required_literals.len() == 1 {
+    if !about.has_lookaround && !parsed.has_text_anchor() && about.required_literals.len() == 1 {
         let l = about.required_literals[0]
         if !l.fold && l.text.len() >= SHORTEST && !l.text.contains("\n") { word = l.text.clone() }
     }
     let pair = regex.fast_lit_pair_new(word)
-    Finder { m, word, pair, plain }
+    Finder { m: .Some(regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?), word, pair }
 }
 
 /// Where the word is next, or the length of the text.
@@ -166,31 +165,31 @@ pub fn cut(line: [u8], at: u64, width: u64) -> str {
 
 /// The lines of `text` that match: how many, and the first `keep` of them.
 pub fn search(text: [u8], f: Finder, keep: u64, width: u64) -> (u64, Vec<Hit>) {
-    let m = f.m
     let hits: Vec<Hit> = []
     let total: u64 = 0
     let at: u64 = 0
     let line: u64 = 1
     let counted: u64 = 0
     while at < text.len() {
-        let word = f.word != ""
         let lo: u64 = 0
-        let hi: u64 = 0
-        if word {
+        // Where the match ends, if this is one and not only its word.
+        let hi: Option<u64> = .None
+        if f.word != "" {
             lo = f.next_word(text, at)
             if lo == text.len() { break }
-            hi = lo + f.word.len()
+            if f.m is .None { hi = .Some(lo + f.word.len()) }
         } else {
+            let .Some(m) = f.m else { break }
             let .Some(span) = regex.find_bytes(m, text[at..]) else { break }
             lo = at + span.lo
-            hi = at + span.hi
+            hi = .Some(at + span.hi)
         }
         // Behind the last line end there is no line, but a last line may lack its end.
         if lo >= text.len() && text[text.len() - 1] == '\n' { break }
         let start = if std.bytes.rfind_byte(text[at..lo], '\n') is .Some(i) { at + i + 1 } else { at }
         let end = std.bytes.find_byte(text, lo, text.len(), '\n')
         // A match may run over a line's end. Then the line has to match by itself.
-        let own: Option<u64> = if (f.plain || !word) && hi <= end { .Some(lo - start) } else if regex.find_bytes(m, text[start..end]) is .Some(s) { .Some(s.lo) } else { .None }
+        let own: Option<u64> = if hi is .Some(h) && h <= end { .Some(lo - start) } else if f.m is .Some(m) { if regex.find_bytes(m, text[start..end]) is .Some(s) { .Some(s.lo) } else { .None } } else { .None }
         if own is .Some(place) {
             total += 1
             if hits.len() < keep {
