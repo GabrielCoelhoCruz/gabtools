@@ -158,7 +158,7 @@ if not os.path.exists('many'):
 KIDS = []; atexit.register(lambda: [k.kill() for k in KIDS])
 SERVER = """import http.server, ssl, sys
 class H(http.server.SimpleHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
+    protocol_version = 'HTTP/1.1'; disable_nagle_algorithm = True
     def log_message(self, *a): pass
 s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
 if len(sys.argv) > 2: c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain(sys.argv[2]+'.pem', sys.argv[2]+'.key'); s.socket = c.wrap_socket(s.socket, server_side=True)
@@ -168,11 +168,13 @@ PORT = serve(); KIDS += [subprocess.Popen(['sleep', '99999']) for _ in range(300
 def web(u, *o): return {k: [t, '-s', *o, u] for k, t in (('usual', 'curl'), ('maria', R+'/burl/out/curl'), ('mine', M+'/fetch'))}
 def system(usual, words): return {'usual': usual, 'maria': [R+'/bin/bproc', *usual], 'mine': [M+'/procs', *words]}
 def fed(n, *w): return {k: ['sh', '-c', f'"$0" "$@" < {n}', *v] for k, v in core(*w).items()}
-words = lambda o: b' '.join(o.split())
+# The bytes without the places in front, and the names without the headings: each writes those in its own way.
+dumped = lambda o: b' '.join(b' '.join(l.split()[1:]) for l in o.splitlines()).split()
+listed = lambda o: [l.split()[-1] for l in o.splitlines() if l and not l.startswith(b'total') and not l.endswith(b':')]
 J |= {
  'uname': (core('uname', '-s'), None), 'stat of one file': (core('stat', '-c', '%s %n', 'bit'), None), 'realpath': (core('realpath', 'many/1/../2'), None), 'expr': (core('expr', '6', '*', '7'), None),
- 'od, 960 bytes': (core('od', '-A', 'x', '-t', 'x1', 'bit'), words), 'xargs, 30 times': (fed('names', 'xargs', '-n', '100', 'echo'), None),
- 'ls -lR, 3,000 files': (core('ls', '-lR', 'many'), lambda o: [l.split()[-1] for l in o.splitlines() if l and not l.startswith(b'total')]), 'du, 3,000 files': (core('du', '-sk', 'many'), None),
+ 'od, 960 bytes': (core('od', '-A', 'x', '-t', 'x1', 'bit'), dumped), 'xargs, 30 times': (fed('names', 'xargs', '-n', '100', 'echo'), None),
+ 'ls -lR, 3,000 files': (core('ls', '-lR', 'many'), listed), 'du, 3,000 files': (core('du', '-sk', 'many'), None),
  'cksum, 50 MB': (core('cksum', '50mb'), None), 'b2sum, 50 MB': (core('b2sum', '50mb'), None), 'cmp, two equal files': ({k: ['sh', '-c', '"$0" "$@" && echo same', *v] for k, v in core('cmp', 'log', 'log2').items()}, None),
  'who listens on a port': (system(['ss', '-ltnp', f'sport = :{PORT}'], [':'+PORT]), lambda o: PORT.encode() in o), 'find a program by its words': (system(['pgrep', '-af', 'race-server'], ['-f', 'race-server']), lambda o: b'race-server' in o),
  'memory in use': (system(['free'], ['--mem']), lambda o: b'wap' in o), 'uptime and load': (system(['uptime'], ['--uptime']), lambda o: len(re.findall(rb'\d+\.\d\d', o))),

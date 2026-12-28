@@ -10,6 +10,9 @@ shareable extern service Files {
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn link(dir: i32, @ptr path: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
     fn close(fd: i32) -> i32 = "close";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
+    fn send(fd: i32, what: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn receive(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
 }
 
 /// Fewer processes than this are read faster by one core alone.
@@ -27,11 +30,17 @@ priv fn start_of(path: str, mut into: [u8]) -> u64 needs { Files } {
 
 /// The numbers among the names in a folder: processes in `/proc`, open files in `/proc/PID/fd`.
 priv fn numbers_in(path: str) -> Vec<u64> needs { Files, std.os.Libc } {
-    let out: Vec<u64> = []
-    let fd: i32 = try { Files.open(std.os.AT_FDCWD, "${path}\0", CLOEXEC | std.os.o_directory())? } catch { std.os.Errno { .. } => return out }
+    let fd: i32 = try { Files.open(std.os.AT_FDCWD, "${path}\0", CLOEXEC | std.os.o_directory())? } catch { std.os.Errno { .. } => return [] }
     let dir = std.os.DirFd.from_raw(fd)
-    let cursor = std.os.DirCursor.new()
     let buf = std.bytes.Bytes.new()
+    let out = numbers_of(dir, mut buf)
+    dir.close_quiet()
+    out
+}
+
+priv fn numbers_of(dir: std.os.DirFd, mut buf: std.bytes.Bytes) -> Vec<u64> needs { std.os.Libc } {
+    let out: Vec<u64> = []
+    let cursor = std.os.DirCursor.new()
     loop {
         // A process that ended meanwhile has nothing more to list.
         let .Some(e) = cursor.next(dir, mut buf, 32_768) ?? .None else { break }
@@ -40,7 +49,6 @@ priv fn numbers_in(path: str) -> Vec<u64> needs { Files, std.os.Libc } {
         for b in buf.view_range(e.name_off, e.name_off + e.name_len) { if b >= '0' && b <= '9' && n < 1_000_000_000 { n = n * 10 + (b - '0').to_u64() } else { good = false } }
         if good { out.push(n) }
     }
-    dir.close_quiet()
     out
 }
 
@@ -111,20 +119,22 @@ fn linux_commands(pids: Vec<u64>) -> Vec<Vec<str>> needs { Files } {
     let room: u64 = 262_144
     let buf = std.bytes.Bytes.zeroed(room)
     let out: Vec<Vec<str>> = []
-    for pid in pids {
-        let n = start_of("/proc/${pid}/cmdline", mut buf.slice_mut(0, room))
-        // A program that gave itself a title leaves zeros behind it.
-        while n > 0 && buf.view_of()[n - 1] == 0 { n -= 1 }
-        let words: Vec<str> = []
-        let at: u64 = 0
-        while at < n {
-            let end = std.bytes.find_byte(buf.view_of(), at, n, 0)
-            words.push(std.text.from_utf8_lossy(buf.view_range(at, end)))
-            at = end + 1
-        }
-        out.push(move words)
-    }
+    for pid in pids { out.push(words_of(pid, mut buf)) }
     out
+}
+
+priv fn words_of(pid: u64, mut buf: std.bytes.Bytes) -> Vec<str> needs { Files } {
+    let n = start_of("/proc/${pid}/cmdline", mut buf.slice_mut(0, buf.len()))
+    // A program that gave itself a title leaves zeros behind it.
+    while n > 0 && buf.view_of()[n - 1] == 0 { n -= 1 }
+    let words: Vec<str> = []
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(buf.view_of(), at, n, 0)
+        words.push(std.text.from_utf8_lossy(buf.view_range(at, end)))
+        at = end + 1
+    }
+    words
 }
 
 /// Everything that led to a process being started, the nearest first.
@@ -159,6 +169,34 @@ fn linux_processes() -> Vec<Process> needs { Files, std.os.Libc, std.tasks.Tasks
     out
 }
 
+/// The processes that `pick` would take, with their words. What the others use is never asked: the system works that out
+/// anew for each question, and it takes longer than reading the names.
+fn linux_find(m: regex.Matcher, whole: bool) -> (Vec<Process>, Vec<Vec<str>>) needs { Files, std.os.Libc, std.tasks.Tasks } {
+    let pids = numbers_in("/proc")
+    let parts = std.tasks.par_map_dynamic(shares(pids.len()), 1) { s =>
+        let some: Vec<(Process, Vec<str>)> = []
+        let buf = std.bytes.Bytes.zeroed(262_144)
+        let short: [u8; 256] = [0; 256]
+        for i in s.0..s.1 {
+            let pid = pids[i]
+            let n = start_of("/proc/${pid}/comm", mut short)
+            if n == 0 { continue }
+            let name = std.text.from_utf8_lossy(short[0..if short[n - 1] == '\n' { n - 1 } else { n }])
+            let bare = named(Process { pid, parent: 0, comm: name.clone(), path: name.clone(), name: move name, memory: 0, cpu_ns: 0 })
+            let words: Vec<Vec<str>> = [words_of(pid, mut buf)]
+            if pick([move bare], words, [], m, whole).is_empty() { continue }
+            if read_process(pid) is .Some(p) { some.push((p.clone(), words[0].clone())) }
+        }
+        some
+    }
+    let (found, commands): (Vec<Process>, Vec<Vec<str>>) = ([], [])
+    for part in parts { for (p, words) in part {
+        found.push(p.clone())
+        commands.push(words.clone())
+    } }
+    (found, commands)
+}
+
 /// A listening socket: its number in the system, its port, and whether other machines reach it.
 @derive(Copy)
 pub struct Ear { inode: u64, port: u64, open: bool }
@@ -191,8 +229,79 @@ pub fn read_ear(line: [u8]) -> Option<Ear> {
     .Some(Ear { inode: std.num.parse_u64(std.text.from_utf8_lossy(line[words[9].0..words[9].1])) ?? 0, port: hex(place[colon + 1..place.len()]), open: !near })
 }
 
-/// Everything that listens on `port`, or on any for 0. The kernel lists the listening sockets first, so the
-/// connections, of which there can be very many, are never asked for.
+// The kernel's own list of sockets. The numbers are those of <linux/netlink.h>, <linux/sock_diag.h> and <linux/inet_diag.h>.
+
+/// The question for all TCP sockets that listen on `port`, or on any for 0. `family` is 2 for IPv4 and 10 for IPv6.
+pub fn diag_question(family: u8, port: u64) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.new()
+    q.push_u32_le(72)
+    q.push_u16_le(20)
+    // A request, for a list.
+    q.push_u16_le(0x301)
+    q.push_u64_le(0)
+    q.push_byte(family)
+    // TCP.
+    q.push_byte(6)
+    q.push_u16_le(0)
+    // Only state 10, which is listening.
+    q.push_u32_le(1 << 10)
+    q.push_u16_be(port.to_u16())
+    while q.len() < 72 { q.push_byte(0) }
+    q
+}
+
+@derive(Copy, Eq)
+pub enum Diag { More, Done, Bad }
+
+/// Reads one piece of the answer.
+pub fn read_diag(d: [u8], mut out: Vec<Ear>) -> Diag {
+    let at: u64 = 0
+    while at + 16 <= d.len() {
+        let size = u32_at(d, at)
+        let kind = d[at + 4].to_u64() | (d[at + 5].to_u64() << 8)
+        // The list changed while it was made, and may lack something.
+        if size < 16 || at + size > d.len() || d[at + 6] & 0x10 != 0 { return .Bad }
+        if kind == 3 { return .Done }
+        if kind != 20 || size < 88 { return .Bad }
+        let s = d[at + 16..at + size]
+        let address = s[8..24]
+        let v4 = s[0] == 2
+        // IPv6 has its own address for this machine, and can hold one of IPv4.
+        let inner = !v4 && address[0..10].all({ b => b == 0 }) && address[10] == 255 && address[11] == 255
+        let near = if v4 { address[0] == 127 } else if inner { address[12] == 127 } else { address[0..15].all({ b => b == 0 }) && address[15] == 1 }
+        out.push(Ear { inode: u32_at(s, 68), port: s[4].to_u64() * 256 + s[5].to_u64(), open: !near })
+        at += (size + 3) & ~3u64
+    }
+    if at == d.len() && at > 0 { .More } else { .Bad }
+}
+
+/// Asks the kernel. False if it doesn't answer, as in some containers.
+priv fn ask_diag(family: u8, port: u64, mut out: Vec<Ear>) -> bool needs { Files } {
+    // AF_NETLINK, SOCK_RAW and NETLINK_SOCK_DIAG.
+    let fd: i32 = try { Files.socket(16, 3 | CLOEXEC, 4)? } catch { std.os.Errno { .. } => return false }
+    defer { let _ = Files.close(fd) }
+    let sent: i64 = try { Files.send(fd, diag_question(family, port).view_of(), 0)? } catch { std.os.Errno { .. } => 0 }
+    if sent != 72 { return false }
+    let buf = std.bytes.Bytes.zeroed(65_536)
+    loop {
+        let n: i64 = try { Files.receive(fd, mut buf.slice_mut(0, 65_536), 0)? } catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { return false }
+        match read_diag(buf.view_range(0, n.to_u64()), mut out) { .More => {}, .Done => return true, .Bad => return false }
+    }
+}
+
+/// Everything that listens on `port`, or on any for 0. The files in `/proc/net` make the kernel go through its table of all
+/// connections, which takes longer than all the rest, so they are only read if there is no other way.
+priv fn listening(port: u64) -> Vec<Ear> needs { Files } {
+    let out: Vec<Ear> = []
+    if ask_diag(2, port, mut out) && ask_diag(10, port, mut out) { return [e for e in out if port == 0 || e.port == port] }
+    out.clear()
+    ears("/proc/net/tcp", port, mut out)
+    ears("/proc/net/tcp6", port, mut out)
+    out
+}
+
+/// The same from one of the kernel's files. It lists the listening sockets first, so reading ends with the first connection.
 priv fn ears(path: str, port: u64, mut out: Vec<Ear>) needs { Files } {
     let fd: i32 = try { Files.open(std.os.AT_FDCWD, "${path}\0", CLOEXEC)? } catch { std.os.Errno { .. } => return }
     let buf = std.bytes.Bytes.zeroed(65_536)
@@ -229,9 +338,7 @@ pub fn socket_number(link: [u8]) -> u64 {
 }
 
 fn linux_listeners(port: u64) -> Vec<Listener> needs { Files, std.os.Libc, std.tasks.Tasks } {
-    let found: Vec<Ear> = []
-    ears("/proc/net/tcp", port, mut found)
-    ears("/proc/net/tcp6", port, mut found)
+    let found = listening(port)
     let out: Vec<Listener> = []
     if found.is_empty() { return out }
     let places: Map<u64, u64> = Map.new()
@@ -241,11 +348,18 @@ fn linux_listeners(port: u64) -> Vec<Listener> needs { Files, std.os.Libc, std.t
     let parts = std.tasks.par_map_dynamic(shares(pids.len()), 1) { s =>
         let some: Vec<(u64, u64)> = []
         let link: [u8; 64] = [0; 64]
-        for i in s.0..s.1 { for n in numbers_in("/proc/${pids[i]}/fd") {
-            let got: i64 = try { Files.link(std.os.AT_FDCWD, "/proc/${pids[i]}/fd/${n}\0", mut link)? } catch { std.os.Errno { .. } => 0 }
-            let socket = socket_number(link[0..got.to_u64()])
-            if socket > 0 { if places.get_cloned(socket) is .Some(k) { some.push((pids[i], k)) } }
-        } }
+        let buf = std.bytes.Bytes.new()
+        for i in s.0..s.1 {
+            // From the open folder, so that the system doesn't find the process again for each of its files.
+            let fd: i32 = try { Files.open(std.os.AT_FDCWD, "/proc/${pids[i]}/fd\0", CLOEXEC | std.os.o_directory())? } catch { std.os.Errno { .. } => continue }
+            let dir = std.os.DirFd.from_raw(fd)
+            for n in numbers_of(dir, mut buf) {
+                let got: i64 = try { Files.link(fd, "${n}\0", mut link)? } catch { std.os.Errno { .. } => 0 }
+                let socket = socket_number(link[0..got.to_u64()])
+                if socket > 0 { if places.get_cloned(socket) is .Some(k) { some.push((pids[i], k)) } }
+            }
+            dir.close_quiet()
+        }
         some
     }
     let owned: Vec<bool> = Vec.filled(found.len(), false)
@@ -256,10 +370,7 @@ fn linux_listeners(port: u64) -> Vec<Listener> needs { Files, std.os.Libc, std.t
     } }
     if !owned.contains(false) { return out }
     // Whose sockets those are is hidden, unless they were closed while we looked. So look once more.
-    let still: Vec<Ear> = []
-    ears("/proc/net/tcp", port, mut still)
-    ears("/proc/net/tcp6", port, mut still)
-    for e in still {
+    for e in listening(port) {
         let .Some(k) = places.get_cloned(e.inode) else { continue }
         if !owned[k] && !joined(mut out, 0, e) { out.push(Listener { port: e.port, pid: 0, name: "(another user's program)", open: e.open }) }
     }
