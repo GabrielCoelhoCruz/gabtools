@@ -76,8 +76,9 @@ test "a call copied into a second file counts once, and its failure there still 
 }
 
 test "a line longer than one piece is read whole" {
-    let long = CALL.replace("\"hi\"", "\"${"x".repeat(3_000_000)}\"")
-    let r = read([CALL.replace("\"a\"", "\"c\""), long, SKILL])
+    // Its first piece has no line end at all. Much longer lines need more memory than a test may use.
+    let long = CALL.replace("\"hi\"", "\"${"x".repeat(1_100_000)}\"")
+    let r = read([long, CALL.replace("\"a\"", "\"c\""), SKILL])
     assert r.bad_lines == 0
     assert count_of(r.tools, "Bash") == (2, 0)
     assert count_of(r.skills, "blood") == (1, 0)
