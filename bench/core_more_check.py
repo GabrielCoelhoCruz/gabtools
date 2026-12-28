@@ -262,7 +262,7 @@ for _ in range(N):
     if not MAC and '1' not in o: o.append('1')
     if 'missing' in w and {'t', 'S', 'r'} & {*o}: continue  # a missing name confuses the order of macOS
     if 'R' in o: w = [x.rstrip('/') for x in w]  # macOS would say d//sub
-    if not MAC and ('F' in o or 'missing' in w or ('R' in o and w in ([], ['.'])) or ('a' in o and 'A' in o)): continue  # GNU's -F follows links, status is 2, -R prints '.':, and -a/-A last wins.
+    if not MAC and ('F' in o or 'missing' in w or ('R' in o and len(w) <= 1) or ('a' in o and 'A' in o)): continue  # GNU's -F follows links, status is 2, -R prints a top header for one dir, and -a/-A last wins.
     beside(['ls', *r.choice([['-' + x for x in o], ['-' + ''.join(o)] if o else []]), *w], L)
 if MAC:
     for a in [['-l', '/etc/hosts', '/dev/null', '/bin/ls'], ['-lh', '/etc/hosts', '/dev/null'], ['-l', '/usr/bin'], ['-la', '/'], ['-lh', '/usr/lib'], ['-ld', '/private/tmp', '/usr/bin/sudo'], ['-lR', '/usr/share/man/man7'], ['-RF', '/usr/share/zoneinfo']]: beside(['ls', *a], L)
