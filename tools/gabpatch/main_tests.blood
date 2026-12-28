@@ -1,4 +1,4 @@
-namespace patch
+namespace gabpatch
 
 priv fn why(d: str) -> str { try { "${read_sections(d)?.len()} fine" } catch { Refused { why, .. } => why.clone() } }
 

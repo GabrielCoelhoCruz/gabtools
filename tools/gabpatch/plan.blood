@@ -1,5 +1,5 @@
 /// Works out what every file becomes, and only then writes.
-namespace patch
+namespace gabpatch
 
 pub struct Way { strip: Option<u64> = .None, reverse: bool = false, file: Option<str> = .None }
 
@@ -214,8 +214,8 @@ priv fn look_again(c: Change) -> Option<Mark> needs { std.sys.Fs } fails { std.s
 priv fn backup_one(mut c: Change, i: u64) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     if c.stays() || c.before is .None { return }
     let folder = std.path.parent(c.path) catch { NotFound { .. } => "." }
-    let (pid, seed) = std.sys.Fs.temp_seed("patch")
-    let back = std.path.join(folder, ".patch.bak.${pid}.${seed}.${i}")
+    let (pid, seed) = std.sys.Fs.temp_seed("gabpatch")
+    let back = std.path.join(folder, ".gabpatch.bak.${pid}.${seed}.${i}")
     try { std.os.link(c.path, back)? } catch { std.os.Errno { .. } => { fail std.sys.IoError { kind: .Denied, path: c.path.clone() } } }
     c.backup = move back
 }
@@ -224,7 +224,7 @@ priv fn prepare(mut c: Change, i: u64) needs { std.sys.Fs, std.os.Libc } fails {
     if c.stays() { return }
     let .Some(text) = c.text else { return }
     let folder = std.path.parent(c.path) catch { NotFound { .. } => "." }
-    let (pid, seed) = std.sys.Fs.temp_seed("patch")
+    let (pid, seed) = std.sys.Fs.temp_seed("gabpatch")
     if c.before is .None {
         let at = std.bytes.find_byte(c.path, 0, c.path.len(), '/')
         while at < c.path.len() {
@@ -236,7 +236,7 @@ priv fn prepare(mut c: Change, i: u64) needs { std.sys.Fs, std.os.Libc } fails {
             at = std.bytes.find_byte(c.path, at + 1, c.path.len(), '/')
         }
     }
-    let temp = std.path.join(folder, ".patch.${pid}.${seed}.${i}")
+    let temp = std.path.join(folder, ".gabpatch.${pid}.${seed}.${i}")
     let mode: u32 = if c.mode == 0 { 0o666 } else { c.mode }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
     c.temp = move temp

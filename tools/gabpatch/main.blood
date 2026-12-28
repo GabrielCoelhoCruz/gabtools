@@ -1,8 +1,8 @@
-/// `patch`: applies unified diffs, as `dif`, `diff -u` and `git diff` write them.
+/// `gabpatch`: applies unified diffs, as `dif`, `diff -u` and `git diff` write them.
 ///
 /// Every line has to be where the patch says. All files are worked out in memory first, so a patch that doesn't fit
 /// changes nothing at all. It ends with 0 if everything fitted, 1 if a hunk didn't, and 2 for anything else.
-namespace patch
+namespace gabpatch
 
 @derive(cli.Command)
 pub struct Args {
@@ -20,7 +20,7 @@ pub struct Args {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("patch", "patch 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("gabpatch", "gabpatch 0.1.0", std.os.args())?
         provide { std.os.Libc } {
             let text = if args.input == "-" { lines.input()? } else { lines.open(args.input)? }
             defer lines.close(move text)
@@ -31,11 +31,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         0
     } catch {
         Refused { why, status } => {
-            std.sys.Stdio.eprintln("patch: ${why}")
+            std.sys.Stdio.eprintln("gabpatch: ${why}")
             status
         }
         std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("patch: cannot read or write ${path}")
+            std.sys.Stdio.eprintln("gabpatch: cannot read or write ${path}")
             2
         }
         u => cli.report(u),
