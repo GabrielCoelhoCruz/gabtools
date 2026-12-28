@@ -50,7 +50,11 @@ priv fn only_reads(sh: Shell, i: Item, mut u: Uses) -> bool {
     let named = false
     for w in words[1..] {
         let .Text { text, plain: true, .. } = w else { return false }
-        if !named && text.starts_with("-") { continue }
+        if !named && text.starts_with("-") {
+            if text == "--" { named = true; continue }
+            if sh.strict && text.contains("a") { return false }
+            continue
+        }
         named = true
         // A name that nothing else uses may have no number yet.
         if sh.names.index_of_str_opt(text) is .Some(to) {
@@ -64,8 +68,10 @@ priv fn only_reads(sh: Shell, i: Item, mut u: Uses) -> bool {
 /// Whether a variable can get a value without a complaint and without changing how words are read.
 priv fn can_set(sh: Shell, slot: u64) -> bool { slot > OPTIND && !sh.vars[slot].fixed }
 
-/// Whether a variable can be read. `set -u` ends the script if it isn't set.
-priv fn can_see(sh: Shell, slot: u64, u: Uses) -> bool { !sh.strict || sh.vars[slot].kind != .Unset || u.read.contains(slot) }
+/// Whether a variable can be read. `set -u` ends the script if it isn't set, and an empty list or table counts as unset too.
+priv fn can_see(sh: Shell, slot: u64, u: Uses) -> bool {
+    !sh.strict || sh.vars[slot].kind == .Text || sh.vars[slot].kind == .Number || u.read.contains(slot)
+}
 
 /// `looked_at`: `set -e` leaves its status alone.
 priv fn calm_list(sh: Shell, list: Vec<Item>, looked_at: bool, mut u: Uses, depth: u64) -> bool {
@@ -142,7 +148,7 @@ priv fn calm_set(sh: Shell, s: Set, mut u: Uses) -> bool {
             if s.sub.is_empty() && !s.add && word is .Parts { parts } && parts.len() == 1 && parts[0] is .Math { .. } { return true }
         }
         .Many { items } => {
-            if sh.vars[s.slot].kind == .Table { return false }
+            if sh.strict || sh.vars[s.slot].kind == .Table { return false }
             for e in items { if !e.sub.is_empty() || !calm_word(sh, e.word, true, mut u) { return false } }
         }
     }

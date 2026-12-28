@@ -190,11 +190,25 @@ test "looking for a word first finds the same lines as the pattern alone" {
     let patterns: Vec<str> = ["fn [a-z]+_quiet", "needle", "needle$", "^needle", "needle\\s+in", "needle\\b", "\\bneedle", "(needle)?", "needle|quiet", "(needle|quiet)s", "need( )?le", "needle{0}", "(?i)needle", "[^x]needle", "needle\\ncd", "a\\n_quiet", "\\Aneedle", "needle\\z", "_quiet.*_quiet", "nee.*dle", "needle.", ".needle", "x?needle"]
     for p in patterns {
         let f = matcher(p, false, false)?
-        let alone = Finder { m: .Some(regex.Matcher.compile(regex_text(p, false, false), regex.CompileOptions { budget: .Runtime })?), word: "", pair: f.pair }
+        let alone = Finder { m: .Some(regex.Matcher.compile(regex_text(p, false, false), regex.CompileOptions { budget: .Runtime })?), word: "", pair: f.pair, whole: f.whole }
         let (total, hits) = search(text, f, 100, 80)
         let (want, same) = search(text, alone, 100, 80)
         assert total == want && [h.line for h in hits] == [h.line for h in same]
     }
     assert matcher("fn [a-z]+_quiet", false, false)?.word == "_quiet" && matcher("fn [a-z]+_quiet", false, false)?.m is .Some(_)
     assert matcher("needle", false, false)?.m is .None && matcher("a.b", true, false)?.word == "a.b" && matcher("needle", false, true)?.word == ""
+}
+
+test "text anchors do not match at a 64 KB piece edge" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("look") { r =>
+            let t = std.bytes.Bytes.new()
+            for _i in 0..1_024 { t.push_str("${"x".repeat(63)}\n") }
+            t.push_str("needle one\n")
+            std.sys.Fs.write_atomic("${r}/a.txt", t.view_of())?
+            let show = Show { keep: 5, width: 80, before: 0, after: 0 }
+            assert search_all([r.clone()], false, [], matcher("\\Aneedle", false, false)?, show).is_empty()
+            assert search_all([r.clone()], false, [], matcher("(?-m)^needle", false, false)?, show).is_empty()
+        }?
+    }
 }

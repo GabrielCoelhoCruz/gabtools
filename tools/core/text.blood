@@ -259,10 +259,24 @@ pub fn spell_out(words: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
     out
 }
 
+priv fn count_u64(text: [u8]) -> u64 fails { Refused } {
+    if text.is_empty() { fail Refused { why: "${show(text)} is no number" } }
+    let n: u64 = 0
+    for b in text {
+        if b < '0' || b > '9' { fail Refused { why: "${show(text)} is no number" } }
+        let step: Option<u64> = try n.checked_mul(10)
+        let .Some(scaled) = step else { fail Refused { why: "${show(text)} is no number" } }
+        let next: Option<u64> = try scaled.checked_add((b - '0').to_u64())
+        let .Some(sum) = next else { fail Refused { why: "${show(text)} is no number" } }
+        n = sum
+    }
+    n
+}
+
 /// Reads only as far as it has to, so it can end a long pipe early.
 fn head(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
     let g = given(spell_out(words).view_of(), "", "n", [])?
-    let n = if value(g, 'n') is .Some(text) { whole(text.view_of())? } else { 10 }
+    let n = if value(g, 'n') is .Some(text) { count_u64(text.view_of())? } else { 10 }
     if g.rest.is_empty() { g.rest.push(own("-")) }
     let titled = false
     for name in g.rest {

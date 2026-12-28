@@ -124,6 +124,8 @@ pub struct Finder {
     /// The word, or nothing if there is none.
     word: str
     pair: regex.FastLitPair
+    /// Anchors to the start or end of the whole file can't be checked one piece at a time.
+    whole: bool
 }
 
 /// Shorter words are in too many lines to be of use.
@@ -132,18 +134,19 @@ priv const SHORTEST: u64 = 4
 pub fn Finder.new(pattern: str, fixed: bool, ignore_case: bool) -> Finder fails { regex.Refused } {
     let plain = !ignore_case && pattern != "" && !pattern.contains("\n")
     if !fixed { for c in pattern.chars() { if is_special(c) { plain = false } } }
-    if plain { return Finder { m: .None, word: pattern.clone(), pair: regex.fast_lit_pair_new(pattern) } }
+    if plain { return Finder { m: .None, word: pattern.clone(), pair: regex.fast_lit_pair_new(pattern), whole: false } }
     let parsed = regex.parse_runtime(regex_text(pattern, fixed, ignore_case))?
     let word = ""
     // What a match only looks at may lie outside of its line, and the ends of the whole text aren't those of a line. The
     // library lists words of which each match holds one, so only a single one is in all of them.
     let about = parsed.info()
-    if !about.has_lookaround && !parsed.has_text_anchor() && about.required_literals.len() == 1 {
+    let whole = parsed.has_text_anchor()
+    if !about.has_lookaround && !whole && about.required_literals.len() == 1 {
         let l = about.required_literals[0]
         if !l.fold && l.text.len() >= SHORTEST && !l.text.contains("\n") { word = l.text.clone() }
     }
     let pair = regex.fast_lit_pair_new(word)
-    Finder { m: .Some(regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?), word, pair }
+    Finder { m: .Some(regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?), word, pair, whole }
 }
 
 /// Where the word is next, or the length of the text.
@@ -293,7 +296,7 @@ pub fn search_all(roots: Vec<str>, all: bool, include: Vec<str>, finder: Finder,
         let text = std.bytes.Bytes.new()
         while w.next(mut me) { while w.take(mut me) is .Some(f) {
             if !include.is_empty() && !included(me.name(f), include) { continue }
-            let (total, hits, good) = if show.before > 0 || show.after > 0 { with_near(mut me, f, mut text, finder, show) } else { in_pieces(mut me, f, mut text, finder, show) }
+            let (total, hits, good) = if show.before > 0 || show.after > 0 || finder.whole { with_near(mut me, f, mut text, finder, show) } else { in_pieces(mut me, f, mut text, finder, show) }
             if !good { mine.push(Found { path: me.path_of(f), total: 0, hits: [], unreadable: true }) } else if total > 0 { mine.push(Found { path: me.path_of(f), total, hits, unreadable: false }) }
         } }
         mine
@@ -311,7 +314,7 @@ pub fn search_large(path: str, f: Finder, show: Show) -> Found needs { std.sys.F
     let d = unmarked(text.view_of())
     let out = Found { path: path.clone(), total: 0, hits: [], unreadable: false }
     if tree.is_binary(d) { return out }
-    let pieces = lines.pieces(d, lines.share(d.len()))
+    let pieces: Vec<(u64, u64)> = if f.whole { [(0u64, d.len())] } else { lines.pieces(d, lines.share(d.len())) }
     let parts = std.tasks.par_map_dynamic(pieces, 1) { p => search(d[p.0..p.1], f, show.keep, show.width) }
     let before: u64 = 0
     let counted: u64 = 0

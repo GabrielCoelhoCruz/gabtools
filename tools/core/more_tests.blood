@@ -112,3 +112,10 @@ test "the system copies from file to file on Linux, and leaves the rest where it
         assert std.sys.Fs.read_text(to)? == (if std.os.linux() { "two\n" } else { "" })
     }
 }
+
+test "head accepts full 64-bit line counts and refuses overflow" {
+    assert count_u64("9999999999999999")? == 9_999_999_999_999_999
+    assert count_u64("9223372036854775807")? == 9_223_372_036_854_775_807
+    assert count_u64("18446744073709551615")? == std.u64.MAX
+    assert (try count_u64("18446744073709551616")) is .Err(_) && (try count_u64("")) is .Err(_) && (try count_u64("+5")) is .Err(_)
+}

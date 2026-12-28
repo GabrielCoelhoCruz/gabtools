@@ -124,6 +124,12 @@ test "a loop that could leave something in the pipe or be noticed reads byte by 
         for one in ["until read x; do :; done", "while ! read x; do :; done", "while read x && [ $$x ]; do :; done", "while read x < f; do :; done", "while read x; true; do :; done", "while read x | cat; do :; done", "while :; do read x; done"] { assert !drained(one) }
         for first in ["readonly n=1", "n=1x", "declare -A n", "read() { false; }", "readonly x=1", "trap : HUP"] { assert !drained("${first}; while read x; do n=$$((n+1)); done") }
         assert !drained("set -u; while read x; do y=$$z; done") && !drained("set -e; while read x; do [ $$x = 1 ]; done") && !drained("set -e; while read x; do ((n++)); done")
+        // Under set -u, an empty list or table also counts as unset and can stop the loop mid-pipe.
+        assert !drained("set -u; while read -a l; do y=$$l; done")
+        assert !drained("set -u; while read -ra l; do y=$$l; done")
+        assert !drained("set -u; l=(); while read x; do y=$$l; done")
+        assert !drained("set -u; while read x; do l=(); y=$$l; done")
+        assert !drained("set -u; declare -A t; while read x; do y=$$t; done")
     }
 }
 
