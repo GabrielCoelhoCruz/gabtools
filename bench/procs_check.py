@@ -88,6 +88,36 @@ try:
         x = told(q); p = ask(str(q)); y = told(q)
         # ps shows other marks for signs outside ASCII. One that is hidden shows its path alone.
         if x and x == y and x.isascii() and len(x) < 900 and not x.startswith('[') and x.count('  ') == 0: check(p.stdout.splitlines()[-1:] and p.stdout.splitlines()[-1].rstrip().endswith(x.rstrip()), 'command line', q, x, p.stdout)
+    # Parents, in every view that has single processes.
+    def parent(pid): return int(subprocess.run(['ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True).stdout or -1)
+    kid = subprocess.Popen(['sleep', '31.25'])
+    for a in ([str(kid.pid)], ['sleep'], ['-f', r'^sleep 31\.25$']):
+        p = ask('-p', '-n', '0', *a); m = re.search(rf'^ *{kid.pid} +(\d+) +\d+ MB ', p.stdout, re.M); check(p.returncode == 0 and '   PPID ' in p.stdout.splitlines()[0] and m and int(m[1]) == os.getpid() == parent(kid.pid), 'parent', a, p.stdout)
+        check('PPID' not in ask(*a).stdout, 'parents without -p', a)
+    for q in mine[::25]:
+        x = parent(q); p = ask('--ppid', str(q)); y = parent(q)
+        if x == y and x >= 0: check(re.search(rf'^ *{q} +{x} ', p.stdout, re.M), 'parent of', q, x, p.stdout)
+    # Patterns, beside pgrep.
+    def found(*a): p = ask('-n', '0', *a); return p.returncode, {int(x) for x in re.findall(r'^ *(\d+) +\d+ MB', p.stdout, re.M)}
+    def pgrep(*a): return {int(x) for x in subprocess.run(['pgrep', *a], capture_output=True, text=True).stdout.split()}
+    tag = f'procs-check-{os.getpid()}'; odd = [subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', *w]) for w in ([tag, 'one'], [tag, 'two'], [tag + 'x'])]
+    try:
+        for _ in range(50):  # Until each of them runs its own program.
+            if all(tag in told(o.pid) for o in odd): break
+            time.sleep(.1)
+        pids = [o.pid for o in odd]
+        for pat, want in ((tag, pids), (tag + ' (one|two)$', pids[:2]), (tag + '.$', pids[2:]), (f'sleep.60. {tag} t', pids[1:2])):
+            check(found('-f', pat) == (0, set(want)) == found('--find', pat), 'pattern', pat, found('-f', pat), want); check(pgrep('-f', pat) == set(want), 'pgrep disagrees', pat, pgrep('-f', pat), want)
+        p = ask('-q', '-f', tag); check(p.returncode == 0 and p.stdout == p.stderr == '', 'quiet', p.stdout); p = ask('-q', '-f', tag + 'none'); check(p.returncode == 1 and p.stdout == p.stderr == '', 'quiet, none'); p = ask('-f', tag + 'none'); check(p.returncode == 1 and p.stdout == '', 'a pattern that nothing has', p.stdout)
+        # All of the name or all of the command line.
+        check(kid.pid in found('-x', '-f', 'sleep')[1], 'all of a name'); check(found('-x', '-f', r'sleep 31\.25') == (0, {kid.pid}), 'all of a command line'); check(found('-x', '-f', r'leep 31\.25')[0] == 1 and found('-f', r'leep 31\.25') == (0, {kid.pid}), 'a part of one'); check(found('-x', '-f', tag)[0] == 1, 'the tag alone')
+        # It never finds itself. A shell that starts it has the pattern in its own words, unless it is left out.
+        sh = lambda a: subprocess.run(['sh', '-c', f'"{PROCS}" -n 0 {a} -f {tag}zzz; exit $?'], capture_output=True, text=True); p = sh(''); check(p.returncode == 0 and len(p.stdout.splitlines()) == 2 and ' sh -c ' in p.stdout, 'the shell itself', p.stdout)
+        for a in ('-A', '--exclude-ancestors'): p = sh(a); check(p.returncode == 1 and p.stdout == '', 'without ancestors', a, p.stdout)
+        check(found('-A', '-f', tag) == (0, set(pids)), 'others stay'); me = Path(__file__).name; check(os.getpid() in found('-f', re.escape(me))[1] and os.getpid() not in found('-A', '-f', re.escape(me))[1], 'this script is an ancestor')
+        p = ask('-n', '1', '-f', tag); check('(2 more)' in p.stdout, 'says what it left out', p.stdout)
+    finally: [o.kill() for o in odd]; [o.wait() for o in odd]; kid.kill(); kid.wait()
+    for a in (['-f', '('], ['-f', 'a', 'b'], ['-q'], ['-x', 'a'], ['-A'], ['-p'], ['-p', ':'], ['-f']): p = ask(*a); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'a mistake', a, p.returncode, p.stdout)
     # Ports.
     socks = []
     for fam, host in [(socket.AF_INET, '127.0.0.1'), (socket.AF_INET, '0.0.0.0'), (socket.AF_INET6, '::1'), (socket.AF_INET6, '::')]:

@@ -2,7 +2,7 @@
 ///
 /// Programs of the same name are one line. `procs node` shows each process of that name, `procs 4711` the process
 /// of that number with its command line, `procs :3000` who listens there, with the same, and `procs :` every port.
-/// It only reads.
+/// `procs -f PATTERN` looks for a pattern in names and command lines, as `pgrep -f` does. It only reads.
 namespace procs
 
 @derive(cli.Command)
@@ -11,6 +11,16 @@ pub struct Args {
     cpu: bool,
     @cli.Command(short: "n", help: "Lines shown (0 = all)", default: "20")
     lines: u64,
+    @cli.Command(short: "p", help: "Also the number of the process that started each one")
+    ppid: bool,
+    @cli.Command(short: "f", help: "Processes whose name or command line has this pattern in it")
+    find: Option<str>,
+    @cli.Command(short: "x", help: "With -f: the pattern has to be all of the name or of the command line", require: "find")
+    exact: bool,
+    @cli.Command(short: "A", help: "With -f: leave out the shells and programs that started this one", require: "find")
+    exclude_ancestors: bool,
+    @cli.Command(short: "q", help: "With -f: print nothing. The status tells: 0 found, 1 not", require: "find")
+    quiet: bool,
     @cli.Command(positional: true, help: "Part of a name, a process number, :PORT, or : for all ports")
     words: Vec<str>,
 }
@@ -27,7 +37,11 @@ extern service Kernel {
 
 pub struct Process {
     pid: u64
+    /// The process that started it, or the one that took it over.
+    parent: u64
     name: str
+    /// The kernel's own process name (e.g. from `/proc/PID/stat`), kept when `name` is replaced with the executable file name.
+    comm: str = ""
     path: str
     memory: u64
     cpu_ns: u64
@@ -44,6 +58,9 @@ pub struct Listener {
 // Flavors and offsets of <sys/proc_info.h>.
 const TASK_ALL: i32 = 2
 const TASK_ALL_SIZE: u64 = 232
+/// The few things that macOS tells about the processes of others too.
+const SHORT: i32 = 13
+const SHORT_SIZE: u64 = 64
 const LIST_FDS: i32 = 1
 const FD_SOCKET: i32 = 3
 const FD_SOCKET_SIZE: u64 = 792
@@ -67,7 +84,7 @@ pub fn kept_name(d: [u8]) -> str {
 pub fn read_info(pid: u64, path: str, d: [u8]) -> Process {
     let slash = if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 }
     Process {
-        pid, path: path.clone(), name: path[slash..path.len()].clone(),
+        pid, parent: u32_at(d, 16), path: path.clone(), name: path[slash..path.len()].clone(),
         memory: std.bytes.load_u64_le(d, 144),
         cpu_ns: ticks_to_ns(std.bytes.load_u64_le(d, 152) + std.bytes.load_u64_le(d, 160)),
     }
@@ -172,16 +189,42 @@ pub fn one_line(words: Vec<str>) -> str {
     out
 }
 
-/// The command line of a process, or nothing if the system hides it.
-fn mac_command(pid: u64) -> str needs { Kernel } {
-    if !(std.os.target() is .MacOs) { return "" }
-    // The most a command line and its environment can take.
-    let room: u64 = 1_048_576
-    let buf = std.bytes.Bytes.zeroed(room)
-    let size: [u64; 1] = [room]
+/// The most a command line and its environment can take.
+const ROOM: u64 = 1_048_576
+
+/// The words a process was started with, or none if the system hides them. `buf` has `ROOM`.
+fn mac_words(pid: u64, mut buf: std.bytes.Bytes) -> Vec<str> needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let size: [u64; 1] = [ROOM]
     // CTL_KERN, KERN_PROCARGS2.
-    if Kernel.control([1, 49, pid.to_i32()], 3, mut buf.slice_mut(0, room), mut size, .None, 0) != 0 { return "" }
-    one_line(read_words(buf.view_range(0, std.num.min(size[0], room))))
+    if Kernel.control([1, 49, pid.to_i32()], 3, mut buf.slice_mut(0, ROOM), mut size, .None, 0) != 0 { return [] }
+    read_words(buf.view_range(0, std.num.min(size[0], ROOM)))
+}
+
+/// The words of each of these processes.
+fn mac_commands(pids: Vec<u64>) -> Vec<Vec<str>> needs { Kernel } {
+    let buf = std.bytes.Bytes.zeroed(ROOM)
+    let out: Vec<Vec<str>> = []
+    for pid in pids { out.push(mac_words(pid, mut buf)) }
+    out
+}
+
+/// Who started a process, whoever it belongs to, or 0.
+fn mac_parent(pid: u64) -> u64 needs { Kernel } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let d = std.bytes.Bytes.zeroed(SHORT_SIZE)
+    if Kernel.info(pid.to_i32(), SHORT, 0, mut d.slice_mut(0, SHORT_SIZE)) == SHORT_SIZE.to_i32() { u32_at(d.view_of(), 4) } else { 0 }
+}
+
+/// Everything that led to a process being started, the nearest first.
+fn mac_above(pid: u64) -> Vec<u64> needs { Kernel } {
+    let out: Vec<u64> = []
+    let at = mac_parent(pid)
+    while at > 0 && !out.contains(at) {
+        out.push(at)
+        at = mac_parent(at)
+    }
+    out
 }
 
 /// Fills in every process, or whoever listens on `port`, with 0 for any. Answers how many processes the system hides.
@@ -250,15 +293,49 @@ pub fn render_ports(list: Vec<Listener>, commands: Vec<str>) -> str {
     out
 }
 
-priv fn row_head(last: str) -> str { "    PID     MEMORY   CPU TIME  ${last}\n" }
+priv fn row_head(last: str, parents: bool) -> str { "    PID  ${if parents { "   PPID  " } else { "" }}   MEMORY   CPU TIME  ${last}\n" }
 
-priv fn row(p: Process, last: str) -> str { "${right("${p.pid}", 7)}  ${right("${p.memory / 1_000_000} MB", 9)}  ${right(time_text(p.cpu_ns), 9)}  ${last}\n" }
+priv fn row(p: Process, last: str, parents: bool) -> str {
+    let parent = if parents { "${right("${p.parent}", 7)}  " } else { "" }
+    "${right("${p.pid}", 7)}  ${parent}${right("${p.memory / 1_000_000} MB", 9)}  ${right(time_text(p.cpu_ns), 9)}  ${last}\n"
+}
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+/// Processes under each other, the largest or busiest first, each with a text of its own.
+pub fn render_rows(move rows: Vec<(Process, str)>, last: str, args: Args) -> str {
+    rows.sort_by { a, b => if args.cpu { b.0.cpu_ns.cmp(a.0.cpu_ns) } else { b.0.memory.cmp(a.0.memory) } }
+    let out = row_head(last, args.ppid)
+    let shown = if args.lines == 0 { rows.len() } else { std.num.min(args.lines, rows.len()) }
+    for i in 0..shown { out.push(row(rows[i].0, rows[i].1, args.ppid)) }
+    if shown < rows.len() { out.push("(${rows.len() - shown} more)\n") }
+    out
+}
+
+/// Whether a pattern is in a text, or with `whole` is all of it.
+pub fn fits(m: regex.Matcher, text: str, whole: bool) -> bool {
+    // The longest match is asked for, so if any match from the start reaches the end, this one does.
+    if regex.find(m, text) is .Some(at) { !whole || (at.lo == 0 && at.hi == text.len()) } else { false }
+}
+
+/// The processes whose name or command line fits, with that command line. `commands` belong to `all`, in the same order.
+pub fn pick(all: Vec<Process>, commands: Vec<Vec<str>>, without: Vec<u64>, m: regex.Matcher, whole: bool) -> Vec<(Process, str)> {
+    let out: Vec<(Process, str)> = []
+    for i in 0..all.len() {
+        let p = all[i]
+        if without.contains(p.pid) { continue }
+        if fits(m, p.name, whole) || (p.comm != "" && fits(m, p.comm, whole)) || (!commands[i].is_empty() && fits(m, std.text.join(commands[i], " "), whole)) { out.push((p.clone(), if commands[i].is_empty() { p.path.clone() } else { one_line(commands[i]) })) }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
     try {
-        let args = cli.parse_versioned<Args>("procs", "procs 0.2.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("procs", "procs 0.3.0", std.os.args())?
         if args.words.len() > 1 {
             std.sys.Stdio.eprintln("procs: one word: part of a name, a process number, :PORT, or :")
+            return 2
+        }
+        if args.find.is_some() && !args.words.is_empty() {
+            std.sys.Stdio.eprintln("procs: -f or a word, not both")
             return 2
         }
         let word: str = if args.words.is_empty() { "" } else { args.words[0].clone() }
@@ -267,6 +344,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             std.sys.Stdio.eprintln("procs: ${word} is no port")
             return 2
         }
+        if args.ppid && args.find.is_none() && (word == "" || word.starts_with(":")) {
+            std.sys.Stdio.eprintln("procs: --ppid needs -f, a process number or part of a name")
+            return 2
+        }
+        // A broken pattern is told before any work.
+        let pattern: Option<regex.Matcher> = if args.find is .Some(f) { .Some(regex.Matcher.compile(f, regex.CompileOptions { unicode: true, budget: .Runtime, longest: true })?) } else { .None }
         let all: Vec<Process> = []
         let ports: Vec<Listener> = []
         let hidden: u64 = 0
@@ -281,12 +364,32 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 std.sys.Stdio.eprintln(if std.os.linux() { "procs: nothing listens there" } else { "procs: no process of yours listens there" })
                 return 1
             }
-            let commands: Vec<str> = []
+            let words: Vec<Vec<str>> = []
             if port > 0 {
-                if std.os.target() is .Linux { provide { Files } { for l in ports { commands.push(linux_command(l.pid)) } } }
-                if std.os.target() is .MacOs { provide { Kernel } { for l in ports { commands.push(mac_command(l.pid)) } } }
+                let pids = [l.pid for l in ports]
+                if std.os.target() is .Linux { provide { Files } { words = linux_commands(pids) } }
+                if std.os.target() is .MacOs { provide { Kernel } { words = mac_commands(pids) } }
             }
-            let _ = std.sys.Stdio.write_out_or_broken_pipe(render_ports(ports, commands))?
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(render_ports(ports, [one_line(w) for w in words]))?
+            return 0
+        }
+        if pattern is .Some(m) {
+            let me = std.sys.Process.pid().to_u64()
+            // This process has the pattern in its own command line.
+            let without: Vec<u64> = [me]
+            let words: Vec<Vec<str>> = []
+            let pids = [p.pid for p in all]
+            if std.os.target() is .Linux { provide { Files } {
+                words = linux_commands(pids)
+                if args.exclude_ancestors { without.append_move(linux_above(me)) }
+            } }
+            if std.os.target() is .MacOs { provide { Kernel } {
+                words = mac_commands(pids)
+                if args.exclude_ancestors { without.append_move(mac_above(me)) }
+            } }
+            let found = pick(all, words, without, m, args.exact)
+            if found.is_empty() { return 1 }
+            if !args.quiet { let _ = std.sys.Stdio.write_out_or_broken_pipe(render_rows(move found, "COMMAND", args))? }
             return 0
         }
         if word == "" {
@@ -299,23 +402,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         // The process of that number. If there is none, it may still be part of a name.
         let wanted = std.num.parse_u64(word) ?? 0
         if wanted > 0 { for p in all { if p.pid == wanted {
-            let command = ""
-            if std.os.target() is .Linux { provide { Files } { command = linux_command(wanted) } }
-            if std.os.target() is .MacOs { provide { Kernel } { command = mac_command(wanted) } }
-            let _ = std.sys.Stdio.write_out_or_broken_pipe("${row_head("COMMAND")}${row(p, if command == "" { p.path } else { command })}")?
+            let words: Vec<Vec<str>> = []
+            if std.os.target() is .Linux { provide { Files } { words = linux_commands([wanted]) } }
+            if std.os.target() is .MacOs { provide { Kernel } { words = mac_commands([wanted]) } }
+            let command = one_line(words[0])
+            let _ = std.sys.Stdio.write_out_or_broken_pipe("${row_head("COMMAND", args.ppid)}${row(p, if command == "" { p.path } else { command }, args.ppid)}")?
             return 0
         } } }
-        let found: Vec<Process> = []
-        for p in all { if std.text.lower(p.path).contains(std.text.lower(word)) { found.push(p.clone()) } }
-        found.sort_by { a, b => if args.cpu { b.cpu_ns.cmp(a.cpu_ns) } else { b.memory.cmp(a.memory) } }
-        let out = row_head("PATH")
-        let shown = if args.lines == 0 { found.len() } else { std.num.min(args.lines, found.len()) }
-        for i in 0..shown { out.push(row(found[i], found[i].path)) }
-        if shown < found.len() { out.push("(${found.len() - shown} more)\n") }
-        let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
-        if found.is_empty() { 1 } else { 0 }
+        let found: Vec<(Process, str)> = []
+        for p in all { if std.text.lower(p.path).contains(std.text.lower(word)) { found.push((p.clone(), p.path.clone())) } }
+        let none = found.is_empty()
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(render_rows(move found, "PATH", args))?
+        if none { 1 } else { 0 }
     } catch {
         std.sys.IoError { .. } => 1
+        regex.Refused { why, .. } => {
+            std.sys.Stdio.eprintln("procs: the pattern: ${why}")
+            2
+        }
         u => cli.report(u),
     }
 }

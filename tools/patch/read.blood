@@ -1,0 +1,247 @@
+/// Reads a patch: which files it is about, and what it does to each.
+namespace patch
+
+pub struct Refused { why: str, status: u8 }
+
+fn refused(why: str) -> Refused { Refused { why: why.clone(), status: 2 } }
+
+fn refused_at(line: u64, why: str) -> Refused { Refused { why: "line ${line} of the patch: ${why}", status: 2 } }
+
+/// One side of a file: before or after.
+pub struct Side {
+    /// As the patch names it, or empty if it doesn't.
+    name: str = ""
+    /// There is no such file on this side.
+    none: bool = false
+    /// Dated to the start of 1970, which is how `diff -N` marks a file that isn't there.
+    epoch: bool = false
+    /// Git's mode, such as 0o100755, or 0.
+    mode: u32 = 0
+    /// Lines the hunks have on this side.
+    count: u64 = 0
+}
+
+/// What a patch does to one file.
+pub struct Section {
+    /// Its first line in the patch, from 1.
+    line: u64
+    git: bool
+    old: Side = Side {}
+    new: Side = Side {}
+    /// The hunks alone, and which line of the patch each of their lines is.
+    hunks: std.bytes.Bytes
+    places: Vec<u64>
+}
+
+@derive(Copy)
+priv enum Place { Text, Heading, Names, Hunk }
+
+pub fn read_sections(d: [u8]) -> Vec<Section> fails { Refused } {
+    let all: Vec<Section> = []
+    let place = Place.Text
+    let line: u64 = 0
+    let rows = diff.patch_rows(d)
+    while rows.next() is .Some(row) {
+        line += 1
+        let raw = row.raw().slice(d)
+        if place is .Names && !(row is .NewFile { .. }) { fail refused_at(line, "a +++ line has to follow the --- line. Only unified diffs are known") }
+        match row {
+            .Meta { text, .. } => {
+                let t = text.slice(d)
+                if begins(t, "diff --git ") {
+                    whole_line(raw, line)?
+                    let (old, new) = title(t[11..t.len()], line)?
+                    all.push(Section { line, git: true, old: Side { name: move old }, new: Side { name: move new }, hunks: std.bytes.Bytes.new(), places: [] })
+                    place = .Heading
+                } else if place is .Heading {
+                    if !heading(mut all, t, line)? { place = .Text }
+                } else {
+                    stray(t, place is .Hunk, line)?
+                    place = .Text
+                }
+            }
+            .OldFile { label, .. } => {
+                whole_line(raw, line)?
+                if !(place is .Heading) { all.push(Section { line, git: false, hunks: std.bytes.Bytes.new(), places: [] }) }
+                let last = all.len() - 1
+                label_of(mut all[last].old, label.slice(d), line)?
+                place = .Names
+            }
+            .NewFile { label, .. } => {
+                if !(place is .Names) { fail refused_at(line, "a +++ line without a --- line before it") }
+                whole_line(raw, line)?
+                let last = all.len() - 1
+                label_of(mut all[last].new, label.slice(d), line)?
+                place = .Hunk
+            }
+            .HunkHeader { header, .. } => {
+                if !(place is .Hunk) { fail refused_at(line, "a hunk without the names of its file") }
+                let last = all.len() - 1
+                all[last].old.count += header.a_count
+                all[last].new.count += header.b_count
+                keep(mut all[last], raw, line)
+            }
+            _ => {
+                let last = all.len() - 1
+                keep(mut all[last], raw, line)
+            }
+        }
+    }
+    if place is .Names { fail refused_at(line, "it ends after a --- line") }
+    if all.is_empty() { fail refused("there is no unified diff in it") }
+    for s in mut all {
+        let changes_mode = s.old.mode != s.new.mode
+        if s.places.is_empty() && !(s.git && (s.old.none || s.new.none || changes_mode)) { fail refused_at(s.line, "it says nothing to do for this file") }
+        // Only a file without lines on that side can be one that wasn't there.
+        s.old.none = s.old.none || (s.old.epoch && s.old.count == 0)
+        s.new.none = s.new.none || (s.new.epoch && s.new.count == 0)
+        if s.old.none && s.new.none { fail refused_at(s.line, "the file is there neither before nor after") }
+    }
+    all
+}
+
+priv fn keep(mut s: Section, raw: [u8], line: u64) {
+    s.hunks.push_bytes(raw)
+    s.places.push(line)
+}
+
+fn begins(d: [u8], with: [u8]) -> bool { d.len() >= with.len() && std.bytes.eq(d[0..with.len()], with) }
+
+priv fn ends(d: [u8], with: [u8]) -> bool { d.len() >= with.len() && std.bytes.eq(d[d.len() - with.len()..d.len()], with) }
+
+/// A patch whose own lines end with `\r\n` was converted on its way, and would put them into the files.
+priv fn whole_line(raw: [u8], line: u64) fails { Refused } {
+    if ends(raw, "\r\n") { fail refused_at(line, "the patch has Windows line ends") }
+}
+
+/// A line of the kind that Git writes before the names. Answers whether it was one.
+priv fn heading(mut all: Vec<Section>, t: [u8], line: u64) -> bool fails { Refused } {
+    let last = all.len() - 1
+    if begins(t, "old mode ") { all[last].old.mode = mode(t[9..t.len()], line)? } else if begins(t, "new mode ") { all[last].new.mode = mode(t[9..t.len()], line)? } else if begins(t, "new file mode ") {
+        all[last].old.none = true
+        all[last].new.mode = mode(t[14..t.len()], line)?
+    } else if begins(t, "deleted file mode ") {
+        all[last].new.none = true
+        all[last].old.mode = mode(t[18..t.len()], line)?
+    } else if begins(t, "index ") {
+        // The mode stands here if it stays as it is.
+        if std.bytes.rfind_byte(t, ' ') is .Some(i) { if i > 5 { let _ = mode(t[i + 1..t.len()], line)? } }
+    } else if begins(t, "similarity index ") || begins(t, "dissimilarity index ") {} else if begins(t, "rename ") || begins(t, "copy ") {
+        fail refused_at(line, "renames and copies aren't known. Make the diff with git diff --no-renames")
+    } else {
+        stray(t, false, line)?
+        return false
+    }
+    true
+}
+
+/// The mode of a file. Links and submodules have some too.
+priv fn mode(t: [u8], line: u64) -> u32 fails { Refused } {
+    if std.bytes.eq(t, "100644") { return 0o100644 }
+    if std.bytes.eq(t, "100755") { return 0o100755 }
+    if std.bytes.eq(t, "120000") { fail refused_at(line, "symbolic links aren't known") }
+    if std.bytes.eq(t, "160000") { fail refused_at(line, "submodules aren't known") }
+    fail refused_at(line, "an unknown file mode")
+}
+
+/// A line that belongs to no hunk. Most are a message or the like. Some mean that a change would be lost.
+priv fn stray(t: [u8], after_hunk: bool, line: u64) fails { Refused } {
+    if begins(t, "GIT binary patch") || (begins(t, "Binary files ") && ends(t, " differ")) { fail refused_at(line, "binary files aren't known") }
+    if begins(t, "diff --cc ") || begins(t, "diff --combined ") || begins(t, "@@@ ") { fail refused_at(line, "the diff of a merge isn't known") }
+    if begins(t, "@@ ") { fail refused_at(line, "a broken hunk header") }
+    // Mails from Git end with "-- " and a version.
+    if after_hunk && t.len() > 0 && (t[0] == ' ' || t[0] == '+' || t[0] == '\\' || (t[0] == '-' && !std.bytes.eq(t, "-- ") && !std.bytes.eq(t, "--"))) { fail refused_at(line, "the hunk is not as long as its header says") }
+}
+
+/// The name after `---` or `+++`. A tab and a date can follow.
+priv fn label_of(mut side: Side, d: [u8], line: u64) fails { Refused } {
+    if begins(d, "\"") {
+        let (name, _) = unquote(d, line)?
+        side.name = move name
+        return
+    }
+    let tab = std.bytes.find_byte(d, 0, d.len(), '\t')
+    side.name = text_of(d[0..tab], line)?
+    if side.name == "/dev/null" { side.none = true }
+    let date = d[std.num.min<u64>(tab + 1, d.len())..d.len()]
+    // Midnight in Greenwich, whatever time that is here.
+    side.epoch = (begins(date, "1970-01-01 ") || begins(date, "1969-12-31 ")) && date.len() >= 19 && std.bytes.eq(date[17..19], "00")
+}
+
+priv fn text_of(d: [u8], line: u64) -> str fails { Refused } { std.text.from_utf8_slice(d) catch { std.Malformed { .. } => { fail refused_at(line, "a file name that isn't UTF-8") } } }
+
+/// The two names in `diff --git a/x b/x`. Without quotes only their equal length tells where the first one ends.
+priv fn title(d: [u8], line: u64) -> (str, str) fails { Refused } {
+    if begins(d, "\"") {
+        let (old, end) = unquote(d, line)?
+        if end + 1 < d.len() && d[end] == ' ' {
+            let rest = d[end + 1..d.len()]
+            if begins(rest, "\"") {
+                let (new, _) = unquote(rest, line)?
+                return (move old, move new)
+            }
+            return (move old, text_of(rest, line)?)
+        }
+    } else if d.len() % 2 == 1 && d[d.len() / 2] == ' ' { return (text_of(d[0..d.len() / 2], line)?, text_of(d[d.len() / 2 + 1..d.len()], line)?) }
+    // Names of two lengths are those of a rename, or made with prefixes of two lengths. The --- and +++ lines may tell more.
+    ("", "")
+}
+
+/// A name in quotes, as Git writes it, and where it ends.
+pub fn unquote(d: [u8], line: u64) -> (str, u64) fails { Refused } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 1
+    while at < d.len() {
+        let c = d[at]
+        at += 1
+        if c == '"' { return (text_of(out.view_of(), line)?, at) }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if at == d.len() { break }
+        let e = d[at]
+        at += 1
+        if e >= '0' && e <= '3' && at + 2 <= d.len() && d[at] >= '0' && d[at] <= '7' && d[at + 1] >= '0' && d[at + 1] <= '7' {
+            out.push_byte((e - '0') * 64 + (d[at] - '0') * 8 + (d[at + 1] - '0'))
+            at += 2
+            continue
+        }
+        out.push_byte(match e {
+            'a' => 7,
+            'b' => 8,
+            't' => 9,
+            'n' => 10,
+            'v' => 11,
+            'f' => 12,
+            'r' => 13,
+            '"' => '"',
+            '\\' => '\\',
+            _ => fail refused_at(line, "a broken name in quotes"),
+        })
+    }
+    fail refused_at(line, "a broken name in quotes")
+}
+
+/// The other way round: what was added goes, and what went comes back.
+pub fn Section.reversed(s: Section) -> Section {
+    let out = Section { line: s.line, git: s.git, old: s.new.clone(), new: s.old.clone(), hunks: std.bytes.Bytes.with_capacity(s.hunks.len()), places: s.places.clone() }
+    let d = s.hunks.view_of()
+    let rows = diff.patch_rows(d)
+    while rows.next() is .Some(row) {
+        let raw = row.raw().slice(d)
+        match row {
+            .HunkHeader { header, .. } => out.hunks.push_str("@@ -${header.b_start},${header.b_count} +${header.a_start},${header.a_count} @@\n"),
+            .Add { .. } => {
+                out.hunks.push_byte('-')
+                out.hunks.push_bytes(raw[1..raw.len()])
+            }
+            .Delete { .. } => {
+                out.hunks.push_byte('+')
+                out.hunks.push_bytes(raw[1..raw.len()])
+            }
+            _ => out.hunks.push_bytes(raw),
+        }
+    }
+    move out
+}

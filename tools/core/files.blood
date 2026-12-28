@@ -252,17 +252,79 @@ priv fn real_or_last(path: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.
 }
 
 fn realpath(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
-    let g = given(words, "q", "", [("quiet", 'q')])?
+    let g = given(words, "qsm", "", [("quiet", 'q'), ("no-symlinks", 's'), ("strip", 's'), ("canonicalize-missing", 'm')])?
     if g.rest.is_empty() { g.rest.push(own(".")) }
+    let (as_written, missing_too) = (has(g, 's'), has(g, 'm'))
     for name in g.rest {
-        let .Some(path) = real(name.view_of()) else {
-            let code = look(HERE, name.view_of(), 0).code
-            if has(g, 'q') { c.status = 1 } else { complain(mut c, name.view_of(), reason(if code == 0 { std.os.EACCES } else { code })) }
+        let path = name.view_of()
+        let found: Option<std.bytes.Bytes> = if missing_too { if as_written { walked(path, false) } else { real_or_missing(path) } } else if as_written && look(HERE, path, NO_FOLLOW).code == 0 { walked(path, false) } else if as_written { .None } else { real(path) }
+        // Without its links, `link/..` can be a name that doesn't exist, though the system finds something there.
+        if as_written && !missing_too && found is .Some(p) && look(HERE, p.view_of(), NO_FOLLOW).code != 0 { found = .None }
+        let .Some(out) = found else {
+            let code = look(HERE, path, 0).code
+            if has(g, 'q') { c.status = 1 } else { complain(mut c, path, reason(if code != 0 { code } else if as_written { std.os.ENOENT } else { std.os.EACCES })) }
             continue
         }
-        c.out.push_bytes(path.view_of())
+        c.out.push_bytes(out.view_of())
         c.out.push_byte('\n')
     }
+}
+
+/// The parts of a path, the last one first.
+priv fn put_parts(mut todo: Vec<std.bytes.Bytes>, path: [u8]) {
+    let end = path.len()
+    loop {
+        let from: u64 = if std.bytes.rfind_byte(path[0..end], '/') is .Some(k) { k + 1 } else { 0 }
+        if from < end { todo.push(own(path[from..end])) }
+        if from == 0 { break }
+        end = from - 1
+    }
+}
+
+/// The whole path without `.`, `..` and, with `links`, without links. Nothing in it has to exist. No answer if the links
+/// lead in a circle.
+fn walked(path: [u8], links: bool) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    if path.len() == 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    if path[0] != '/' {
+        out = real(".")?
+        if out.len() == 1 { out.clear() }
+    }
+    let todo: Vec<std.bytes.Bytes> = []
+    put_parts(mut todo, path)
+    let followed: u64 = 0
+    while (try todo.pop()) is .Ok(part) {
+        if std.bytes.eq(part.view_of(), ".") { continue }
+        if std.bytes.eq(part.view_of(), "..") {
+            out.truncate(std.bytes.rfind_byte(out.view_of(), '/') ?? 0)
+            continue
+        }
+        let before = out.len()
+        out.push_byte('/')
+        out.push_bytes(part.view_of())
+        if !links { continue }
+        if (try link_text(HERE, out.view_of())) is .Ok(text) {
+            followed += 1
+            if followed > 40 { return .None }
+            out.truncate(if text.len() > 0 && text.byte(0) == '/' { 0 } else { before })
+            put_parts(mut todo, text.view_of())
+        }
+    }
+    if out.len() == 0 { out.push_byte('/') }
+    .Some(out)
+}
+
+/// The path without links as far as it exists, and the rest as it was written.
+priv fn real_or_missing(path: [u8]) -> Option<std.bytes.Bytes> needs { Sys, std.os.Libc } {
+    if real(path) is .Some(p) { return .Some(p) }
+    let out = walked(path, true)?
+    // The part that exists once more by the system, which on macOS also knows how its names are really spelled.
+    let end = out.len()
+    while end > 0 {
+        if real(out.view_range(0, end)) is .Some(there) { return .Some(if end == out.len() { there } else { within(there.view_of(), out.view_range(end + 1, out.len())) }) }
+        end = std.bytes.rfind_byte(out.view_range(0, end), '/') ?? 0
+    }
+    .Some(out)
 }
 
 /// The permissions that `text`, `755` or `u+x,go-w`, makes of `was`.

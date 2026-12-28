@@ -42,6 +42,17 @@ shareable extern service Sys {
     @target(os: "linux") fn sys_copy_range(from: i32, a: u64, to: i32, b: u64, n: u64, flags: u32) -> i64 fails { std.os.Errno } = "copy_file_range";
     @target(os: "linux") fn sys_send_file(to: i32, from: i32, at: u64, n: u64) -> i64 fails { std.os.Errno } = "sendfile";
 
+    // The text behind the names goes to `text`, and the first word of `entry` says where the name is.
+    fn sys_user(id: u32, @ptr mut entry: [u8], mut text: [u8], mut found: u64) -> i32 = "getpwuid_r";
+    fn sys_group(id: u32, @ptr mut entry: [u8], mut text: [u8], mut found: u64) -> i32 = "getgrgid_r";
+    @target(os: "macos") fn sys_attributes(@ptr path: [u8], into: u64, size: u64, flags: i32) -> i64 fails { std.os.Errno } = "listxattr";
+    @target(os: "macos") fn sys_acl(@ptr path: [u8], kind: i32) -> u64 = "acl_get_link_np";
+    @target(os: "macos") fn sys_acl_free(acl: u64) -> i32 = "acl_free";
+    @target(os: "linux") fn sys_attribute(@ptr path: [u8], @ptr name: [u8], into: u64, size: u64) -> i64 fails { std.os.Errno } = "lgetxattr";
+    fn sys_statfs(@ptr path: [u8], @ptr mut into: [u8]) -> i32 fails { std.os.Errno } = "statfs";
+    @target(os: "macos") fn sys_mounts(@ptr mut into: [u8], size: i32, flags: i32) -> i32 fails { std.os.Errno } = "getfsstat";
+    @target(os: "macos") fn sys_volume(@ptr path: [u8], @ptr what: [u32], mut into: [u8], options: u32) -> i32 fails { std.os.Errno } = "getattrlist";
+
     fn sys_clock(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
     fn sys_nanosleep(want: std.os.Timespec, mut left: std.os.Timespec) -> i32 = "nanosleep";
     fn sys_localtime(@ptr t: [i64], mut tm: Moment) -> u64 = "localtime_r";
@@ -58,6 +69,8 @@ shareable extern service Sys {
     fn sys_attr_new(@ptr mut attr: [u8]) -> i32 = "posix_spawnattr_init";
     fn sys_attr_flags(@ptr mut attr: [u8], flags: i16) -> i32 = "posix_spawnattr_setflags";
     fn sys_attr_mask(@ptr mut attr: [u8], set: Signals) -> i32 = "posix_spawnattr_setsigmask";
+    fn sys_actions_new(@ptr mut actions: [u8]) -> i32 = "posix_spawn_file_actions_init";
+    fn sys_actions_open(@ptr mut actions: [u8], fd: i32, @ptr path: [u8], flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen";
     fn sys_signal(sig: i32, handler: u64) -> u64 = "signal";
     /// Where our own handler is, see `on_child`.
     @c_symbol("core_on_child") fn sys_on_child() -> std.ffi.CFn<fn(i32)>;
@@ -265,10 +278,23 @@ fn seen_of(st: std.sys.CStat, code: i32) -> Seen {
     }
 }
 
-/// With `flags` 0 links are followed, with `NO_FOLLOW` the link itself is meant.
-fn look(dir: i32, name: [u8], flags: i32) -> Seen needs { Sys, std.os.Libc } {
+/// All the system says about a name, and why it says nothing, or 0. With `flags` 0 links are followed, with `NO_FOLLOW`
+/// the link itself is meant.
+fn ask(dir: i32, name: [u8], flags: i32) -> (std.sys.CStat, i32) needs { Sys, std.os.Libc } {
     let st = std.sys.zero_stat()
     let code: i32 = try { Sys.sys_stat(dir, c_text(name).view_of(), mut st, flags)? } catch { std.os.Errno { code } => code }
+    (st, code)
+}
+
+/// Asks about the file behind a link, and about the link itself if it leads nowhere. As `stat -L` and `ls` do on macOS.
+fn ask_through(name: [u8], through: bool) -> (std.sys.CStat, i32) needs { Sys, std.os.Libc } {
+    let first = ask(HERE, name, if through { 0 } else { NO_FOLLOW })
+    if through && first.1 != 0 { ask(HERE, name, NO_FOLLOW) } else { first }
+}
+
+/// What the tools that change files need of `ask`.
+fn look(dir: i32, name: [u8], flags: i32) -> Seen needs { Sys, std.os.Libc } {
+    let (st, code) = ask(dir, name, flags)
     seen_of(st, code)
 }
 
@@ -380,6 +406,14 @@ pub fn run_more(words: [std.bytes.Bytes]) -> Option<u8> needs { Sys, std.os.Libc
             "env" => env(mut c, rest)?
             "nice" => nice(mut c, rest)?
             "timeout" => timeout(mut c, rest)?
+            "which" => which(mut c, rest)?
+            "xargs" => xargs(mut c, rest)?
+            "cmp" => cmp(mut c, rest)?
+            "cksum" => cksum(mut c, rest)?
+            "od" => od(mut c, rest)?
+            "stat" => stat(mut c, rest)?
+            "ls" => ls(mut c, rest)?
+            "df" => df(mut c, rest)?
             _ => return .None
         }
         flush(mut c)?

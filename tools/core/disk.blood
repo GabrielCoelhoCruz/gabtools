@@ -1,0 +1,239 @@
+/// `df`: how much space the disks have.
+namespace core
+
+/// A mounted disk. The counts are in pieces of `unit` bytes. `taken` is what isn't free, `used` this disk's own part of
+/// that where disks share their space.
+struct Disk { from: std.bytes.Bytes, on: std.bytes.Bytes, unit: u64, all: u64, taken: u64, used: u64, free: u64, files: u64, files_free: u64 }
+
+/// C's `struct statfs` on macOS: numbers, then the kind, the folder and the device as texts.
+const STATFS_SIZE: u64 = 2_168
+
+priv fn word(d: [u8], k: u64) -> u64 { std.bytes.load_u64_le(d, k * 8) }
+
+priv fn text_at(d: [u8], from: u64) -> std.bytes.Bytes { own(d[from..std.bytes.find_byte(d, from, from + 1_024, 0)]) }
+
+priv fn mac_disk(d: [u8]) -> Disk needs { Sys, std.os.Libc } {
+    let unit = std.num.max<u64>(word(d, 0) & 0xffff_ffff, 512)
+    let on = text_at(d, 88)
+    let (all, free) = (word(d, 1), word(d, 2))
+    let taken = if all > free { all - free } else { 0 }
+    let used = taken
+    if std.os.target() is .MacOs {
+        // Disks in one container share its free space. What each of them holds itself is a question of its own: 5 is the
+        // version of the request, 0x80800000 asks for the space in use, and the answer is behind four bytes of length.
+        let into = std.bytes.Bytes.zeroed(12)
+        if taken > 0 && (try Sys.sys_volume(c_text(on.view_of()).view_of(), [5u32, 0, 0x8080_0000, 0, 0, 0], mut into.slice_mut(0, 12), 0)) is .Ok(_) { used = std.bytes.load_u64_le(into.view_of(), 4) / unit }
+    }
+    Disk { from: text_at(d, 1_112), on, unit, all, taken, used, free: word(d, 3), files: word(d, 4), files_free: word(d, 5) }
+}
+
+/// `\040` and the like in `/proc/self/mountinfo` stand for blanks, line ends and backslashes.
+pub fn unescaped(text: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '\\' && i + 3 < text.len() {
+            out.push_byte((text[i + 1] - '0' & 3) << 6 | (text[i + 2] - '0' & 7) << 3 | (text[i + 3] - '0' & 7))
+            i += 4
+        } else {
+            out.push_byte(text[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// The device and the folder of every mount in a text like `/proc/self/mountinfo`. A mount hides an earlier one in the
+/// same folder.
+pub fn read_mounts(text: [u8]) -> Vec<(std.bytes.Bytes, std.bytes.Bytes)> {
+    let out: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let words: Vec<(u64, u64)> = []
+        while at < end {
+            let to = std.bytes.find_byte(text, at, end, ' ')
+            words.push((at, to))
+            at = to + 1
+        }
+        at = end + 1
+        // Any number of fields comes before the `-`, and the kind and the device after it.
+        let k: u64 = 6
+        while k < words.len() && !std.bytes.eq(text[words[k].0..words[k].1], "-") { k += 1 }
+        if k + 2 >= words.len() { continue }
+        let on = unescaped(text[words[4].0..words[4].1])
+        out.retain { m => !std.bytes.eq(m.1.view_of(), on.view_of()) }
+        out.push((unescaped(text[words[k + 2].0..words[k + 2].1]), move on))
+    }
+    out
+}
+
+/// The mount that a whole path without links lies on.
+pub fn mount_of(mounts: [(std.bytes.Bytes, std.bytes.Bytes)], path: [u8]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    for k in 0..mounts.len() {
+        let on = mounts[k].1.view_of()
+        let n = on.len()
+        if n < longest || path.len() < n || !std.bytes.eq(path[0..n], on) || (n > 1 && path.len() > n && path[n] != '/') { continue }
+        best = .Some(k)
+        longest = n
+    }
+    best
+}
+
+priv fn linux_mounts() -> Vec<(std.bytes.Bytes, std.bytes.Bytes)> needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let text = contents("/proc/self/mountinfo")?
+    defer lines.close(move text)
+    read_mounts(text.view_of())
+}
+
+priv fn linux_disk(path: [u8], m: (std.bytes.Bytes, std.bytes.Bytes)) -> Disk needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let d = std.bytes.Bytes.zeroed(256)
+    let _ = Sys.sys_statfs(c_text(path).view_of(), mut d.slice_mut(0, 256))?
+    let v = d.view_of()
+    // The size of the pieces that are counted, and where a disk doesn't say it, the one to read in.
+    let unit = if word(v, 9) > 0 { word(v, 9) } else { std.num.max<u64>(word(v, 1), 512) }
+    let (all, free) = (word(v, 2), word(v, 3))
+    let taken = if all > free { all - free } else { 0 }
+    Disk { from: m.0.clone(), on: m.1.clone(), unit, all, taken, used: taken, free: word(v, 4), files: word(v, 5), files_free: word(v, 6) }
+}
+
+/// All disks, as the system lists them.
+priv fn all_disks() -> Vec<Disk> needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let out: Vec<Disk> = []
+    if std.os.target() is .Linux {
+        let mounts = linux_mounts()?
+        let seen: Vec<u64> = []
+        for m in mounts {
+            let s = look(HERE, m.1.view_of(), 0)
+            // One that may not be looked at is left out, as are those that hold nothing, like /proc.
+            let disk: Option<Disk> = if s.code == 0 { try linux_disk(m.1.view_of(), m) } else { .None }
+            let .Some(d) = move disk else { continue }
+            if d.all == 0 { continue }
+            // A disk that is mounted twice counts once, at its shortest name.
+            let k: u64 = 0
+            while k < seen.len() && seen[k] != s.dev { k += 1 }
+            if k == seen.len() {
+                seen.push(s.dev)
+                out.push(move d)
+            } else if d.on.len() < out[k].on.len() { out[k] = move d }
+        }
+    }
+    if std.os.target() is .MacOs {
+        let room: u64 = 64
+        loop {
+            let b = std.bytes.Bytes.zeroed(room * STATFS_SIZE)
+            // 2: don't wait for disks behind a network.
+            let n = Sys.sys_mounts(mut b.slice_mut(0, room * STATFS_SIZE), (room * STATFS_SIZE).to_i32(), 2)?.to_u64()
+            if n == room {
+                room *= 2
+                continue
+            }
+            for k in 0..n { out.push(mac_disk(b.view_range(k * STATFS_SIZE, (k + 1) * STATFS_SIZE))) }
+            break
+        }
+    }
+    out
+}
+
+/// The disk that a file is on. The name of a device means the disk in it.
+priv fn disk_of(name: [u8]) -> Disk needs { Sys, std.os.Libc } fails { Refused, std.os.Errno } {
+    let (st, code) = ask(HERE, name, 0)
+    let kind = std.sys.stat_mode(st).to_u32() & 0xf000
+    if code != 0 || kind == 0x6000 || (kind == 0x2000 && !std.os.linux()) {
+        for d in all_disks()? { if std.bytes.eq(d.from.view_of(), name) { return d.clone() } }
+        if code != 0 { fail std.os.Errno { code } }
+        fail Refused { why: "not mounted" }
+    }
+    if std.os.target() is .Linux {
+        let path = real(name) ?? own(name)
+        let mounts = linux_mounts()?
+        let .Some(k) = mount_of(mounts, path.view_of()) else { fail Refused { why: "no mount is known for it" } }
+        return linux_disk(name, mounts[k])?
+    }
+    let b = std.bytes.Bytes.zeroed(STATFS_SIZE)
+    let _ = Sys.sys_statfs(c_text(name).view_of(), mut b.slice_mut(0, STATFS_SIZE))?
+    mac_disk(b.view_of())
+}
+
+/// `count` pieces of `unit` bytes in blocks of `size`.
+priv fn in_blocks(count: u64, unit: u64, size: u64) -> u64 { if unit < size { count / (size / unit) } else { count * (unit / size) } }
+
+/// The share in use, rounded up to whole percent.
+pub fn percent_used(used: u64, free: u64) -> u64 {
+    if used + free == 0 { return 100 }
+    let share = used.to_f64() / (used + free).to_f64() * 100.0
+    let n = share.to_u64()
+    if share > n.to_f64() { n + 1 } else { n }
+}
+
+fn df(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "hkP", "", [("human-readable", 'h'), ("portability", 'P')])?
+    // The last one of them says how sizes look. `-P` means whole blocks, and leaves the files out.
+    let people = last_of(g, "hkP") == 'h'
+    let size: u64 = if has(g, 'k') { 1_024 } else { 512 }
+    let short = has(g, 'P')
+    let disks: Vec<Disk> = []
+    if g.rest.is_empty() { disks = all_disks() catch { std.os.Errno { code } => fail Refused { why: "cannot list the disks: ${reason(code)}" } } }
+    for name in g.rest {
+        try { disks.push(disk_of(name.view_of())?) } catch {
+            std.os.Errno { code } => complain(mut c, name.view_of(), reason(code))
+            Refused { why } => complain(mut c, name.view_of(), why)
+        }
+    }
+    if disks.is_empty() { return }
+    let rows: Vec<[str; 5]> = []
+    let widths: [u64; 6] = [10, 0, 4, if people { 5 } else { 9 }, if people { 7 } else { 0 }, 5]
+    let head = if people { "   Size" } else if size == 1_024 { "1024-blocks" } else { "512-blocks" }
+    for d in disks {
+        let row: [str; 5] = if people { ["${human(d.all * d.unit, 1_024)}i", "${human(d.used * d.unit, 1_024)}i", "${human(d.free * d.unit, 1_024)}i", human(files_used(d), 1_000), human(d.files_free, 1_000)] } else {
+            [
+                "${in_blocks(d.all, d.unit, size)}", "${in_blocks(d.used, d.unit, size)}", "${in_blocks(d.free, d.unit, size)}", "${files_used(d)}", "${d.files_free}",
+            ]
+        }
+        widths[0] = std.num.max(widths[0], d.from.len())
+        for k in 0u64..5 { widths[k + 1] = std.num.max(widths[k + 1], row[k].len()) }
+        // As on macOS, the second column has room for all that is taken.
+        widths[2] = std.num.max(widths[2], std.text.decimal_len(in_blocks(d.taken, d.unit, size)))
+        rows.push(move row)
+    }
+    widths[1] = std.num.max(widths[1], head.len())
+    widths[4] = std.num.max(widths[4], 7)
+    if people { for k in 1u64..4 { widths[k] = 7 } }
+    put_wide(mut c.out, "Filesystem", widths[0], false)
+    for (k, title) in [(1u64, head), (2u64, "Used"), (3u64, if people { "Avail" } else { "Available" })] {
+        c.out.push_byte(' ')
+        put_wide(mut c.out, title, widths[k], true)
+    }
+    c.out.push_str(" Capacity")
+    if !short {
+        c.out.push_byte(' ')
+        put_wide(mut c.out, "iused", widths[4] - 2, true)
+        c.out.push_byte(' ')
+        put_wide(mut c.out, "ifree", widths[5], true)
+        c.out.push_str(" %iused")
+    }
+    c.out.push_str("  Mounted on\n")
+    for i in 0..disks.len() {
+        let d = disks[i]
+        put_wide(mut c.out, d.from.view_of(), widths[0], false)
+        for k in 0u64..3 {
+            c.out.push_byte(' ')
+            put_wide(mut c.out, rows[i][k], widths[k + 1], true)
+        }
+        put_wide(mut c.out, "${percent_used(d.used, d.free)}%", 7, true)
+        if short { c.out.push_str(" ") } else {
+            for k in 3u64..5 {
+                c.out.push_byte(' ')
+                put_wide(mut c.out, rows[i][k], widths[k + 1], true)
+            }
+            if d.files == 0 { c.out.push_str("     -") } else { put_wide(mut c.out, "${(files_used(d).to_f64() / d.files.to_f64() * 100.0 + 0.5).to_u64()}%", 6, true) }
+        }
+        c.out.push_str("   ")
+        c.out.push_bytes(d.on.view_of())
+        c.out.push_byte('\n')
+    }
+}
+
+priv fn files_used(d: Disk) -> u64 { if d.files > d.files_free { d.files - d.files_free } else { 0 } }

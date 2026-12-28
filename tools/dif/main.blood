@@ -7,6 +7,8 @@ pub struct Args {
     short: bool,
     @cli.Command(short: "U", help: "Unchanged lines around a change", default: "3")
     around: u64,
+    @cli.Command(help: "Write unchanged empty lines without the blank in front")
+    suppress_blank_empty: bool,
     @cli.Command(positional: true, help: "OLD NEW")
     paths: Vec<str>,
 }
@@ -16,9 +18,20 @@ pub fn count(old: [u8], new: [u8]) -> str {
     "+${s.added} -${s.deleted}\n"
 }
 
+/// A unified diff whose unchanged empty lines are quite empty, so that no line ends with a blank of its own.
+pub fn without_blanks(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let rows = diff.patch_rows(d)
+    while rows.next() is .Some(row) {
+        let raw = row.raw().slice(d)
+        out.push_bytes(if row is .Context { .. } && std.bytes.eq(raw, " \n") { raw[1..2] } else { raw })
+    }
+    out
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("dif", "dif 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("dif", "dif 0.2.0", std.os.args())?
         if args.paths.len() != 2 {
             std.sys.Stdio.eprintln("dif: name two files")
             return 2
@@ -31,7 +44,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             let (old, new) = (old_text.view_of(), new_text.view_of())
             if std.bytes.eq(old, new) { return 0 }
             if args.short { std.sys.Stdio.write_out(count(old, new))? } else {
-                let _ = std.sys.Stdio.write_out_or_broken_pipe(diff.format_unified(old, new, args.paths[0], args.paths[1], args.around).view_of())?
+                let text = diff.format_unified(old, new, args.paths[0], args.paths[1], args.around)
+                if args.suppress_blank_empty { text = without_blanks(text.view_of()) }
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(text.view_of())?
             }
         }
         1

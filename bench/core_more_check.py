@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Calls of `core`'s other commands beside the macOS tools: output, status and the files left behind have to be equal.
 
-core_more_check.py [CALLS] [SEED]. Everything happens in a temporary folder. Where core refuses on purpose, it has to
+core_more_check.py [CALLS] [SEED]. PART=0/4 to PART=3/4 share one run among four processes. Everything happens in a temporary folder. Where core refuses on purpose, it has to
 fail and leave every file as it was; the system's tool isn't run then. On Linux only what both systems share is compared.
 """
 import os, random, shutil, stat, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-CORE = os.environ.get('CORE') or str(Path(__file__).resolve().parent.parent/'bin/core')
+CORE = str(Path(os.environ.get('CORE') or Path(__file__).resolve().parent.parent/'bin/core').resolve())  # the calls run in other folders
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 700
 r = random.Random(int(sys.argv[2]) if len(sys.argv) > 2 else 1)
 MAC = sys.platform == 'darwin'
+PART, PARTS_IN_ALL = map(int, os.environ.get('PART', '0/1').split('/'))
 T = Path(tempfile.mkdtemp(prefix='core-more-')).resolve()
 ENV = {'PATH': os.environ['PATH'], 'LC_ALL': 'C', 'TZ': 'America/Sao_Paulo', 'HOME': str(T/'home'), 'TMPDIR': str(T/'tmp')}
 (T/'home').mkdir(); (T/'tmp').mkdir()
@@ -72,6 +73,19 @@ def refused(a, files=True, env=None):
         p = go([CORE, *[w.replace('@', str(x)) for w in a]], b'', x, {**ENV, **(env or {})})
         return a, ['refused'], p.returncode not in (0, 101) and tree(x) == before and p.stderr != b'', p, p, {}
     jobs.append(job)
+
+
+def end():
+    """Cleans up, says what was found, and leaves."""
+    for d in [T, *(p for p in T.rglob('*') if p.is_dir() and not p.is_symlink())]: os.chmod(d, 0o700)
+    shutil.rmtree(T)
+    total = sum(n for n, _ in count.values())
+    print(f'{total} checks, {len(bad)} different', count)
+    only = os.environ.get('ONLY')
+    for b in [b for b in bad if not only or b[0] == only][:int(os.environ.get('SHOW', 12))]:
+        if len(b) == 6 and hasattr(b[3], 'stdout'): print('\n', b[1], b[2] if b[2] != b[1] else '', '\n  core  ', b[3].returncode, b[3].stdout[:160], b[3].stderr[:160], '\n  usual ', b[4].returncode, b[4].stdout[:160], b[4].stderr[:160], '\n  files ', str(b[5])[:500])
+        else: print('\n', str(b)[:900])
+    sys.exit(bool(bad))
 
 
 nr, jobs = 0, []
@@ -170,10 +184,154 @@ if MAC:
     for m in ['-w', '-rw', '+w', 'a-w', '=rx', 'u+x,g-w']: same(['mkdir', '-m', m, 'fresh'], files=True)
 for home in ['d', 'd/', 'd/sub', 'ld', 'd/sub/deep']: refused(['rm', '-rf', 'a', 'd'], env={'HOME': home})
 
-with ThreadPoolExecutor(6) as ex:
-    for a, b, ok, p, q, diff in ex.map(lambda j: j(), jobs): note(a[0], ok, a, b, p, q, diff)
+# realpath -s and -m, which macOS doesn't have: against Python, which knows both ways.
+P = scene(T/'paths'); (P/'d/sub/round').symlink_to('round'); (P/'far').symlink_to('nowhere/at/all'); (P/'out').symlink_to('/tmp')
+def paths(o, want, q):
+    """`want` is the path that has to come, or nothing where core has to fail."""
+    jobs.append(lambda: (['realpath', *o, q], [want], (p := go([CORE, 'realpath', *o, q], b'', P)).stdout.decode() == (want + '\n' if want else '') and (p.returncode == 0) == bool(want), p, p, {}))
+here = os.getcwd(); os.chdir(P)
+PARTS = ['a', 'd', 'sub', 'x', 'ld', 'l', 'far', 'out', '.', '..', '', 'missing', 'sp ace', 'none', 'dead']
+for _ in range(N):
+    q = r.choice(['', '', '/', str(P) + '/']) + '/'.join(r.choice(PARTS) for _ in range(r.randrange(1, 7))) or '.'
+    flat = '/' + os.path.abspath(q).lstrip('/')
+    paths([r.choice(['-ms', '-sm'])], flat, q); paths(['-m'], os.path.realpath(q), q)
+    paths(['-s'], flat if os.path.lexists(q) and os.path.lexists(flat) else '', q)
+os.chdir(here)
+for o, q in [('-m', 'd/sub/round'), ('-m', ''), ('-ms', ''), ('-s', ''), ('-s', 'missing')]: note('realpath', (p := go([CORE, 'realpath', o, q], b'', P)).returncode == 1 and p.stderr, o, q, p); note('realpath', (p := go([CORE, 'realpath', '-q', o, q], b'', P)).returncode == 1 and not p.stdout + p.stderr, '-q', o, q, p)
 
-# One at a time from here.
+# which: PATH as people set it, and as they don't.
+W = scene(T/'which'); (W/'bin').mkdir()
+for f, m in [('bin/tool', 0o755), ('bin/shut', 0o644), ('d/tool', 0o755), ('tool', 0o711)]: (W/f).write_text('#!/bin/sh\n'); os.chmod(W/f, m)
+(W/'bin/dir').mkdir(); (W/'bin/lost').symlink_to('nowhere'); (W/'bin/link').symlink_to('tool')
+WHICH = '/usr/bin/which'
+def beside(a, cwd, env=ENV, data=b'', b=None, err=False):
+    """One call in a folder that nothing changes."""
+    b = b or [next((x for x in ('/usr/bin/' + a[0], '/bin/' + a[0]) if os.path.exists(x)), a[0]), *a[1:]]
+    jobs.append(lambda: (a, b, (p := go([CORE, *a], data, cwd, env)).stdout == (q := go(b, data, cwd, env)).stdout and p.returncode == q.returncode and (not err or bool(p.stderr) == bool(q.stderr)), p, q, {}))
+if MAC or os.path.exists(WHICH):
+    for path in ['bin:d', 'd:bin', 'bin:bin/', ':bin', 'bin:', 'bin::d', '/usr/bin:/bin', str(W/'bin'), 'missing:bin', 'bin/tool', '/', '']:
+        for a in [['tool'], ['-a', 'tool'], ['tool', 'nope', 'link'], ['shut'], ['dir'], ['lost'], ['sh', 'ls'], ['-a', 'sh', 'tool'], ['./tool'], ['bin/tool'], ['bin/shut'], ['bin'], ['/bin/sh'], ['-s', 'tool'], ['-s', 'nope'], ['--', 'tool'], ['']]:
+            if MAC or '-s' not in a and '' not in a and path: beside(['which', *a], W, {**ENV, 'PATH': path})
+    if MAC: beside(['which', 'ls'], W, {k: v for k, v in ENV.items() if k != 'PATH'})
+
+# cmp: equal, different early and late, one longer than the other.
+K = T/'cmp'; K.mkdir()
+for i in range(max(N // 8, 20)):
+    n = r.choice([0, 1, 7, 8, 9, 100, 5000, 262_143, 262_144, 262_145, 600_000]); x = bytearray(r.choice(b'ab\n\0\xff') for _ in range(min(n, 5000))) * (n // 5000 + 1); x = x[:n]; y = bytearray(x)
+    for _ in range(r.choice([0, 1, 1, 2, 9])):
+        if y: y[r.randrange(len(y))] = r.randrange(256)
+    k = r.randrange(5)
+    if k == 0: y += b'more'
+    elif k == 1: y = y[:r.randrange(len(y) + 1)]
+    (K/f'{i}a').write_bytes(x); (K/f'{i}b').write_bytes(y); o = r.choice([[], [], ['-l'], ['-s']])
+    a = ['cmp', *o, *r.choice([[f'{i}a', f'{i}b'], [f'{i}b', f'{i}a']])]
+    if MAC: beside(a, K, err=True); beside(['cmp', *o, '-', f'{i}b'], K, data=bytes(x), err=True)
+    else: note('cmp', go([CORE, 'cmp', '-s', *a[-2:]], b'', K).returncode == go(['cmp', '-s', *a[-2:]], b'', K).returncode, a)  # GNU's says "byte" for "char".
+for a in [['0a', 'missing'], ['missing', '0a'], ['-s', '0a', 'missing'], ['0a', '.'], ['0a', '0a'], ['/dev/null', '/dev/null'], *([['-', '-'], ['0a']] if MAC else []), ['-s', '-l', '0a', '0b']]: beside(['cmp', *a], K, err=True)
+
+# cksum: sizes around the pieces it is cut into.
+for n in [0, 1, 3, 7, 8, 9, 15, 16, 17, 255, 256, 4096, 65_535, 65_537, 262_143, 262_144, 262_145, 1_000_003, 9_000_001]:
+    (K/f'sum{n}').write_bytes(r.randbytes(n)); beside(['cksum', f'sum{n}'], K); beside(['cksum'], K, data=(K/f'sum{n}').read_bytes()[:200_000])
+beside(['cksum', 'sum0', 'missing', 'sum9'], K); beside(['cksum', '.'], K)
+
+# od: every type and place. GNU's lines look different.
+if MAC:
+    D = T/'od'; D.mkdir(); (D/'all').write_bytes(bytes(range(256))); (D/'zero').write_bytes(b'\0' * 100); (D/'even').write_bytes(b'\0' * 96); (D/'three').write_bytes(b'xyz'); (D/'none').write_bytes(b''); (D/'text').write_bytes(text(3000))
+    (D/'rows').write_bytes(b''.join(r.choice([b'a' * 16, b'b' * 16, bytes(16)]) for _ in range(9000)) + b'a' * 5)
+    for _ in range(N):
+        o = [x for f, v in [('-A', 'doxn'), ('-j', ['1', '3', '16', '0x20', '020', '99', '100']), ('-N', ['1', '15', '16', '17', '48', '64', '70'])] if r.random() < .4 for w in [r.choice(v)] for x in r.choice([(f, w), (f + w,)])]
+        o += r.choice([[], ['-v']]) + r.choice([[], ['-b'], ['-c'], ['-x'], ['-o'], *[['-t', t] for t in ['x1', 'x2', 'x4', 'o1', 'o2', 'o4', 'c', 'a', 'x', 'o']], ['-tx1'], ['-An', '-tx1']])
+        w = r.choice([['all'], ['zero'], ['even'], ['three'], ['none'], ['text'], ['rows'], ['three', 'zero'], ['three', 'missing', 'all']])
+        past = [int(x, 0) if x != '020' else 16 for f, x in zip(o, o[1:]) if f == '-j'] + [int(x[2:], 0) if x != '-j020' else 16 for x in o if x.startswith('-j') and x != '-j']
+        if past and past[0] > sum((D/x).stat().st_size for x in w if x != 'missing'): continue  # macOS doesn't always notice; core does, see below.
+        beside(['od', *o, *w], D)
+    for t in ['x1', 'c', 'a', 'o2']: beside(['od', '-t', t], D, data=text())
+else:
+    for _ in range(N // 4):
+        d = r.randbytes(r.randrange(1, 300)); n = r.choice(['1', '2', '4']); p, q = go([CORE, 'od', '-An', '-v', '-tx' + n], d, T), go(['od', '-An', '-v', '-tx' + n], d, T); note('od', p.stdout.split() == q.stdout.split(), n, d)
+p = subprocess.run([CORE, 'od', '-N', '4', '-An', '-tx1', '/dev/zero'], capture_output=True, timeout=20); note('od', p.stdout.split() == [b'00'] * 4, 'an endless file', p)
+
+# ls. Sums, columns and signs are those of macOS, so on Linux only names and their order are compared.
+L = scene(T/'ls'); (L/'d/.q').touch(); (L/'B').touch(); (L/'é').touch(); (L/'new\nline').touch(); os.mkfifo(L/'pipe'); (L/'none/deep/er').mkdir(parents=True); os.chmod(L/'big', 0o6755); os.chmod(L/'none', 0o1777); os.chmod(L/'empty', 0o7000)
+for i, f in enumerate(['b', 'B', 'big', 'sp ace', 'full', 'e']): os.utime(L/f, (0, [1_200_000_000, 1_200_000_000, 1_700_000_000, time.time() - 183 * 86_400, time.time() + 90_000, time.time() - 181 * 86_400][i]))
+for n in [999, 1000, 1023, 1024, 10_188, 10_189, 99_999, 1_022_976, 1_048_575, 10_480_000]: f = L/'full'/f'n{n}'; f.touch(); os.truncate(f, n)
+if MAC: subprocess.run(['chmod', '+a', 'everyone allow read', 'a'], cwd=L)
+WHERE = [[], [], ['.'], ['d'], ['d/'], ['d', 'a', 'e'], ['b', 'a'], ['ld'], ['ld/'], ['l'], ['dead'], ['full'], ['none', 'missing', 'a'], ['missing'], ['pipe', 'big', 'd/sub'], ['none/deep/er'], ['full', 'e'], ['--', 'a']]
+for _ in range(N):
+    o = [x for x in 'aAFRrtSd1' + ('lh' if MAC else '') if r.random() < (.3 if x not in 'd1' else .1)]; r.shuffle(o); w = r.choice(WHERE)
+    if not MAC and '1' not in o: o.append('1')
+    if 'missing' in w and {'t', 'S', 'r'} & {*o}: continue  # a missing name confuses the order of macOS
+    if 'R' in o: w = [x.rstrip('/') for x in w]  # macOS would say d//sub
+    if not MAC and ('F' in o or 'missing' in w or ('R' in o and len(w) <= 1) or ('a' in o and 'A' in o)): continue  # GNU's -F follows links, status is 2, -R prints a top header for one dir, and -a/-A last wins.
+    beside(['ls', *r.choice([['-' + x for x in o], ['-' + ''.join(o)] if o else []]), *w], L)
+if MAC:
+    for a in [['-l', '/etc/hosts', '/dev/null', '/bin/ls'], ['-lh', '/etc/hosts', '/dev/null'], ['-l', '/usr/bin'], ['-la', '/'], ['-lh', '/usr/lib'], ['-ld', '/private/tmp', '/usr/bin/sudo'], ['-lR', '/usr/share/man/man7'], ['-RF', '/usr/share/zoneinfo']]: beside(['ls', *a], L)
+    if os.geteuid(): (L/'shut').mkdir(mode=0); beside(['ls', 'shut'], L); beside(['ls', '-lR'], L); beside(['ls', '-R', 'shut', 'a'], L)
+
+# stat: each field with each way to print it. GNU's -c is compared where that tool is.
+if MAC:
+    for f in [L/'a', L/'l', L/'d', L/'big', L/'empty', '/dev/disk0', L/'none']:
+        f = str(f); beside(['stat', f], L); beside(['stat', '-L', f], L)
+        if not f.endswith(('big', 'empty', 'none')): beside(['stat', '-x', f], L)  # macOS writes 4755 as 44755 there
+        for what in ['d', 'Hd', 'Ld', 'i', 'p', 'Hp', 'Mp', 'Lp', 'Sp', 'SHp', 'SMp', 'SLp', 'l', 'u', 'Su', 'g', 'Sg', 'r', 'Hr', 'Lr', 'a', 'm', 'c', 'B', 'Sa', 'Sm', 'Sc', 'SB', 'Fm', 'z', 'b', 'k', 'f', 'N', 'SN', 'Y', 'SY', 'T', 'HT', 'LT', 'Oz', 'Xz', 'Dz', 'Uz', 'Xm', 'Om', 'Op', 'Xp', 'Dp']:
+            shapes = ['', '-20', '20', '020', '.3', '12.5', '#', '#20', '-', '0', '+', ' ', '+12', '-#14.9', '.0', '.12', '#.3']
+            beside(['stat', '-f', '|'.join('%' + x + what for x in (shapes if what[0] not in 'SF' and what not in ('N', 'Y', 'T', 'HT', 'LT') else [x for x in shapes if '#' not in x and '0' != x[:1]])), f], L)
+    for a in [['-n', 'a', 'b'], ['-f', '%Sm', '-t', '%Y-%m-%dT%H:%M', 'a', 'b'], ['-f', '%@ %N%n%t%%', 'a', 'b', 'missing', 'd'], ['-L', 'dead', 'l'], ['missing'], ['-Lf', '%N %HT', 'ld', 'dead'], ['-f', '', 'a'], ['-f', 'plain é', 'a']]: beside(['stat', *a], L)
+GSTAT = shutil.which('gstat') or (None if MAC else 'stat')
+if GSTAT:
+    for f in ['a', 'l', 'd', 'big', 'empty', 'pipe', '/dev/null']:
+        for o in ([], ['-L']): beside(['stat', *o, '-c', '%n|%s|%b|%B|%o|%a|%A|%f|%h|%i|%u|%g|%U|%G|%d|%D|%t|%T|%F|%X|%Y|%Z|%x|%y|%z|%%' + ('' if f == '/dev/null' else '|%w|%W'), f], L, b=[GSTAT, *o, '-c', '%n|%s|%b|%B|%o|%a|%A|%f|%h|%i|%u|%g|%U|%G|%d|%D|%t|%T|%F|%X|%Y|%Z|%x|%y|%z|%%' + ('' if f == '/dev/null' else '|%w|%W'), f])
+for f in ['a', 'l', 'd', 'big', 'pipe', 'empty']:  # and Python knows most of it everywhere
+    s = os.lstat(L/f); p = go([CORE, 'stat', '-c', '%n|%s|%b|%o|%a|%A|%f|%h|%i|%u|%g|%d|%D|%X|%Y|%Z|%y', f], b'', L)
+    day = subprocess.run([sys.executable, '-c', f'import time; print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime({s.st_mtime_ns // 10**9})) + ".{s.st_mtime_ns % 10**9:09d}" + time.strftime(" %z", time.localtime({s.st_mtime_ns // 10**9})))'], env=ENV, capture_output=True, text=True).stdout.strip()
+    note('stat', p.stdout.decode().rstrip('\n') == '|'.join(map(str, [f, s.st_size, s.st_blocks, s.st_blksize, '%o' % (s.st_mode & 0o7777), stat.filemode(s.st_mode), '%x' % s.st_mode, s.st_nlink, s.st_ino, s.st_uid, s.st_gid, s.st_dev, '%x' % s.st_dev, int(s.st_atime_ns // 10**9), s.st_mtime_ns // 10**9, s.st_ctime_ns // 10**9, day])), f, p, day)
+
+# xargs: the same words, in the same batches, and the same end. GNU's has other numbers for failures, and runs a command without words.
+X = scene(T/'xargs'); SHOW = ['sh', '-c', 'printf "%s:" "$#"; printf "<%s>" "$@"; echo', 'x']
+for _ in range(N):
+    d = ' '.join(r.choice(['a', 'b c', '"q  r"', "'s t'", '\\ ', '\\"x', '""', 'é', '-n', '\n', '\n\n', '\t', '  ', "it\\'s", '{}', 'x"y z"w']) for _ in range(r.choice([0, 1, 4, 30]))).encode() + r.choice([b'', b'\n', b' ', b' "open', b'\\'])
+    if d.endswith(b'""'): d += b'\n'  # macOS loses an empty word at the very end
+    k = r.randrange(4)
+    if not MAC and (not d.strip() or d.endswith((b'open', b'\\'))): continue
+    if k == 0: beside(['xargs', *r.choice([[], ['-r'], ['-n', '1'], ['-n3'], ['-rn2']]), *SHOW], X, data=d)
+    elif k == 1: beside(['xargs', '-0', *r.choice([[], ['-n1'], ['-r', '-n', '2']]), *SHOW], X, data=b'\0'.join(r.choice([b'a', b'b  c', b'\n', b'"', b'\\', b"'x"]) for _ in range(r.choice([1, 3, 20]))) + r.choice([b'', b'\0']))
+    elif k == 2: beside(['xargs', *r.choice([['-I{}'], ['-I', '%']]), *SHOW, r.choice(['{}', '-{}-', '%', '{}{}', 'no']), '{} %'], X, data=b'\n'.join(r.choice([b'a', b'b c', b'  lead', b'', b'"q r"', b'x\\ y']) for _ in range(r.choice([1, 5]))) + b'\n')
+    else: beside(['xargs', *r.choice([[], ['-n1']]), *r.choice([['true'], ['false'], ['sh', '-c', 'exit 3'], ['sh', '-c', 'echo $0; exit 255'], ['sh', '-c', 'echo $0; kill -9 $$'], ['missing-command'], ['/'], ['sh', '-c', 'cat; echo $0'], []])], X, data=b'1 2 3') if MAC else None
+if MAC: beside(['xargs', 'sh', '-c', 'echo $#'], X, data=' '.join(map(str, range(12_345))).encode())
+beside(['xargs', '-n', '400', 'echo'], X, data=(b'w' * 90 + b' ') * 3000)
+# What the new ones don't know, they refuse.
+for a in [['realpath', '-e', 'a'], ['realpath', '--relative-to=.', 'a'], ['which'], ['which', '-x', 'ls'], ['cmp', 'a'], ['cmp', '-b', 'a', 'b'], ['cmp', '-n', '1', 'a', 'b'], ['cmp', 'a', 'b', '1'], ['cksum', '-o', '1', 'a'], ['cksum', '-a', 'sha256', 'a'], ['od', '-t', 'f4', 'a'], ['od', '-t', 'x1', '-c', 'a'], ['od', '-t', 'x1z', 'a'], ['od', '-A', 'q', 'a'], ['od', '-N', '0', 'a'], ['od', '-N', '070', 'a'], ['od', '-N', '1k', 'a'], ['od', '-j', '99', 'a'], ['od', '-w8', 'a'],
+          ['stat'], ['stat', '-s', 'a'], ['stat', '-f', '%Q', 'a'], ['stat', '-f', '%', 'a'], ['stat', '-f', '%Sz', 'a'], ['stat', '-f', '%Sf', 'a'], ['stat', '-c', '%N', 'a'], ['stat', '-c', '%5s', 'a'], ['stat', '-c', '%', 'a'], ['stat', '-c', '%n', '-f', '%N', 'a'], ['stat', '-c', '%n', '-t', '%Y', 'a'], ['stat', '--printf', '%n', 'a'], ['ls', '-C'], ['ls', '-i'], ['ls', '-n'], ['ls', '--color'], ['ls', '-u'],
+          ['xargs', '-L', '1', 'rm'], ['xargs', '-t', 'rm'], ['xargs', '-d', ',', 'rm'], ['xargs', '-n', '0', 'rm'], ['xargs', '-n', 'x', 'rm'], ['xargs', '-I', '', 'rm'], ['xargs', '-I{}', '-n1', 'rm', '{}'], ['xargs', '-I{}', '{}'], ['xargs', '-P', '-1', 'rm'], ['df', '-i'], ['df', '-T', 'apfs'], ['df', '--total']]: refused(a)
+
+with ThreadPoolExecutor(6) as ex:
+    for a, b, ok, p, q, diff in ex.map(lambda j: j(), jobs[PART::PARTS_IN_ALL]): note(a[0], ok, a, b, p, q, diff)
+
+if PART: end()
+# One at a time from here, and all in the first part.
+for n in ['4', '0']: p = go([CORE, 'xargs', '-P', n, '-n1', 'sh', '-c', 'sleep 0.$0; echo $0'], b'4 3 2 1 ' * 3, X); note('xargs', sorted(p.stdout.split()) == sorted(b'4 3 2 1 '.split() * 3) and p.returncode == 0, '-P', n, p)
+p = go([CORE, 'xargs', '-I{}', *SHOW, '{}'], b'a  b\n' + b'l' * 9000 + b'\n', X); note('xargs', p.stdout == b'1:<a  b>\n1:<' + b'l' * 9000 + b'>\n', '-I keeps blanks and long lines, unlike the one of macOS', p)
+p = go([CORE, 'xargs', '-0', 'echo'], b'x' * 2_000_000, X); note('xargs', p.returncode == 1 and p.stdout == b'' and p.stderr, 'a word that is too long', p)
+p = subprocess.run(['bash', '-c', 'trap "" CHLD; echo 1 | exec "$0" xargs false', CORE], timeout=20); note('xargs', p.returncode == 1, 'started with SIGCHLD ignored', p)
+
+# df: free space moves while both look, so numbers may differ a little, but neither the columns nor the names.
+def near(a, b):
+    x, y = a.split(b'\n'), b.split(b'\n')
+    def close(u, v):
+        if u == v: return True
+        i, j = (float(w.strip(b'%GMKTikm')) if w[:1].isdigit() else -1 for w in (u, v)); return min(i, j) >= 0 and (abs(i - j) <= max(i, j) * .02 or abs(i - j) <= 1)
+    return len(x) == len(y) and all(len(p.split()) == len(q.split()) and all(map(close, p.split(), q.split())) and abs(len(p) - len(q)) <= 2 for p, q in zip(x, y))
+if MAC:
+    for a in [[], ['-h'], ['-k'], ['-P'], ['-Pk'], ['-hP'], ['-Ph'], ['-hk'], ['-kh'], ['/'], ['-h', '/', '/dev'], ['.', '/tmp'], ['-P', '/dev'], ['/dev'], ['missing', '/'], ['missing'], ['/dev/null'], ['-k', '/System/Volumes/VM']]:
+        for _try in range(5):
+            p, q = go([CORE, 'df', *a], b'', T), go(['/bin/df', *a], b'', T)
+            if near(p.stdout, q.stdout): break
+        note('df', near(p.stdout, q.stdout) and p.returncode == q.returncode, a, p, q)
+    p, q = go([CORE, 'df', '-k', '/dev'], b'', T), go(['/bin/df', '-k', '/dev'], b'', T); note('df', p.stdout == q.stdout, 'a disk that holds still', p, q)
+else:
+    p, q = go([CORE, 'df', '-k', '/', '/dev'], b'', T), go(['df', '-k', '/', '/dev'], b'', T); f = lambda o: [(w[0], w[1], w[-1]) for w in (l.split() for l in o.decode().split('\n')[1:-1])]; note('df', f(p.stdout) == f(q.stdout), p, q)
+    p = go([CORE, 'df'], b'', T); note('df', p.returncode == 0 and any(l.endswith(b' /') for l in p.stdout.split(b'\n')), p)
+
 x = scene(T/'names')
 odd = os.fsencode(x) + b'/\xff\xfe'
 if not MAC: open(odd, 'w').close(); note('rm', go([CORE, 'rm', odd], b'', x).returncode == 0 and not os.path.exists(odd), 'a name that is no UTF-8')
@@ -237,14 +395,4 @@ t = time.time(); go([CORE, 'sleep', '0.2', '0.1s'], b'', T); note('sleep', .3 <=
 # A reader that leaves early ends a long pipe.
 p = subprocess.run(f"yes | '{CORE}' tr y n | head -1; yes | '{CORE}' tee '{T}/yes' | head -1", shell=True, capture_output=True, timeout=20); note('tr', p.stdout == b'n\ny\n', p)
 p = subprocess.run(f"'{CORE}' env yes | head -1", shell=True, capture_output=True, timeout=20); note('env', p.stdout == b'y\n' and p.stderr == b'', 'the command lost SIGPIPE', p)
-
-for d in [T, *(p for p in T.rglob('*') if p.is_dir() and not p.is_symlink())]: os.chmod(d, 0o700)
-shutil.rmtree(T)
-total = sum(n for n, _ in count.values())
-print(f'{total} checks, {len(bad)} different', count)
-only = os.environ.get('ONLY')
-if only: bad = [b for b in bad if b[0] == only]
-for b in bad[:int(os.environ.get('SHOW', 12))]:
-    if len(b) == 6 and hasattr(b[3], 'stdout'): print('\n', b[1], b[2] if b[2] != b[1] else '', '\n  core  ', b[3].returncode, b[3].stdout[:160], b[3].stderr[:160], '\n  usual ', b[4].returncode, b[4].stdout[:160], b[4].stderr[:160], '\n  files ', str(b[5])[:500])
-    else: print('\n', str(b)[:900])
-sys.exit(bool(bad))
+end()

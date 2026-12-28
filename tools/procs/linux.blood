@@ -55,9 +55,11 @@ pub fn read_stat(d: [u8]) -> Option<Process> {
     for b in d[0..open] { if b >= '0' && b <= '9' { pid = pid * 10 + (b - '0').to_u64() } }
     let ticks: u64 = 0
     let pages: u64 = 0
+    let parent: u64 = 0
     let n: u64 = 0
     for i in shut + 2..d.len() {
         if d[i] >= '0' && d[i] <= '9' { if n < 1_000_000_000_000_000_000 { n = n * 10 + (d[i] - '0').to_u64() } } else if d[i] == ' ' {
+            if field == 4 { parent = n }
             if field == 14 || field == 15 { ticks += n }
             if field == 24 {
                 pages = n
@@ -70,7 +72,7 @@ pub fn read_stat(d: [u8]) -> Option<Process> {
     if field < 24 { return .None }
     let name = std.text.from_utf8_lossy(d[open + 1..shut])
     // Linux tells times in hundredths of a second.
-    .Some(Process { pid, path: name.clone(), name: move name, memory: pages * 4_096, cpu_ns: ticks * 10_000_000 })
+    .Some(Process { pid, parent, comm: name.clone(), path: name.clone(), name: move name, memory: pages * 4_096, cpu_ns: ticks * 10_000_000 })
 }
 
 /// The program behind a process. Others' links can't be read, but the words they were started with can.
@@ -104,21 +106,38 @@ priv fn read_process(pid: u64) -> Option<Process> needs { Files } {
     .Some(named(move p))
 }
 
-/// The command line of a process, or nothing for a thread of the kernel.
-fn linux_command(pid: u64) -> str needs { Files } {
+/// The words of each of these processes, or none for a thread of the kernel.
+fn linux_commands(pids: Vec<u64>) -> Vec<Vec<str>> needs { Files } {
     let room: u64 = 262_144
     let buf = std.bytes.Bytes.zeroed(room)
-    let n = start_of("/proc/${pid}/cmdline", mut buf.slice_mut(0, room))
-    // A program that gave itself a title leaves zeros behind it.
-    while n > 0 && buf.view_of()[n - 1] == 0 { n -= 1 }
-    let words: Vec<str> = []
-    let at: u64 = 0
-    while at < n {
-        let end = std.bytes.find_byte(buf.view_of(), at, n, 0)
-        words.push(std.text.from_utf8_lossy(buf.view_range(at, end)))
-        at = end + 1
+    let out: Vec<Vec<str>> = []
+    for pid in pids {
+        let n = start_of("/proc/${pid}/cmdline", mut buf.slice_mut(0, room))
+        // A program that gave itself a title leaves zeros behind it.
+        while n > 0 && buf.view_of()[n - 1] == 0 { n -= 1 }
+        let words: Vec<str> = []
+        let at: u64 = 0
+        while at < n {
+            let end = std.bytes.find_byte(buf.view_of(), at, n, 0)
+            words.push(std.text.from_utf8_lossy(buf.view_range(at, end)))
+            at = end + 1
+        }
+        out.push(move words)
     }
-    one_line(words)
+    out
+}
+
+/// Everything that led to a process being started, the nearest first.
+fn linux_above(pid: u64) -> Vec<u64> needs { Files } {
+    let out: Vec<u64> = []
+    let at = pid
+    while at > 0 && !out.contains(at) {
+        if at != pid { out.push(at) }
+        let buf: [u8; 1024] = [0; 1024]
+        let n = start_of("/proc/${at}/stat", mut buf)
+        at = if read_stat(buf[0..n]) is .Some(p) { p.parent } else { 0 }
+    }
+    out
 }
 
 /// Pieces of a list for the workers; a single one if it is short.

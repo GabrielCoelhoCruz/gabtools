@@ -3,7 +3,7 @@ namespace procs
 test "a process whose name has brackets and blanks" {
     let d = "4711 (a) (b c) S 1 4711 4711 0 -1 4194304 59 0 1 0 250 50 7 7 20 0 1 0 410704928 2916352 353 18446744073709551615 9 9\n"
     let .Some(p) = read_stat(d) else { fail NotFound {} }
-    assert p.pid == 4_711 && p.name == "a) (b c" && p.memory == 353 * 4_096 && p.cpu_ns == 3_000_000_000
+    assert p.pid == 4_711 && p.parent == 1 && p.name == "a) (b c" && p.memory == 353 * 4_096 && p.cpu_ns == 3_000_000_000
     for bad in ["", "1 (x", "1 (x) S 1 2", ") 1 ("] { assert read_stat(bad) is .None }
 }
 

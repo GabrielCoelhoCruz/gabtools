@@ -1,0 +1,111 @@
+namespace patch
+
+priv fn why(d: str) -> str { try { "${read_sections(d)?.len()} fine" } catch { Refused { why, .. } => why.clone() } }
+
+/// Applies a patch in memory to a file that is there, or to none, and tells the new text, "-" for no file, or the refusal.
+priv fn done(d: str, reverse: bool, files: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    try {
+        for (name, text) in files {
+            if name.contains("/") { std.sys.Fs.make_dir_all(std.path.parent(name)?)? }
+            std.sys.write_text(name, text)?
+        }
+        let out = ""
+        for c in plan(read_sections(d)?, Way { reverse })? { out.push("${c.path}=${if c.text is .Some(t) { t.to_str()? } else { "-" }};") }
+        out
+    } catch {
+        Refused { why, status } => "${status} ${why}",
+        std.sys.IoError { path, .. } => "cannot read ${path}",
+        NotFound { .. } => "no folder",
+        std.Malformed { .. } => "no text",
+    }
+}
+
+const EDIT: str = "--- f\n+++ f\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n"
+
+test "a change goes in and comes back out" {
+    provide { std.sys.MemFs } {
+        assert done(EDIT, false, [("f", "a\nb\nc\n")]) == "f=a\nx\nc\n;"
+        assert done(EDIT, true, [("f", "a\nx\nc\n")]) == "f=a\nb\nc\n;"
+    }
+}
+
+test "a line that is different or somewhere else changes nothing" {
+    provide { std.sys.MemFs } {
+        for text in ["a\nB\nc\n", "0\na\nb\nc\n", "a\nb", ""] { assert done(EDIT, false, [("f", text.clone())]).starts_with("1 line ") }
+        assert done(EDIT, false, [("f", "a\nB\nc\n")]) == "1 line 5 of the patch doesn't fit f. Nothing was changed"
+    }
+}
+
+test "a last line without its end" {
+    let d = "--- f\n+++ f\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n"
+    provide { std.sys.MemFs } {
+        assert done(d, false, [("f", "a")]) == "f=a\n;"
+        assert done(d, true, [("f", "a\n")]) == "f=a;"
+        assert done(d, false, [("f", "a\n")]).starts_with("1 ")
+    }
+}
+
+test "files that come and go" {
+    let new = "diff --git a/d/n b/d/n\nnew file mode 100755\nindex 0000000..7898192\n--- /dev/null\n+++ b/d/n\n@@ -0,0 +1 @@\n+a\n"
+    provide { std.sys.MemFs } {
+        assert done(new, false, []) == "d/n=a\n;"
+        assert done(new, false, [("d/n", "")]).ends_with("is there already")
+        assert done(new, true, [("d/n", "a\n")]) == "d/n=-;"
+        assert done(new, true, [("d/n", "a\nb\n")]).starts_with("1 ")
+        assert done("--- gone\t1970-01-01 01:00:00.000000000 +0100\n+++ gone\t2026-01-01 00:00:00 +0000\n@@ -0,0 +1 @@\n+a\n", false, []) == "gone=a\n;"
+        assert done("diff --git a/e b/e\nnew file mode 100644\nindex 0000000..e69de29\n", false, []) == "e=;"
+    }
+}
+
+test "several patches in a row on one file, there and back" {
+    let two = "--- f\n+++ f\n@@ -1 +1 @@\n-a\n+b\n--- f\n+++ f\n@@ -1 +1 @@\n-b\n+c\n"
+    provide { std.sys.MemFs } {
+        assert done(two, false, [("f", "a\n")]) == "f=c\n;"
+        assert done(two, true, [("f", "c\n")]) == "f=a\n;"
+    }
+}
+
+test "names outside this folder are refused" {
+    provide { std.sys.MemFs } {
+        for name in ["/etc/x", "../x", "a/../../x", ".git/config", "a/.GIT/hooks/x", "a/", "\"a\\000b\""] { assert done("--- ${name}\n+++ ${name}\n@@ -1 +1 @@\n-a\n+b\n", false, []).contains("no name for a file") }
+    }
+}
+
+test "what isn't known is refused, not skipped" {
+    let git = "diff --git a/f b/f\n"
+    for (d, part) in [
+        ("", "no unified diff"),
+        ("1c1\n< a\n---\n> b\n", "no unified diff"),
+        ("*** f\n--- f\n***************\n*** 1 ****\n", "+++ line has to follow"),
+        ("${git}index 1..2 100644\nGIT binary patch\nliteral 1\n", "binary"),
+        ("${git}index 1..2\nBinary files a/f and b/f differ\n", "binary"),
+        ("Binary files f and g differ\n${EDIT}", "binary"),
+        ("diff --git a/f b/g\nsimilarity index 100%\nrename from f\nrename to g\n", "renames"),
+        ("${git}new file mode 120000\n", "symbolic links"),
+        ("${git}index 1..2 160000\n", "submodules"),
+        ("${git}old mode 100644\nnew mode 100600\n", "unknown file mode"),
+        ("diff --cc f\nindex 1,2..3\n--- a/f\n+++ b/f\n@@@ -1,1 -1,1 +1,1 @@@\n", "merge"),
+        ("--- f\n+++ f\n@@ -1 @@\n-a\n", "broken hunk header"),
+        ("--- f\n+++ f\n", "nothing to do"),
+        ("--- f\n", "ends after"),
+        ("+++ f\n", "without a ---"),
+        ("@@ -1 +1 @@\n-a\n+b\n", "without the names"),
+        ("${EDIT}+more\n", "not as long"),
+        ("--- f\r\n+++ f\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n", "Windows"),
+        ("--- \"f\n+++ f\n", "broken name"),
+    ] { assert why(d).contains(part) }
+    assert why("From 1234\nSubject: x\n\n---\n f | 2 +-\n\n${EDIT}-- \n2.50.0\n\n") == "1 fine"
+}
+
+test "a hunk that is cut off" {
+    provide { std.sys.MemFs } {
+        for d in ["--- f\n+++ f\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n", "--- f\n+++ f\n@@ -1 +1 @@\n-a\n+b"] { assert done(d, false, [("f", "a\nb\nc\n")]).contains("broken hunk") }
+    }
+}
+
+test "names in quotes, and folders cut from the front" {
+    let (name, end) = unquote("\"a\\tb\\303\\251\\\"\\\\\" x", 1)?
+    assert name == "a\tbé\"\\" && end == 18
+    assert stripped("a/b/c", 1) == .Some("b/c") && stripped("a//b", 1) == .Some("b") && stripped("/a/b", 1) == .Some("a/b") && stripped("a", 0) == .Some("a")
+    assert stripped("a", 1) is .None && stripped("a/b", 2) is .None
+}
