@@ -18,7 +18,7 @@ pub struct Args {
     time: u64,
     @cli.Command(short: "n", help: "Last lines shown of FILE or of the command's output", default: "10")
     lines: u64,
-    @cli.Command(positional: true, help: "PATTERN FILE, FILE or :PORT")
+    @cli.Command(positional: true, help: "PATTERN FILE, FILE (until it has text in it) or :PORT")
     words: Vec<str>,
 }
 
@@ -376,6 +376,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             }
             std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(LOOK_EVERY, limit - waited).to_i64() })
         }
+        // Whoever writes a file may only have begun, so an empty one doesn't count. Said here, since `touch` makes one too.
+        if status != 0 && goal is .File { path } && state_of(path)? is .Some(_) { said = "${said}: ${path} is there, but empty. To wait for that: waitfor -c 'test -e ${path}'" }
         let tail: str = match goal {
             .Text { path } => end_of(path, args.lines)?
             .File { path } => if (if state_of(path)? is .Some(s) { s.kind is .File } else { false }) { end_of(path, args.lines)? } else { "" }

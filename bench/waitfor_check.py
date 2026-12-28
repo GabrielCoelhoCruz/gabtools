@@ -93,6 +93,9 @@ def a_command_that_hangs():
 def an_empty_file_isnt_there_yet():
     f = T/'l'; f.write_text(''); later(1, lambda: f.write_text('x')); c, o, t = run(f); return c == 0 and near(t, 1), c, o, t
 @case
+def a_file_that_stays_empty():
+    f = T/'l2'; f.write_text(''); c, o, t = run(f, '-t', 1); g = run(T/'l3', '-t', 1); return c == 124 and 'is there, but empty' in o and 'empty' not in g[1], c, o, t, g
+@case
 def a_folder():
     c, o, t = run(T); return c == 0 and t < 1, c, o, t
 @case
