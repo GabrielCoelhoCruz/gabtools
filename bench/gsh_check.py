@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Scripts in `gsh` beside bash: output, status and files have to be equal, or gsh has to refuse before it runs anything."""
-import atexit, os, random, re, shutil, subprocess, sys, tempfile
+import atexit, os, random, re, shlex, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 GSH = str(Path(__file__).resolve().parent.parent/'bin/gsh'); BASH = shutil.which('bash')
@@ -496,6 +496,39 @@ OPTIND=1; while getopts "ab:" o -ab x -b y z; do echo $o $OPTARG $OPTIND; done; 
 
 set -e; ! (exit 3); echo a; if ! (exit 2); then echo b; fi; while ! true; do :; done; { (exit 5); } || echo c; f() { (exit 6); echo x; }; f && echo d; x=$( (exit 7); echo y); echo $x; f; echo no
 '''
+# Input from a pipe that others read as well: whatever the shell doesn't use has to be there for the next one, and nobody
+# may get what somebody else got.
+SHARED = r'''
+printf 'a\nb\nc\n' | "$SELF" -c 'read x; head -n 1; read y; echo "$x|$y"'; seq 9 | "$SELF" -c 'read x; sh -c "read y; echo \$y"; read z; echo $x $z; (read q; echo $q); w=$(read v; echo $v); echo $w; cat'
+
+seq 9 | { "$SELF" -c 'read x; echo $x'; "$SELF" -c 'read x; read y; echo $x$y'; cat; }; seq 9 | { "$SELF" -c 'while read x; do [ $x = 4 ] && exit 3; done'; echo $?; cat; }; seq 9 | { "$SELF" -c 'while read x; do [ $x = 4 ] && break; done; read y; echo $x $y'; cat; }
+
+seq 9 | "$SELF" -c 'while read x; do cat; echo "[$x]"; done'; seq 9 | "$SELF" -c 'while read x; do sh -c "read y; echo \$y"; done; echo $x'; seq 9 | "$SELF" -c 'while read x; do y=$(head -c 2); echo "$x[$y]"; done'; seq 9 | "$SELF" -c 'while read x; do while read y; do [ $y = 5 ] && break; done; echo $x $y; done'
+
+seq 2000 | "$SELF" -c 'n=0; while read x; do n=$((n+1)); [ $n = 700 ] && break; done; echo $n $x; read y; echo $y; cat | wc -l | tr -d " "'; seq 9 | "$SELF" -c 'f() { while read x; do if [ $x = 3 ]; then return 5; fi; done; }; f; echo $? $x; cat'
+
+seq 5 | "$SELF" -c 'while read x; do s=$s$x; done; read y; echo "$? [$s] [$y]"; cat'; seq 5 | { "$SELF" -c 'while read x; do s=$s$x; done; echo $s'; cat; echo end; }; seq 30000 | "$SELF" -c 'n=0; while read x; do n=$((n+1)); case $x in *9) m=$((m+1));; esac; done; echo $n $m $x'
+
+printf '1\n2\n3x\n4\n5\n' | { "$SELF" -c 'n=0; while read x; do n=$((n+x)); done; echo $n' 2>/dev/null; echo $?; cat; }; printf '1\n0\n3\n4\n' | { "$SELF" -c 'n=0; while read x; do n=$((6/x)); done; echo $n' 2>/dev/null; echo $?; cat; }
+
+seq 5 | { "$SELF" -c 'set -u; while read x; do y=$nope; done' 2>/dev/null; echo $?; cat; }; seq 5 | { "$SELF" -c 'set -e; while read x; do [ $x != 2 ]; done'; echo $?; cat; }; seq 5 | { "$SELF" -c 'readonly n=1; while read x; do n=2; done' 2>/dev/null; echo $?; cat; }; seq 5 | { "$SELF" -c 'n=1x; while read x; do n=$((n+1)); done' 2>/dev/null; echo $?; cat; }
+
+seq 5 | { "$SELF" -c 'while read x && [ $x -lt 3 ]; do n=$x; done; echo $n'; cat; }; seq 5 | { "$SELF" -c 'until read x; do :; done; echo $x'; cat; }; seq 5 | { "$SELF" -c 'while ! read x; do :; done; echo $x'; cat; }; seq 5 | { "$SELF" -c 'while read x < /etc/hosts; do break; done; echo done'; cat; }; seq 5 | { "$SELF" -c 'read() { return 1; }; while read x; do :; done; echo own'; cat; }
+
+seq 5 | { "$SELF" -c 'trap "exit 4" USR1; while read x; do n=$x; done; echo $n'; cat; }; seq 5 | "$SELF" -c 'trap "read z; echo last \$z" EXIT; while read x; do [ $x = 2 ] && break; done; echo $x'; seq 5 | "$SELF" -c 'while read x; do n=$x; done & wait; cat; echo $n'; seq 5 | "$SELF" -c 'x=$(while read a; do b=$b$a; done; echo $b); echo $x; cat'
+
+printf 'a b\\\nc d\n  e\\ f  g \n\n*\n\0z\0\nlast' > in; for l in 'read a b' 'read -r a b' 'IFS= read -r a' 'IFS=b read a b' 'read -a l' 'read' 'read -r a || [ -n "$a" ]' 'read a || [[ -n $a ]]'; do cat in | "$SELF" -c 'while '"$l"'; do s="$s<$a|$b|$REPLY|${l[0]}>"; done; echo "$s[$a]"'; done
+
+seq 20000 | tr -d '\n' > long; { cat long; echo; cat long; } | "$SELF" -c 'while read -r a || [ -n "$a" ]; do n="$n ${#a}"; done; echo $n'; { echo a; sleep 0.2; echo b; sleep 0.2; printf c; } | "$SELF" -c 'while read x || [ -n "$x" ]; do s=$s$x; done; echo $s'
+
+printf 'k 1\nj 2\nk 3\n' | "$SELF" -c 'while read k v; do l+=("$k$v"); [ "$k" = k ] && n=$((n+1)) || continue; [[ $v == [23] ]] && last=$v; done; echo "${l[@]}" $n $last'; printf '%s\n' a.c b.h '' 'x y' | "$SELF" -c 'while read -r f; do if [[ $f == *.c ]]; then c=${f%.c}; elif [ -z "$f" ]; then e=1; else o="$o$f,"; fi; done; echo "$c $e $o"'
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do s="$s$a"; done; echo "$s"' > w; seq 20000 | sh -c 'exec 3<&0; for i in 1 2 3 4; do "$SELF" w <&3 >o$i & done; wait'; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do s="$s$a"; done; echo "$s"' > w; seq 40000 | sh -c 'exec 3<&0; "$SELF" w <&3 >o1 & cat <&3 >o2 & "$SELF" w <&3 >o3 & wait'; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*
+
+printf '%s\n' 'while read -r a || [ -n "$a" ]; do s="$s$a"; done; echo "$s"' > w; mkfifo p; seq 20000 > p & sh -c 'exec 3<p; "$SELF" w <&3 >o1 & "$SELF" -c "while read -r a || [ -n \"\$a\" ]; do echo \"\$a\"; done" <&3 >o2 & wait'; wait; cat o* | tr -d '\n' | fold -w 1 | sort | uniq -c; rm o*; rm p
+'''
 def split(block):
     out, cur = [], ''
     for l in block.strip('\n').split('\n'):
@@ -525,6 +558,26 @@ def fuzz(r):
     # No text ends in \\: as the end of a pattern, bash lets that match behind ? and never behind *, and gsh always.
     # A cut list such as ${l[@]:-1:2} means something else, and head may take more of a pipe than it shows.
     return 'cd /; s=a; t="b c"; u=; l=(p q r)\n'+'\n'.join(re.sub(r'\{l\[@\]:-', '{l[@]: -', r.choice(steps)()) for _ in range(14))+'\n'+show+'\n'
+def loop(r):
+    """A `while read` on a pipe with a random body, and what it leaves there for the next program."""
+    # Not in here, because gsh and bash differ: [[ 2x -gt 1 ]] and `read` into a readonly name, which end gsh, t[$x] without
+    # a key, which ends bash, and sums behind one with x=x, which fail in gsh. Under set -u, sums with x='3 b' end them differently.
+    v = lambda: r.choice('nmxys'); q = lambda: r.choice(['a', '3', '"$x"', '"$s"', '$y', '"b c"', '$n'])
+    sums = lambda: r.choice(['n+1', 'm+1', 'n+x', 'n*2-m', 'x', '$n+1', '${#x}+n', 'n/2', '7%m', 'x>2', 'n+=1', 'm++', 'y=n', '1<<m', 'm==3?1:2'])
+    test = lambda: r.choice([f'[ "${v()}" = {q()} ]', f'[ ${v()} -lt 5 ]', '[ -n "$y" ]', '[ -z $s ]', f'[[ ${v()} == *[13]* ]]', '[[ ${#x} -gt 2 ]]', f'(({sums()}))', '[[ -z $y || $x < b ]]', f'[ $n = {r.randrange(6)} ]', 'false', '[ -e /etc/hosts ]'])
+    small = lambda: r.choice([f'{v()}=$(({sums()}))', f'{v()}=$(({sums()}))', 'n=$((n+1))', 'n=$((n+1))', 'm=$((m+1))', f'(({sums()}))', f's="$s{r.choice("abc")}$x"', 's+=$x', f'{v()}={q()}', 'l+=("$x")', 'l+=($x)', 't[k$x]=$n', 't[k$y]+=1', 'l[n]=$x', 'y=${x%?}', 'y=${#x}', ': "$x" $n', ':', 'continue']
+        + ([r.choice(['break', 'exit 3', 'echo "$x"', 'read s', 'y=$(head -c 1)', 'cat', 'y=$nope', 'x=$((x+1))', 'unset n', 'y=$z', 'break 2', 'sh -c "read a; echo \\$a"', ': > f', '(read y)', 'IFS=:'])]*6 if r.random() < .5 else []))
+    def step(d=0):
+        k = r.random()
+        if k < .5 or d > 1: return small()
+        if k < .7: return f'{test()} {r.choice(["&&", "||"])} {small()}'
+        if k < .9: return f'if {test()}; then {step(d+1)}; else {step(d+1)}; fi'
+        return f'case $x in {r.choice(["a*", "3", "*[0-9]"])}) {step(d+1)};; *) {step(d+1)};; esac'
+    text = ''.join(r.choice(['1', '2', '3', '4', '0', '12', 'a', '3 4', '3x', '08', '', ' 5 ', '*', '-1', 'k\\', 'm', 'é'])+'\n' for _ in range(r.randrange(1, 12)))+r.choice(['', '', 'end', '7'])
+    script = r.choice(['', '', '', 'set -u; ', 'set -e; ', 'trap : HUP; ', 'n=2x; ', 'readonly y=1; '])+'declare -A t; t[z]=1; l=(z); n=${n:-0}; m=1; s=; x=; '+('' if r.random() < .2 else 'y=${y:-}; ')
+    script += f'while {r.choice(["read x", "read x", "read -r x s", "IFS= read -r x", "read x || [ -n \"$x\" ]", "read x && [ \"$x\" != 4 ]", "read -a l"])}; do {"; ".join(step() for _ in range(r.randrange(1, 4)))}; done; echo "$? $n|$m|$s|$x|$y|${{l[@]}}|${{#t[@]}}"'
+    if 'set -u' in script: text, script = re.sub(r'\\| ', '', text), script.replace('b c', 'bc')
+    return f'printf %s {shlex.quote(text)} | {{ "$SELF" -c {shlex.quote(script)} 2>/dev/null; echo "rc $?"; cat; }}\n'
 def go(shell, script, home):
     d = tempfile.mkdtemp(dir=home); cwd = os.path.join(d, 'w'); os.mkdir(cwd)
     f = Path(d, 'script'); f.write_text(script); start = ['-c', script] if len(script) < 100_000 else [str(f)]
@@ -536,7 +589,7 @@ if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'
 version = subprocess.run([BASH, '--version'], capture_output=True, text=True).stdout.split('\n')[0]; five = 'version 3' not in version
 paragraphs = lambda block: [p.replace('\n~~\n', '\n\n')+'\n' for p in block.strip('\n').split('\n\n')]
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else random.randrange(10**6); r = random.Random(seed); print('seed', seed)
-jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+LARGE+[fuzz(r) for _ in range(400)] if five else [])
+jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)] if five else [])
 def one(s): return s, go(BASH, s, home), go(GSH, s, home)
 with ThreadPoolExecutor(6) as ex: res = list(ex.map(one, jobs)); ref = list(ex.map(lambda s: (s, go(GSH, s, home)), [l for l in REFUSE.split('\n') if l]+LARGE_REFUSED))
 strip = lambda f: {k: (v if v is None or b'No such' not in v and b'no such' not in v else b'?') for k, v in f.items()}

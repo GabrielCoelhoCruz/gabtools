@@ -7,23 +7,32 @@ pub fn matches(pattern: [u8], name: [u8]) -> bool {
     let star: Option<(u64, u64)> = .None
     loop {
         if p < pattern.len() && pattern[p] == '*' {
-            star = .Some((p + 1, n))
             p += 1
+            // Behind the last star, plain text has to be the name's end.
+            if is_literal(pattern[p..pattern.len()]) { return std.bytes.ends_with(name[n..name.len()], pattern[p..pattern.len()]) }
+            star = .Some((p, n))
             continue
         }
         if n == name.len() { return p == pattern.len() }
-        let next: Option<(u64, u64)> = if p < pattern.len() { one_matches(pattern, p, name, n) } else { .None }
-        if next is .Some((a, b)) {
-            p = a
-            n = b
-            continue
+        if p < pattern.len() {
+            if is_plain(pattern[p]) {
+                if pattern[p] == name[n] {
+                    p += 1
+                    n += 1
+                    continue
+                }
+            } else if one_matches(pattern, p, name, n) is .Some((a, b)) {
+                p = a
+                n = b
+                continue
+            }
         }
-        // The last star takes one byte more.
+        // The last star takes one byte more, or all up to the next place where its piece can start.
         let .Some((a, b)) = star else { return false }
         if b >= name.len() { return false }
-        star = .Some((a, b + 1))
+        n = if is_plain(pattern[a]) { std.bytes.find_byte(name, b + 1, name.len(), pattern[a]) } else { b + 1 }
+        star = .Some((a, n))
         p = a
-        n = b + 1
     }
 }
 
@@ -177,9 +186,13 @@ priv fn starts_char(d: [u8], i: u64) -> bool { i >= d.len() || d[i] < 128 || d[i
 
 /// Whether a pattern is a text that stands for itself, without even a \.
 priv fn is_literal(pattern: [u8]) -> bool {
-    for c in pattern { if c == '*' || c == '?' || c == '[' || c == '\\' { return false } }
+    for c in pattern { if !is_plain(c) { return false } }
     true
 }
+
+/// Whether a byte of a pattern stands for itself.
+@inline
+priv fn is_plain(c: u8) -> bool { c != '*' && c != '?' && c != '[' && c != '\\' }
 
 /// The last place of a text in another, or none.
 priv fn find_last(d: [u8], needle: [u8]) -> Option<u64> {

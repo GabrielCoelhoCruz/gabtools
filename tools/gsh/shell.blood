@@ -80,7 +80,7 @@ struct Job { pid: i32, code: i32 }
 struct Trap { signal: i32, action: str }
 
 pub struct Shell {
-    names: Map<str, bool>
+    names: Map<str, u64>
     /// By the number of the name.
     vars: Vec<Var>
     /// The text of all scripts so far, and where its functions are.
@@ -126,6 +126,8 @@ pub struct Shell {
     /// How many copies of itself the shell has made.
     forks: u64
     ahead: Ahead
+    /// The input of a loop that reads all of it, or -1. See `drains`.
+    drain: i32
     here: Ahead
     /// The numbers of the expansions in the sums that are being worked out.
     atoms: Vec<i64>
@@ -177,7 +179,14 @@ priv fn new_var() -> Var { Var { kind: .Unset, exported: false, fixed: false, le
 
 /// Every name has a variable, used or not.
 @inline
-priv fn fit(mut sh: Shell) { while sh.vars.len() < sh.names.len() { sh.vars.push(new_var()) } }
+priv fn fit(mut sh: Shell) { if sh.vars.len() < sh.names.len() { fit_now(mut sh) } }
+
+priv fn fit_now(mut sh: Shell) {
+    let more = sh.names.len() - sh.vars.len()
+    // Many at once come from the first reading of a script.
+    if more > 64 { sh.vars.reserve(more) }
+    for _i in 0..more { sh.vars.push(new_var()) }
+}
 
 /// The number of a name that only exists now.
 priv fn slot_now(mut sh: Shell, name: str) -> u64 {
@@ -437,29 +446,42 @@ priv fn put_spot(mut sh: Shell, slot: u64, spot: Spot, move text: str, add: bool
     }
 }
 
-/// The keys of a table in the order bash has them, which is that of its 1024 or more chains by hash, newest first.
-priv fn table_keys(t: Map<str, str>) -> Vec<str> {
+/// The places of a table's keys in the order bash has them, which is that of its 1024 or more chains by hash, newest first.
+priv fn table_order(keys: [str]) -> Vec<u32> {
     let chains: u64 = 1024
-    let order: Vec<(u64, str)> = []
-    for k in t.keys_view() {
+    let hashes: Vec<u32> = Vec.with_capacity(keys.len())
+    let order: Vec<u32> = Vec.with_capacity(keys.len())
+    for k in keys {
         if order.len() >= chains * 2 {
             // It grows to four times as many, walking the old ones.
-            order = chained(order, chains)
+            order = chained(order, hashes, chains)
             chains *= 4
         }
-        order.push((hash_of(k), k.clone()))
+        order.push(order.len().to_u32())
+        hashes.push(hash_of(k).to_u32())
     }
-    let out: Vec<str> = []
-    for (_h, k) in chained(order, chains) { out.push(k.clone()) }
-    out
+    chained(order, hashes, chains)
 }
 
-priv fn chained(order: Vec<(u64, str)>, chains: u64) -> Vec<(u64, str)> {
-    let rows: Vec<(u64, u64)> = []
-    for i in 0..order.len() { rows.push((order[i].0 % chains, order.len() - i)) }
-    rows.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
-    let out: Vec<(u64, str)> = []
-    for (_c, back) in rows { out.push(order[order.len() - back].clone()) }
+/// A walk along the chains that keys make if they come in this order.
+priv fn chained(order: Vec<u32>, hashes: Vec<u32>, chains: u64) -> Vec<u32> {
+    // Places in `order` plus one, so that 0 ends a chain.
+    let newest: Vec<u32> = Vec.with_capacity(chains)
+    for _c in 0..chains { newest.push(0) }
+    let older: Vec<u32> = Vec.with_capacity(order.len())
+    for i in 0..order.len() {
+        let c = hashes[order[i].to_u64()].to_u64() % chains
+        older.push(newest[c])
+        newest[c] = i.to_u32() + 1
+    }
+    let out: Vec<u32> = Vec.with_capacity(order.len())
+    for first in newest {
+        let at = first.to_u64()
+        while at > 0 {
+            out.push(order[at - 1])
+            at = older[at - 1].to_u64()
+        }
+    }
     out
 }
 
@@ -474,7 +496,12 @@ priv fn elements(sh: Shell, slot: u64, keys: bool) -> Vec<str> {
     let out: Vec<str> = []
     match sh.vars[slot].kind {
         .List => for c in sh.vars[slot].items.cells { if c.at >= 0 { out.push(if keys { "${c.at}" } else { c.text.clone() }) } }
-        .Table => for k in table_keys(sh.vars[slot].table[0]) { out.push(if keys { k.clone() } else { sh.vars[slot].table[0].get_cloned_str(k) ?? "" }) }
+        .Table => {
+            let all = sh.vars[slot].table[0].keys_view()
+            let from = if keys { all } else { sh.vars[slot].table[0].values_view() }
+            out.reserve(all.len())
+            for i in table_order(all) { out.push(from[i.to_u64()].clone()) }
+        }
         .Unset => ()
         _ => out.push(if keys { "0" } else { read_slot(sh, slot) ?? "" })
     }

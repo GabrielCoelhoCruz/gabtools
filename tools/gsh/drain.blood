@@ -1,0 +1,204 @@
+// `while read` on a pipe that others may read from as well. What follows a line belongs to whoever reads next, so the shell
+// has to take one byte at a time, as bash does. Only a loop that takes all there is can read more at once: nothing is left
+// for anybody else then, whoever gets which part. This finds out whether a loop is of that kind. It is if
+//   - it ends when `read` finds the end of the input and in no other way: no `break`, no error that ends the script;
+//   - nothing in it can be noticed from outside or waits for anything: no output, no files, no other programs.
+// So it only changes variables. Whatever isn't known to be harmless makes the shell read byte by byte.
+namespace gsh
+
+/// What a loop does with variables, by their numbers.
+struct Uses {
+    /// Those `read` sets.
+    read: Vec<u64>
+    /// Those that get a text, which may be no number.
+    texts: Vec<u64>
+    /// Those that have to hold a number, or else a sum ends the script.
+    numbers: Vec<u64>
+}
+
+/// How deep the commands of such a loop may be inside of each other.
+const SHALLOW: u64 = 32
+
+/// Whether `while cond; do body; done` reads all of its input and can't be told from one that reads it byte by byte.
+@inline(never)
+priv fn drains(sh: Shell, cond: Vec<Item>, body: Vec<Item>) -> bool {
+    // A trap runs between two commands, and too many lists inside of each other end the shell.
+    if sh.guarded || sh.nest + SHALLOW * 2 > DEEPEST { return false }
+    let u = Uses { read: [], texts: [], numbers: [] }
+    if !only_reads(sh, cond[0], mut u) { return false }
+    // What stands behind || only runs once `read` has found the end.
+    for i in 1..cond.len() { if cond[i].link != .Or || !calm(sh, cond[i], true, mut u, 1) { return false } }
+    if !calm_list(sh, body, false, mut u, 1) { return false }
+    for slot in u.numbers {
+        if u.texts.contains(slot) || u.read.contains(slot) { return false }
+        let kind = sh.vars[slot].kind
+        if !(kind == .Unset || kind == .Number || (kind == .Text && plain_number(sh.vars[slot].text) is .Some(_))) { return false }
+    }
+    true
+}
+
+/// `read` with or without values in front of it, such as `IFS= read -r line`.
+priv fn only_reads(sh: Shell, i: Item, mut u: Uses) -> bool {
+    if i.link != .Always || i.not || i.behind || i.stages.len() != 1 || !i.stages[0].redirects.is_empty() { return false }
+    let .Simple { sets, words, head, .. } = i.stages[0].body else { return false }
+    let .Known { slot, builtin: .Some(b) } = head else { return false }
+    if b != .Read || sh.vars[slot].function > 0 { return false }
+    for s in sets {
+        if sh.vars[s.slot].fixed || s.add || !s.sub.is_empty() { return false }
+        if !(s.value is .Number { .. } || (s.value is .One { word } && word is .Text { .. })) { return false }
+    }
+    let named = false
+    for w in words[1..] {
+        let .Text { text, plain: true, .. } = w else { return false }
+        if !named && text.starts_with("-") { continue }
+        named = true
+        // A name that nothing else uses may have no number yet.
+        if sh.names.index_of_str_opt(text) is .Some(to) {
+            if !can_set(sh, to) { return false }
+            u.read.push(to)
+        }
+    }
+    named || can_set(sh, REPLY)
+}
+
+/// Whether a variable can get a value without a complaint and without changing how words are read.
+priv fn can_set(sh: Shell, slot: u64) -> bool { slot > OPTIND && !sh.vars[slot].fixed }
+
+/// Whether a variable can be read. `set -u` ends the script if it isn't set.
+priv fn can_see(sh: Shell, slot: u64, u: Uses) -> bool { !sh.strict || sh.vars[slot].kind != .Unset || u.read.contains(slot) }
+
+/// `looked_at`: `set -e` leaves its status alone.
+priv fn calm_list(sh: Shell, list: Vec<Item>, looked_at: bool, mut u: Uses, depth: u64) -> bool {
+    if depth > SHALLOW { return false }
+    for i in 0..list.len() { if !calm(sh, list[i], looked_at || (i + 1 < list.len() && list[i + 1].link != .Always), mut u, depth) { return false } }
+    true
+}
+
+priv fn calm(sh: Shell, i: Item, looked_at: bool, mut u: Uses, depth: u64) -> bool {
+    if i.behind || i.stages.len() != 1 || !i.stages[0].redirects.is_empty() { return false }
+    let safe = looked_at || i.not || !sh.careful
+    match i.stages[0].body {
+        .Simple { sets, words, head, quick } => {
+            if words.is_empty() {
+                for s in sets { if !calm_set(sh, s, mut u) { return false } }
+                return true
+            }
+            let .Known { slot, builtin: .Some(b) } = head else { return false }
+            if !sets.is_empty() || sh.vars[slot].function > 0 { return false }
+            if b == .Continue { return words.len() == 1 }
+            if b == .Bracket { return safe && calm_test(sh, words, quick, mut u) }
+            if b != .Colon && b != .True && !(b == .False && safe) { return false }
+            for w in words[1..] { if !calm_word(sh, w, true, mut u) { return false } }
+            true
+        }
+        .If { arms, other } => {
+            for arm in arms { if !calm_list(sh, arm.0, true, mut u, depth + 1) || !calm_list(sh, arm.1, looked_at, mut u, depth + 1) { return false } }
+            calm_list(sh, other, looked_at, mut u, depth + 1)
+        }
+        .Case { of, arms } => {
+            if !calm_word(sh, of, false, mut u) { return false }
+            for arm in arms {
+                for w in arm.patterns { if !calm_word(sh, w, false, mut u) { return false } }
+                if !calm_list(sh, arm.body, looked_at, mut u, depth + 1) { return false }
+            }
+            true
+        }
+        .Group { apart: false, body } => calm_list(sh, body, looked_at, mut u, depth + 1)
+        .Test { ask } => safe && calm_ask(sh, ask, mut u)
+        .Sum { sum } => safe && calm_sum(sh, sum, mut u)
+        _ => false
+    }
+}
+
+/// `apart`: the word is an argument, which must neither become several words nor look for files.
+priv fn calm_word(sh: Shell, w: Word, apart: bool, mut u: Uses) -> bool {
+    match w {
+        .Text { plain, .. } => plain || !apart
+        .Var { slot, quoted } => (quoted || !apart) && can_see(sh, slot, u)
+        .Parts { parts } => {
+            for part in parts { if !calm_part(sh, part, apart, mut u) { return false } }
+            true
+        }
+    }
+}
+
+priv fn calm_part(sh: Shell, part: Part, apart: bool, mut u: Uses) -> bool {
+    match part {
+        .Text { text, quoted } => quoted || !apart || !has_pattern(text)
+        .Var { slot, quoted } => (quoted || !apart) && can_see(sh, slot, u)
+        .Math { sum, quoted } => (quoted || !apart) && calm_sum(sh, sum, mut u)
+        .Param { of: .Slot { slot }, op, fixed, quoted, .. } => (quoted || !apart) && (op == .Count || !fixed.is_empty()) && can_see(sh, slot, u)
+        _ => false
+    }
+}
+
+priv fn calm_set(sh: Shell, s: Set, mut u: Uses) -> bool {
+    if !can_set(sh, s.slot) { return false }
+    match s.value {
+        .Number { .. } => if s.sub.is_empty() { return true }
+        .One { word } => {
+            if !calm_word(sh, word, false, mut u) { return false }
+            // This stays a number.
+            if s.sub.is_empty() && !s.add && word is .Parts { parts } && parts.len() == 1 && parts[0] is .Math { .. } { return true }
+        }
+        .Many { items } => {
+            if sh.vars[s.slot].kind == .Table { return false }
+            for e in items { if !e.sub.is_empty() || !calm_word(sh, e.word, true, mut u) { return false } }
+        }
+    }
+    u.texts.push(s.slot)
+    // The number of an element could be one there can't be. A table takes any key.
+    s.sub.is_empty() || (sh.vars[s.slot].kind == .Table && calm_word(sh, s.sub[0].key, false, mut u))
+}
+
+/// A number, or a variable that has one from the start and never gets anything else.
+priv fn calm_number(sh: Shell, w: Word, mut u: Uses) -> bool {
+    match w {
+        .Text { text, .. } => plain_number(text) is .Some(_)
+        .Var { slot, quoted } => {
+            u.numbers.push(slot)
+            (quoted || sh.usual) && sh.vars[slot].kind != .Unset
+        }
+        .Parts { parts } => if parts.len() == 1 && parts[0] is .Param { of: .Slot { slot }, op: .Count, quoted, .. } { (quoted || sh.usual) && can_see(sh, slot, u) } else { false }
+    }
+}
+
+/// `[ ]` with one or two words and a test that can't go wrong.
+priv fn calm_test(sh: Shell, words: Vec<Word>, quick: Vec<Quick>, mut u: Uses) -> bool {
+    let n = words.len()
+    if n < 4 || n > 5 || literal(words[n - 1]) != .Some("]") { return false }
+    let op = literal(words[n - 3]) ?? ""
+    if n == 4 { return (op == "-n" || op == "-z") && calm_word(sh, words[2], true, mut u) }
+    if op == "=" || op == "==" || op == "!=" { return calm_word(sh, words[1], true, mut u) && calm_word(sh, words[3], true, mut u) }
+    quick.len() > 0 && number_test(op) is .Some(_) && calm_number(sh, words[1], mut u) && calm_number(sh, words[3], mut u)
+}
+
+priv fn calm_ask(sh: Shell, a: Ask, mut u: Uses) -> bool {
+    match a {
+        .And { pair } => calm_ask(sh, pair[0], mut u) && calm_ask(sh, pair[1], mut u)
+        .Or { pair } => calm_ask(sh, pair[0], mut u) && calm_ask(sh, pair[1], mut u)
+        .Not { of } => calm_ask(sh, of[0], mut u)
+        .One { op, word } => (op == "-n" || op == "-z") && calm_word(sh, word, false, mut u)
+        .Two { left, op, right } => {
+            if number_test(op) is .Some(_) { return calm_number(sh, left, mut u) && calm_number(sh, right, mut u) }
+            (op == "=" || op == "!=" || op == "<" || op == ">") && calm_word(sh, left, false, mut u) && calm_word(sh, right, false, mut u)
+        }
+    }
+}
+
+/// A sum of numbers without anything that some numbers don't allow, such as dividing.
+priv fn calm_sum(sh: Shell, s: Sum, mut u: Uses) -> bool {
+    if s.pasted { return false }
+    for a in s.atoms { if !calm_number(sh, a.word, mut u) { return false } }
+    for x in s.nodes {
+        if x.what == .Item || risky(x.what) || (x.what == .Set && risky(x.how)) { return false }
+        if x.what == .Name {
+            u.numbers.push(x.n.to_u64())
+            if !can_see(sh, x.n.to_u64(), u) { return false }
+        }
+        if (x.what == .Set || x.what == .Step) && !can_set(sh, s.nodes[x.a].n.to_u64()) { return false }
+    }
+    true
+}
+
+priv fn risky(how: Do) -> bool { how == .Divide || how == .Rest || how == .Power }
