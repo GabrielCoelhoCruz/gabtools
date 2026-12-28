@@ -21,6 +21,9 @@ GROUPS = {
  'Zlib': {'pack a 36 MB log': ('shrink', 'pigz'), 'unpack it': ('shrink', 'pigz')},
  'Floats': {'statistics of a column': ('nums', 'mawk'), 'sort by number': ('core', 'GNU')},
  'Images': {'4000x3000 PNG to a small JPEG': ('img', 'vips')},
+ 'Small commands': {j: ('core', 'GNU') for j in ('uname', 'stat of one file', 'realpath', 'expr', 'od, 960 bytes', 'xargs, 30 times', 'ls -lR, 3,000 files', 'du, 3,000 files', 'cksum, 50 MB', 'b2sum, 50 MB', 'cmp, two equal files')},
+ 'System': {'who listens on a port': ('procs', 'ss'), 'find a program by its words': ('procs', 'pgrep'), 'memory in use': ('procs', 'free'), 'uptime and load': ('procs', 'uptime')},
+ 'Web': {j: ('fetch', 'curl') for j in ('small file over http', 'small file over https', '5 MB over http to a file', '50 MB over http to a file')},
  'Shell': {'shell: start': ('gsh', ''), 'shell: count to 300,000': ('gsh', ''), 'shell: read 20,000 lines': ('gsh', ''), 'shell: start 300 programs': ('gsh', ''), 'shell: 300 pipes': ('gsh', ''), 'shell: 3,000 $(echo)': ('gsh', ''), 'shell: start two programs': ('gsh', ''), 'shell: for over 30,000 words': ('gsh', ''), 'shell: for ((;;))': ('gsh', ''), 'shell: nested loops with break': ('gsh', ''), 'shell: build a 100 KB string': ('gsh', ''), 'shell: s+=text, 50,000 times': ('gsh', ''), 'shell: ${x#} ${x%}': ('gsh', ''), 'shell: ${x//a/b} ${x:1:3}': ('gsh', ''), 'shell: case with patterns': ('gsh', ''), 'shell: [[ == ]] and =~': ('gsh', ''), 'shell: primes below 3,000': ('gsh', ''), 'shell: arrays, 20,000': ('gsh', ''), 'shell: tables, 5,000 keys': ('gsh', ''), 'shell: function calls': ('gsh', ''), 'shell: fib 17': ('gsh', ''), 'shell: echo 30,000 lines': ('gsh', ''), 'shell: printf, four fields': ('gsh', ''), 'shell: $(/bin/true) 100 times': ('gsh', ''), 'shell: $(basename)': ('gsh', ''), 'shell: cat into while read': ('gsh', ''), 'shell: a script with 3,300 functions': ('gsh', ''), 'shell: a script with 20,000 commands': ('gsh', ''), 'shell: its own input from a pipe': ('gsh', '')},
 }
 FRONT = ['search a 36 MB file', 'find by name', 'replace with a pattern', 'awk: count by a field', 'one field of each record', 'SQLite: join', 'Markdown to HTML', 'sort words', 'search 40 small files', 'shell: count to 300,000']
@@ -29,7 +32,7 @@ NAMES = {'site': 'Blood repo', 'maria': 'Maria', 'bash': 'bash', 'dash': 'dash'}
 
 def ms(x): return f'{x/1000:.1f} s' if x >= 1000 else f'{x:.0f} ms' if x >= 100 else f'{x:.1f} ms' if x >= 1 else f'{x:.2f} ms'
 def mb(x): return f'{x/1e6:.1f} MB' if x >= 1e6 else f'{x/1e3:.0f} KB'
-def title(j): j = j.removeprefix('shell: '); return j if j.split()[0] in ('uniq', 'cat', 'sha256', 'awk:', 'for', 's+=text,', 'case', 'fib', 'echo', 'printf,') else j[0].upper()+j[1:]
+def title(j): j = j.removeprefix('shell: '); return j if j.split()[0] in ('uniq', 'cat', 'sha256', 'uname', 'stat', 'realpath', 'expr', 'od,', 'xargs,', 'ls', 'du,', 'cksum,', 'b2sum,', 'cmp,', 'awk:', 'for', 's+=text,', 'case', 'fib', 'echo', 'printf,') else j[0].upper()+j[1:]
 def bars(rows, mine, usual):  # [(name, value, is mine, range)], fastest first
     return sorted(((mine if s == 'mine' else NAMES.get(s, usual), x['median'], s == 'mine', f"{ms(x['min'])} to {ms(x['max'])}" if 'min' in x else '') for s, x in rows.items()), key=lambda b: b[1])
 def against(b):  # my place beside the best other: ('faster' | 'level' | 'slower', factor, its name)
