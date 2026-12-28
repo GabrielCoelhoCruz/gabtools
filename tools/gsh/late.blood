@@ -211,6 +211,8 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
         sh.atoms.clear()
         sh.deep = 0
         sh.looked = false
+        // The shell itself goes on behind the `eval`, but a subshell ends.
+        if sh.apart > 0 { fail Stop.Exit { code: 1 } }
         return failed(mut sh)
     }
     let some = done?

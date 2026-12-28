@@ -1126,6 +1126,44 @@ echo next $?
 '''
 # What only bash 5 has, and what gsh once refused.
 NEW = r'''
+(eval 'echo $((1/0)); echo no'; echo z); echo $?; x=abc; (eval 'echo ${x:1:-9}'; echo z); echo $?; y=$(eval 'echo $((1/0))'; echo z); echo "[$y]" $?
+
+f() { eval 'echo $((1/0))'; echo z; }; f; echo $?; (f; echo w); echo $?; y=$(f; echo w); echo "[$y]" $?
+
+echo 'echo $((1/0)); echo no' > s; (. ./s; echo z); echo $?; . ./s; echo z $?; x=$(. ./s; echo z); echo "$x" $?
+
+(eval 'a[]=1'; echo z); echo $?; (eval 'a=(1 2); a[-5]=1'; echo z); echo $?; (eval 'readonly r=1; r=2'; echo z); echo $?; (eval 'echo ${!nope}'; echo z); echo $?; (eval 'readonly q; unset q'; echo z)
+
+{ eval 'echo $((1/0))'; echo z; } | cat; : | { eval 'echo $((1/0))'; echo z; }; echo ${PIPESTATUS[@]}; { eval 'echo $((1/0))'; echo z; } & wait $!; echo $?; cat <(eval 'echo $((1/0))'; echo z)
+
+(eval 'echo $((1/0))' || echo or; echo z); echo $?; if (eval 'echo $((1/0))'; echo in); then echo y; else echo n; fi; (trap 'echo ex $?' EXIT; eval 'echo $((1/0))'; echo z); (eval "eval 'echo \$((1/0))'; echo mid"; echo z); echo $?
+
+umask 7777; umask; umask 1022; umask; umask 0022; umask 10000; echo $?; umask
+
+trap 'echo die$?' EXIT; kill -TERM $$; echo no
+
+f() { local -; local -p; local a=1; local -p; }; f
+
+(exit 7) | (exit 3) | true & p=$!; wait $p; echo $?; set -o pipefail; (exit 7) | (exit 3) | true & p=$!; wait $p; echo $?; wait $p; echo $?
+
+x=$(trap 'echo in' EXIT; f() { eval 'echo ${x?gone}'; echo z; }; f; echo w); echo "[$x]" $?; trap 'eval "echo \$((1/0))"; echo t' USR1; kill -USR1 $$; echo on; (trap 'eval "echo \$((1/0))"; echo t' USR1; kill -USR1 $BASHPID; echo on); echo $?
+
+shopt -s lastpipe; : | { eval 'echo $((1/0))'; echo z; }; echo $?; (set -e; eval 'echo $((1/0))' || echo or; echo z); echo $?; for i in 1 2; do (eval 'echo $((1/0))'; echo z) && echo y; done; (while :; do eval 'echo $((1/0))'; echo z; break; done; echo w); echo $?
+
+(cat <(eval 'x=$((08))'; echo z); echo w); (source /dev/stdin <<< 'echo $((2/0))'; echo z); echo $?; $(eval 'echo $((1/0))'; echo echo hi); echo $?
+
+trap 'echo die$?' EXIT; false; kill -TERM $$; echo no
+
+trap 'echo die$?' EXIT; f() { return 5; }; f; kill -HUP $$; echo no
+
+trap 'echo die$?' EXIT; x=$(exit 4); kill -TERM $$
+
+trap 'echo die$?' EXIT; (exit 9); kill -s USR1 $$ || echo a; echo no
+
+trap 'echo die$?; exit 6' EXIT; (exit 9); kill -TERM $$; echo no
+
+(trap 'echo die$?' EXIT; (exit 9); kill -TERM $BASHPID; echo no); echo $?
+
 shopt -s localvar_inherit; f() { local x; g; }; g() { local x; h; }; h() { local x; echo "[${x-U}]"; }; x=v f; export y=1; k() { local y; declare -p y; sh -c 'echo "[$y]"'; }; k; shopt -u localvar_inherit; x=v f; k
 
 (BASH_ARGV0=x; echo $0); [ "$0" = x ] || echo kept; BASH_ARGV0=k; echo $0; x=$(BASH_ARGV0=n; echo $0); echo $x $0; f() { (BASH_ARGV0=q; echo $0); echo $0; }; f

@@ -427,7 +427,8 @@ priv fn notice(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
             // The EXIT trap runs where the shell ends, not in the middle of a function.
             if sh.bare & bit(signal) != 0 { sh.traps.retain { t => t.signal != 0 } }
             sh.doomed = signal
-            fail Stop.Exit { code: (128 + signal).to_u8() }
+            // The trap still sees the status of the last command.
+            fail Stop.Exit { code: sh.status }
         }
         let status = sh.status
         let pipes = kept_pipes(sh)

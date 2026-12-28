@@ -78,7 +78,10 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "
   - `=~` uses the C library's patterns. In the Linux build a count such as `{300}` is too large, and `[[.a.]]` is an error.
   - A wrong sum such as `n++ + )` is found before any of it is worked out, so `n` stays as it was.
   - `local -n x=x`, a reference to a variable of the same name further out, ends the script with status 2.
-  - `set -o posix` changes the main things only. Ctrl+C while a `( )` runs in the shell itself, and what a trap for CHLD counts, can differ.
+  - `set -o posix` changes the main things only. Ctrl+C while a `( )` runs in the shell itself, and what a trap for CHLD counts, can differ, and so can `$?` in an EXIT trap when a program that the script runs kills it.
+  - `x=1 command` for an `x` that is a list or was declared with `-i`, `-l` or `-u` gives the command the plain text.
+  - `declare -p` and `set` leave out `BASH_ALIASES`, `BASH_ARGC`, `BASH_ARGV`, `BASH_CMDS`, `BASH_LOADABLES_PATH`, `COMP_WORDBREAKS`, `HISTCMD` and, unless the script asks for it, `$_`. `compgen` gives files and commands sorted.
+  - `wait %+` and `wait %%` twice in a row mean two jobs, and a job that `wait` without words has seen is gone.
   - It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces. Other loops are slower there than in Maria's shell.
   - It has no line editing, history or completion. Don't use it as `/bin/sh`.
 - `gabsed`, `gabawk` and `gabjq` refuse what they don't know in the same way. In a group with `|`, `gabsed` takes the longest choice, as POSIX and macOS do, and GNU's the first. `gabawk` counts bytes, not letters.

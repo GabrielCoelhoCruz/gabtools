@@ -330,8 +330,9 @@ priv fn umask(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     if word != "" && is_digit(word.byte(0)) {
         let n: u32 = 0
         let fine = true
-        for c in std.bytes.of_str(word) { if digit_in(c, 8) is .Some(v) && n < 512 { n = n * 8 + v } else { fine = false } }
-        if fine && n < 512 { new = .Some(n) }
+        for c in std.bytes.of_str(word) { if digit_in(c, 8) is .Some(v) && n < 4096 { n = n * 8 + v } else { fine = false } }
+        // As in bash, the bits in front of the last nine are left out.
+        if fine && n < 4096 { new = .Some(n & 0o777) }
     } else { new = symbolic(word, now) }
     let .Some(n) = new else {
         complain(mut sh, fds, "umask: ${word}: no such mask")

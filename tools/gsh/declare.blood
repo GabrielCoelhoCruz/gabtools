@@ -442,6 +442,7 @@ priv fn show_vars(mut sh: Shell, how: Builtin, on: str, ready: Vec<(Option<Set>,
     if ready.is_empty() {
         wake_all(mut sh)
         for i in 0..sh.vars.len() { if sh.vars[i].kind == .Live { refresh(mut sh, i) } }
+        if how == .Local { for a in sh.locals[sh.frame..] { if a.slot == OPTIONS { out.push("local -\n") } } }
         let only = on.replace("p", "").replace("g", "")
         if how == .Declare && only == "" && !on.contains("p") { out = all_vars(sh) } else { for i in sorted_vars(sh) {
             if how == .Local && !is_local(sh, i) { continue }
