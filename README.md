@@ -21,9 +21,10 @@ Small command line tools for working with coding agents, written in [Blood](http
 | `pick` | A fuzzy filter from input to output, the best first | `fzf --filter` |
 | `race` | Times commands in turns, and says when a difference is only noise | `hyperfine` |
 | `dif` | Differences between two files | `diff -u` |
+| `patch` | Applies a unified or Git diff to all of its files, or to none if a line doesn't fit | `patch`, `git apply` |
 | `gitlook` | Branch, commits ahead of and behind `origin`, changes and last commits in one answer | `git status`, `git diff --stat`, `git log` |
 | `ghlook` | A pull request in one answer: failed checks, reviews, open threads, comments | `gh pr view`, `gh pr checks` |
-| `procs` | Programs by memory or processor time, and who listens on which port, with its command line | `ps`, `lsof` |
+| `procs` | Programs by memory or processor time, by a pattern in the command line, and who listens on which port | `ps`, `lsof`, `pgrep` |
 | `waitfor` | Waits for a line in a file, a file, a port, a command or the end of a program, and ends right then | `sleep 30; tail`, `until ...; do sleep 5; done` |
 | `weigh` | The largest folders and files | `du` |
 | `onbox` | Runs a command for this git checkout on another machine | `rsync` and `ssh` |
@@ -42,6 +43,8 @@ look -l useState src            # only the names of all files with a match
 look -g '*.ts' -C2 useState src # only in these files, with two lines around
 ghlook 42                       # or a link; -R owner/repo
 procs :3000                     # who listens there, and how it was started; procs 4711 for one process
+procs -p -f 'node .*vite'       # by a pattern in the command line, with parents; -q only tells by its status
+git diff | patch -R --dry-run   # what taking it back would change; -p N, -i FILE
 waitfor 'passed|FAIL' test.log -p vitest  # or until vitest ends without saying either
 onbox myserver -b dist -- make release
 ```
@@ -77,6 +80,7 @@ Linux on an Intel i5-13600K, 24 December 2026. "Blood repo" is the tools in Bloo
 - `core rm` never removes `/`, `.`, `..`, the home folder or one above it.
 - `fetch` uses Blood's own TLS, which nobody has audited, and the certificate list in `/etc/ssl/cert.pem`. Don't send secrets with it.
 - `onbox` keeps files with names like `.env` or `*.pem` here. It goes by the name only. A file deleted here stays on the other machine.
+- `patch` takes no line that is different or in another place, where others shift a hunk or skip lines. It refuses renames, links, submodules, binary files, merges, and names outside the folder or in `.git`. Without `-p` it cuts one folder from the names of a Git diff and none from others. Git's file modes count too. It gives a file a new inode, so a hard link to it keeps the old text.
 - On macOS, `procs` can't see the processes of other users.
 - `waitfor` finds a line that was there before it started, as `grep` does. It notices a file that was written again, except one that also grew, kept its first and last 64 KB and changed only between them. `-p NAME` compares plain text, not a pattern, and leaves out command lines with `waitfor` in them. It gives up after 540 seconds with status 124, because many agents end a command after 600.
 - `shrink` writes files over 1 MB as several gzip members, which every gunzip joins.
