@@ -201,12 +201,11 @@ priv fn read_pair(o: Asked, p: Pair, top: bool) -> Vec<Item> needs { std.os.Libc
                 item = .Said { w: Answer { out: move text, errors: std.bytes.Bytes.new(), status: 0 } }
             } else if (link || p.linked) && !o.links {
                 item = .Folders { pair: Pair { a: a.clone(), b: b.clone(), linked: true }, node: 0 }
-                for s in [a, b] {
-                    if s.missing || !goes_round(s.name.view_of()) { continue }
+                // As long as one side still leads to something new, there is something to compare.
+                if (a.missing || goes_round(a.name.view_of())) && (b.missing || goes_round(b.name.view_of())) {
                     let lost = Answer.new()
-                    lost.lose(s.name.view_of(), "recursive directory loop")
+                    lost.lose(if a.missing { b.name.view_of() } else { a.name.view_of() }, "recursive directory loop")
                     item = .Said { w: lost }
-                    break
                 }
             }
         }

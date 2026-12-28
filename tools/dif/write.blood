@@ -162,29 +162,30 @@ fn context(mut out: std.bytes.Bytes, o: Asked, c: Changes, a: [u8], b: [u8]) {
         out.push_str("***************")
         out.push_bytes(titles.above(o, a, c.left, s.a).view_of())
         out.push_byte('\n')
-        for second in [false, true] {
-            let (d, starts, color, start, end) = if second { (b, c.right.view_of(), GREEN, s.b, s.b_end) } else { (a, c.left.view_of(), RED, s.a, s.a_end) }
-            let line = own(if second { "--- " } else { "*** " })
-            push_ends(mut line, start, end)
-            line.push_str(if second { " ----" } else { " ****" })
-            put_colored(mut out, o, CYAN, line.view_of())
-            out.push_byte('\n')
-            let there = false
-            for x in c.all[from..to] { if (if second { x.b_end > x.b } else { x.a_end > x.a }) { there = true } }
-            // A side without a change of its own would only repeat the other.
-            if !there { continue }
-            let at = start
-            let all = starts.to_vec()
-            for x in c.all[from..to] {
-                let (x_from, x_to) = if second { (x.b, x.b_end) } else { (x.a, x.a_end) }
-                let front = if x.a_end > x.a && x.b_end > x.b { "! " } else if second { "+ " } else { "- " }
-                for i in at..x_from { put_line(mut out, o, d, all, i, "  ", color) }
-                for i in x_from..x_to { put_line(mut out, o, d, all, i, front, color) }
-                at = x_to
-            }
-            for i in at..end { put_line(mut out, o, d, all, i, "  ", color) }
-        }
+        put_side(mut out, o, c.all[from..to], a, c.left, s.a, s.a_end, false)
+        put_side(mut out, o, c.all[from..to], b, c.right, s.b, s.b_end, true)
     }
+}
+
+/// The lines of one side in the context style, from `start` to `end`.
+priv fn put_side(mut out: std.bytes.Bytes, o: Asked, all: [Change], d: [u8], starts: Vec<u64>, start: u64, end: u64, second: bool) {
+    let color = if second { GREEN } else { RED }
+    let line = own(if second { "--- " } else { "*** " })
+    push_ends(mut line, start, end)
+    line.push_str(if second { " ----" } else { " ****" })
+    put_colored(mut out, o, CYAN, line.view_of())
+    out.push_byte('\n')
+    // A side without a change of its own would only repeat the other.
+    if !(all.any { x => if second { x.b_end > x.b } else { x.a_end > x.a } }) { return }
+    let at = start
+    for x in all {
+        let (from, to) = if second { (x.b, x.b_end) } else { (x.a, x.a_end) }
+        let front = if x.a_end > x.a && x.b_end > x.b { "! " } else if second { "+ " } else { "- " }
+        for i in at..from { put_line(mut out, o, d, starts, i, "  ", color) }
+        for i in from..to { put_line(mut out, o, d, starts, i, front, color) }
+        at = to
+    }
+    for i in at..end { put_line(mut out, o, d, starts, i, "  ", color) }
 }
 
 fn normal(mut out: std.bytes.Bytes, o: Asked, c: Changes, a: [u8], b: [u8]) {
