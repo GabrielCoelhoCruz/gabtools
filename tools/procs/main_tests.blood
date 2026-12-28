@@ -91,6 +91,10 @@ test "a pattern is found in names and command lines" {
     }
     let found = pick(all, commands, [], pattern("vite|kworker")?, false)
     assert found[0].1 == "node vite --port 3000" && found[1].1 == "/bin/kworker"
+    // On Linux a symlinked interpreter or #! script has a different kernel name (`comm`) than its executable file name.
+    let py = Process { pid: 10, parent: 1, name: "python3.13", comm: "python3", path: "/usr/bin/python3.13", memory: 1_000_000, cpu_ns: 0 }
+    assert pick([py.clone()], [["python3", "-c", "sleep(1)"]], [], pattern("python3")?, true).len() == 1
+    assert pick([py], [["python3", "-c", "sleep(1)"]], [], pattern("python3\\.13")?, true).len() == 1
 }
 
 test "the column of parents is there only if asked for" {

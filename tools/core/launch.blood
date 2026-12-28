@@ -106,15 +106,25 @@ pub fn replaced(text: [u8], old: [u8], new: [u8]) -> std.bytes.Bytes {
 }
 
 /// The commands `xargs` has running. `over` says that no more are to be started, and `status` how it ends.
-struct Runs { vars: Words, actions: std.bytes.Bytes, attr: std.bytes.Bytes, open: u64, most: u64, over: bool }
+struct Runs { vars: Words, actions: std.bytes.Bytes, attr: std.bytes.Bytes, pids: Vec<i32>, most: u64, over: bool }
 
 /// Waits until at most `n` commands run.
 priv fn wait_for(mut c: Call, mut r: Runs, name: [u8], n: u64) needs { Sys, std.os.Libc } {
-    while r.open > n {
+    while r.pids.len() > n {
         let status: i32 = 0
-        // An alarm or the like can wake it up early.
-        if Sys.sys_waitpid(-1, mut status, 0) < 0 { continue }
-        r.open -= 1
+        // An alarm or the like can wake it up early, and inherited children (such as `<(...)`) are not ours.
+        let got = Sys.sys_waitpid(-1, mut status, 0)
+        if got < 0 { continue }
+        let at = r.pids.len()
+        for i in 0..r.pids.len() {
+            if r.pids[i] == got {
+                at = i
+                break
+            }
+        }
+        if at == r.pids.len() { continue }
+        let last = r.pids.pop() catch { NotFound { .. } => got }
+        if at < r.pids.len() { r.pids[at] = last }
         let (died, code) = (status & 0x7f, status >> 8 & 0xff)
         if died == 0 && code == 0 { continue }
         if c.status == 0 { c.status = 1 }
@@ -137,7 +147,7 @@ priv fn start(mut c: Call, mut r: Runs, words: [std.bytes.Bytes]) needs { Sys, s
         not_started(mut c, words[0].view_of(), code)
         return
     }
-    r.open += 1
+    r.pids.push(pid)
 }
 
 /// How many bytes the words of one command may take, with 8 for the place of each. Linux allows more in all, but not in
@@ -157,11 +167,12 @@ fn xargs(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sy
     if many == 0 { fail Refused { why: "-n needs at least 1" } }
     let most: u64 = if value(g, 'P') is .Some(t) { whole(t.view_of())? } else { 1 }
     let all = std.os.environ_bytes()
-    let fixed: u64 = 0
-    for w in g.rest { fixed += w.len() + 9 }
+    let env_size: u64 = 0
     // macOS counts the environment, too.
-    if !std.os.linux() { for v in all { fixed += v.len() + 9 } }
-    let r = Runs { vars: c_words(all.view_of()), actions: std.bytes.Bytes.zeroed(512), attr: std.bytes.Bytes.zeroed(512), open: 0, most: if most == 0 { 256 } else { most }, over: false }
+    if !std.os.linux() { for v in all { env_size += v.len() + 9 } }
+    let fixed: u64 = env_size
+    for w in g.rest { fixed += w.len() + 9 }
+    let r = Runs { vars: c_words(all.view_of()), actions: std.bytes.Bytes.zeroed(512), attr: std.bytes.Bytes.zeroed(512), pids: [], most: if most == 0 { 256 } else { most }, over: false }
     // Whoever started this may ignore the ends of children. The system would then tell nothing about them here, either.
     let _ = Sys.sys_signal(SIG_CHILD, 0)
     // The input is for `xargs` alone, so commands read from nothing.
@@ -183,6 +194,9 @@ fn xargs(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sy
                 if fixed + more > ROOM { fail Refused { why: "a word of ${s.word.len()} bytes is too long for a command" } }
                 if rows {
                     let one = [replaced(w.view_of(), mark.view_of(), s.word.view_of()) for w in g.rest]
+                    let used = env_size
+                    for w in one { used += w.len() + 9 }
+                    if used > ROOM { fail Refused { why: "a line of ${s.word.len()} bytes is too long for a command" } }
                     start(mut c, mut r, one.view_of())
                 } else {
                     if size + more > ROOM {

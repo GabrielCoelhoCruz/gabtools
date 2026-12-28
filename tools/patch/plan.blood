@@ -17,9 +17,14 @@ pub struct Change {
     text: Option<std.bytes.Bytes>
     /// Permissions, or 0 for the usual ones of a new file.
     mode: u32
+    /// Recreated after a delete in the same patch: respect umask instead of preserving old mode.
+    fresh: bool = false
     touched: bool = false
     /// The finished text, beside the file until all are ready.
     temp: str = ""
+    /// Hard-link backup beside the original, for rollback if a later swap fails.
+    backup: str = ""
+    swapped: bool = false
     /// Folders that weren't there before, the outermost first.
     folders: Vec<str> = []
 }
@@ -53,6 +58,7 @@ priv fn add(mut all: Vec<Change>, s: Section, way: Way) needs { std.sys.Fs } fai
         .None => {
             if !s.old.none { fail refused_at(s.line, "there is no file ${path}") }
             all[k].mode = 0
+            all[k].fresh = true
             std.bytes.Bytes.new()
         }
     }
@@ -152,7 +158,20 @@ pub fn commit(mut all: Vec<Change>) needs { std.sys.Fs, std.os.Libc } fails { Re
         std.sys.IoError { path, .. } => { why = "cannot write ${path}" }
     }
     if why == "" { return }
-    for c in all { if c.temp != "" { let _ = try std.sys.Fs.remove(c.temp) } }
+    for i in 0..all.len() {
+        let idx = all.len() - 1 - i
+        if !all[idx].swapped { continue }
+        if all[idx].backup != "" {
+            if (try std.sys.Fs.rename(all[idx].backup, all[idx].path)) is .Ok(_) {
+                all[idx].backup = ""
+                done -= 1
+            }
+        } else if (try std.sys.Fs.remove(all[idx].path)) is .Ok(_) { done -= 1 }
+    }
+    for c in all {
+        if c.backup != "" { let _ = try std.sys.Fs.remove(c.backup) }
+        if c.temp != "" { let _ = try std.sys.Fs.remove(c.temp) }
+    }
     // Only empty folders can be removed like this, so one that is in use by now stays.
     for i in 0..all.len() {
         let folders = all[all.len() - 1 - i].folders
@@ -161,25 +180,51 @@ pub fn commit(mut all: Vec<Change>) needs { std.sys.Fs, std.os.Libc } fails { Re
     fail refused(if done == 0 { "${why}. Nothing was changed" } else { "${why}. The ${done} files before it are changed already" })
 }
 
-/// Writes all texts beside their files, looks whether the files are still the same, and only then swaps them in.
+/// Writes all texts beside their files, looks whether the files are still the same, takes hard-link backups, and only then swaps them in.
 priv fn swap(mut all: Vec<Change>, mut done: u64) needs { std.sys.Fs, std.os.Libc } fails { Refused, std.sys.IoError } {
     for i in 0..all.len() { prepare(mut all[i], i)? }
     for c in all { if look_again(c)? != c.before { fail refused("${c.path} was changed by somebody else") } }
+    for i in 0..all.len() { backup_one(mut all[i], i)? }
+    for c in all {
+        if c.before is .Some(b) && !c.stays() {
+            let .Some(now) = look_again(c)? else { fail refused("${c.path} was changed by somebody else") }
+            // Hard-linking updates `changed` (ctime), so check identity, size and mtime after linking.
+            if now.dev != b.dev || now.inode != b.inode || now.len != b.len || now.modified != b.modified { fail refused("${c.path} was changed by somebody else") }
+        }
+    }
     for c in mut all {
         if c.stays() { continue }
         if c.temp == "" { std.sys.Fs.remove(c.path)? } else {
             std.sys.Fs.rename(c.temp, c.path)?
             c.temp = ""
         }
+        c.swapped = true
         done += 1
+    }
+    for c in mut all {
+        if c.backup != "" {
+            let _ = try std.sys.Fs.remove(c.backup)
+            c.backup = ""
+        }
     }
 }
 
 priv fn look_again(c: Change) -> Option<Mark> needs { std.sys.Fs } fails { std.sys.IoError } { if look_at(c.path)? is .Some(s) { .Some(mark(s)) } else { .None } }
 
+priv fn backup_one(mut c: Change, i: u64) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if c.stays() || c.before is .None { return }
+    let folder = std.path.parent(c.path) catch { NotFound { .. } => "." }
+    let (pid, seed) = std.sys.Fs.temp_seed("patch")
+    let back = std.path.join(folder, ".patch.bak.${pid}.${seed}.${i}")
+    try { std.os.link(c.path, back)? } catch { std.os.Errno { .. } => { fail std.sys.IoError { kind: .Denied, path: c.path.clone() } } }
+    c.backup = move back
+}
+
 priv fn prepare(mut c: Change, i: u64) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if c.stays() { return }
     let .Some(text) = c.text else { return }
     let folder = std.path.parent(c.path) catch { NotFound { .. } => "." }
+    let (pid, seed) = std.sys.Fs.temp_seed("patch")
     if c.before is .None {
         let at = std.bytes.find_byte(c.path, 0, c.path.len(), '/')
         while at < c.path.len() {
@@ -191,14 +236,13 @@ priv fn prepare(mut c: Change, i: u64) needs { std.sys.Fs, std.os.Libc } fails {
             at = std.bytes.find_byte(c.path, at + 1, c.path.len(), '/')
         }
     }
-    let (pid, seed) = std.sys.Fs.temp_seed("patch")
     let temp = std.path.join(folder, ".patch.${pid}.${seed}.${i}")
     let mode: u32 = if c.mode == 0 { 0o666 } else { c.mode }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, mode)?
     c.temp = move temp
     defer std.sys.Fs.close_quiet(move fd)
-    // A new file gets what the user's umask leaves, an old one keeps what it had.
-    if c.before.is_some() { try { let _ = std.os.fchmod(fd.borrow().raw_fd(), mode)? } catch { std.os.Errno { .. } => { fail std.sys.IoError { kind: .Denied, path: c.path.clone() } } } }
+    // A new or recreated file gets what the user's umask leaves, an edited one keeps what it had.
+    if c.before.is_some() && !c.fresh { try { let _ = std.os.fchmod(fd.borrow().raw_fd(), mode)? } catch { std.os.Errno { .. } => { fail std.sys.IoError { kind: .Denied, path: c.path.clone() } } } }
     std.sys.Fs.write_all(fd, text.view_of())?
 }
 

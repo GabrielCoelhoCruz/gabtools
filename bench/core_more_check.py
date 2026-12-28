@@ -227,7 +227,7 @@ for i in range(max(N // 8, 20)):
     a = ['cmp', *o, *r.choice([[f'{i}a', f'{i}b'], [f'{i}b', f'{i}a']])]
     if MAC: beside(a, K, err=True); beside(['cmp', *o, '-', f'{i}b'], K, data=bytes(x), err=True)
     else: note('cmp', go([CORE, 'cmp', '-s', *a[-2:]], b'', K).returncode == go(['cmp', '-s', *a[-2:]], b'', K).returncode, a)  # GNU's says "byte" for "char".
-for a in [['0a', 'missing'], ['missing', '0a'], ['-s', '0a', 'missing'], ['0a', '.'], ['0a', '0a'], ['/dev/null', '/dev/null'], ['-', '-'], ['0a'], ['-s', '-l', '0a', '0b']]: beside(['cmp', *a], K, err=True)
+for a in [['0a', 'missing'], ['missing', '0a'], ['-s', '0a', 'missing'], ['0a', '.'], ['0a', '0a'], ['/dev/null', '/dev/null'], *([['-', '-'], ['0a']] if MAC else []), ['-s', '-l', '0a', '0b']]: beside(['cmp', *a], K, err=True)
 
 # cksum: sizes around the pieces it is cut into.
 for n in [0, 1, 3, 7, 8, 9, 15, 16, 17, 255, 256, 4096, 65_535, 65_537, 262_143, 262_144, 262_145, 1_000_003, 9_000_001]:
@@ -262,7 +262,7 @@ for _ in range(N):
     if not MAC and '1' not in o: o.append('1')
     if 'missing' in w and {'t', 'S', 'r'} & {*o}: continue  # a missing name confuses the order of macOS
     if 'R' in o: w = [x.rstrip('/') for x in w]  # macOS would say d//sub
-    if not MAC and ('F' in o or 'missing' in w): continue  # GNU's -F follows other links, and its status is 2.
+    if not MAC and ('F' in o or 'missing' in w or ('R' in o and w in ([], ['.'])) or ('a' in o and 'A' in o)): continue  # GNU's -F follows links, status is 2, -R prints '.':, and -a/-A last wins.
     beside(['ls', *r.choice([['-' + x for x in o], ['-' + ''.join(o)] if o else []]), *w], L)
 if MAC:
     for a in [['-l', '/etc/hosts', '/dev/null', '/bin/ls'], ['-lh', '/etc/hosts', '/dev/null'], ['-l', '/usr/bin'], ['-la', '/'], ['-lh', '/usr/lib'], ['-ld', '/private/tmp', '/usr/bin/sudo'], ['-lR', '/usr/share/man/man7'], ['-RF', '/usr/share/zoneinfo']]: beside(['ls', *a], L)

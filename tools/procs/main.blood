@@ -40,6 +40,8 @@ pub struct Process {
     /// The process that started it, or the one that took it over.
     parent: u64
     name: str
+    /// The kernel's own process name (e.g. from `/proc/PID/stat`), kept when `name` is replaced with the executable file name.
+    comm: str = ""
     path: str
     memory: u64
     cpu_ns: u64
@@ -320,7 +322,7 @@ pub fn pick(all: Vec<Process>, commands: Vec<Vec<str>>, without: Vec<u64>, m: re
     for i in 0..all.len() {
         let p = all[i]
         if without.contains(p.pid) { continue }
-        if fits(m, p.name, whole) || (!commands[i].is_empty() && fits(m, std.text.join(commands[i], " "), whole)) { out.push((p.clone(), if commands[i].is_empty() { p.path.clone() } else { one_line(commands[i]) })) }
+        if fits(m, p.name, whole) || (p.comm != "" && fits(m, p.comm, whole)) || (!commands[i].is_empty() && fits(m, std.text.join(commands[i], " "), whole)) { out.push((p.clone(), if commands[i].is_empty() { p.path.clone() } else { one_line(commands[i]) })) }
     }
     out
 }
