@@ -1,0 +1,442 @@
+// `set`, `shopt` and what they turn on, and the variables that change by themselves.
+namespace gsh
+
+/// The options of `set -o` in the order bash lists them, with their letters. 'p' stands for pipefail and 0 for none.
+const LONG: [(str, u8); 27] = [("allexport", 'a'), ("braceexpand", 'B'), ("emacs", 0), ("errexit", 'e'), ("errtrace", 'E'), ("functrace", 'T'), ("hashall", 'h'), ("histexpand", 'H'), ("history", 0), ("ignoreeof", 0), ("interactive-comments", 1), ("keyword", 'k'), ("monitor", 'm'), ("noclobber", 'C'), ("noexec", 'n'), ("noglob", 'f'), ("nolog", 0), ("notify", 'b'), ("nounset", 'u'), ("onecmd", 't'), ("physical", 'P'), ("pipefail", 'p'), ("posix", 'o'), ("privileged", 2), ("verbose", 'v'), ("vi", 0), ("xtrace", 'x')]
+
+/// The letters of `$-` in their order.
+const SHOWN: str = "abefhkmntuvxBCEHPT"
+
+/// The options of `shopt`, and whether each is on from the start.
+const SHOPTS: [(str, bool); 53] = [("autocd", false), ("assoc_expand_once", false), ("cdable_vars", false), ("cdspell", false), ("checkhash", false), ("checkjobs", false), ("checkwinsize", true), ("cmdhist", true), ("compat31", false), ("compat32", false), ("compat40", false), ("compat41", false), ("compat42", false), ("compat43", false), ("compat44", false), ("complete_fullquote", true), ("direxpand", false), ("dirspell", false), ("dotglob", false), ("execfail", false), ("expand_aliases", false), ("extdebug", false), ("extglob", false), ("extquote", true), ("failglob", false), ("force_fignore", true), ("globasciiranges", true), ("globskipdots", true), ("globstar", false), ("gnu_errfmt", false), ("histappend", false), ("histreedit", false), ("histverify", false), ("hostcomplete", true), ("huponexit", false), ("inherit_errexit", false), ("interactive_comments", true), ("lastpipe", false), ("lithist", false), ("localvar_inherit", false), ("localvar_unset", false), ("login_shell", false), ("mailwarn", false), ("no_empty_cmd_completion", false), ("nocaseglob", false), ("nocasematch", false), ("noexpand_translation", false), ("nullglob", false), ("patsub_replacement", true), ("progcomp", true), ("progcomp_alias", false), ("promptvars", true), ("sourcepath", true)]
+
+/// Those that would change what this shell does in a way it can't.
+const UNKNOWN: [str; 14] = ["autocd", "cdable_vars", "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44", "expand_aliases", "extdebug", "localvar_unset", "restricted_shell", "gnu_errfmt"]
+
+/// Variables that change by themselves or tell about the shell.
+const LIVE: [str; 21] = ["RANDOM", "SRANDOM", "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME", "BASHPID", "BASH_SUBSHELL", "LINENO", "BASH_COMMAND", "SHELLOPTS", "BASHOPTS", "BASH", "BASH_VERSION", "PPID", "HOSTNAME", "HOSTTYPE", "MACHTYPE", "OSTYPE", "_", "BASH_ARGV0", "BASH_EXECUTION_STRING"]
+
+/// A letter as one bit of a number.
+priv fn flag(c: u8) -> u64 { 1u64 << (c & 63).to_u64() }
+
+priv fn has_flag(sh: Shell, c: u8) -> bool { sh.flags & flag(c) != 0 }
+
+priv fn long_letter(name: str) -> Option<u8> {
+    for (n, c) in LONG { if n == name { return .Some(c) } }
+    .None
+}
+
+/// What `set` turns on or off, as a sign and a letter each, what is wrong with it, and where the arguments start. A name or letter
+/// bash doesn't have is wrong too, but only once it runs. `=` alone asks for the list.
+struct Sets { flags: Vec<(bool, u8)>, unknown: Option<str>, wrong: Option<str>, from: u64, list: bool, plain: bool }
+
+priv fn set_words(a: [str]) -> Sets {
+    let s = Sets { flags: [], unknown: .None, wrong: .None, from: std.u64.MAX, list: false, plain: false }
+    let i: u64 = 1
+    while i < a.len() {
+        let w = a[i].clone()
+        if w == "--" {
+            s.from = i + 1
+            return s
+        }
+        if w == "-" {
+            // As bash: it also ends -x and -v.
+            s.flags.push((false, 'x'))
+            s.flags.push((false, 'v'))
+            if i + 1 < a.len() { s.from = i + 1 }
+            return s
+        }
+        if (!w.starts_with("-") && !w.starts_with("+")) || w.len() < 2 {
+            s.from = i
+            return s
+        }
+        let on = w.starts_with("-")
+        i += 1
+        for k in 1..w.len() {
+            let c = w.byte(k)
+            if c == 'o' {
+                if i >= a.len() || a[i].starts_with("-") || a[i].starts_with("+") {
+                    s.list = true
+                    s.plain = !on
+                    continue
+                }
+                let name: str = a[i].clone()
+                i += 1
+                let .Some(letter) = long_letter(name) else {
+                    s.wrong = .Some("set: ${name}: no such option")
+                    return s
+                }
+                c = letter
+            } else if c == 'p' { c = 2 } else if !SHOWN.contains(std.text.from_utf8_lossy([c])) {
+                s.wrong = .Some("set: -${std.text.from_utf8_lossy([c])}: no such option")
+                return s
+            }
+            if on && (c == 'k' || c == 't' || c == 'v' || c == 2) { s.unknown = .Some("set ${w}${if w.byte(k) == 'o' { " ${a[i - 1]}" } else { "" }} isn't supported") }
+            if c > 2 { s.flags.push((on, c)) }
+        }
+    }
+    s
+}
+
+priv fn turn(mut sh: Shell, c: u8, on: bool) {
+    if on { sh.flags |= flag(c) } else { sh.flags &= ~flag(c) }
+    match c {
+        'e' => {
+            sh.careful = on
+            note_traps(mut sh)
+        }
+        'o' => note_shopts(mut sh)
+        'u' => sh.strict = on
+        'f' => sh.literal = on
+        'p' => sh.pipefail = on
+        'x' => note_traps(mut sh)
+        'C' => sh.keeps = on
+        'a' => sh.exports = on
+        'P' => sh.physical = on
+        _ => ()
+    }
+}
+
+/// All of them at once.
+@inline(never)
+priv fn all_flags(mut sh: Shell, flags: u64) {
+    sh.flags = flags
+    for c in std.bytes.of_str("eufpCaPo") { turn(mut sh, c, has_flag(sh, c)) }
+}
+
+/// Whether there are traps, or a trace, that each command or each failure has to look for.
+@inline(never)
+priv fn note_traps(mut sh: Shell) {
+    sh.stern = sh.careful
+    sh.traced = has_flag(sh, 'x')
+    for t in sh.traps { if t.action != "" {
+        if t.signal == ON_ERR { sh.stern = true }
+        if t.signal == ON_DEBUG { sh.traced = true }
+    } }
+}
+
+/// `$-`
+priv fn letters_on(sh: Shell) -> str {
+    let out = ""
+    for c in std.bytes.of_str(SHOWN) { if c < 128 && has_flag(sh, c) { out.push_byte(c) } }
+    if sh.inline { out.push("c") } else if sh.from_input { out.push("s") }
+    out
+}
+
+priv fn long_on(sh: Shell, c: u8) -> bool { c == 1 || (c > 2 && has_flag(sh, c)) }
+
+/// The lists of `set -o` and `set +o`.
+priv fn show_long(sh: Shell, commands: bool) -> str {
+    let out = ""
+    for (name, c) in LONG {
+        let on = long_on(sh, c)
+        out.push(if commands { "set ${if on { "-" } else { "+" }}o ${name}\n" } else { "${padded(name, 15)}\t${if on { "on" } else { "off" }}\n" })
+    }
+    out
+}
+
+priv fn padded(text: str, n: u64) -> str { if text.len() >= n { text.clone() } else { "${text}${std.text.repeat(" ", n - text.len())}" } }
+
+@inline(never)
+priv fn set(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
+    if argv.len() < 2 { return if emit(mut sh, fds.write, all_vars(sh)) { 0 } else { 1 } }
+    let s = set_words(argv)
+    if s.wrong is .Some(why) {
+        complain(mut sh, fds, why)
+        return 2
+    }
+    for (on, c) in s.flags { turn(mut sh, c, on) }
+    if s.list { let _ = emit(mut sh, fds.write, show_long(sh, s.plain)) }
+    if s.from != std.u64.MAX {
+        let args: Vec<str> = [sh.args[0].clone()]
+        for x in argv[s.from..] { args.push(x.clone()) }
+        sh.args = args
+        if sh.calls == 0 { sh.replaced = true }
+    }
+    0
+}
+
+// shopt
+
+priv fn shopt_place(name: str) -> Option<u64> {
+    for i in 0..SHOPTS.len() { if SHOPTS[i].0 == name { return .Some(i) } }
+    .None
+}
+
+priv fn first_shopts() -> u64 {
+    let x: u64 = 0
+    for i in 0..SHOPTS.len() { if SHOPTS[i].1 { x |= 1u64 << i } }
+    x
+}
+
+/// Brings the options that have a place of their own in line with the set of all.
+priv fn note_shopts(mut sh: Shell) {
+    sh.glob.nothing = shopt_on(sh, "nullglob")
+    sh.glob.dots = shopt_on(sh, "dotglob")
+    sh.glob.fails = shopt_on(sh, "failglob")
+    sh.glob.stars = shopt_on(sh, "globstar")
+    sh.glob.cased = !shopt_on(sh, "nocaseglob")
+    sh.glob.skips = shopt_on(sh, "globskipdots")
+    sh.glob.extended = shopt_on(sh, "extglob")
+    sh.any_case = shopt_on(sh, "nocasematch")
+    sh.last_here = shopt_on(sh, "lastpipe")
+    sh.inherits = shopt_on(sh, "inherit_errexit") || has_flag(sh, 'o')
+    sh.ampersand = shopt_on(sh, "patsub_replacement")
+}
+
+priv fn shopt_on(sh: Shell, name: str) -> bool { if shopt_place(name) is .Some(i) { (sh.shopts >> i) & 1 == 1 } else { false } }
+
+/// Splits `shopt -s name` into its letters and names, or says what is wrong.
+priv fn shopt_words(a: [str]) -> (str, u64) {
+    let letters = ""
+    let i: u64 = 1
+    while i < a.len() && a[i].starts_with("-") && a[i].len() > 1 {
+        i += 1
+        if a[i - 1] == "--" { break }
+        letters.push(a[i - 1][1..])
+    }
+    (letters, i)
+}
+
+@inline(never)
+priv fn shopt(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
+    let (letters, from) = shopt_words(argv)
+    for c in std.bytes.of_str(letters) { if c != 's' && c != 'u' && c != 'q' && c != 'p' && c != 'o' {
+        complain(mut sh, fds, "shopt: -${std.text.from_utf8_lossy([c])}: no such option")
+        return 2
+    } }
+    let on = letters.contains("s")
+    let change = on || letters.contains("u")
+    if on && letters.contains("u") {
+        complain(mut sh, fds, "shopt: -s and -u don't go together")
+        return 1
+    }
+    let long = letters.contains("o")
+    let status: u8 = 0
+    let out = ""
+    if from >= argv.len() {
+        // All of them, or those that are on or off.
+        if long { for (name, c) in LONG { if !change || long_on(sh, c) == on { out.push(shown_option(name, long_on(sh, c), letters)) } } } else { for i in 0..SHOPTS.len() {
+            let yes = (sh.shopts >> i) & 1 == 1
+            if !change || yes == on { out.push(shown_option(SHOPTS[i].0, yes, letters)) }
+        } }
+        if letters.contains("q") { return 0 }
+        return if emit(mut sh, fds.write, out) { 0 } else { 1 }
+    }
+    for name in argv[from..] {
+        let yes = false
+        if long {
+            let .Some(c) = long_letter(name) else {
+                complain(mut sh, fds, "shopt: ${name}: no such option")
+                status = 1
+                continue
+            }
+            if change { if c > 2 { turn(mut sh, c, on) } }
+            yes = long_on(sh, c)
+        } else {
+            let .Some(i) = shopt_place(name) else {
+                complain(mut sh, fds, "shopt: ${name}: no such option")
+                status = 1
+                continue
+            }
+            if change { sh.shopts = if on { sh.shopts | (1u64 << i) } else { sh.shopts & ~(1u64 << i) } }
+            yes = (sh.shopts >> i) & 1 == 1
+        }
+        if change { continue }
+        if !yes { status = 1 }
+        if !letters.contains("q") { out.push(if long { shown_option(name, yes, "${letters}o") } else { shown_option(name, yes, letters) }) }
+    }
+    if change { note_shopts(mut sh) }
+    let _ = emit(mut sh, fds.write, out)
+    status
+}
+
+priv fn shown_option(name: str, on: bool, letters: str) -> str {
+    let long = letters.contains("o")
+    if letters.contains("p") { return if long { "set ${if on { "-" } else { "+" }}o ${name}\n" } else { "shopt -${if on { "s" } else { "u" }} ${name}\n" } }
+    "${padded(name, 15)}\t${if on { "on" } else { "off" }}\n"
+}
+
+/// Whether an option of `set -o` is on, for `[ -o name ]`.
+priv fn option_on(sh: Shell, name: str) -> bool { if long_letter(name) is .Some(c) { long_on(sh, c) } else { false } }
+
+/// Variables that change how the shell works.
+const HEEDED: [str; 4] = ["GLOBIGNORE", "LC_ALL", "LC_CTYPE", "LANG"]
+
+/// Whether the shell knows something about a name without being told.
+priv fn is_live(name: str) -> bool { known(LIVE, name) || name == "UID" || name == "EUID" || name == "GROUPS" || known(HEEDED, name) || name == "BASH_VERSINFO" || name == "DIRSTACK" }
+
+// Variables that change by themselves. Their kind is .Live, and `n` says which one it is.
+
+/// Makes a name that nobody gave a value one of those that change by themselves, if it is one.
+priv fn wake(mut sh: Shell, slot: u64) needs { World } {
+    if !sh.vars[slot].woken && sh.vars[slot].kind != .Live && sh.names.keys_view()[slot].len() > 3 && known(HEEDED, sh.names.keys_view()[slot]) {
+        sh.vars[slot].woken = true
+        sh.vars[slot].marks |= WATCHED
+        if sh.vars[slot].kind != .Unset { heed(mut sh, slot) }
+        return
+    }
+    if sh.vars[slot].kind != .Unset || sh.vars[slot].woken { return }
+    let name = name_of(sh, slot)
+    sh.vars[slot].woken = true
+    if name == "GROUPS" {
+        sh.vars[slot].kind = .List
+        sh.vars[slot].items = list_of(groups())
+        return
+    }
+    if name == "UID" || name == "EUID" {
+        preset(mut sh, slot, "${if name == "UID" { Os.getuid() } else { Os.geteuid() }}")
+        sh.vars[slot].fixed = true
+        return
+    }
+    if name == "BASH_VERSINFO" {
+        sh.vars[slot].kind = .List
+        sh.vars[slot].items = list_of(["5", "2", "37", "1", "release", machine()])
+        sh.vars[slot].fixed = true
+        return
+    }
+    if name == "DIRSTACK" {
+        sh.stack_slot = slot + 1
+        show_stack(mut sh)
+        return
+    }
+    for i in 0..LIVE.len() { if LIVE[i] == name {
+        if name == "BASH_EXECUTION_STRING" && !sh.inline { return }
+        sh.vars[slot].kind = .Live
+        sh.vars[slot].n = i.to_i64()
+        if name == "BASHPID" {
+            sh.pids = true
+            sh.copies = true
+        }
+        if name == "_" { sh.under = true }
+        if name == "SHELLOPTS" || name == "PPID" || name == "BASHOPTS" { sh.vars[slot].fixed = true }
+    } }
+}
+
+priv fn machine() -> str { if std.os.linux() { "x86_64-pc-linux-gnu" } else { "arm64-apple-darwin" } }
+
+priv fn groups() -> Vec<str> needs { World } {
+    let ids: [u32; 256] = [0; 256]
+    let n = Os.getgroups(256, mut ids)
+    let out: Vec<str> = ["${Os.getgid()}"]
+    for i in 0..std.num.max(n, 0).to_u64() { if !out.contains("${ids[i]}") { out.push("${ids[i]}") } }
+    out
+}
+
+/// What one of them is now.
+@inline(never)
+priv fn live(sh: Shell, slot: u64) -> str {
+    match LIVE[sh.vars[slot].n.to_u64()] {
+        "SECONDS" => "${sh.vars[slot].text}"
+        "BASH_SUBSHELL" => "${sh.apart}"
+        "LINENO" => "${sh.at_line}"
+        "BASH_COMMAND" => if sh.trapped > 0 { sh.command_kept.clone() } else { sh.command.clone() }
+        "SHELLOPTS" => {
+            let on: Vec<str> = []
+            for (name, c) in LONG { if long_on(sh, c) { on.push(name.clone()) } }
+            std.text.join(on, ":")
+        }
+        "BASHOPTS" => {
+            let on: Vec<str> = []
+            for i in 0..SHOPTS.len() { if (sh.shopts >> i) & 1 == 1 { on.push(SHOPTS[i].0.clone()) } }
+            std.text.join(on, ":")
+        }
+        "BASH_VERSION" => "5.2.37(1)-release"
+        "HOSTTYPE" => if std.os.linux() { "x86_64" } else { "arm64" }
+        "MACHTYPE" => machine()
+        "OSTYPE" => if std.os.linux() { "linux-gnu" } else { "darwin" }
+        "_" => sh.last_word.clone()
+        "BASH_ARGV0" => sh.args[0].clone()
+        "BASH_EXECUTION_STRING" => text_of(sh.src)
+        _ => sh.vars[slot].text.clone()
+    }
+}
+
+/// Brings those up to date that need to ask the system or change when they are read.
+@inline(never)
+priv fn refresh(mut sh: Shell, slot: u64) needs { World } {
+    match LIVE[sh.vars[slot].n.to_u64()] {
+        "RANDOM" => sh.vars[slot].text = "${next_random(mut sh)}"
+        "SRANDOM" => {
+            let four = std.bytes.Bytes.zeroed(4)
+            let fd = std.os.Libc.open("/dev/urandom", std.os.O_CLOEXEC, 0) ?? -1
+            let _ = Os.read(fd, mut four.slice_mut(0, 4))
+            let _ = Os.close(fd)
+            let x: u64 = 0
+            for c in four.view_of() { x = (x << 8) | c.to_u64() }
+            sh.vars[slot].text = "${x}"
+        }
+        "SECONDS" => sh.vars[slot].text = "${now_micros() / 1_000_000 - sh.born}"
+        "EPOCHSECONDS" => sh.vars[slot].text = "${now_micros() / 1_000_000}"
+        "EPOCHREALTIME" => {
+            let t = now_micros()
+            let part = "${t % 1_000_000}"
+            sh.vars[slot].text = "${t / 1_000_000}.${std.text.repeat("0", 6 - part.len())}${part}"
+        }
+        "BASHPID" => sh.vars[slot].text = "${std.sys.Process.pid()}"
+        "PPID" => if sh.vars[slot].text == "" { sh.vars[slot].text = "${Os.getppid()}" }
+        "HOSTNAME" => {
+            let b = std.bytes.Bytes.zeroed(256)
+            let _ = Os.gethostname(mut b.slice_mut(0, 256), 255)
+            sh.vars[slot].text = std.text.from_utf8_lossy(b.view_range(0, std.bytes.find_byte(b.view_of(), 0, 256, 0)))
+        }
+        "BASH" => if sh.vars[slot].text == "" { sh.vars[slot].text = own_path(sh) }
+        _ => ()
+    }
+}
+
+priv fn now_micros() -> i64 needs { Os } {
+    let t: [i64; 2] = [0; 2]
+    let _ = Os.gettimeofday(mut t, 0)
+    // The second part has 32 bits on macOS.
+    t[0] * 1_000_000 + (t[1] & 0xffff_ffff)
+}
+
+/// Where this program is, for scripts that start `$BASH`.
+priv fn own_path(sh: Shell) -> str needs { World } {
+    if std.os.linux() { if (try std.sys.Fs.read_link("/proc/self/exe")) is .Ok(p) { return p } }
+    let b = std.bytes.Bytes.zeroed(4096)
+    if !std.os.linux() && Os.proc_pidpath(std.sys.Process.pid().to_i32(), mut b.slice_mut(0, 4096), 4096) > 0 { return std.text.from_utf8_lossy(b.view_range(0, std.bytes.find_byte(b.view_of(), 0, 4096, 0))) }
+    sh.args[0].clone()
+}
+
+/// The generator of Park and Miller, folded to 15 bits. A script that gives RANDOM a value gets the numbers bash gives.
+priv fn next_random(mut sh: Shell) -> i64 needs { World } {
+    if sh.seed < 0 { sh.seed = (now_micros() ^ (std.sys.Process.pid().to_i64() << 16)) & 0x7fff_ffff }
+    // Two in a row are never the same.
+    loop {
+        if sh.seed == 0 { sh.seed = 123_459_876 }
+        let x = 16_807 * (sh.seed % 127_773) - 2_836 * (sh.seed / 127_773)
+        sh.seed = if x < 0 { x + 0x7fff_ffff } else { x }
+        let y = ((sh.seed >> 16) ^ (sh.seed & 65_535)) & 32_767
+        if y == sh.rolled { continue }
+        sh.rolled = y
+        return y
+    }
+}
+
+/// A new value for one of them. Most take it and go on, some don't care.
+@inline(never)
+priv fn put_live(mut sh: Shell, slot: u64, text: str, fds: Fds) needs { World } fails { Stop } {
+    open_var(mut sh, slot, fds)?
+    match LIVE[sh.vars[slot].n.to_u64()] {
+        "RANDOM" => {
+            sh.seed = (whole(text) ?? 0) & 0xffff_ffff
+            sh.rolled = -1
+        }
+        "SECONDS" => sh.born = now_micros() / 1_000_000 - (whole(text) ?? 0)
+        "BASH_ARGV0" => sh.args[0] = text.clone()
+        "SRANDOM" => ()
+        "EPOCHSECONDS" => ()
+        "EPOCHREALTIME" => ()
+        "BASHPID" => ()
+        "BASH_SUBSHELL" => ()
+        "BASH_COMMAND" => ()
+        "LINENO" => sh.at_line = (whole(text) ?? 0).to_u64()
+        "_" => sh.last_word = text.clone()
+        _ => {
+            sh.vars[slot].kind = .Text
+            sh.vars[slot].text = text.clone()
+        }
+    }
+}

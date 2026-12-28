@@ -80,35 +80,6 @@ sh -c 'kill -9 $$'; echo $?; sh -c 'kill $$' 2>/dev/null; echo $?
 n=0; for f in $(seq 1 50); do n=$((n + f)); done; echo $n; x=007; echo $x
 '''
 REFUSE = r'''
-touch ran; select x in a; do echo; done
-touch ran; time ls
-touch ran; coproc ls
-touch ran; alias a=b
-touch ran; shopt -s nullglob
-touch ran; mapfile -t a
-touch ran; let x=1
-touch ran; declare -i x
-touch ran; declare -n x=y
-touch ran; set -x
-touch ran; set -o posix
-touch ran; read -t 1 x
-touch ran; echo ${x@Q}
-touch ran; kill %1
-touch ran; trap 'echo' ERR
-touch ran; trap 'echo' DEBUG
-touch ran; jobs
-touch ran; echo $RANDOM
-touch ran; echo ${SECONDS}
-touch ran; echo $BASH_VERSION
-touch ran; echo ${x@U}
-touch ran; echo ${!x*}
-touch ran; [[ a == @(a|b) ]]
-touch ran; [[ a =~ \w ]]
-touch ran; exec 3< f
-touch ran; echo a >&-
-touch ran; echo 3> f
-touch ran; echo 10> f
-touch ran; echo a <> f
 touch ran; echo "a
 touch ran; echo 'a
 touch ran; echo `ls
@@ -118,35 +89,40 @@ touch ran; && echo
 touch ran; done
 touch ran; (echo a
 touch ran; echo )
-touch ran; cat <<E
 touch ran; case x in x) echo
 touch ran; case x in x echo;; esac
 touch ran; f() { echo
 touch ran; f() echo
-touch ran; echo a |& cat
-touch ran; echo ~root
-touch ran; echo $"a"
 touch ran; x=(1 2
 touch ran; echo ${x
 touch ran; echo ${x!}
 touch ran; [[ a = ]]
 touch ran; [[ a = b
-touch ran; { trap 'if' EXIT; }
-touch ran; printf '%(%Y)T' 1
-touch ran; exec
-touch ran; cat <(alias a=b)
 touch ran; cat <(ls
 touch ran; [[ a <(b) ]]
-touch ran; wait -q
-touch ran; wait -p 1x
-touch ran; echo a >&>(cat)
-touch ran; exec < f
 touch ran; echo 0> # f
-touch ran; 10> f
 touch ran; cat <<'E
-touch ran; echo "$x" ${RANDOM}
-touch ran; x=$BASH_VERSION
-touch ran; echo "$-"
+touch ran; suspend
+touch ran; enable -n echo
+touch ran; bind -l
+touch ran; compgen -b
+touch ran; complete -F f g
+touch ran; compopt -o nospace
+touch ran; history
+touch ran; fc -l
+touch ran; logout
+touch ran; help echo
+touch ran; shopt -s expand_aliases
+touch ran; shopt -s extdebug
+touch ran; set -k
+touch ran; set -t
+touch ran; set -v
+touch ran; declare -t x
+touch ran; trap 'echo' RTMIN
+touch ran; echo a 100> f
+touch ran; echo a > /dev/tcp/localhost/1
+touch ran; f() { cat <(enable -n echo); }
+touch ran; for x in 1 2; do command complete -F f g; done
 '''
 # Scripts with an empty line between them, and ~~ for one inside. bash 3.2 can't run those in FIVE.
 MORE = r'''
@@ -627,8 +603,7 @@ command \
  eval 'echo $LINENO'; command -- eval 'echo $LINENO'; command echo b; command printf '%s\n' c; echo 'read x; echo "$x"' > f; command . ./f <<< d; echo() { command echo "[$1]"; }; echo e
 '''
 # What bash runs and gsh doesn't know, in a text that only exists by then. Nothing of that text may run and nothing behind it.
-LATE_REFUSED = ["eval 'touch no; alias a=b'", "eval 'touch no; f() { shopt -s x; }'", "x='select y in a; do :; done'; eval \"touch no; $x\"", "eval 'touch no; echo $RANDOM' || :", "echo 'touch no; mapfile a' > ran2; . ./ran2", "echo 'touch no; exec 3< f' > ran2; source ./ran2 a b", ". <(echo 'touch no; let x=1')", "f() { eval \"eval 'touch no; declare -i x'\"; }; f", "eval 'touch no; cat <(coproc a)'",
-                "eval 'touch no; command shopt -s nullglob'", "echo 'touch no; command -- let x=1' > ran2; . ./ran2", "(eval 'let() { :; }'); eval 'touch no; let x=1'", "eval 'let() { :; }'; unset -f let; eval 'touch no; let x=1'", "(eval 'RANDOM=5'); eval 'touch no; echo $RANDOM'"]
+LATE_REFUSED = ["eval 'touch no; enable -n echo'", "eval 'touch no; f() { shopt -s extdebug; }'", "x='complete -F f g'; eval \"touch no; $x\"", "eval 'touch no; bind -l' || :", "echo 'touch no; history' > ran2; . ./ran2", "echo 'touch no; echo a 100> f' > ran2; source ./ran2 a b", ". <(echo 'touch no; set -k')", "f() { eval \"eval 'touch no; compgen -b'\"; }; f", "eval 'touch no; cat <(help echo)'", "eval 'touch no; command shopt -s expand_aliases'", "echo 'touch no; command -- enable echo' > ran2; . ./ran2", "(eval 'enable() { :; }'); eval 'touch no; enable echo'", "eval 'enable() { :; }'; unset -f enable; eval 'touch no; enable echo'"]
 # Input from a pipe that others read as well: whatever the shell doesn't use has to be there for the next one, and nobody
 # may get what somebody else got.
 SHARED = r'''
@@ -1149,6 +1124,155 @@ echo next $?
 (x=(1 2) r=3; echo in); echo same $?; v=$(x=(1 2) r=3; echo in); echo "$v" $?; { x=(1 2) r=3; echo in; } | cat
 echo next $?
 '''
+# What only bash 5 has, and what gsh once refused.
+NEW = r'''
+select x in a; do echo; done
+
+coproc ls
+
+alias a=b
+
+shopt -s nullglob
+
+mapfile -t a
+
+let x=1
+
+declare -i x
+
+declare -n x=y
+
+set -x
+
+set -o posix
+
+read -t 1 x
+
+echo ${x@Q}
+
+kill %1
+
+trap 'echo' ERR
+
+trap 'echo' DEBUG
+
+jobs
+
+echo ${x@U}
+
+echo ${!x*}
+
+[[ a == @(a|b) ]]
+
+[[ a =~ \w ]]
+
+exec 3< f
+
+echo a >&-
+
+echo 3> f
+
+echo 10> f
+
+echo a <> f
+
+echo a |& cat
+
+echo $"a"
+
+{ trap 'if' EXIT; }
+
+printf '%(%Y)T' 1
+
+exec
+
+cat <(alias a=b)
+
+echo a >&>(cat)
+
+exec < f
+
+10> f
+
+echo "$-"
+shopt -s nullglob; touch a1 a2 b; echo a* z*; shopt -u nullglob; echo z*; shopt -q nullglob; echo $?; shopt -s dotglob nocaseglob; touch .h A3; echo *; shopt -s globstar; mkdir -p d/e; touch d/e/f; echo **/f
+
+shopt -s failglob; echo z*; echo $?; shopt -u failglob; echo z*; shopt -s nocasematch; [[ ABC == abc ]]; echo $?; case X in x) echo same;; esac; shopt -s lastpipe; echo a | read x; echo "$x"
+
+shopt -s extglob
+x=foobar.tar.gz; echo ${x%.@(gz|bz2)} ${x/+(o)/0} ${x##*(f|o)}; touch f1 f2 g1; echo !(f*) ?(f)1 @(f1|g1); [[ aab == +(a)b ]]; echo $?; case abab in *(ab)) echo yes;; esac
+
+type cd if ls_ f; f() { echo hi; }; type -t cd if f cat ls_; type -a -t cd; type f; command -v cd f if; command -V cd
+
+mapfile -t a < <(seq 5); echo "${a[@]}" ${#a[@]}; mapfile -t -n 2 -s 1 a < <(seq 5); echo "${a[@]}"; mapfile -O 3 a < <(seq 2); declare -p a; mapfile -d : -t b <<< a:b:c; echo "${b[@]}"; f() { echo "$1 $2"; }; mapfile -t -c 2 -C f a < <(seq 5)
+
+let x=1+2 y=x*2; echo $x $y; let 'z = x > y'; echo $? $z; let x++; echo $? $x; let 0; echo $?
+
+f() { local -n r=$1; r=new; r+=er; }; x=old; f x; echo $x; declare -n q=arr; q=(1 2 3); echo ${arr[1]} ${#q[@]} ${!q}; unset -n q; echo ${arr[*]}
+
+declare -i n=3+4; n+=2; echo $n; declare -l lo=ABC; declare -u up=abc; echo $lo $up; declare -p n lo up; declare -A m=([a]=1 [b c]=2); echo ${m[b c]} ${#m[@]}; declare -r k=1; (k=2); echo $?; declare -x e=5; env | grep ^e=
+
+x='a b'; y=$'n\n1'; printf '%s\n' "${x@Q}" "${y@Q}" "${x@U}" "${x@u}" "${x@A}"; z=(1 'b c'); echo "${z[@]@Q}" "${z[@]@A}"; declare -i i=1; echo "${i@a}" "${z@a}"
+
+abc1=1; abc2=2; echo ${!abc*}; echo "${!abc@}"; x=abc1; echo ${!x}; a=(q r s); echo ${!a[@]}; y='a[1]'; echo ${!y}
+
+trap 'echo "err $? $LINENO"' ERR; false; true; ! true; false || true; (exit 4); f() { false; }; f; trap - ERR; false; echo end
+
+set -E; trap 'echo "err in ${FUNCNAME[0]-top}"' ERR; f() { false; true; }; f; x=$(false; echo y); echo $x
+
+set -eE; trap 'echo "died: $BASH_COMMAND"' ERR; trap 'echo exit $?' EXIT; f() { ls /none 2>/dev/null; echo no; }; f; echo no
+
+trap 'echo "+ $BASH_COMMAND"' DEBUG; x=1; echo $x; for i in 1 2; do :; done; trap - DEBUG; echo end
+
+set -T; trap 'echo ret' RETURN; f() { echo in; }; f; trap - RETURN; f
+
+f() { g; }; g() { echo "${FUNCNAME[*]} | ${BASH_LINENO[*]} | ${#BASH_SOURCE[@]}"; caller; caller 0; }
+f
+
+exec 3> f; echo a >&3; echo b >&3; exec 3>&-; cat f; exec 4< f; read x <&4; read y <&4; echo $x $y; exec 4<&-; exec {fd}> g; echo c >&$fd; exec {fd}>&-; cat g; [ $fd -ge 10 ]; echo $?
+
+exec 3>&1; x=$(echo in; echo out >&3); echo "[$x]"; { echo e >&2; } 2>&1 | cat; echo q 3>&1 >&3 | cat; exec > f; echo hidden; exec >&3; cat f
+
+{ echo a; echo b >&2; } |& sort; exec 5<> f; echo xy >&5; cat f; echo gone >&9; echo $?; cat 0<<E 3<<F <&3
+one
+E
+three
+F
+
+printf 'a:b c\0d e\0' | while IFS= read -r -d '' x; do echo "[$x]"; done; read -n 3 x <<< abcdef; echo $x; read -N 4 x <<< 'a b c'; echo "$x"; read -r -p prompt x <<< 'a\b'; echo "$x"; read -a l -d : <<< 'a b:c'; echo ${l[1]}; read -t 0.01 x < /dev/null; echo $?
+
+pushd / >/dev/null; pwd; pushd /tmp > /dev/null; dirs | wc -w; popd > /dev/null; pwd; popd >/dev/null; mkdir r; ln -s r l; cd l; cd -P .; basename "$PWD"; cd ..; cd -L l; basename "$PWD"; basename "$(pwd -P)"
+
+umask; umask 077; touch f; stat -c %a f; umask -S; umask u=rwx,go=rx; umask; (umask 0); umask; ulimit -n 100; ulimit -n; ulimit -Hc 0; ulimit -c
+
+coproc { while read x; do echo "got $x"; done; }; echo a >&${COPROC[1]}; read y <&${COPROC[0]}; echo $y; eval "exec ${COPROC[1]}>&-"; wait $COPROC_PID; echo $?; coproc N (cat); echo q >&${N[1]}; read z <&${N[0]}; echo $z
+
+PS3='pick: '; select x in one two; do echo "$REPLY $x"; [ "$x" = two ] && break; done <<< $'1\n9\n2'; echo $?
+
+(time true) 2>&1 | grep -c real; TIMEFORMAT=%%; time :; { time -p :; } 2>&1 | cut -d' ' -f1; echo $?
+
+(set -x; x=1; echo "a b" $x; [[ $x == 1 ]]; for i in 1; do :; done; f() { :; }; f 'q r'; ((x++))) 2>&1; PS4='> '; { set -x; } 2>/dev/null; { echo a; } 2>&1; { set +x; } 2>/dev/null
+
+echo $-; set -o noclobber; echo a > f; echo b > f; echo $?; echo c >| f; cat f; set +C; set -f; echo *; set +f; set -a; q=1; set +a; env | grep ^q=; [[ -o errexit ]]; echo $?; set -o | wc -l
+
+printf '%(%Y-%m-%d)T\n' 0; printf '%q\n' 'a b' $'n\n' "it's" ''; printf -v x '%05d' 42; echo $x; printf -v a[2] z; echo ${a[2]}; printf '%s' a%b; printf '%b|%c\n' 'a\tb' xyz
+
+[ ${#RANDOM} -gt 0 ]; echo $?; [ $BASHPID = $$ ]; echo $?; (echo $BASH_SUBSHELL; [ $BASHPID = $$ ]; echo $?); echo $BASH_SUBSHELL $OSTYPE ${BASH_VERSINFO[0]}; [ $EPOCHSECONDS -gt 1000000000 ]; echo $?; [ $PPID -gt 0 ]; echo $?; SECONDS=5; echo $SECONDS
+
+declare -f f; f() { local x=1; if [ $x = 1 ]; then echo "a  b"; fi; for i in 1 2; do echo $i; done; case $x in a|b) echo;; *) :; esac; while read l; do echo "$l"; done < x | cat; }; declare -f f; declare -F; export -f f; bash -c 'declare -F f'
+
+hash -r; hash cat; hash -t cat; builtin echo a; alias x=y; alias; unalias x; alias; exec 2>&1; (exec -a named sh -c 'echo $0'); (exec true; echo no); echo $?
+
+sleep 0.1 & p=$!; jobs -p | grep -c .; wait -n; echo $?; (exit 7) & wait $!; echo $?; (exit 3) & (exit 3) & wait -n; echo $?; wait; echo $?; kill -l 15; kill -l TERM
+
+trap 'echo usr' USR1; kill -USR1 $$; (trap 'echo in' TERM; kill -TERM $BASHPID; echo after); trap -p USR1; trap '' USR1; kill -USR1 $$; echo alive; trap - USR1; trap
+
+set -o posix; f() { echo a; }; x=1 :; echo $x; set +o posix; x=2 :; echo $x
+
+[[ 'a1 b' =~ ^([a-z])([0-9])\ (.*)$ ]]; echo "${BASH_REMATCH[@]}"; re='x+$'; [[ axx =~ $re ]]; echo ${BASH_REMATCH[0]}; [[ -v re ]]; echo $?; a=(1); [[ -v a[0] && ! -v a[1] ]]; echo $?
+
+f() { local IFS=,; echo "$*"; }; f a b c; OPTIND=1; set -- -a -b val -z rest; while getopts :ab: o; do echo "$o ${OPTARG-}"; done; echo $OPTIND; times | wc -l
+'''
 def split(block):
     out, cur = [], ''
     for l in block.strip('\n').split('\n'):
@@ -1161,7 +1285,7 @@ def large(n, end):
                      f'  elif [[ $a == y* ]]; then f{(i*7+1)%n} x <<< "$b"; fi\n  cat <<E\nhere {i} $a\nE\n  h{i}() {{ echo "h{i} $1 $LINENO"; }}\n}}\n')
     return 'touch ran; h=0\n'+''.join(one(i)+(f'f{i//2} x {i}\n' if i % 97 == 3 else '') for i in range(n))+end
 LARGE = [large(700, 'f7 x; f8 y; f8 y; g=f600; $g x; f699 yy; (f5 x; f5() { echo five; }; f5); f5 x; echo $h\nf9() { echo nine; }; f9 | cat; x=$(f10 x); echo "$x"; f11 x & wait; trap "f12 x" EXIT\n')]
-LARGE_REFUSED = [large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { let x; }\n')]
+LARGE_REFUSED = [large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { enable x; }\n')]
 def fuzz(r):
     """A script of random steps with lists, texts, patterns and pipes, in the places where the shell takes shortcuts."""
     v = lambda: r.choice('stu'); n = lambda: r.randrange(-3, 40) if r.random() < .9 else r.randrange(3000)
@@ -1243,7 +1367,7 @@ if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'
 version = subprocess.run([BASH, '--version'], capture_output=True, text=True).stdout.split('\n')[0]; five = 'version 3' not in version
 paragraphs = lambda block: [p.replace('\n~~\n', '\n\n')+'\n' for p in block.strip('\n').split('\n\n')]
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else random.randrange(10**6); r = random.Random(seed); print('seed', seed)
-jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+paragraphs(ERRORS)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)] if five else [])
+jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+paragraphs(ERRORS)+paragraphs(NEW)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)] if five else [])
 # K/N as a second argument runs the Kth of N parts, for several of them at the same time.
 if len(sys.argv) > 2: part, parts = map(int, sys.argv[2].split('/')); jobs = jobs[part-1::parts]
 def one(s): return s, go(BASH, s, home), go(GSH, s, home)

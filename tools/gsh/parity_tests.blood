@@ -1,0 +1,42 @@
+namespace gsh
+
+test "what a script asks for is seen while it is read, wherever it is" {
+    for x in ["declare -t x", "echo a > /dev/tcp/h/1", "f() { cat < /dev/udp/$$h/1; }", "echo a 100> f", "set -k", "set -t", "shopt -s extdebug", "trap a RTMIN", "x=$$(history)", "command -- complete a"] {
+        assert why(x).contains("supported") || why(x).contains("up to number 99") || why(x).contains("set -")
+    }
+    for x in ["shopt -s nullglob", "exec 3< f; cat <&3-", "exec {fd}> f", "read -t 1 -d : x", "declare -niu x", "trap a ERR DEBUG RETURN", "coproc N { cat; }", "time -p ls", "a |& b", "echo $${x@Q} $${!x*}", "shopt -s extglob\n[ !(a|b) ]", "set -Eeuxo pipefail", "ulimit -n 5; umask -S; let x=1; pushd /; hash -r; type a; times"] { assert why(x) == "" }
+}
+
+test "marks of variables, references and lists out of lines" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("declare -i n=2+3; n+=4; declare -u u=ab; declare -l l=AB; echo $$n $$u $$l") == "9 AB ab"
+        assert said("f() { local -n r=$$1; r+=x; }; v=a; f v; echo $$v; declare -n q=l; q=(1 2); echo $${!q} $${l[1]}") == "ax\nl 2"
+        assert said("mapfile -t -s 1 l <<< $$'a\\nb\\nc'; echo $${#l[@]} $${l[1]}; declare -p l") == "2 c\ndeclare -a l=([0]=\"b\" [1]=\"c\")"
+        assert said("x=\"it's\"; echo $${x@Q} $${x@U} $${x@u}; ab1= ab2=; echo $${!ab*}; let y=2**3 z=0; echo $$? $$y") == "'it'\\''s' IT'S It's\nab1 ab2\n1 8"
+    }
+}
+
+test "traps for errors, for commands and for the end of a function" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("trap 'echo e$$?' ERR; (exit 3); false || true; ! true; f() { false; }; f") == "e3\ne1"
+        assert said("set -E; trap 'echo e$$LINENO' ERR; f() {\nfalse\ntrue\n}\nf") == "e2"
+        assert said("trap 'echo $$BASH_COMMAND' DEBUG; x=1; trap - DEBUG; echo end") == "x=1\ntrap - DEBUG\nend"
+        assert said("set -T; trap 'echo r' RETURN; f() { :; }; f") == "r"
+        assert said("f() { g; }; g() { echo $${FUNCNAME[*]}; }; f") == "g f"
+    }
+}
+
+test "files with numbers stay open until they are closed" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("{ read x <&3; read y <&3; echo $$x $$y; { read z <&3 || echo gone; } 3<&-; } 3<<< $$'a\\nb'") == "a b\ngone"
+        assert said("{ { echo a; echo b >&3; } 3>&1 >/dev/null; } 4>&1; : {n}<<< q; read x <&$$n; echo $$x; [ $$n -ge 10 ] && echo far") == "b\nq\nfar"
+    }
+}
+
+test "options of patterns" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("shopt -s nullglob; echo a /none/*; shopt -s nocasematch; case A in a) echo same;; esac") == "a\nsame"
+        assert said("shopt -s extglob\nx=a.tar.gz; echo $${x%.@(gz|bz2)} $${x//+(a|t)/-}; case xyxy in *(xy)) echo y;; esac") == "a.tar -.-r.gz\ny"
+        assert said("[[ aab == +(a)b ]] && echo y; [[ w =~ \\w ]] && echo y; [[ a =~ \\w ]] || echo n; [[ a1 =~ ([a-z])([0-9]) ]] && echo $${BASH_REMATCH[2]}") == "y\ny\nn\n1"
+    }
+}

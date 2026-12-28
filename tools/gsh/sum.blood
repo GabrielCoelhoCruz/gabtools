@@ -221,7 +221,6 @@ priv fn primary(mut r: Reader, mut names: Map<str, u64>) -> u64 fails { BadMath 
     while is_name(after(r, 0), false) { r.at += 1 }
     if r.at == from { fail BadMath { why: "a number is missing in `${shown(r.d)}`" } }
     let name = std.text.from_utf8_lossy(r.d.view_of()[from..r.at])
-    if known(NEVER, name) || known(FROM_BASH, name) { fail BadMath { why: "$$${name} isn't supported", unknown: true } }
     let slot = slot_of(mut names, name).to_i64()
     if after(r, 0) != '[' { return add_node(mut r, .Name, 0, 0, slot) }
     let depth: u64 = 0
@@ -381,7 +380,7 @@ priv fn number_of(mut sh: Shell, code: Code, slot: u64, fds: Fds) -> i64 needs {
 }
 
 priv fn slow_number(mut sh: Shell, code: Code, slot: u64, fds: Fds) -> i64 needs { World } fails { Stop } {
-    let .Some(text) = read_slot(sh, slot) else {
+    let .Some(text) = read_now(mut sh, slot, fds)? else {
         if sh.strict { unset_name(mut sh, fds, slot)? }
         return 0
     }
@@ -438,7 +437,7 @@ priv fn combine(mut sh: Shell, how: Do, x: i64, y: i64, fds: Fds) -> i64 needs {
 /// `=`, `+=` and the like, `++` and `--`. The `[ ]` of an element is worked out once.
 priv fn change(mut sh: Shell, code: Code, s: Sum, x: Node, base: u64, fds: Fds) -> i64 needs { World } fails { Stop } {
     let to = s.nodes[x.a]
-    let slot = to.n.to_u64()
+    let slot = real(mut sh, to.n.to_u64())
     let spot: Option<Spot> = if to.what == .Item { .Some(spot_set(mut sh, code, slot, s.subs[to.a], fds)?) } else { .None }
     let old: i64 = 0
     if x.what == .Step || x.how != .Set {
@@ -459,8 +458,9 @@ priv fn work(mut sh: Shell, code: Code, s: Sum, at: u64, base: u64, fds: Fds) ->
         .Name => number_of(mut sh, code, x.n.to_u64(), fds)?
         .Atom => sh.atoms[base + x.n.to_u64()]
         .Item => {
-            let spot = spot_seen(mut sh, code, x.n.to_u64(), s.subs[x.a], fds)?
-            let text = if spot is .Some(at) { read_spot(sh, x.n.to_u64(), at) } else { Option.Some("0") }
+            let slot = real(mut sh, x.n.to_u64())
+            let spot = spot_seen(mut sh, code, slot, s.subs[x.a], fds)?
+            let text = if spot is .Some(at) { read_spot(sh, slot, at) } else { Option.Some("0") }
             if text is .None && sh.strict { unset_name(mut sh, fds, x.n.to_u64())? }
             work_text(mut sh, code, text ?? "", fds)?
         }

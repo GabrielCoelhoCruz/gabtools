@@ -23,19 +23,25 @@ const SHALLOW: u64 = 32
 @inline(never)
 priv fn drains(sh: Shell, cond: Vec<Item>, body: Vec<Item>) -> bool {
     // A trap runs between two commands, and too many lists inside of each other end the shell.
-    if sh.guarded || sh.nest + SHALLOW * 2 > DEEPEST { return false }
+    if sh.guarded || sh.traced || sh.traps.len() > 0 || sh.nest + SHALLOW * 2 > DEEPEST { return false }
     let u = Uses { read: [], texts: [], numbers: [] }
     if !only_reads(sh, cond[0], mut u) { return false }
     // What stands behind || only runs once `read` has found the end.
     for i in 1..cond.len() { if cond[i].link != .Or || !calm(sh, cond[i], true, mut u, 1) { return false } }
     if !calm_list(sh, body, false, mut u, 1) { return false }
+    // Those that do more with a value than keep it.
+    for slot in u.read { if odd_var(sh, slot) { return false } }
+    for slot in u.texts { if odd_var(sh, slot) { return false } }
     for slot in u.numbers {
+        if odd_var(sh, slot) { return false }
         if u.texts.contains(slot) || u.read.contains(slot) { return false }
         let kind = sh.vars[slot].kind
         if !(kind == .Unset || kind == .Number || (kind == .Text && plain_number(sh.vars[slot].text) is .Some(_))) { return false }
     }
     true
 }
+
+priv fn odd_var(sh: Shell, slot: u64) -> bool { sh.vars[slot].marks != 0 || sh.vars[slot].kind == .Live || sh.vars[slot].kind == .Ref }
 
 /// `read` with or without values in front of it, such as `IFS= read -r line`.
 priv fn only_reads(sh: Shell, i: Item, mut u: Uses) -> bool {
@@ -52,10 +58,13 @@ priv fn only_reads(sh: Shell, i: Item, mut u: Uses) -> bool {
         let .Text { text, plain: true, .. } = w else { return false }
         if !named && text.starts_with("-") {
             if text == "--" { named = true; continue }
+            // The others read less than a line, or more, or from elsewhere.
+            if text != "-r" && text != "-a" && text != "-ra" && text != "-ar" { return false }
             if sh.strict && text.contains("a") { return false }
             continue
         }
         named = true
+        if !is_whole_name(text) { return false }
         // A name that nothing else uses may have no number yet.
         if sh.names.index_of_str_opt(text) is .Some(to) {
             if !can_set(sh, to) { return false }
@@ -187,7 +196,7 @@ priv fn calm_ask(sh: Shell, a: Ask, mut u: Uses) -> bool {
         .One { op, word } => (op == "-n" || op == "-z") && calm_word(sh, word, false, mut u)
         .Two { left, op, right } => {
             if number_test(op) is .Some(_) { return calm_number(sh, left, mut u) && calm_number(sh, right, mut u) }
-            (op == "=" || op == "!=" || op == "<" || op == ">") && calm_word(sh, left, false, mut u) && calm_word(sh, right, false, mut u)
+            (op == "=" || op == "==" || op == "!=" || op == "<" || op == ">") && calm_word(sh, left, false, mut u) && calm_word(sh, right, false, mut u)
         }
     }
 }

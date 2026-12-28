@@ -1,0 +1,384 @@
+// Redirections. The shell itself never moves the files 0, 1 and 2 of its process: each command gets the numbers it uses. Files
+// beyond them stand in `sh.open`. Only `exec` without a command changes what a number means for good.
+namespace gsh
+
+/// A file the script has under a number of its own. `fd` is the shell's number for it, or -1 if the script closed it.
+@derive(Copy)
+struct Held { n: i32, fd: i32 }
+
+/// What stands for a closed file, and for a number that `open` didn't have.
+const CLOSED: i32 = -1
+const NONE: i32 = -9
+
+/// The files of a command's redirections, to be closed after it, and what the numbers beyond 2 were before. `own`: a `<( )` as
+/// input, which nobody else reads, or -1.
+struct Opened { fds: Fds, files: Vec<i32>, own: i32, undo: Vec<Held> }
+
+/// A copy of an open file from 100 on, which no program sees. Numbers of the script are below, so nothing is in the way of
+/// anything when a program starts.
+@inline(never)
+priv fn high(fd: i32) -> i32 needs { Os } {
+    if fd < 0 { return fd }
+    for n: i32 in 100..190 {
+        if Os.dup2(n, n) >= 0 { continue }
+        return if std.os.linux() { Os.dup3(fd, n, std.os.O_CLOEXEC) } else { Os.dup2(fd, n) }
+    }
+    CLOSED
+}
+
+/// The shell's number for a file of the script, or -1 if there is none.
+priv fn file_of(sh: Shell, fds: Fds, n: i32) -> i32 needs { Os } {
+    if n == 0 { return fds.read }
+    if n == 1 { return fds.write }
+    if n == 2 { return fds.errors }
+    for h in sh.open { if h.n == n { return h.fd } }
+    // Those from whoever started the shell stay open for programs. The shell's own ones don't.
+    let how = Os.fcntl(n, 1)
+    if how >= 0 && how & 1 == 0 { n } else { CLOSED }
+}
+
+/// Gives a number of the script another file, and what it had before.
+priv fn set_file(mut sh: Shell, n: i32, fd: i32) -> i32 {
+    for i in 0..sh.open.len() { if sh.open[i].n == n {
+        let old = sh.open[i].fd
+        if fd == NONE { let _ = try sh.open.remove(i) } else { sh.open[i].fd = fd }
+        return old
+    } }
+    if fd != NONE { sh.open.push(Held { n, fd }) }
+    NONE
+}
+
+/// Ends the redirections of a command.
+priv fn undo(mut sh: Shell, o: Opened) needs { Os } {
+    let i = o.undo.len()
+    while i > 0 {
+        i -= 1
+        let _ = set_file(mut sh, o.undo[i].n, o.undo[i].fd)
+    }
+    close_all(o.files)
+}
+
+/// Puts a file where a redirection wants it. `mine`: it was opened for this, so somebody has to close it.
+priv fn give_file(mut sh: Shell, mut o: Opened, both: bool, n: i32, fd: i32, mine: bool) needs { Os } {
+    if both || n < 3 {
+        if mine && fd >= 0 { o.files.push(fd) }
+        if both {
+            o.fds.write = fd
+            o.fds.errors = fd
+        } else if n == 0 { o.fds.read = fd } else if n == 1 { o.fds.write = fd } else { o.fds.errors = fd }
+        return
+    }
+    let copy = high(solid(mut sh, fd))
+    if mine && fd >= 0 { let _ = Os.close(fd) }
+    if copy >= 0 { o.files.push(copy) }
+    o.undo.push(Held { n, fd: set_file(mut sh, n, copy) })
+}
+
+/// The number a `{name}` in front of a redirection means: a new one, or for `>&-` the one it has.
+priv fn named_file(mut sh: Shell, code: Code, r: Redirect, closing: bool, fds: Fds) -> i32 needs { World } fails { Stop } {
+    let slot = real(mut sh, r.name - 1)
+    let spot: Option<Spot> = if r.spot.is_empty() { .None } else { .Some(spot_set(mut sh, code, slot, r.spot[0], fds)?) }
+    if closing { return (whole((if spot is .Some(at) { read_spot(sh, slot, at) } else { read_slot(sh, slot) }) ?? "x") ?? 0).to_i32() }
+    for n: i32 in 10..100 {
+        let there = false
+        for h in sh.open { if h.n == n && h.fd >= 0 { there = true } }
+        if there || Os.fcntl(n, 1) >= 0 { continue }
+        let done: Result<(), Stop> = if spot is .Some(at) { try put_spot(mut sh, slot, at, "${n}", false, fds) } else { try put_number(mut sh, slot, n.to_i64(), fds) }
+        if done is .Err(.Denied) { return CLOSED }
+        done?
+        return n
+    }
+    CLOSED
+}
+
+/// Opens what a redirection names, or complains and gives -1.
+priv fn open_file(mut sh: Shell, way: Way, path: str, fds: Fds) -> i32 needs { World } fails { Stop } {
+    if path.starts_with("/dev/tcp/") || path.starts_with("/dev/udp/") {
+        complain(mut sh, fds, "${path} isn't supported")
+        fail Stop.Exit { code: 2 }
+    }
+    let flags: i32 = match way {
+        .Read => 0
+        .Append => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND
+        .BothAppend => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND
+        .ReadWrite => 2 | std.os.O_CREAT
+        _ => std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+    }
+    if sh.keeps && (way == .Write || way == .Both || way == .Same) && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) && s.kind is .File {
+        complain(mut sh, fds, "${path}: is there already, and `set -C` keeps it")
+        return CLOSED
+    }
+    try { std.os.Libc.open(path, flags | std.os.O_CLOEXEC, 0o666)? } catch {
+        std.os.Errno { code } => {
+            complain(mut sh, fds, "${path}: ${not_opened(code)}")
+            CLOSED
+        }
+    }
+}
+
+/// `reads`: the command is a builtin that takes the text of a << from memory, or doesn't look at it. Nothing is left open if this
+/// gives nothing.
+@inline(never)
+priv fn redirect(mut sh: Shell, code: Code, list: Vec<Redirect>, fds: Fds, reads: bool) -> Option<Opened> needs { World } fails { Stop } {
+    let o = Opened { fds, files: [], own: -1, undo: [] }
+    if list.is_empty() { return .Some(o) }
+    let done = try open_all(mut sh, code, list, reads, mut o)
+    if done is .Ok(true) { return .Some(o) }
+    undo(mut sh, o)
+    let _ = done?
+    .None
+}
+
+priv fn open_all(mut sh: Shell, code: Code, list: Vec<Redirect>, reads: bool, mut o: Opened) -> bool needs { World } fails { Stop } {
+    for r in list {
+        let n = r.fd.to_i32()
+        if r.way == .Same && r.name == 0 && n < 3 && (reads || !sh.execs) && r.to is .Text { text, .. } && (text == "1" || text == "2") {
+            give_file(mut sh, mut o, false, n, if text == "2" { o.fds.errors } else { o.fds.write }, false)
+            continue
+        }
+        if !open_one(mut sh, code, r, reads, mut o)? { return false }
+    }
+    true
+}
+
+priv fn open_one(mut sh: Shell, code: Code, r: Redirect, reads: bool, mut o: Opened) -> bool needs { World } fails { Stop } {
+    let n = r.fd.to_i32()
+    let fd: i32 = CLOSED
+    let mine = true
+    let way = r.way
+    // The other end of 3>&4-, which closes.
+    let moved: i32 = -1
+    let closing = false
+    if way == .Here || way == .HereText {
+        let text = expand_one(mut sh, code, if way == .Here { code.heres[r.here] } else { r.to }, o.fds)?
+        if way == .HereText { text.push("\n") }
+        if reads && n == 0 && r.name == 0 {
+            sh.here = Ahead { fd: HERE, text: std.bytes.Bytes.from_vec(std.bytes.of_str(text)), at: 0 }
+            o.fds.read = HERE
+            return true
+        }
+        fd = scratch()
+        let _ = put(fd, text)
+        let _ = Os.lseek(fd, 0, 0)
+    } else if r.to is .Parts { parts } && parts.len() == 1 && parts[0] is .Sub { list, out } && out == (way != .Read) && way != .Same {
+        // Its name isn't needed.
+        fd = start_sub(mut sh, code, list, out, o.fds)
+        if fd < 0 { return false }
+        if n == 0 { o.own = fd }
+    } else {
+        let words: Vec<str> = if r.to is .Text { plain: true, .. } { [expand_one(mut sh, code, r.to, o.fds)?] } else { expand(mut sh, code, [r.to.clone()], o.fds)? }
+        if words.len() != 1 {
+            complain(mut sh, o.fds, "a redirection needs one file, and here are ${words.len()}")
+            return false
+        }
+        let word = words[0].clone()
+        let copies = false
+        if way == .Same {
+            let moves = word.len() > 1 && word.ends_with("-")
+            let number = if moves { word[0..word.len() - 1].clone() } else { word.clone() }
+            let source: Option<i64> = if number == "" { .None } else { plain_number(number) }
+            closing = word == "-"
+            if closing { mine = false } else if source is .Some(from) && from >= 0 && from < 1024 {
+                copies = true
+                mine = false
+                settle(mut sh)
+                fd = file_of(sh, o.fds, from.to_i32())
+                if fd == CLOSED {
+                    complain(mut sh, o.fds, "${from}: no such open file")
+                    return false
+                }
+                if fd == HERE {
+                    fd = here_file(mut sh)
+                    mine = true
+                } else if sh.execs && !reads && n < 3 {
+                    // An `exec` further in may turn one of the two somewhere else.
+                    fd = high(solid(mut sh, fd))
+                    mine = true
+                }
+                if moves { moved = from.to_i32() }
+            } else if r.bare && n == 1 { way = .Both } else {
+                complain(mut sh, o.fds, "${word}: a number of an open file is needed")
+                return false
+            }
+        }
+        if !closing && !copies {
+            // The shell's own files may be others than the process has.
+            if sub_number(word) is .Some(k) && (k < 3 || !sh.open.is_empty()) {
+                let own = file_of(sh, o.fds, k)
+                if own == MEMORY || (own >= 0 && own == sh.spill) {
+                    // Of a pipe a second look is the same pipe.
+                    give_file(mut sh, mut o, way == .Both || way == .BothAppend, n, own, false)
+                    return true
+                }
+                settle(mut sh)
+                if own == HERE { fd = here_file(mut sh) } else if own >= 0 { word = "/dev/fd/${own}" }
+            }
+            if fd < 0 { fd = open_file(mut sh, way, word, o.fds)? }
+            if fd < 0 { return false }
+        }
+    }
+    if r.name > 0 {
+        let number = named_file(mut sh, code, r, closing, o.fds)?
+        if number < 0 {
+            if mine { let _ = Os.close(fd) }
+            if closing { complain(mut sh, o.fds, "${name_of(sh, r.name - 1)} has no number of an open file") }
+            return false
+        }
+        // It stays open when the command is over.
+        let copy = if closing { CLOSED } else { high(solid(mut sh, fd)) }
+        if mine && fd >= 0 { let _ = Os.close(fd) }
+        let old = set_file(mut sh, number, copy)
+        if old >= 0 { let _ = Os.close(old) }
+        return true
+    }
+    give_file(mut sh, mut o, way == .Both || way == .BothAppend, n, fd, mine)
+    if moved >= 0 && moved != n { give_file(mut sh, mut o, false, moved, CLOSED, false) }
+    true
+}
+
+/// The rest of the text of a << in memory as a file.
+priv fn here_file(mut sh: Shell) -> i32 needs { Os } {
+    let fd = scratch()
+    let _ = put(fd, sh.here.text.view_range(sh.here.at, sh.here.text.len()))
+    let _ = Os.lseek(fd, 0, 0)
+    fd
+}
+
+/// `exec` without a command: what its redirections opened stays.
+@inline(never)
+priv fn stay(mut sh: Shell, outer: Fds, o: Opened) needs { World } fails { Stop } {
+    settle(mut sh)
+    if sh.level != sh.base {
+        // A subshell that shares the process with the shell around it. The check should have seen this coming.
+        complain(mut sh, outer, "`exec` with a redirection isn't supported here")
+        undo(mut sh, o)
+        fail Stop.Exit { code: 2 }
+    }
+    let from: [i32; 3] = [o.fds.read, o.fds.write, o.fds.errors]
+    let to: [i32; 3] = [outer.read, outer.write, outer.errors]
+    let ready: [i32; 3] = [-1; 3]
+    for i: u64 in 0..3 {
+        if from[i] == to[i] { continue }
+        if to[i] < 0 {
+            complain(mut sh, outer, "`exec` with a redirection isn't supported here")
+            fail Stop.Exit { code: 2 }
+        }
+        // A closed file stays in its place as one that can't be used.
+        ready[i] = if from[i] >= 0 { high(from[i]) } else { high(std.os.Libc.open("/dev/null", if i == 0 { std.os.O_WRONLY } else { 0 }, 0) ?? -1) }
+    }
+    for i: u64 in 0..3 {
+        if ready[i] < 0 { continue }
+        let _ = if std.os.linux() && to[i] > 2 { Os.dup3(ready[i], to[i], std.os.O_CLOEXEC) } else { Os.dup2(ready[i], to[i]) }
+        let _ = Os.close(ready[i])
+        if i == 0 && sh.own == to[i] { sh.own = -1 }
+    }
+    for f in o.files {
+        let held = false
+        for h in sh.open { if h.fd == f { held = true } }
+        if !held { let _ = Os.close(f) }
+    }
+    for u in o.undo { if u.fd >= 0 { let _ = Os.close(u.fd) } }
+    // The stage in front of a pipe or a `$( )` around this may still be read by somebody.
+    sh.ahead.fd = -1
+}
+
+// Copies of the shell
+
+/// Whether commands may change something that only a process has, such as its open files or its umask. Then a subshell has to be a
+/// process of its own.
+priv fn needs_copy(sh: Shell, list: [Item]) -> bool { sh.copies && (sh.pids || changes(sh, list)) }
+
+priv fn changes(sh: Shell, list: [Item]) -> bool {
+    for i in list { for c in i.stages { if changes_in(sh, c) { return true } } }
+    false
+}
+
+/// Whether the words of a `trap` name a real signal.
+priv fn signals_in(words: Vec<Word>) -> bool {
+    for i in 1..words.len() {
+        let .Some(w) = literal(words[i]) else { return true }
+        if signal_named(w) is .Some(n) && n > 0 && n < ON_ERR { return true }
+    }
+    false
+}
+
+priv fn changes_in(sh: Shell, c: Command) -> bool {
+    for r in c.redirects { if r.name > 0 { return true } }
+    match c.body {
+        .Simple { words, head, .. } => {
+            if words.is_empty() { return false }
+            let .Known { slot, builtin } = head else { return true }
+            if sh.vars[slot].function > 0 { return true }
+            if builtin is .Some(b) { b == .Exec || b == .Umask || b == .Ulimit || b == .Kill || (b == .Trap && signals_in(words)) || b == .Command || b == .Builtin || b == .Source || b == .Eval || b == .Wait } else { false }
+        }
+        .If { arms, other } => {
+            for arm in arms { if changes(sh, arm.0) || changes(sh, arm.1) { return true } }
+            changes(sh, other)
+        }
+        .Loop { cond, body, .. } => changes(sh, cond) || changes(sh, body)
+        .For { body, .. } => changes(sh, body)
+        .Select { body, .. } => changes(sh, body)
+        .Count { body, .. } => changes(sh, body)
+        .Case { arms, .. } => {
+            for arm in arms { if changes(sh, arm.body) { return true } }
+            false
+        }
+        .Group { body, .. } => changes(sh, body)
+        .Timed { body, .. } => changes(sh, body)
+        .Coproc { .. } => true
+        _ => false
+    }
+}
+
+priv fn close_all(files: Vec<i32>) needs { Os } { for f in files { let _ = Os.close(f) } }
+
+/// `( )` as a process of its own.
+@inline(never)
+priv fn copy_apart(mut sh: Shell, code: Code, list: [Item], outer: Fds, tested: bool) -> u8 needs { World } {
+    settle(mut sh)
+    let fds = Fds { read: outer.read, write: solid(mut sh, outer.write), errors: solid(mut sh, outer.errors) }
+    let pid = fork_shell(mut sh)
+    if pid == 0 {
+        become_child(mut sh)
+        let done = try run_list(mut sh, code, list, fds, tested)
+        end_child(mut sh, code, done, fds)
+    }
+    if pid < 0 {
+        complain(mut sh, outer, "cannot start another process")
+        return 1
+    }
+    reap(mut sh, pid)
+}
+
+/// The same for `$( )`: what it writes comes through a pipe.
+@inline(never)
+priv fn copy_capture(mut sh: Shell, code: Code, list: [Item], outer: Fds) -> std.bytes.Bytes needs { World } {
+    settle(mut sh)
+    let out = std.bytes.Bytes.new()
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    if !open_pipe(mut ends) {
+        no_pipe(mut sh, outer)
+        return out
+    }
+    let fds = Fds { read: outer.read, write: ends.write, errors: solid(mut sh, outer.errors) }
+    let pid = fork_shell(mut sh)
+    if pid == 0 {
+        let _ = Os.close(ends.read)
+        become_child(mut sh)
+        if sh.careful && !sh.inherits { turn(mut sh, 'e', false) }
+        let done = try run_list(mut sh, code, list, fds, false)
+        end_child(mut sh, code, done, fds)
+    }
+    let _ = Os.close(ends.write)
+    let most: u64 = 16_384
+    loop {
+        let at = out.len()
+        out.resize(at + most, 0)
+        let n = Os.read(ends.read, mut out.slice_mut(at, at + most))
+        out.truncate(at + std.num.max(n, 0).to_u64())
+        if n <= 0 { break }
+    }
+    let _ = Os.close(ends.read)
+    sh.status = if pid < 0 { 1 } else { reap(mut sh, pid) }
+    out
+}

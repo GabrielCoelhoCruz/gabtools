@@ -10,15 +10,17 @@ priv fn supply(mut sh: Shell, from: u64) needs { World } {
         if std.bytes.find(sh.src, from, sh.src.len(), "PIPESTATUS") < sh.src.len() { let _ = slot_of(mut sh.names, "PIPESTATUS") }
     }
     fit(mut sh)
+    let seen = sh.supplied
     sh.supplied = sh.names.len()
-    if sh.names.index_of_str_opt("UID") is .Some(i) && sh.vars[i].kind == .Unset { preset(mut sh, i, "${Os.getuid()}") }
-    if sh.names.index_of_str_opt("EUID") is .Some(i) && sh.vars[i].kind == .Unset { preset(mut sh, i, "${Os.geteuid()}") }
-    if !sh.tells && sh.names.index_of_str_opt("BASH_SOURCE") is .Some(i) {
-        track(mut sh)
+    let keys = sh.names.keys_view()
+    let live: Vec<u64> = []
+    for i in seen..sh.supplied { if keys[i].len() > 0 && in_capitals(keys[i].byte(0)) && is_live(keys[i]) { live.push(i) } }
+    for i in live { wake(mut sh, i) }
+    if !sh.tells { for k: u64 in 0..3 { if sh.names.index_of_str_opt(TOLD[k]) is .Some(i) { sh.tell_slots[k] = i + 1 } } }
+    if !sh.tells && sh.tell_slots != [0; 3] {
         sh.tells = true
-        sh.tell_slot = i
         tell(mut sh)
-    }
+    } else if sh.tells { more_told(mut sh) }
     if !sh.pipes && sh.names.index_of_str_opt("PIPESTATUS") is .Some(i) {
         sh.pipes = true
         sh.pipe_slot = i
@@ -31,38 +33,55 @@ priv fn supply(mut sh: Shell, from: u64) needs { World } {
     }
 }
 
-/// From now on the shell knows in which file it is. Until here all functions came from the script itself.
-priv fn track(mut sh: Shell) {
-    if sh.tracks { return }
-    sh.tracks = true
-    for _i in 0..sh.calls { sh.frames.push(0) }
-}
+const TOLD: [str; 3] = ["FUNCNAME", "BASH_SOURCE", "BASH_LINENO"]
 
+/// Those of the three names that a later text asks for first.
 @inline(never)
-priv fn enter_file(mut sh: Shell, file: u64) {
-    sh.frames.push(file)
-    if sh.tells { tell(mut sh) }
+priv fn more_told(mut sh: Shell) {
+    let before = sh.tell_slots
+    for k: u64 in 0..3 { if sh.names.index_of_str_opt(TOLD[k]) is .Some(i) { sh.tell_slots[k] = i + 1 } }
+    if sh.tell_slots != before { tell(mut sh) }
 }
 
-@inline(never)
-priv fn leave_file(mut sh: Shell) {
-    let _ = sh.frames.try_pop()
-    if sh.tells { tell(mut sh) }
+/// The number of the file the command that runs stands in.
+priv fn current_file(sh: Shell) -> u64 { if sh.running.is_empty() { 0 } else { sh.running[sh.running.len() - 1].file } }
+
+priv fn running_name(sh: Shell, i: u64) -> str {
+    let f = sh.running[i].function
+    if f == 0 { "source" } else { name_of(sh, sh.functions[f - 1].slot) }
 }
 
-/// Brings BASH_SOURCE up to date.
+/// Brings FUNCNAME, BASH_SOURCE and BASH_LINENO up to date.
 @inline(never)
 priv fn tell(mut sh: Shell) {
+    let names: Vec<str> = []
     let files: Vec<str> = []
-    let i = sh.frames.len()
+    let lines: Vec<str> = []
+    let i = sh.running.len()
     while i > 0 {
         i -= 1
-        files.push(sh.files[sh.frames[i]].clone())
+        names.push(running_name(sh, i))
+        files.push(sh.files[sh.running[i].file].clone())
+        lines.push("${sh.running[i].line}")
     }
-    let slot = sh.tell_slot
+    // Outside of functions there are no names, not even of a file for `source`.
+    if sh.calls == 0 { names = [] }
+    if sh.rooted {
+        if names.len() > 0 { names.push("main") }
+        files.push(sh.files[0].clone())
+        lines.push("0")
+    }
+    keep_told(mut sh, 0, move names)
+    keep_told(mut sh, 1, move files)
+    keep_told(mut sh, 2, move lines)
+}
+
+priv fn keep_told(mut sh: Shell, which: u64, move texts: Vec<str>) {
+    if sh.tell_slots[which] == 0 { return }
+    let slot = sh.tell_slots[which] - 1
     touch(mut sh, slot)
-    sh.vars[slot].kind = if files.is_empty() { .Unset } else { .List }
-    sh.vars[slot].items = list_of(move files)
+    sh.vars[slot].kind = if texts.is_empty() { .Unset } else { .List }
+    sh.vars[slot].items = list_of(move texts)
 }
 
 /// Runs what stands in `sh.src` from a place on, after it was checked. `functions`: the number of its first function. Gives
@@ -74,6 +93,9 @@ priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, 
     p.line = line
     p.next = functions
     p.within = std.num.min(sh.calls, 1)
+    p.glob = sh.glob.extended
+    p.later = p.glob
+    p.braces = has_flag(sh, 'B')
     p.lines = true
     let lane = Lane { sets: [], words: [], commands: [] }
     let some = false
@@ -159,8 +181,12 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
     sh.quiet = quiet || tested
     let nest = sh.nest
     sh.texts += 1
+    sh.depth += 1
+    let at_line = sh.at_line
     let done = try run_rest(mut sh, from, line, functions, fds, tested, false)
     sh.texts -= 1
+    sh.depth -= 1
+    sh.at_line = at_line
     sh.quiet = quiet
     if sh.functions.len() == functions { sh.src.truncate(from) }
     if done is .Err(.Line { far: false }) || done is .Err(.Denied) {
@@ -187,8 +213,7 @@ priv fn has_option(mut sh: Shell, argv: Vec<str>, fds: Fds) -> bool needs { Worl
 priv fn eval(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
     if has_option(mut sh, argv, fds) { return () }
     let from: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
-    track(mut sh)
-    let file = if sh.frames.is_empty() { 0 } else { sh.frames[sh.frames.len() - 1] }
+    let file = current_file(sh)
     let line = sh.line
     if argv.len() == from + 1 { return run_late(mut sh, argv[from], "eval", line, file, fds, tested)? }
     run_late(mut sh, std.text.join(argv[from..].to_vec(), " "), "eval", line, file, fds, tested)?
@@ -207,11 +232,11 @@ priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Wo
     let read = read_text(mut sh, path, fds)
     if read is .Err(why) {
         complain(mut sh, fds, "${argv[at]}: ${why}")
+        if has_flag(sh, 'o') { fail Stop.Exit { code: 1 } }
         sh.status = 1
         return ()
     }
     let .Ok(text) = read else { return () }
-    track(mut sh)
     let file = sh.files.len()
     for i in 0..sh.files.len() { if sh.files[i] == path { file = i } }
     if file == sh.files.len() { sh.files.push(path.clone()) }
@@ -227,10 +252,16 @@ priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Wo
     sh.replaced = false
     let nest = sh.nest
     sh.sourced += 1
-    enter_file(mut sh, file)
+    let called = sh.at_line
+    sh.running.push(Running { function: 0, file, from: current_file(sh), line: called })
+    if sh.tells { tell(mut sh) }
     let done = try run_late(mut sh, text, argv[at], 1, file, fds, tested)
+    if sh.traps.len() > 0 && (done is .Ok(_) || done is .Err(.Return { .. })) { run_hook(mut sh, ON_RETURN, fds)? }
+    if done is .Err(.Exit { code }) { done = .Err(end_here(mut sh, code, fds)) }
     sh.sourced -= 1
-    leave_file(mut sh)
+    let _ = sh.running.try_pop()
+    if sh.tells { tell(mut sh) }
+    sh.at_line = called
     if own {
         if !sh.replaced || sh.calls > 0 { sh.args = move args }
         sh.replaced = false

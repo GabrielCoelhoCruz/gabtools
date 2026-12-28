@@ -2,10 +2,10 @@
 namespace gsh
 
 /// One `%...` of a format: flags, width and precision (-1 is none, -2 is taken from an argument), and the letter.
-struct Spec { minus: bool, plus: bool, space: bool, zero: bool, sharp: bool, width: i64, precision: i64, letter: u8, end: u64 }
+struct Spec { minus: bool, plus: bool, space: bool, zero: bool, sharp: bool, width: i64, precision: i64, letter: u8, end: u64, time: str }
 
 priv fn spec_at(d: [u8], from: u64) -> Spec {
-    let s = Spec { minus: false, plus: false, space: false, zero: false, sharp: false, width: -1, precision: -1, letter: 0, end: from }
+    let s = Spec { minus: false, plus: false, space: false, zero: false, sharp: false, width: -1, precision: -1, letter: 0, end: from, time: "" }
     let i = from
     while i < d.len() {
         match d[i] {
@@ -38,30 +38,20 @@ priv fn spec_at(d: [u8], from: u64) -> Spec {
     }
     while i < d.len() && (d[i] == 'l' || d[i] == 'h' || d[i] == 'j' || d[i] == 'z' || d[i] == 't' || d[i] == 'L') { i += 1 }
     if i < d.len() { s.letter = d[i] }
+    if s.letter == '(' {
+        // %(format)T
+        let close = std.bytes.find_byte(d, i, d.len(), ')')
+        if close + 1 < d.len() && d[close + 1] == 'T' {
+            s.time = std.text.from_utf8_lossy(d[i + 1..close])
+            s.letter = 'T'
+            i = close + 1
+        }
+    }
     s.end = i + 1
     s
 }
 
 priv fn is_float(c: u8) -> bool { c == 'f' || c == 'F' || c == 'e' || c == 'E' || c == 'g' || c == 'G' || c == 'a' || c == 'A' }
-
-/// What is wrong with a format, or nothing.
-priv fn bad_format(format: str) -> Option<str> {
-    let d: [u8] = format
-    let i: u64 = 0
-    while i < d.len() {
-        if d[i] == '\\' {
-            i += 2
-            continue
-        }
-        if d[i] == '%' {
-            let s = spec_at(d, i + 1)
-            let c = s.letter
-            if c != '%' && c != 's' && c != 'b' && c != 'q' && c != 'c' && c != 'd' && c != 'i' && c != 'u' && c != 'o' && c != 'x' && c != 'X' && !is_float(c) { return .Some("printf: `%${if c == 0 { "" } else { std.text.from_utf8_lossy([c]) }}` isn't supported") }
-            i = s.end
-        } else { i += 1 }
-    }
-    .None
-}
 
 /// Puts blanks on the side that is short. Widths count bytes, as in bash.
 priv fn pad(mut out: std.bytes.Bytes, text: [u8], s: Spec) {
@@ -135,10 +125,32 @@ priv fn number_word(text: str, signed: bool) -> (i64, bool) {
 priv fn quoted(text: str) -> str {
     if text == "" { return "''" }
     let d: [u8] = text
-    for c in d { if c < 32 || c == 127 {
-        let out = std.bytes.Bytes.new()
-        out.push_str("$$'")
-        for x in d { match x {
+    if has_control(text) { return dollar_quoted(text) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..d.len() {
+        if " '\"\\|&;()<>!{}*[]?^$$`,".contains(std.text.from_utf8_lossy([if d[i] < 128 { d[i] } else { 'a' }])) || (i == 0 && (d[i] == '#' || d[i] == '~')) { out.push_byte('\\') }
+        out.push_byte(d[i])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The same as $'...'.
+priv fn dollar_quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$$'")
+    let d: [u8] = text
+    let i: u64 = 0
+    while i < d.len() {
+        let x = d[i]
+        i += 1
+        if is_foreign(d, i - 1) {
+            // A byte that is no UTF-8.
+            let byte = 128 + (d[i + 1].to_u64() - 0xbe) * 64 + (d[i + 2].to_u64() - 128)
+            out.push_str("\\${digits_of(byte, 8, false)}")
+            i += 3
+            continue
+        }
+        match x {
             '\n' => out.push_str("\\n")
             '\t' => out.push_str("\\t")
             '\r' => out.push_str("\\r")
@@ -153,23 +165,22 @@ priv fn quoted(text: str) -> str {
                 let o = digits_of(x.to_u64(), 8, false)
                 out.push_str("\\${std.text.repeat("0", 3 - o.len())}${o}")
             } else { out.push_byte(x) }
-        } }
-        out.push_byte('\'')
-        return std.text.from_utf8_lossy(out)
-    } }
-    let out = std.bytes.Bytes.new()
-    for i in 0..d.len() {
-        if " '\"\\|&;()<>!{}*[]?^$$`,".contains(std.text.from_utf8_lossy([if d[i] < 128 { d[i] } else { 'a' }])) || (i == 0 && (d[i] == '#' || d[i] == '~')) { out.push_byte('\\') }
-        out.push_byte(d[i])
+        }
     }
+    out.push_byte('\'')
     std.text.from_utf8_lossy(out)
 }
 
 @inline(never)
 priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
-    let into: Option<str> = if argv[1] == "-v" { .Some(argv[2].clone()) } else { .None }
-    let k: u64 = if argv[1] == "-v" { 3 } else { 1 }
-    if argv[k] == "--" && k + 1 < argv.len() { k += 1 }
+    let g = given_options(argv, "", "v")
+    if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
+    let into = g.value("v")
+    let k = g.from
+    if k >= argv.len() {
+        complain(mut sh, fds, "printf needs a format")
+        return 2
+    }
     let format: [u8] = argv[k]
     let next = k + 1
     let status: u8 = 0
@@ -210,10 +221,22 @@ priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs 
                 complain(mut sh, fds, "printf: a width is too large")
                 return 1
             }
+            if s.letter != 'T' && s.letter != 's' && s.letter != 'b' && s.letter != 'q' && s.letter != 'Q' && s.letter != 'c' && s.letter != 'n' && s.letter != 'd' && s.letter != 'i' && s.letter != 'u' && s.letter != 'o' && s.letter != 'x' && s.letter != 'X' && !is_float(s.letter) {
+                // What came before is written.
+                complain(mut sh, fds, "printf: `${if s.letter == 0 { "%" } else { std.text.from_utf8_lossy([s.letter]) }}`: no such letter in a format")
+                let _ = emit(mut sh, fds.write, out)
+                return 1
+            }
             let given: str = if next < argv.len() { argv[next].clone() } else { "" }
             next += 1
             match s.letter {
                 's' => pad(mut out, first_bytes(given, s.precision), s)
+                'T' => {
+                    let n = if given == "" || given == "-1" { now_micros() / 1_000_000 } else if given == "-2" { sh.born } else { number_word(given, true).0 }
+                    pad(mut out, first_bytes(time_text(mut sh, s.time, n), s.precision), s)
+                }
+                'n' => { let _ = put_named(mut sh, code, given, "${out.len()}", fds)? }
+                'Q' => pad(mut out, quoted(text_of(first_bytes(given, s.precision))), s)
                 'q' => pad(mut out, first_bytes(quoted(given), s.precision), s)
                 // Of nothing it writes a zero byte.
                 'c' => if given == "" { pad(mut out, "\u{0}", s) } else { pad(mut out, first_bytes(given, 1), s) }
@@ -257,7 +280,7 @@ priv fn print_float(mut sh: Shell, mut out: std.bytes.Bytes, s: Spec, given: str
         let _ = Os.close(file)
         return false
     }
-    let status = reap(pid)
+    let status = reap(mut sh, pid)
     out.push_bytes(read_back(file).view_of())
     let _ = Os.close(file)
     status == 0

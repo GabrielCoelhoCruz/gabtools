@@ -1,0 +1,515 @@
+// Commands as text, the way bash writes them: for `declare -f`, `type`, BASH_COMMAND, `jobs` and the trace. The tree has no quotes
+// any more, so this reads the script once more and copies its words.
+namespace gsh
+
+/// What stands behind the next line end: the texts of here-documents.
+struct Printer { p: Parser, late: str }
+
+priv fn blanks(depth: u64) -> str { std.text.repeat("    ", depth) }
+
+/// A function as `declare -f` writes it.
+@inline(never)
+priv fn shown_function(sh: Shell, name: str) -> str {
+    let slot = sh.names.index_of_str_opt(name) ?? 0
+    let at = sh.vars[slot].function - 1
+    let text = function_body(sh, at)
+    let w = Printer { p: new_parser(), late: "" }
+    w.p.src = std.bytes.of_str(text)
+    w.p.end = text.len()
+    w.p.check = true
+    w.p.glob = true
+    let body: Option<str> = try print_body(mut w, 0)
+    "${name} () \n${body ?? text}\n"
+}
+
+/// The text of a function's body, with the here-documents that come after it.
+priv fn function_body(sh: Shell, at: u64) -> str {
+    let f: view Function = sh.functions[at]
+    let text = std.text.from_utf8_lossy(if f.text.len() > 0 { f.text[f.from..f.to] } else { sh.src[f.from..f.to] })
+    let k: u64 = 0
+    for h in f.open { if k < f.late.len() {
+        text = "${text}\n${f.late[k].text}\n${h.end}\n"
+        k += 1
+    } }
+    text
+}
+
+/// The body of a function always stands in { }.
+priv fn print_body(mut w: Printer, depth: u64) -> str fails { Syntax } {
+    let key = key_here(w.p)
+    if key == .Open { return print_command(mut w, key, depth)? }
+    "{ \n${blanks(depth + 1)}${print_command(mut w, key, depth + 1)?}\n${blanks(depth)}}"
+}
+
+/// One command of the script as text, from a place to another.
+@inline(never)
+priv fn text_between(src: [u8], from: u64, to: u64) -> str {
+    let w = Printer { p: new_parser(), late: "" }
+    w.p.src = src[from..to].to_vec()
+    w.p.end = to - from
+    w.p.check = true
+    w.p.glob = true
+    let text: Option<str> = try {
+        let key = key_here(w.p)
+        print_command(mut w, key, 0)?
+    }
+    text ?? std.text.from_utf8_lossy(src[from..to]).trim()
+}
+
+/// Commands up to what ends a list. `inline`: with "; " between them, as in $( ).
+priv fn print_list(mut w: Printer, depth: u64, inline: bool) -> str fails { Syntax } {
+    let out = ""
+    let joint = ""
+    loop {
+        skip_lines(mut w.p)?
+        let c = peek(w.p, 0)
+        let key = key_here(w.p)
+        if at_end(w.p) || c == ')' || (c == ';' && (peek(w.p, 1) == ';' || peek(w.p, 1) == '&')) || key == .Stop { return out }
+        out.push(joint)
+        out.push(print_pipe(mut w, key, depth)?)
+        skip_blanks(mut w.p)
+        let c = peek(w.p, 0)
+        let next = peek(w.p, 1)
+        joint = if inline { "; " } else { ";\n${blanks(depth)}" }
+        if (c == '&' && next == '&') || (c == '|' && next == '|') {
+            joint = if c == '&' { " && " } else { " || " }
+            w.p.at += 2
+        } else if c == '&' {
+            out.push(" &")
+            joint = " "
+            w.p.at += 1
+        } else if c == ';' && next != ';' && next != '&' { w.p.at += 1 }
+        if w.late != "" {
+            out.push(std.mem.replace(mut w.late, ""))
+            joint = "\n${blanks(depth)}"
+        }
+    }
+}
+
+/// What follows a list inside of `if`, loops and the like.
+priv fn closed(list: str) -> str { if list.ends_with("&") || list.ends_with("\n") { list.clone() } else { "${list};" } }
+
+priv fn print_pipe(mut w: Printer, first: Key, depth: u64) -> str fails { Syntax } {
+    let out = ""
+    let key = first
+    while read_not(mut w.p) {
+        out.push("! ")
+        key = key_here(w.p)
+    }
+    if key == .Time {
+        w.p.at += 4
+        skip_blanks(mut w.p)
+        out.push("time ")
+        if peek_word(w.p) == "-p" {
+            w.p.at += 2
+            skip_blanks(mut w.p)
+            out.push("-p ")
+        }
+        return "${out}${print_pipe(mut w, key_here(w.p), depth)?}"
+    }
+    loop {
+        out.push(print_command(mut w, key, depth)?)
+        let both = false
+        skip_blanks(mut w.p)
+        if peek(w.p, 0) != '|' || peek(w.p, 1) == '|' { return out }
+        if peek(w.p, 1) == '&' {
+            both = true
+            w.p.at += 1
+        }
+        w.p.at += 1
+        out.push(if both { " 2>&1 |" } else { " |" })
+        skip_lines(mut w.p)?
+        if w.late != "" {
+            out.push(std.mem.replace(mut w.late, ""))
+            out.push(" ")
+        }
+        out.push(" ")
+        key = key_here(w.p)
+    }
+}
+
+priv fn print_do(mut w: Printer, depth: u64) -> str fails { Syntax } {
+    skip_blanks(mut w.p)
+    if peek(w.p, 0) == ';' { w.p.at += 1 }
+    skip_lines(mut w.p)?
+    let braces = peek_word(w.p) == "{"
+    expect(mut w.p, if braces { "{" } else { "do" })?
+    let body = print_list(mut w, depth + 1, false)?
+    expect(mut w.p, if braces { "}" } else { "done" })?
+    "do\n${blanks(depth + 1)}${closed(body)}\n${blanks(depth)}done"
+}
+
+priv fn print_if(mut w: Printer, depth: u64) -> str fails { Syntax } {
+    let cond = print_list(mut w, depth, false)?
+    expect(mut w.p, "then")?
+    let then = print_list(mut w, depth + 1, false)?
+    let out = "if ${closed(cond)} then\n${blanks(depth + 1)}${closed(then)}\n"
+    let next = peek_word(w.p)
+    if next == "elif" {
+        w.p.at += 4
+        return "${out}${blanks(depth)}else\n${blanks(depth + 1)}${print_if(mut w, depth + 1)?};\n${blanks(depth)}fi"
+    }
+    if next == "else" {
+        w.p.at += 4
+        out.push("${blanks(depth)}else\n${blanks(depth + 1)}${closed(print_list(mut w, depth + 1, false)?)}\n")
+    }
+    expect(mut w.p, "fi")?
+    "${out}${blanks(depth)}fi"
+}
+
+priv fn print_command(mut w: Printer, key: Key, depth: u64) -> str fails { Syntax } {
+    let named = function_name(w.p)
+    if key == .None && peek(w.p, 0) != '(' && named == 0 { return print_simple(mut w)? }
+    let out = ""
+    if named > 0 || key == .Function {
+        if key == .Function && named == 0 {
+            w.p.at += 8
+            skip_blanks(mut w.p)
+        }
+        let name = if named > 0 { piece(w.p, w.p.at, w.p.at + named) } else { peek_word(w.p) }
+        w.p.at += name.len()
+        skip_blanks(mut w.p)
+        if peek(w.p, 0) == '(' {
+            w.p.at += 1
+            skip_blanks(mut w.p)
+            w.p.at += 1
+        }
+        skip_lines(mut w.p)?
+        out = "function ${name} () \n${blanks(depth)}${print_body(mut w, depth)?}"
+    } else if key == .If {
+        w.p.at += 2
+        out = print_if(mut w, depth)?
+    } else if key == .While || key == .Until {
+        w.p.at += 5
+        let cond = print_list(mut w, depth, false)?
+        out = "${if key == .Until { "until" } else { "while" }} ${closed(cond)} ${print_do(mut w, depth)?}"
+    } else if key == .For || key == .Select {
+        let word: str = if key == .For { "for" } else { "select" }
+        w.p.at += word.len()
+        skip_blanks(mut w.p)
+        if peek(w.p, 0) == '(' && peek(w.p, 1) == '(' {
+            let from = w.p.at
+            w.p.at += 2
+            for i: u64 in 0..3 {
+                let _ = gather(mut w.p, ';')?
+                if i < 2 { w.p.at += 1 }
+            }
+            close_sum(mut w.p)?
+            let three = piece(w.p, from + 2, w.p.at - 2).split(";")
+            out = "for ((${std.text.join([x.trim() for x in three], "; ")}))\n${blanks(depth)}${print_do(mut w, depth)?}"
+        } else {
+            let name = peek_word(w.p)
+            w.p.at += name.len()
+            skip_lines(mut w.p)?
+            let words: Vec<str> = []
+            if peek_word(w.p) == "in" {
+                w.p.at += 2
+                loop {
+                    skip_blanks(mut w.p)
+                    if closes(w.p, w.p.at) { break }
+                    words.push(print_word(mut w)?)
+                }
+            } else { words.push("\"$$@\"") }
+            out = "${word} ${name} in ${std.text.join(words, " ")};\n${blanks(depth)}${print_do(mut w, depth)?}"
+        }
+    } else if key == .Case { out = print_case(mut w, depth)? } else if key == .Test {
+        w.p.at += 2
+        let ask = print_or(mut w)?
+        skip_lines(mut w.p)?
+        w.p.at += 2
+        out = "[[ ${ask} ]]"
+    } else if key == .Coproc {
+        w.p.at += 6
+        skip_blanks(mut w.p)
+        let name = coproc_name(w.p)
+        if name != "" {
+            w.p.at += name.len()
+            skip_blanks(mut w.p)
+        }
+        let next = key_here(w.p)
+        out = "coproc ${if name == "" { "" } else { "${name} " }}${print_command(mut w, next, depth)?}"
+    } else if key == .Open {
+        w.p.at += 1
+        let body = print_list(mut w, depth + 1, false)?
+        expect(mut w.p, "}")?
+        out = "{ \n${blanks(depth + 1)}${body}\n${blanks(depth)}}"
+    } else if peek(w.p, 1) == '(' && is_sum(w.p, w.p.at + 2) {
+        let from = w.p.at + 2
+        w.p.at = from
+        let _ = gather(mut w.p, '(')?
+        out = "((${piece(w.p, from, w.p.at)}))"
+        close_sum(mut w.p)?
+    } else {
+        w.p.at += 1
+        let body = print_list(mut w, depth, false)?
+        w.p.at += 1
+        out = "( ${body} )"
+    }
+    loop {
+        skip_blanks(mut w.p)
+        let more = print_redirect(mut w)?
+        if more == "" { return out }
+        out.push(" ${more}")
+    }
+}
+
+priv fn print_case(mut w: Printer, depth: u64) -> str fails { Syntax } {
+    w.p.at += 4
+    skip_blanks(mut w.p)
+    let out = "case ${print_word(mut w)?} in \n"
+    expect(mut w.p, "in")?
+    loop {
+        skip_lines(mut w.p)?
+        if peek_word(w.p) == "esac" { break }
+        if peek(w.p, 0) == '(' { w.p.at += 1 }
+        let patterns: Vec<str> = []
+        loop {
+            skip_blanks(mut w.p)
+            patterns.push(print_word(mut w)?)
+            skip_blanks(mut w.p)
+            if peek(w.p, 0) != '|' { break }
+            w.p.at += 1
+        }
+        w.p.at += 1
+        let body = print_list(mut w, depth + 2, false)?
+        let sign: str = ";;"
+        let more = peek(w.p, 0) == ';'
+        if more {
+            sign = if peek(w.p, 1) == '&' { ";&" } else if peek(w.p, 2) == '&' { ";;&" } else { ";;" }
+            w.p.at += sign.len()
+        }
+        out.push("${blanks(depth + 1)}${std.text.join(patterns, " | ")})\n${if body == "" { "" } else { "${blanks(depth + 2)}${body}" }}\n${blanks(depth + 1)}${sign}\n")
+        if !more { break }
+    }
+    expect(mut w.p, "esac")?
+    "${out}${blanks(depth)}esac"
+}
+
+priv fn print_or(mut w: Printer) -> str fails { Syntax } {
+    let out = print_ask(mut w)?
+    loop {
+        skip_lines(mut w.p)?
+        let c = peek(w.p, 0)
+        if (c != '|' && c != '&') || peek(w.p, 1) != c { return out }
+        w.p.at += 2
+        out.push(" ${if c == '|' { "||" } else { "&&" }} ${print_ask(mut w)?}")
+    }
+}
+
+priv fn print_ask(mut w: Printer) -> str fails { Syntax } {
+    skip_lines(mut w.p)?
+    if peek(w.p, 0) == '!' && ends_word(peek(w.p, 1)) {
+        w.p.at += 1
+        return "! ${print_ask(mut w)?}"
+    }
+    if peek(w.p, 0) == '(' {
+        w.p.at += 1
+        let of = print_or(mut w)?
+        skip_lines(mut w.p)?
+        w.p.at += 1
+        return "( ${of} )"
+    }
+    let word = peek_word(w.p)
+    if known(ONES, word) {
+        w.p.at += word.len()
+        skip_blanks(mut w.p)
+        return "${word} ${print_word(mut w)?}"
+    }
+    let left = print_word(mut w)?
+    skip_blanks(mut w.p)
+    let c = peek(w.p, 0)
+    let op: str = if c == '<' || c == '>' { std.text.from_utf8_lossy([c]) } else { peek_word(w.p) }
+    if op == "]]" || op == "" { return "-n ${left}" }
+    w.p.at += op.len()
+    skip_blanks(mut w.p)
+    let from = w.p.at
+    if op == "=~" {
+        let _ = read_regex(mut w.p)?
+        return "${left} =~ ${piece(w.p, from, w.p.at)}"
+    }
+    "${left} ${op} ${print_word(mut w)?}"
+}
+
+priv fn print_simple(mut w: Printer) -> str fails { Syntax } {
+    let parts: Vec<str> = []
+    let behind: Vec<str> = []
+    loop {
+        skip_blanks(mut w.p)
+        if at_end(w.p) { break }
+        let more = print_redirect(mut w)?
+        if more != "" {
+            behind.push(more)
+            continue
+        }
+        if peek(w.p, 0) == '(' || closes(w.p, w.p.at) { break }
+        let list = print_list_value(mut w)?
+        parts.push(if list == "" { print_word(mut w)? } else { list })
+    }
+    for x in behind { parts.push(x.clone()) }
+    std.text.join(parts, " ")
+}
+
+/// NAME=(...) with one blank between the elements, or nothing if there is none here.
+priv fn print_list_value(mut w: Printer) -> str fails { Syntax } {
+    let n: u64 = 0
+    while is_name(peek(w.p, n), n == 0) { n += 1 }
+    if n == 0 { return "" }
+    if peek(w.p, n) == '+' { n += 1 }
+    if peek(w.p, n) != '=' || peek(w.p, n + 1) != '(' { return "" }
+    let head = piece(w.p, w.p.at, w.p.at + n + 2)
+    w.p.at += n + 2
+    let words: Vec<str> = []
+    loop {
+        skip_lines(mut w.p)?
+        if peek(w.p, 0) == ')' || at_end(w.p) { break }
+        words.push(print_word(mut w)?)
+    }
+    w.p.at += 1
+    "${head}${std.text.join(words, " ")})"
+}
+
+/// A word as it stands there, but for $'...', which is written out, and $( ) outside of quotes, which is printed anew.
+priv fn print_word(mut w: Printer) -> str fails { Syntax } {
+    let from = w.p.at
+    let out = ""
+    let done = from
+    while !closes(w.p, w.p.at) {
+        let c = peek(w.p, 0)
+        let next = peek(w.p, 1)
+        if c == '$' && next == '\'' {
+            out.push(piece(w.p, done, w.p.at))
+            w.p.at += 2
+            let text = std.bytes.Bytes.new()
+            read_escaped(mut w.p, mut text)?
+            out.push("'${text_of(text).replace("'", "'\\''")}'")
+            done = w.p.at
+        } else if c == '$' && next == '"' {
+            out.push(piece(w.p, done, w.p.at))
+            w.p.at += 1
+            done = w.p.at
+        } else if c == '$' && next == '(' && !(peek(w.p, 2) == '(' && is_sum(w.p, w.p.at + 3)) {
+            out.push(piece(w.p, done, w.p.at))
+            w.p.at += 2
+            let inner = Printer { p: new_parser(), late: "" }
+            std.mem.swap(mut inner, mut w)
+            std.mem.swap(mut inner.p, mut w.p)
+            let list = try print_list(mut w, 0, true)
+            std.mem.swap(mut inner.p, mut w.p)
+            std.mem.swap(mut inner, mut w)
+            out.push("$$(${list?})")
+            w.p.at += 1
+            done = w.p.at
+        } else if is_sub(w.p, w.p.at) {
+            let parts: Vec<Part> = []
+            read_sub(mut w.p, mut parts)?
+        } else if w.p.glob && next == '(' && is_group_sign(c) {
+            w.p.at = std.num.min(group_end(w.p.src, w.p.at + 1) + 1, w.p.end)
+        } else { w.p.at = step_over(w.p.src.view_range(0, w.p.end), w.p.at) }
+    }
+    out.push(piece(w.p, done, w.p.at))
+    out
+}
+
+/// One redirection, or nothing if there is none here.
+priv fn print_redirect(mut w: Printer) -> str fails { Syntax } {
+    let from = w.p.at
+    let list: Vec<Redirect> = []
+    let waiting = w.p.waiting.len()
+    if !read_redirect(mut w.p, mut list)? { return "" }
+    let end = w.p.at
+    let k = from
+    while k < end && w.p.src[k] != '<' && w.p.src[k] != '>' && w.p.src[k] != '&' { k += 1 }
+    let number = piece(w.p, from, k)
+    let sign = k
+    while k < end && (w.p.src[k] == '<' || w.p.src[k] == '>' || w.p.src[k] == '&' || w.p.src[k] == '|' || (w.p.src[k] == '-' && k > sign + 1 && w.p.src[k - 1] == '<')) && !(k > sign && is_sub(w.p, k)) { k += 1 }
+    let op = piece(w.p, sign, k)
+    while k < end && (w.p.src[k] == ' ' || w.p.src[k] == '\t') { k += 1 }
+    w.p.at = k
+    let word = if op.starts_with("<<") && op != "<<<" { piece(w.p, k, end) } else { print_word(mut w)? }
+    w.p.at = end
+    if op.starts_with("<<") && op != "<<<" {
+        // Its text stands behind the line. A copy is read for it.
+        let text = ""
+        if w.p.waiting.len() > waiting {
+            let h = w.p.waiting[w.p.waiting.len() - 1].clone()
+            text = here_text(w.p, h)
+        }
+        w.late.push("\n${text}")
+        return "${number}${op}${word}"
+    }
+    if op == "<>" { return "${if number == "" { "0" } else { number }}<> ${word}" }
+    if op == ">&" || op == "<&" { return "${if number == "" { if op == ">&" { "1" } else { "0" } } else { number }}${op}${word}" }
+    if (number == "1" && op.starts_with(">")) || (number == "0" && op.starts_with("<")) { number = "" }
+    "${number}${op} ${word}"
+}
+
+/// The text of a here-document and its last line, read from where the next line starts.
+priv fn here_text(p: Parser, h: Waiting) -> str {
+    let at = std.bytes.find_byte(p.src, p.at, p.end, '\n') + 1
+    let out = ""
+    while at < p.end {
+        while h.tabs && at < p.end && p.src[at] == '\t' { at += 1 }
+        let end = std.bytes.find_byte(p.src, at, p.end, '\n')
+        let line = piece(p, at, end)
+        out.push("${line}\n")
+        if line == h.end { break }
+        at = end + 1
+    }
+    out
+}
+
+// The trace of `set -x`
+
+/// The start of a line of the trace: PS4 with its first letter once for each text or $( ) around it.
+priv fn trace_head(mut sh: Shell, fds: Fds) -> str needs { World } {
+    let text = read_slot(sh, slot_now(mut sh, "PS4")) ?? "+ "
+    if text == "" { return "" }
+    // What PS4 runs isn't traced itself.
+    let traced = sh.traced
+    let status = sh.status
+    sh.traced = false
+    let shown: Result<str, Stop> = if text.contains("$$") || text.contains("\\") || text.contains("`") { try shown_prompt(mut sh, text, fds) } else { .Ok(text) }
+    sh.traced = traced
+    sh.status = status
+    let .Ok(head) = shown else { return "+ " }
+    if head == "" { return "" }
+    let n = std.num.min(char_len(head.byte(0)), head.len())
+    let first = head[0..n].clone()
+    "${std.text.repeat(first, sh.depth - 1)}${head}"
+}
+
+@inline(never)
+priv fn trace(mut sh: Shell, text: str, fds: Fds) needs { World } {
+    if !has_flag(sh, 'x') { return }
+    let line = "${trace_head(mut sh, fds)}${text}\n"
+    let to = fds
+    if sh.names.index_of_str_opt("BASH_XTRACEFD") is .Some(i) && whole(read_slot(sh, i) ?? "") is .Some(n) {
+        let fd = file_of(sh, fds, n.to_i32())
+        if fd != CLOSED { to.errors = fd }
+    }
+    let _ = emit(mut sh, to.errors, line)
+}
+
+/// A word in the trace. A line end stays as it is.
+priv fn trace_quoted(text: str) -> str {
+    if text == "" { return "''" }
+    if text == "'" { return "\\'" }
+    let d: [u8] = text
+    for i in 0..d.len() { if needs_quote(d[i], i == 0) { return "'${text.replace("'", "'\\''")}'" } }
+    plain_quoted(text)
+}
+
+/// A test between [[ ]] in the trace, with the ! in front of it.
+@cold
+priv fn trace_test(mut sh: Shell, text: str, fds: Fds) needs { World } {
+    let not = sh.negated
+    sh.negated = false
+    trace(mut sh, "[[ ${if not { "! " } else { "" }}${text} ]]", fds)
+}
+
+priv fn trace_words(mut sh: Shell, argv: [str], fds: Fds) needs { World } {
+    if argv.len() == 0 { return }
+    let words: Vec<str> = []
+    for a in argv { words.push(trace_quoted(a)) }
+    trace(mut sh, std.text.join(words, " "), fds)
+}

@@ -49,7 +49,7 @@ priv fn name_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, fds: Fds
     for i: i32 in 0..190 {
         // Below 10 is what the shell opens for itself, and `start` uses those from 200 on.
         let n = if i < 54 { 63 - i } else { 10 + i }
-        if n == mine || Os.dup2(n, n) >= 0 { continue }
+        if n == mine || Os.dup2(n, n) >= 0 || sh.open.any({ h => h.n == n }) { continue }
         if Os.dup2(mine, n) < 0 { break }
         let _ = Os.close(mine)
         sh.subs.push(n)
@@ -113,6 +113,10 @@ priv fn wait_words(a: [str]) -> Waits {
 @inline(never)
 priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     let w = wait_words(argv)
+    if w.wrong is .Some(why) {
+        complain(mut sh, fds, why)
+        return 2
+    }
     let slot: u64 = 0
     if w.name != "" {
         slot = slot_now(mut sh, w.name)
@@ -133,6 +137,7 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
         }
         sh.jobs = []
         sh.loose = 0
+        if sh.coprocs.len() > 0 { end_coprocs(mut sh, fds)? }
         return 0
     }
     for x in argv[std.num.min(w.from, argv.len())..] {
@@ -141,12 +146,14 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
         found = 0
         // A job can end with 127 as well.
         let mine = false
-        for i in 0..sh.jobs.len() { if whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) && !(w.next && sh.jobs[i].sub) {
+        let job: Option<u64> = if x.starts_with("%") { job_place(mut sh, x) } else { .None }
+        for i in 0..sh.jobs.len() { if (whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) || job == .Some(i)) && !(w.next && sh.jobs[i].sub) {
             mine = true
             if w.next { these.push(sh.jobs[i].pid) } else {
                 status = wait_job(mut sh, i)
                 found = sh.jobs[i].pid
                 sh.jobs[i].seen = sh.jobs[i].code >= 0
+                sh.jobs[i].gone = sh.jobs[i].seen
             }
         } }
         if !mine { complain(mut sh, fds, "wait: ${x} is no process of this shell") }
@@ -156,6 +163,7 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
         status = code
         found = pid
     }
+    if sh.coprocs.len() > 0 { end_coprocs(mut sh, fds)? }
     if w.name != "" && found > 0 { put_number(mut sh, slot, found.to_i64(), fds)? }
     status
 }
@@ -177,6 +185,7 @@ priv fn wait_next(mut sh: Shell, these: Vec<i32>) -> (u8, i32) needs { World } {
             if job.code < 0 { look_at(mut sh, i, mut s) }
             if sh.jobs[i].code < 0 { continue }
             sh.jobs[i].seen = true
+            sh.jobs[i].gone = true
             return (sh.jobs[i].code.to_u8(), job.pid)
         }
         if !left { return (127, 0) }

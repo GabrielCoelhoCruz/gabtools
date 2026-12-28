@@ -10,10 +10,10 @@ priv fn why(script: str) -> str {
 }
 
 test "what isn't known is refused with its line" {
-    assert why("echo a\nlet b") == "2: `let` isn't supported" && why("let() { :; }; let b") == ""
-    assert why("select x in a; do b; done").contains("`select`") && why("cat <(alias a)").contains("isn't supported") && why("echo $$RANDOM").contains("RANDOM")
+    assert why("echo a\nenable b") == "2: `enable` isn't supported" && why("enable() { :; }; enable b") == ""
+    assert why("select x in a; do b; done") == "" && why("cat <(bind a)").contains("isn't supported") && why("shopt -s expand_aliases").contains("expand_aliases")
     assert why("echo 'a\nb").starts_with("1: a '") && why("if true; then").contains("missing") && why("a | ").contains("missing")
-    assert why("a && ").contains("missing") && why("echo )").contains("doesn't belong") && why("cat <<E\na").contains("`E` is missing")
+    assert why("a && ").contains("missing") && why("echo )").contains("doesn't belong") && why("cat <<E\na") == ""
     assert why("a; b && c || d | e > f 2>&1; ( g ); { h; }; for i in 1; do i; done & f() { j; }; case x in y) ;; esac") == "" && why("") == "" && why("# x\n\n") == ""
 }
 
@@ -34,6 +34,7 @@ priv fn said(script: str) -> str needs { std.sys.Env, World } {
     supply(mut sh, 0)
     let p = new_parser()
     p.end = script.len()
+    p.asks.spells = sh.spells
     share(mut sh, mut p)
     let read = try read_list(mut p)
     share(mut sh, mut p)
@@ -63,7 +64,7 @@ test "patterns through folders" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/d")?
         for p in ["/r/a.x", "/r/b.x", "/r/.c.x", "/r/d/e.x"] { std.sys.write_text(p, "")? }
-        assert expand_files("/r/*.x") == ["/r/a.x", "/r/b.x"] && expand_files("/r/*/e.x") == ["/r/d/e.x"] && expand_files("/r/no*").is_empty()
+        assert expand_files("/r/*.x", PLAIN) == ["/r/a.x", "/r/b.x"] && expand_files("/r/*/e.x", PLAIN) == ["/r/d/e.x"] && expand_files("/r/no*", PLAIN).is_empty()
     }
 }
 
@@ -155,3 +156,5 @@ test "the keys of a table come in bash's order" {
     }
     assert order.len() == 3000 && table_order([]).is_empty()
 }
+
+const PLAIN: Globs = Globs { nothing: false, dots: false, fails: false, stars: false, cased: true, skips: true, extended: false }

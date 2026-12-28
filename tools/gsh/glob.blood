@@ -47,13 +47,12 @@ priv fn one_matches(pattern: [u8], p: u64, name: [u8], n: u64) -> Option<(u64, u
         let first = i
         let hit = false
         while i < pattern.len() && (pattern[i] != ']' || i == first) {
-            if pattern[i] == '[' && i + 1 < pattern.len() && pattern[i + 1] == ':' {
-                let end = std.bytes.find(pattern, i + 2, pattern.len(), ":]")
-                if end < pattern.len() {
-                    if in_class(pattern[i + 2..end], name[n]) { hit = true }
-                    i = end + 2
-                    continue
-                }
+            if pattern[i] == '[' && class_end(pattern, i) is .Some(end) {
+                let inner = pattern[i + 2..end]
+                // [:alpha:], or one letter in [=a=] or [.a.]
+                if if pattern[i + 1] == ':' { in_class(inner, name[n]) } else { inner.len() > 0 && inner.len() == char_len(inner[0]) && char_at(inner, 0) == char_at(name, n) } { hit = true }
+                i = end + 2
+                continue
             }
             if pattern[i] == '\\' && i + 1 < pattern.len() { i += 1 }
             let low = char_at(pattern, i)
@@ -73,6 +72,13 @@ priv fn one_matches(pattern: [u8], p: u64, name: [u8], n: u64) -> Option<(u64, u
     if pattern[at] == name[n] { .Some((at + 1, n + 1)) } else { .None }
 }
 
+/// Where the `:]` for a `[:` at a place is, or the same with = and ., or nothing.
+priv fn class_end(d: [u8], i: u64) -> Option<u64> {
+    if i + 1 >= d.len() || (d[i + 1] != ':' && d[i + 1] != '=' && d[i + 1] != '.') { return .None }
+    let end = std.bytes.find(d, i + 2, d.len(), [d[i + 1], ']'])
+    if end < d.len() { .Some(end) } else { .None }
+}
+
 /// Where the pattern goes on behind its piece at `p`, which is no star. As in `one_matches`.
 priv fn piece_end(pattern: [u8], p: u64) -> u64 {
     if pattern[p] == '[' {
@@ -80,12 +86,9 @@ priv fn piece_end(pattern: [u8], p: u64) -> u64 {
         if i < pattern.len() && (pattern[i] == '!' || pattern[i] == '^') { i += 1 }
         let first = i
         while i < pattern.len() && (pattern[i] != ']' || i == first) {
-            if pattern[i] == '[' && i + 1 < pattern.len() && pattern[i + 1] == ':' {
-                let end = std.bytes.find(pattern, i + 2, pattern.len(), ":]")
-                if end < pattern.len() {
-                    i = end + 2
-                    continue
-                }
+            if pattern[i] == '[' && class_end(pattern, i) is .Some(end) {
+                i = end + 2
+                continue
             }
             if pattern[i] == '\\' && i + 1 < pattern.len() { i += 1 }
             i += char_len(pattern[i])
@@ -129,7 +132,7 @@ priv fn in_class(class: [u8], c: u8) -> bool {
 }
 
 /// The files a pattern names, sorted. Empty if there are none.
-pub fn expand_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn expand_files(pattern: str, g: Globs) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = [if pattern.starts_with("/") { "/" } else { "" }]
     let pieces = pattern.split("/")
     for i in 0..pieces.len() {
@@ -141,17 +144,26 @@ pub fn expand_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
             continue
         }
         let next: Vec<str> = []
-        let plain = unpatterned(piece)
+        if g.stars && piece == "**" {
+            for base in found {
+                if !last || base != "" { next.push(base.clone()) }
+                all_below(base, g.dots, last, mut next)
+            }
+            found = move next
+            continue
+        }
+        let groups = g.extended && has_groups(piece)
+        let plain: Option<str> = if groups { .None } else { unpatterned(piece) }
         for base in found {
             if plain is .Some(name) {
                 let path = "${base}${name}"
-                if std.sys.Fs.exists(path) ?? false { next.push(if last { path } else { "${path}/" }) }
+                if (try std.sys.Fs.read_link(path)) is .Ok(_) || (std.sys.Fs.exists(path) ?? false) { next.push(if last { path } else { "${path}/" }) }
                 continue
             }
             let entries = std.sys.Fs.list(if base == "" { "." } else { base }) ?? []
             for e in entries {
-                if e.name.starts_with(".") && !piece.starts_with(".") { continue }
-                if !matches(piece, e.name) { continue }
+                if e.name.starts_with(".") && !piece.starts_with(".") && !g.dots { continue }
+                if !(if groups || !g.cased { matches_as(piece, e.name, groups, !g.cased) } else { matches(piece, e.name) }) { continue }
                 let path = "${base}${e.name}"
                 // The folder says what most of its entries are, but not where a link leads.
                 if last { next.push(path) } else if e.kind is .Dir { next.push("${path}/") } else if !(e.kind is .File) && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) && s.kind is .Dir { next.push("${path}/") }
@@ -162,6 +174,17 @@ pub fn expand_files(pattern: str) -> Vec<str> needs { std.sys.Fs } {
     found.sort_by { a, b => std.bytes.cmp(a, b) }
     if found.len() == 1 && (found[0] == "" || found[0] == "/") { return [] }
     found
+}
+
+/// Everything below a folder, or only the folders, each with a / behind it. Links to folders aren't followed.
+priv fn all_below(base: str, dots: bool, files: bool, mut into: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(if base == "" { "." } else { base }) ?? []
+    for e in entries {
+        if e.name.starts_with(".") && !dots { continue }
+        let path = "${base}${e.name}"
+        if files { into.push(path.clone()) } else if e.kind is .Dir { into.push("${path}/") }
+        if e.kind is .Dir { all_below("${path}/", dots, files, mut into) }
+    }
 }
 
 /// The bytes of the character that starts with `c`.
@@ -445,6 +468,153 @@ pub fn reshape(op: Op, text: str, pattern: str, new: str) -> str {
         .TailLong => if pattern == "" { text.clone() } else { text[0..tail_start(d, pattern, true) ?? text.len()].clone() }
         _ => replace_in(op, d, pattern, new)
     }
+}
+
+// Patterns such as @(a|b), and names without regard to capitals
+
+/// Whether a pattern has a group in it.
+priv fn has_groups(d: [u8]) -> bool {
+    if d.len() < 3 { return false }
+    let i = std.bytes.find_byte(d, 1, d.len(), '(')
+    while i < d.len() {
+        if is_group_sign(d[i - 1]) && (i < 2 || d[i - 2] != '\\') && group_end(d, i) < d.len() { return true }
+        i = std.bytes.find_byte(d, i + 1, d.len(), '(')
+    }
+    false
+}
+
+@inline
+priv fn is_group_sign(c: u8) -> bool { c == '@' || c == '?' || c == '*' || c == '+' || c == '!' }
+
+/// The `)` for the `(` at a place, or the end.
+priv fn group_end(d: [u8], at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < d.len() {
+        if d[i] == '\\' { i += 1 } else if d[i] == '(' { depth += 1 } else if d[i] == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        } else if d[i] == '[' {
+            let end = piece_end(d, i)
+            if end > i + 1 { i = end - 1 }
+        }
+        i += 1
+    }
+    d.len()
+}
+
+/// The patterns between the | of a group.
+priv fn choices(d: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' { i += 1 } else if d[i] == '(' { depth += 1 } else if d[i] == ')' { if depth > 0 { depth -= 1 } } else if d[i] == '|' && depth == 0 {
+            out.push((from, i))
+            from = i + 1
+        } else if d[i] == '[' {
+            let end = piece_end(d, i)
+            if end > i + 1 { i = end - 1 }
+        }
+        i += 1
+    }
+    out.push((from, d.len()))
+    out
+}
+
+/// As `matches`, for patterns with groups.
+priv fn group_matches(d: [u8], name: [u8]) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    while p < d.len() {
+        if p + 1 < d.len() && d[p + 1] == '(' && is_group_sign(d[p]) {
+            let end = group_end(d, p + 1)
+            if end < d.len() { return any_choice(d[p], d[p + 2..end], choices(d[p + 2..end]), d[end + 1..d.len()], name[n..name.len()], false) }
+        }
+        if d[p] == '*' {
+            let rest = d[p + 1..d.len()]
+            if rest.len() == 0 { return true }
+            for k in n..name.len() + 1 { if starts_char(name, k) && group_matches(rest, name[k..name.len()]) { return true } }
+            return false
+        }
+        if n == name.len() { return false }
+        let .Some((a, b)) = one_matches(d, p, name, n) else { return false }
+        p = a
+        n = b
+    }
+    n == name.len()
+}
+
+/// `had`: one of a + was there already.
+priv fn any_choice(sign: u8, inner: [u8], list: Vec<(u64, u64)>, rest: [u8], name: [u8], had: bool) -> bool {
+    let none = sign == '?' || sign == '*' || (sign == '+' && had)
+    if none && group_matches(rest, name) { return true }
+    for k in 0..name.len() + 1 {
+        if !starts_char(name, k) { continue }
+        let hit = false
+        for (a, b) in list { if !hit && group_matches(inner[a..b], name[0..k]) { hit = true } }
+        if hit == (sign == '!') { continue }
+        let more = (sign == '*' || sign == '+') && k > 0 && k < name.len()
+        if if more { any_choice(sign, inner, list, rest, name[k..name.len()], true) } else { group_matches(rest, name[k..name.len()]) } { return true }
+    }
+    false
+}
+
+/// A pattern as the options of `shopt` have it: `groups` with those, `fold` without regard to capitals.
+priv fn matches_as(pattern: str, name: str, groups: bool, fold: bool) -> bool {
+    if fold { return matches_as(std.text.lower(pattern), std.text.lower(name), groups, false) }
+    if groups && has_groups(pattern) { group_matches(pattern, name) } else { matches(pattern, name) }
+}
+
+/// What `reshape` does, for patterns with groups.
+@inline(never)
+priv fn group_reshape(op: Op, text: str, pattern: str, new: str, fold: bool) -> str {
+    let n = text.len()
+    if op == .Up || op == .UpAll || op == .Down || op == .DownAll { return change_case(op, text, pattern) }
+    let out = std.bytes.Bytes.new()
+    let head = op == .Head || op == .HeadLong || op == .ChangeHead
+    let tail = op == .Tail || op == .TailLong || op == .ChangeTail
+    let short = op == .Head || op == .Tail
+    if head || tail {
+        for i in 0..n + 1 {
+            let size = if short { i } else { n - i }
+            let at = if head { size } else { n - size }
+            if !starts_char(text, at) { continue }
+            let piece = if head { text[0..at].clone() } else { text[at..].clone() }
+            if !matches_as(pattern, piece, true, fold) { continue }
+            let rest = if head { text[at..].clone() } else { text[0..at].clone() }
+            if op != .ChangeHead && op != .ChangeTail { return rest }
+            if tail { out.push_str(rest) }
+            put_new(mut out, new, piece)
+            if head { out.push_str(rest) }
+            return std.text.from_utf8_lossy(out)
+        }
+        return text.clone()
+    }
+    let at: u64 = 0
+    while at < n {
+        let end = n
+        let hit = false
+        while end > at {
+            if starts_char(text, end) && matches_as(pattern, text[at..end].clone(), true, fold) {
+                hit = true
+                break
+            }
+            end -= 1
+        }
+        if !hit {
+            end = std.num.min(at + char_len(text.byte(at)), n)
+            out.push_str(text[at..end])
+            at = end
+            continue
+        }
+        put_new(mut out, new, text[at..end])
+        at = end
+        if op == .Change { break }
+    }
+    out.push_str(text[at..])
+    std.text.from_utf8_lossy(out)
 }
 
 // Lists in braces, which are taken apart as text before the words are read

@@ -28,6 +28,25 @@ pub extern service Os {
     fn regexec(@ptr re: [u64], @ptr text: [u8], n: u64, @ptr mut at: [i32], flags: i32) -> i32 = "regexec";
     fn setlocale(kind: i32, @ptr name: [u8]) -> u64 = "setlocale";
     fn regfree(@ptr mut re: [u64]) = "regfree";
+    @target(os = "linux") fn dup3(from: i32, to: i32, flags: i32) -> i32 = "dup3";
+    fn fcntl(fd: i32, what: i32) -> i32 = "fcntl";
+    fn umask(mask: u32) -> u32 = "umask";
+    fn getgid() -> u32 = "getgid";
+    fn getegid() -> u32 = "getegid";
+    fn getgroups(most: i32, @ptr mut into: [u32]) -> i32 = "getgroups";
+    fn getppid() -> i32 = "getppid";
+    fn gethostname(@ptr mut into: [u8], size: u64) -> i32 = "gethostname";
+    fn gettimeofday(@ptr mut into: [i64], zone: u64) -> i32 = "gettimeofday";
+    @target(os = "macos") fn proc_pidpath(pid: i32, @ptr mut into: [u8], size: u32) -> i32 = "proc_pidpath";
+    fn getrlimit(kind: i32, @ptr mut into: [u64]) -> i32 = "getrlimit";
+    fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
+    fn getrusage(who: i32, @ptr mut into: [i64]) -> i32 = "getrusage";
+    fn setenv(@ptr name: [u8], @ptr value: [u8], over: i32) -> i32 = "setenv";
+    fn unsetenv(@ptr name: [u8]) -> i32 = "unsetenv";
+    fn tzset() = "tzset";
+    fn localtime_r(@ptr time: [i64], @ptr mut into: [i64]) -> u64 = "localtime_r";
+    fn strftime(@ptr mut into: [u8], size: u64, @ptr format: [u8], @ptr time: [i64]) -> u64 = "strftime";
+    fn setpgid(pid: i32, group: i32) -> i32 = "setpgid";
 }
 
 pub bundle World = { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process }
@@ -49,7 +68,9 @@ const HERE: i32 = -3
 const TERMINAL: Fds = Fds { read: 0, write: 1, errors: 2 }
 
 @derive(Copy, Eq)
-pub enum Kind { Unset, Text, Number, List, Table }
+///
+/// `Live` changes by itself and `n` says which one it is, `Ref` stands for the name in its text (declare -n).
+pub enum Kind { Unset, Text, Number, List, Table, Live, Ref }
 
 /// A variable, and the function of the same name. A number keeps no text until somebody asks for it.
 pub struct Var {
@@ -67,6 +88,13 @@ pub struct Var {
     items: List
     /// One table or none.
     table: Vec<Map<str, str>>
+    /// What it does to a value it gets, see `shaped`.
+    marks: u8 = 0
+    /// The shell has looked whether it's one that changes by itself.
+    woken: bool = false
+    /// `declare` named it without giving it a value. `bare`: the same for a list.
+    said: bool = false
+    bare: bool = false
 }
 
 /// One element: of a list or of a table.
@@ -82,10 +110,24 @@ struct Ahead { fd: i32, text: std.bytes.Bytes, at: u64 }
 /// `sub`: it's a `<( )`, which only `wait` without -n knows. `seen`: some `wait` gave its status already.
 /// `kept`: the script read its number in `$!`, so it can still ask for the status.
 @derive(Copy)
-struct Job { pid: i32, code: i32, sub: bool, seen: bool, kept: bool }
+struct Job { pid: i32, code: i32, sub: bool, seen: bool, kept: bool, number: u64 = 0, gone: bool = false }
 
-/// Signal 0 is EXIT.
-struct Trap { signal: i32, action: str }
+/// Signal 0 is EXIT, and from 100 on come those of the shell. `home`: how many functions ran inside of each other where it
+/// was set, for only there these three count.
+struct Trap { signal: i32, action: str, home: u64 = 0 }
+
+const ON_ERR: i32 = 100
+const ON_DEBUG: i32 = 101
+const ON_RETURN: i32 = 102
+
+/// A function or `source` that runs. `function`: its number plus one, or 0. `file` is where it stands and `from` with `line`
+/// where it was called.
+@derive(Copy)
+struct Running { function: u64, file: u64, from: u64, line: u64 }
+
+/// What file patterns match, by `shopt`.
+@derive(Copy)
+struct Globs { nothing: bool, dots: bool, fails: bool, stars: bool, cased: bool, skips: bool, extended: bool }
 
 pub struct Shell {
     names: Map<str, u64>
@@ -118,6 +160,8 @@ pub struct Shell {
     /// The environment of programs, until an exported variable changes.
     env: Vec<str>
     env_old: bool
+    /// Where `_` stands in it.
+    env_name: u64 = 0
     memory: std.bytes.Bytes
     /// The file that took over from `memory` when a program had to write to it, or -1.
     spill: i32
@@ -147,6 +191,10 @@ pub struct Shell {
     jobs: Vec<Job>
     last: i32
     traps: Vec<Trap>
+    /// Those of the shell around a subshell, which `trap` shows until the subshell sets its own.
+    outer_traps: Vec<Trap>
+    /// The same for `jobs`.
+    outer_jobs: Vec<Job>
     /// Whether signals are held back to be looked at between commands, which, and the set from before.
     guarded: bool
     held: u64
@@ -155,6 +203,8 @@ pub struct Shell {
     letter: u64
     /// A number in a [[ ]] is wrong, which only makes it false.
     lacking: bool
+    /// A pattern behind =~ is wrong, which gives the status 2.
+    no_regex: bool = false
     ignored: u64
     /// Where the locals of the running function start.
     frame: u64
@@ -174,22 +224,21 @@ pub struct Shell {
     /// How many places of 32 bits C needs for a number in the answers to =~, or 0 before the first one.
     wide: u64
     compiled: Vec<Compiled>
-    /// What the texts read so far give a value and which functions they have, and what the parser knows about names.
-    given: Vec<str>
+    /// Which functions the texts read so far have, and what the parser knows about names.
     defined: Vec<str>
     meanings: Vec<Meaning>
     /// How many names `supply` has seen.
     supplied: u64
     /// The line of the last `eval`.
     line: u64
-    /// The names of the files that were read, the script's first, and which of them the running functions and `source` are in.
+    /// The names of the files that were read, the script's first, and the functions and `source` that run.
     files: Vec<str>
-    frames: Vec<u64>
-    /// Whether `frames` is kept up to date, which starts with the first text that needs it.
-    tracks: bool
-    /// Whether the script asks for BASH_SOURCE, and its number.
+    running: Vec<Running>
+    /// Whether the first file is the script and no other name for where it comes from.
+    rooted: bool
+    /// Whether the script asks for FUNCNAME, BASH_SOURCE or BASH_LINENO, and their numbers.
     tells: bool
-    tell_slot: u64
+    tell_slots: [u64; 3]
     /// How many `source` run inside of each other, and whether `set` gave new arguments outside of functions.
     sourced: u64
     replaced: bool
@@ -209,6 +258,77 @@ pub struct Shell {
     texts: u64 = 0
     /// How many of `locals` are from before the subshell.
     floor: u64 = 0
+    /// Files with numbers of the script's own, see files.blood.
+    open: Vec<Held>
+    /// What the script may do: change its own files, change what only a process has, ask for BASHPID or for the text of commands.
+    execs: bool = false
+    copies: bool = false
+    pids: bool = false
+    spells: bool = false
+    /// All that `set` turned on, a bit for each letter, and `shopt`, a bit for each place in SHOPTS. Those that are asked for often
+    /// have fields of their own.
+    flags: u64
+    shopts: u64
+    glob: Globs
+    any_case: bool = false
+    last_here: bool = false
+    inherits: bool = false
+    ampersand: bool = true
+    keeps: bool = false
+    exports: bool = false
+    physical: bool = false
+    /// Whether something wants to know of each command: `set -x` or a trap for DEBUG.
+    traced: bool = false
+    /// Whether something wants to know of each failure: `set -e` or a trap for ERR.
+    stern: bool = false
+    /// How many texts and `$( )` the command that runs is inside of, for the trace.
+    depth: u64 = 1
+    /// RANDOM, and the second in which SECONDS was 0.
+    seed: i64 = -1
+    rolled: i64 = -1
+    born: i64
+    /// The line of the command that runs, and its text if the script asks for that.
+    at_line: u64 = 0
+    command: str = ""
+    command_kept: str = ""
+    /// Whether the commands around the one that runs brought their own input, so that a command with & may read from it.
+    fed: bool = false
+    /// The command that runs is all a copy of the shell does, so its EXIT trap belongs to it.
+    final: bool = false
+    /// A word is read that is never cut, or a `$( )` inside of one. bash joins an unquoted $* there without blanks.
+    whole_word: bool = false
+    /// The signal that ended the last program, or 0.
+    struck: i32 = 0
+    /// Signals that were ignored when the shell started, a bit each, and those it looked at. They stay so.
+    deaf: u64 = 0
+    asked: u64 = 0
+    /// Whether characters are bytes, since the script said LC_ALL=C.
+    bytewise: bool = false
+    /// The patterns of GLOBIGNORE.
+    skipped: Vec<str>
+    /// For the trace: a ! stands in front of the test that is next.
+    negated: bool = false
+    /// Which of the traps for ERR, DEBUG and RETURN run right now, a bit each.
+    busy: u64 = 0
+    /// How many traps run inside of each other.
+    trapped: u64 = 0
+    /// Whether the script asks for `$_`, and what it is.
+    under: bool = false
+    last_word: str = ""
+    from_input: bool = false
+    /// How many subshells this one is in.
+    apart: u64 = 0
+    /// The pattern of the word that is being read that fits no file, with `shopt -s failglob`.
+    no_match: Option<str>
+    /// Programs that were started by name, for `hash`.
+    used: Vec<Used>
+    /// The folders of `pushd`, and the number of DIRSTACK plus one.
+    stack: Vec<str>
+    stack_slot: u64 = 0
+    coprocs: Vec<Pair>
+    /// The texts of jobs, by the number of the process.
+    job_texts: Vec<(i32, str)>
+    aliases: Vec<(str, str)>
 }
 
 // The first names, in the order `new_shell` gives them.
@@ -391,8 +511,26 @@ priv fn read_slot(sh: Shell, slot: u64) -> Option<str> {
         .Unset => .None
         .List => read_spot(sh, slot, .At { n: 0 })
         .Table => read_spot(sh, slot, .Key { text: "0" })
+        .Live => .Some(live(sh, slot))
+        .Ref => {
+            // Those that need more go through `read_ref`.
+            let to = std.bytes.find_byte(sh.vars[slot].text, 0, sh.vars[slot].text.len(), '[')
+            if to < sh.vars[slot].text.len() || sh.vars[slot].text == "" { return .None }
+            if sh.names.index_of_str_opt(sh.vars[slot].text) is .Some(at) && at != slot && at < sh.vars.len() { read_slot(sh, at) } else { .None }
+        }
     }
 }
+
+/// The same for a variable that may stand for another one or change by itself.
+@inline
+priv fn read_now(mut sh: Shell, slot: u64, fds: Fds) -> Option<str> needs { World } fails { Stop } {
+    let kind = sh.vars[slot].kind
+    if kind == .Ref || kind == .Live { read_ref(mut sh, slot, fds)? } else { read_slot(sh, slot) }
+}
+
+/// The variable a name stands for, which is nearly always its own.
+@inline
+priv fn real(mut sh: Shell, slot: u64) -> u64 { if sh.vars[slot].kind == .Ref { meant(mut sh, slot) } else { slot } }
 
 /// Before a subshell that is no process changes a variable, the old one is put aside.
 @inline
@@ -405,12 +543,30 @@ priv fn touch_now(mut sh: Shell, slot: u64) {
 
 /// What has to happen when some variables change.
 priv fn changed(mut sh: Shell, slot: u64) {
+    if sh.exports { sh.vars[slot].exported = true }
     if sh.vars[slot].exported { sh.env_old = true }
+    if sh.vars[slot].marks & WATCHED != 0 { heed(mut sh, slot) }
     if slot == OPTIND { sh.letter = 0 }
     if slot == IFS {
         sh.ifs = read_slot(sh, IFS) ?? " \t\n"
         sh.usual = sh.ifs == " \t\n"
     }
+}
+
+/// GLOBIGNORE or a name for the language has a new value.
+@inline(never)
+priv fn heed(mut sh: Shell, slot: u64) {
+    if name_of(sh, slot) == "GLOBIGNORE" {
+        let text = read_slot(sh, slot) ?? ""
+        sh.skipped = if text == "" { [] } else { text.split(":") }
+        let i = shopt_place("dotglob") ?? 0
+        let on = sh.vars[slot].kind != .Unset
+        sh.shopts = if on { sh.shopts | (1u64 << i) } else { sh.shopts & ~(1u64 << i) }
+        return note_shopts(mut sh)
+    }
+    let value = ""
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] { if value == "" && sh.names.index_of_str_opt(name) is .Some(i) && i < sh.vars.len() { value = read_slot(sh, i) ?? "" } }
+    sh.bytewise = value == "C" || value == "POSIX"
 }
 
 /// Readies a variable for a new value.
@@ -425,30 +581,47 @@ priv fn open_var(mut sh: Shell, slot: u64, fds: Fds) needs { World } fails { Sto
 
 priv fn put_text(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { World } fails { Stop } {
     let kind = sh.vars[slot].kind
-    if kind == .List { return put_spot(mut sh, slot, .At { n: 0 }, text, false, fds)? }
-    if kind == .Table { return put_spot(mut sh, slot, .Key { text: "0" }, text, false, fds)? }
+    if kind != .Text && kind != .Unset && kind != .Number { return put_other(mut sh, slot, text, fds)? }
+    if sh.vars[slot].marks != 0 { text = shaped(mut sh, slot, text, fds)? }
     open_var(mut sh, slot, fds)?
     sh.vars[slot].text = move text
     sh.vars[slot].kind = .Text
-    if slot <= OPTIND || sh.vars[slot].exported { changed(mut sh, slot) }
+    if slot <= OPTIND || sh.vars[slot].exported || sh.exports || sh.vars[slot].marks != 0 { changed(mut sh, slot) }
+}
+
+@inline(never)
+priv fn put_other(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { World } fails { Stop } {
+    match sh.vars[slot].kind {
+        .List => {
+            put_spot(mut sh, slot, .At { n: 0 }, text, false, fds)?
+            if sh.exports { sh.vars[slot].exported = true }
+        }
+        .Table => put_spot(mut sh, slot, .Key { text: "0" }, text, false, fds)?
+        .Ref => put_ref(mut sh, slot, text, fds)?
+        _ => put_live(mut sh, slot, text, fds)?
+    }
 }
 
 @inline
 priv fn put_number(mut sh: Shell, slot: u64, n: i64, fds: Fds) needs { World } fails { Stop } {
     let kind = sh.vars[slot].kind
-    if kind == .List || kind == .Table { return put_text(mut sh, slot, "${n}", fds)? }
+    if kind != .Text && kind != .Unset && kind != .Number { return put_other(mut sh, slot, "${n}", fds)? }
     open_var(mut sh, slot, fds)?
     sh.vars[slot].n = n
     sh.vars[slot].kind = .Number
-    if slot <= OPTIND || sh.vars[slot].exported { changed(mut sh, slot) }
+    if slot <= OPTIND || sh.vars[slot].exported || sh.exports || sh.vars[slot].marks != 0 { changed(mut sh, slot) }
 }
 
 /// Adds to the end of a text.
 priv fn add_text(mut sh: Shell, slot: u64, more: str, fds: Fds) needs { World } fails { Stop } {
-    if sh.vars[slot].kind != .Text { return put_text(mut sh, slot, "${read_slot(sh, slot) ?? ""}${more}", fds)? }
+    if sh.vars[slot].marks != 0 {
+        let old = read_now(mut sh, slot, fds)? ?? ""
+        return put_text(mut sh, slot, shaped_more(mut sh, slot, old, more, fds)?, fds)?
+    }
+    if sh.vars[slot].kind != .Text { return put_text(mut sh, slot, "${read_now(mut sh, slot, fds)? ?? ""}${more}", fds)? }
     open_var(mut sh, slot, fds)?
     sh.vars[slot].text.push(more)
-    if slot <= OPTIND || sh.vars[slot].exported { changed(mut sh, slot) }
+    if slot <= OPTIND || sh.vars[slot].exported || sh.exports || sh.vars[slot].marks != 0 { changed(mut sh, slot) }
 }
 
 /// Which element a `[ ]` means. One with a number below 0 or an empty key can't be.
@@ -504,6 +677,11 @@ priv fn make_list(mut sh: Shell, slot: u64) {
 }
 
 priv fn put_spot(mut sh: Shell, slot: u64, spot: Spot, move text: str, add: bool, fds: Fds) needs { World } fails { Stop } {
+    let add = add
+    if sh.vars[slot].marks != 0 {
+        text = if add { shaped_more(mut sh, slot, read_spot(sh, slot, spot) ?? "", text, fds)? } else { shaped(mut sh, slot, text, fds)? }
+        add = false
+    }
     open_var(mut sh, slot, fds)?
     match spot {
         .Key { text: key } => {
@@ -583,6 +761,7 @@ priv fn elements(sh: Shell, slot: u64, keys: bool) -> Vec<str> {
 
 /// Gives a variable a whole new list.
 priv fn put_list(mut sh: Shell, slot: u64, move texts: Vec<str>, fds: Fds) needs { World } fails { Stop } {
+    if sh.vars[slot].marks != 0 { for i in 0..texts.len() { texts[i] = shaped(mut sh, slot, texts[i], fds)? } }
     open_var(mut sh, slot, fds)?
     sh.vars[slot].items = list_of(move texts)
     sh.vars[slot].kind = .List
@@ -592,11 +771,13 @@ priv fn drop_var(mut sh: Shell, slot: u64, fds: Fds) needs { World } fails { Sto
     open_var(mut sh, slot, fds)?
     let was = sh.vars[slot].exported
     let function = sh.vars[slot].function
+    let watched = sh.vars[slot].marks & WATCHED
     sh.vars[slot] = new_var()
     sh.vars[slot].function = function
     sh.vars[slot].level = sh.level
+    sh.vars[slot].marks = watched
     if was { sh.env_old = true }
-    if slot <= OPTIND { changed(mut sh, slot) }
+    if slot <= OPTIND || watched != 0 { changed(mut sh, slot) }
 }
 
 /// Puts a variable aside until the function or command ends, and leaves a new one that is still exported if it was.
@@ -611,11 +792,16 @@ priv fn make_local(mut sh: Shell, slot: u64) {
     new.function = sh.vars[slot].function
     new.level = sh.level
     if new.exported { sh.env_old = true }
+    let watched = sh.vars[slot].marks & WATCHED
+    new.marks = watched
     sh.locals.push(Aside { slot, var: std.mem.replace(mut sh.vars[slot], new) })
+    if watched != 0 { changed(mut sh, slot) }
 }
 
 /// Stands for a local that `unset` ended before its function did.
 const GONE: u64 = 0xffff_ffff_ffff_ffff
+/// Stands for the options of `set`, which `local -` keeps in `n`.
+const OPTIONS: u64 = 0xffff_ffff_ffff_fffe
 
 /// `unset` for a variable that is local to a function further out: the one from before comes back.
 priv fn unset_outer(mut sh: Shell, slot: u64) -> bool {
@@ -637,6 +823,10 @@ priv fn unset_outer(mut sh: Shell, slot: u64) -> bool {
 }
 
 priv fn end_locals(mut sh: Shell, mark: u64) { while sh.locals.len() > mark { if sh.locals.try_pop() is .Some(a) && a.slot != GONE {
+    if a.slot == OPTIONS {
+        all_flags(mut sh, a.var.n.to_u64())
+        continue
+    }
     if a.stays {
         // The one further out takes it over.
         sh.vars[a.slot].temp = a.var.temp
@@ -674,31 +864,49 @@ priv fn end_some(mut sh: Shell, from: u64, to: u64) {
 priv fn put_back(mut sh: Shell, a: Aside) {
     if sh.vars[a.slot].exported || a.var.exported { sh.env_old = true }
     sh.vars[a.slot] = a.var.clone()
-    if a.slot <= OPTIND { changed(mut sh, a.slot) }
+    if a.slot <= OPTIND || a.var.marks & WATCHED != 0 { changed(mut sh, a.slot) }
 }
 
 /// What a subshell can change besides variables.
-struct Rest { args: Vec<str>, folder: str, careful: bool, strict: bool, literal: bool, pipefail: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64, tells: bool, floor: u64 }
+struct Rest { args: Vec<str>, folder: str, flags: u64, shopts: u64, trapped: u64, stack: u64, seed: i64, rolled: i64, born: i64, busy: u64, fed: bool, loops: u64, jobs: Vec<Job>, last: i32, traps: Vec<Trap>, letter: u64, journal: u64, locals: u64, nest: u64, replaced: bool, subs: u64, loose: u64, tells: bool, floor: u64 }
 
 priv fn enter_subshell(mut sh: Shell) -> Rest needs { World } {
-    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), careful: sh.careful, strict: sh.strict, literal: sh.literal, pipefail: sh.pipefail, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose, tells: sh.tells, floor: sh.floor }
+    if sh.jobs.len() > 0 { sh.outer_jobs = sh.jobs.clone() }
+    let r = Rest { args: sh.args.clone(), folder: sh.folder.clone(), flags: sh.flags, shopts: sh.shopts, trapped: sh.trapped, stack: sh.stack.len(), seed: sh.seed, rolled: sh.rolled, born: sh.born, busy: sh.busy, fed: sh.fed, loops: sh.loops, jobs: std.mem.replace(mut sh.jobs, []), last: sh.last, traps: [], letter: sh.letter, journal: sh.journal.len(), locals: sh.locals.len(), nest: sh.nest, replaced: sh.replaced, subs: sh.subs.len(), loose: sh.loose, tells: sh.tells, floor: sh.floor }
     sh.floor = sh.locals.len()
     if sh.traps.len() > 0 {
         r.traps = sh.traps.clone()
-        // Only what is ignored stays so.
-        sh.traps.retain { t => t.action == "" && t.signal != 0 }
+        leave_traps(mut sh)
     }
     sh.level += 1
+    sh.apart += 1
     sh.loops = 0
     r
+}
+
+/// The traps a subshell takes along: only what is ignored stays so, and those of the shell itself if `set` says so.
+@inline(never)
+priv fn leave_traps(mut sh: Shell) {
+    sh.outer_traps = sh.traps.clone()
+    let errors = has_flag(sh, 'E')
+    let calls = has_flag(sh, 'T')
+    sh.traps.retain { t => (t.action == "" && t.signal != 0) || (t.signal == ON_ERR && errors) || (t.signal > ON_ERR && calls) }
+    note_traps(mut sh)
 }
 
 /// Undoes what a subshell did.
 priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
     // The variables that a `local` in here put aside come first. The journal has what they were before the subshell.
-    while sh.locals.len() > r.locals { if sh.locals.try_pop() is .Some(a) && a.slot != GONE { put_back(mut sh, a) } }
+    while sh.locals.len() > r.locals { if sh.locals.try_pop() is .Some(a) && a.slot < OPTIONS { put_back(mut sh, a) } }
     while sh.journal.len() > r.journal { if sh.journal.try_pop() is .Some(a) { put_back(mut sh, a) } }
     sh.level -= 1
+    sh.apart -= 1
+    sh.trapped = r.trapped
+    sh.seed = r.seed
+    sh.rolled = r.rolled
+    sh.born = r.born
+    sh.busy = r.busy
+    sh.fed = r.fed
     sh.lacking = false
     // BASH_SOURCE went back to nothing if a text in here was the first to ask for it.
     if sh.tells && !r.tells { tell(mut sh) }
@@ -713,18 +921,24 @@ priv fn leave_subshell(mut sh: Shell, move r: Rest) needs { World } {
     }
     if r.folder != sh.folder { let _ = enter(r.folder) }
     let traps = sh.traps.len() > 0 || r.traps.len() > 0
+    if sh.outer_jobs.len() > 0 { sh.outer_jobs = [] }
     sh.args = move r.args
     sh.folder = move r.folder
     sh.jobs = move r.jobs
     sh.traps = move r.traps
-    sh.careful = r.careful
-    sh.strict = r.strict
-    sh.literal = r.literal
-    sh.pipefail = r.pipefail
+    if sh.flags != r.flags { all_flags(mut sh, r.flags) }
+    if sh.shopts != r.shopts {
+        sh.shopts = r.shopts
+        note_shopts(mut sh)
+    }
     sh.loops = r.loops
     sh.last = r.last
     sh.letter = r.letter
-    if traps { guard(mut sh) }
+    if traps {
+        sh.outer_traps = []
+        note_traps(mut sh)
+        guard(mut sh)
+    }
 }
 
 priv fn enter(folder: str) -> bool needs { Os } {
