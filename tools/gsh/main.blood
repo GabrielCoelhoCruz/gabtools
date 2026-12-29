@@ -1,4 +1,4 @@
-/// `gsh`: a small shell for scripts, with the parts of bash that scripts use most.
+/// `gsh`: a shell for scripts written for bash.
 ///
 /// It reads the whole script first. If there is something in it that it doesn't know, it says where and runs
 /// nothing, so a script isn't left half done for a missing feature. A text that only exists while the script runs, for `eval`
@@ -10,17 +10,20 @@ gsh FILE [ARGUMENT]...
 gsh -n FILE                only say whether it could run this
 gsh                        commands from standard input, one line at a time in a terminal
 
-Knows: programs, pipes, && || ! ; &  > >> >| < 2> 2>&1 &> &>> << <<- <<<  'quotes' "quotes" $'quotes' \ ` `
-       functions, if, case, while, until, for, for (( )), { }, ( ), (( )), [[ ]] with patterns and =~
-       $NAME, lists and tables (declare -A), $? $# $@ $* $1 $$ $!, $(commands), $((sums)), {a,b} {1..9}
-       ${NAME} with :- - := = :? ? :+ + # ## % %% / // ^ ^^ , ,, :from:count, ${#NAME}, ${!NAME}, ${!LIST[@]}
-       * ? [a-z] [[:alpha:]] in file names, ~, IFS, <(commands) >(commands)
-       : true false echo printf pwd cd exit export local readonly declare unset set (-e -u -f -o pipefail) read (-r -a)
-       test [ break continue return shift exec wait (-n -p) kill trap getopts command
-       eval source .   whose text is read when they run: if there is something in it that gsh doesn't know, none of it runs
+Knows: programs, pipes and |&, && || ! ; &  > >> >| < <> 2> 2>&1 &> &>> << <<- <<<, files with numbers and {name}>
+       'quotes' "quotes" $'quotes' \ ` `  functions, if, case, while, until, for, for (( )), select, time, coproc
+       { }, ( ), (( )), [[ ]] with patterns and =~, $NAME, lists and tables, $(commands), $((sums)), {a,b} {1..9}
+       ${NAME} with :- - := = :? ? :+ + # ## % %% / // ^ ^^ , ,, :from:count @Q and the like, ${#NAME}, ${!NAME}, ${!NAM*}
+       * ? [a-z] [[:alpha:]] ** and @(a|b) in file names, ~, IFS, <(commands) >(commands)
+       : true false echo printf pwd cd pushd popd dirs exit export local readonly declare typeset unset set shopt let read
+       mapfile test [ break continue return shift exec wait jobs fg bg disown kill trap getopts command builtin type hash
+       umask ulimit caller times eval source .
+       traps for signals, EXIT, ERR, DEBUG and RETURN, set -x and the other letters but k, t and v
+       $RANDOM, $SECONDS, $BASHPID, $FUNCNAME, $BASH_SOURCE, $BASH_LINENO, $BASH_COMMAND, $PIPESTATUS and the like
+Refuses before it runs anything: expanding aliases, compgen -F -C -G -o, complete, bind, enable, history, fc, help, suspend, logout,
+       /dev/tcp, /dev/udp, set -k -t -v, declare -t -I, and a ; behind a here-document in $( ), which bash 5.2 loses
+       What eval and source run is read at that moment: if there is something in it that gsh doesn't know, none of it runs
        and the script ends with 2
-Refuses before it runs anything: alias, select, time, coproc, |&, files beyond 0, 1 and 2, shopt,
-       mapfile, let, declare -i and -n, traps for ERR and DEBUG, $RANDOM and other names that bash fills in
 "#
 
 priv fn here() -> str needs { Os } {
@@ -29,28 +32,73 @@ priv fn here() -> str needs { Os } {
     std.text.from_utf8_lossy(b.view_range(0, std.bytes.find_byte(b.view_of(), 0, 4_096, 0)))
 }
 
-priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, Os, std.sys.Process } {
+priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, World } {
     let none = std.sys.PipePair { read: -1, write: -1 }
-    let sh = Shell { names: Map.new(), vars: [], src: [], functions: [], args, status: 0, folder: here(), careful: false, strict: false, literal: false, pipefail: false, loops: 0, calls: 0, deep: 0, nest: 0, level: 0, journal: [], locals: [], started: 0, found: Map.new(), env: [], env_old: true, memory: std.bytes.Bytes.new(), spill: -1, alone: false, alive: none, peek: none, piped: false, own: -1, forks: 0, ahead: Ahead { fd: -1, text: std.bytes.Bytes.new(), at: 0 }, drain: -1, here: Ahead { fd: HERE, text: std.bytes.Bytes.new(), at: 0 }, atoms: [], ifs: " \t\n", usual: true, jobs: [], last: 0, traps: [], guarded: false, held: 0, mask: std.sys.SigSet { words: [0; 16] }, letter: 0, lacking: false, ignored: 0, frame: 0, ran: false, pipes: false, pipe_slot: 0, multi: false, codes: [], pid: std.sys.Process.pid().to_i32(), base: 0, leaving: -1, wide: 0, compiled: [], given: [], defined: [], meanings: [], supplied: 0, line: 1, files: ["environment"], frames: [], tracks: false, tells: false, tell_slot: 0, sourced: 0, replaced: false, subs: [], loose: 0, looked: false, quiet: false, kept: [] }
+    let sh = Shell { names: Map.new(), vars: [], src: [], functions: [], args, status: 0, folder: here(), careful: false, strict: false, literal: false, pipefail: false, loops: 0, calls: 0, deep: 0, nest: 0, level: 0, journal: [], locals: [], started: 0, found: Map.new(), env: [], env_old: true, memory: std.bytes.Bytes.new(), spill: -1, alone: false, alive: none, peek: none, piped: false, own: -1, forks: 0, ahead: Ahead { fd: -1, text: std.bytes.Bytes.new(), at: 0 }, drain: -1, here: Ahead { fd: HERE, text: std.bytes.Bytes.new(), at: 0 }, atoms: [], ifs: " \t\n", usual: true, jobs: [], last: 0, traps: [], guarded: false, held: 0, mask: std.sys.SigSet { words: [0; 16] }, letter: 0, lacking: false, ignored: 0, frame: 0, ran: false, pipes: false, pipe_slot: 0, multi: false, codes: [], pid: std.sys.Process.pid().to_i32(), base: 0, leaving: -1, wide: 0, compiled: [], defined: [], meanings: [], supplied: 0, line: 1, files: ["environment"], running: [], rooted: false, tells: false, tell_slots: [0; 3], sourced: 0, replaced: false, subs: [], loose: 0, looked: false, quiet: false, kept: [], open: [], flags: flag('h') | flag('B'), shopts: first_shopts(), glob: Globs { nothing: false, dots: false, fails: false, stars: false, cased: true, skips: true, extended: false }, born: now_micros() / 1_000_000, no_match: .None, used: [], stack: [], coprocs: [], job_texts: [], aliases: [], outer_traps: [], outer_jobs: [], skipped: [], past_args: [], past_folders: [], spare: [] }
     for n in FIRST { let _ = slot_of(mut sh.names, n) }
     fit(mut sh)
     for (k, v) in std.sys.Env.vars() {
+        if k.starts_with("BASH_FUNC_") { sh.visited = true }
         // What programs inherit from another shell doesn't change how this one reads words.
         if k == "IFS" || k == "OPTIND" || !is_whole_name(k) { continue }
+        if k == "_" {
+            sh.last_word = v.clone()
+            continue
+        }
+        if k == "SHELLOPTS" || k == "BASHOPTS" {
+            // `main` turns them on. They are passed on as well.
+            sh.vars[slot_now(mut sh, k)].exported = true
+            continue
+        }
         preset(mut sh, slot_now(mut sh, k), v)
         sh.vars[sh.names.index_of_str_opt(k) ?? 0].exported = true
     }
+    note_locale(mut sh)
     preset(mut sh, IFS, " \t\n")
+    if sh.vars[PATH].kind == .Unset { preset(mut sh, PATH, "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") }
+    sh.vars[PATH].marks |= WATCHED
     preset(mut sh, OPTIND, "1")
+    // The way here through links stays, if it leads here.
+    if read_slot(sh, PWD) is .Some(way) && way.starts_with("/") && way != sh.folder && same_file(way, sh.folder) { sh.folder = way }
     preset(mut sh, PWD, sh.folder)
     sh.vars[PWD].exported = true
-    if !std.os.linux() { for a in sh.args { if sub_number(a) is .Some(n) && n > 2 && n < 200 && !sh.kept.contains(n) && Os.dup2(n, n) >= 0 { sh.kept.push(n) } } }
+    let level = slot_now(mut sh, "SHLVL")
+    preset(mut sh, level, "${std.num.max(whole(read_slot(sh, level) ?? "0") ?? 0, 0) + 1}")
+    sh.vars[level].exported = true
+    preset(mut sh, slot_now(mut sh, "PS4"), "+ ")
+    sh.vars[OLDPWD].exported = true
+    // The shell itself has to hear of its processes, whoever started it.
+    let child: i32 = if std.os.linux() { 17 } else { 20 }
+    if std.sys.ProcSys.signal(child, 0) == 1 {
+        sh.childless = true
+        sh.asked |= bit(child)
+        sh.deaf |= bit(child)
+    }
+    if !std.os.linux() { for a in sh.args { if sub_number(a) is .Some(n) && n > 2 && n < 1024 && !sh.kept.contains(n) && Os.dup2(n, n) >= 0 { sh.kept.push(n) } } }
     sh
 }
 
 priv fn preset(mut sh: Shell, slot: u64, text: str) {
     sh.vars[slot].text = text.clone()
     sh.vars[slot].kind = .Text
+}
+
+/// Functions that another shell exported.
+priv fn take_functions(mut sh: Shell) needs { std.sys.Env, World } {
+    for (k, v) in std.sys.Env.vars() {
+        if !k.starts_with("BASH_FUNC_") || !k.ends_with("%%") || !v.starts_with("() ") { continue }
+        let name = k[10..k.len() - 2].clone()
+        let done = try run_late(mut sh, "${name} ${v}", name, 1, 0, TERMINAL, false)
+        if done is .Ok(_) && sh.names.index_of_str_opt(name) is .Some(slot) && sh.vars[slot].function > 0 { sh.functions[sh.vars[slot].function - 1].exported = true }
+        sh.status = 0
+    }
+}
+
+/// Half a script may well end in a here-document.
+@cold
+priv fn tell_missing(mut sh: Shell, fds: Fds) needs { World } {
+    complain(mut sh, fds, "warning: a here-document has no line `${sh.missing}`, so it goes on up to the end")
+    sh.missing = ""
 }
 
 /// Runs what stands in `sh.src` from a place on, and gives whether the shell is to end.
@@ -63,65 +111,162 @@ priv fn run_script(mut sh: Shell, from: u64) -> bool needs { World } {
         sh.status = 2
         return false
     }
-    let done = try run_rest(mut sh, from, 1, functions, TERMINAL, false)
+    if sh.missing != "" { tell_missing(mut sh, TERMINAL) }
+    let done = try run_rest(mut sh, from, 1, functions, TERMINAL, false, true)
     let .Err(.Exit { code }) = done else { return false }
     sh.status = code
     true
 }
 
+/// The name this program was started under.
+priv fn own_name() -> str needs { std.sys.Env } { if std.os.argv0_bytes() is .Some(b) { text_of(b.view_of()) } else { "gsh" } }
+
 /// The last things a shell does. It leaves at once: nobody needs its memory piece by piece.
 priv fn leave(mut sh: Shell) -> u8 needs { World } {
-    if sh.traps.len() > 0 { run_exit_trap(mut sh, Code { heres: [] }, TERMINAL) }
+    if sh.traps.len() > 0 { run_exit_trap(mut sh, TERMINAL) }
     settle(mut sh)
+    if sh.doomed > 0 { die(mut sh) }
     std.sys.ProcSys._exit(sh.status.to_i32())
     sh.status
 }
 
+/// What stands in front of the script or its text: letters for `set`, options of `shopt`, and where the rest starts.
+struct Start { command: bool, input: bool, check: bool, set: Vec<str>, shopts: Vec<(bool, str)>, from: u64, wrong: Option<str> }
+
+priv fn start_words(words: [str]) -> Start {
+    let s = Start { command: false, input: false, check: false, set: ["set"], shopts: [], from: 0, wrong: .None }
+    while s.from < words.len() {
+        let w = words[s.from].clone()
+        if w == "--" || w == "-" {
+            s.from += 1
+            return s
+        }
+        if w.len() < 2 || !(w.starts_with("-") || w.starts_with("+")) { return s }
+        s.from += 1
+        if w.starts_with("--") {
+            if w == "--norc" || w == "--noprofile" || w == "--noediting" || w == "--login" { continue }
+            if w == "--posix" {
+                s.set.push("-o")
+                s.set.push("posix")
+                continue
+            }
+            s.wrong = .Some(w)
+            return s
+        }
+        let sign: str = w[0..1].clone()
+        for c in std.bytes.of_str(w[1..]) {
+            if c == 'c' { s.command = true } else if c == 's' { s.input = true } else if c == 'n' { s.check = true } else if c == 'l' {} else if c == 'o' || c == 'O' {
+                if s.from >= words.len() {
+                    s.wrong = .Some(w)
+                    return s
+                }
+                let name = words[s.from].clone()
+                s.from += 1
+                if c == 'O' { s.shopts.push((sign == "-", name)) } else {
+                    s.set.push("${sign}o")
+                    s.set.push(name)
+                }
+            } else if SHOWN.contains(std.text.from_utf8_lossy([c])) { s.set.push("${sign}${std.text.from_utf8_lossy([c])}") } else {
+                s.wrong = .Some(w)
+                return s
+            }
+        }
+    }
+    s
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let words = std.os.args()
-    let first: str = if words.is_empty() { "" } else { words[0].clone() }
-    if first == "--help" || first == "-h" || (first.starts_with("-") && first != "-c" && first != "-n") || (words.len() < 2 && (first == "-c" || first == "-n")) {
+    if words.len() > 0 && (words[0] == "--help" || words[0] == "-h") {
         let _ = try std.sys.Stdio.write_out(HELP)
-        return if first == "--help" || first == "-h" { 0 } else { 2 }
+        return 0
     }
+    let own = own_name()
+    let s = start_words(words)
+    // What the shell that started this one had turned on, if it exported that.
+    let given = std.mem.replace(mut s.set, ["set"])
+    if std.sys.Env.var("SHELLOPTS") is .Some(names) { for name in names.split(":") { if long_letter(name) is .Some(c) && c > 1 {
+        s.set.push("-o")
+        s.set.push(name.clone())
+    } } }
+    for x in given[1..] { s.set.push(x.clone()) }
+    if std.sys.Env.var("BASHOPTS") is .Some(names) { for name in names.split(":") { if shopt_place(name) is .Some(_) { s.shopts.push((true, name.clone())) } } }
+    let rest: Vec<str> = words[s.from..].to_vec()
+    let sets = set_words(s.set)
+    let wrong: Option<str> = if s.wrong is .Some(w) { .Some("${w}: no such option, see gsh --help") } else if sets.wrong is .Some(w) { .Some(w) } else if sets.unknown is .Some(w) { .Some(w) } else if s.command && rest.is_empty() { .Some("-c needs a text to run") } else { .None }
     provide { Os, std.sys.ProcSys, std.os.Libc } {
+        if wrong is .Some(why) {
+            let _ = put(2, "gsh: ${why}\n")
+            return 2
+        }
         // The runtime ignores SIGPIPE. A shell and its programs end when nobody reads them.
         let _ = std.sys.ProcSys.signal(13, 0)
-        if first == "" && std.sys.Stdio.is_tty(0) { return talk() }
+        let from_input = !s.command && (s.input || rest.is_empty())
+        if from_input && !s.check && std.sys.Stdio.is_tty(0) { return talk() }
         let script: Vec<u8> = []
         let args: Vec<str> = ["gsh"]
-        if first == "-c" {
-            script = std.bytes.of_str(words[1])
-            if words.len() > 2 { args = words[2..].to_vec() }
+        if s.command {
+            script = std.bytes.of_str(rest[0])
+            args = if rest.len() > 1 { rest[1..].to_vec() } else { [own.clone()] }
         } else {
             let text = std.bytes.Bytes.new()
-            let path: str = if first == "-n" { words[1].clone() } else { first.clone() }
             let done: Option<bool> = try {
-                if path == "" { while std.sys.Stdio.read_in(mut text)? > 0 {} } else { std.sys.Fs.read_into(path, mut text)? }
+                if from_input { while std.sys.Stdio.read_in(mut text)? > 0 {} } else { std.sys.Fs.read_into(rest[0], mut text)? }
                 .Some(true)
             } catch { std.sys.IoError { .. } => .None }
             if done is .None {
-                let _ = put(2, "gsh: cannot read ${path}\n")
+                let _ = put(2, "gsh: cannot read ${rest[0]}\n")
                 return 127
             }
             script = if std.bytes.is_valid_utf8(text.view_of()) { std.bytes.Bytes.into_vec(text) } else { std.bytes.of_str(std.text.from_utf8_lossy(text.view_of())) }
-            if first == "-n" {
-                let sh = new_shell([])
-                sh.src = script
-                let read = try check_script(mut sh, 0, 1, 0)
-                let .Err(e) = read else { return 0 }
-                let _ = put(2, "gsh: line ${e.line}: ${e.why}\n")
-                return 2
-            }
-            if path != "" { args = words.clone() }
+            if from_input { for x in rest { args.push(x.clone()) } } else { args = rest.clone() }
         }
         let sh = new_shell(args)
         sh.src = script
-        if first == "" { sh.files = ["main"] } else if first != "-c" {
-            sh.files = [first]
-            sh.frames = [0]
+        for (on, name) in s.shopts {
+            let .Some(i) = shopt_place(name) else {
+                let _ = put(2, "gsh: ${name}: no such option for -O\n")
+                return 2
+            }
+            if on && known(UNKNOWN, name) {
+                let _ = put(2, "gsh: -O ${name} isn't supported\n")
+                return 2
+            }
+            sh.shopts = if on { sh.shopts | (1u64 << i) } else { sh.shopts & ~(1u64 << i) }
         }
-        let _ = run_script(mut sh, 0)
+        if s.shopts.len() > 0 { note_shopts(mut sh) }
+        for (on, c) in sets.flags {
+            turn(mut sh, c, on)
+            if on && c == 'x' {
+                sh.spells = true
+                sh.odd = true
+            }
+        }
+        if s.check {
+            let read = try check_script(mut sh, 0, 1, 0)
+            let .Err(e) = read else { return 0 }
+            let _ = put(2, "gsh: line ${e.line}: ${e.why}\n")
+            return 2
+        }
+        // Under the name sh it is a POSIX shell.
+        if own == "sh" || own.ends_with("/sh") || own == "-sh" { turn(mut sh, 'o', true) }
+        sh.inline = s.command
+        if s.command { aim_whole(mut sh, TERMINAL) }
+        sh.from_input = from_input
+        if from_input { sh.files = ["main"] } else if !s.command {
+            sh.files = [rest[0].clone()]
+            sh.rooted = true
+        }
+        sh.inline_end = sh.src.len()
+        let from: u64 = 0
+        if sh.visited {
+            // Their text stays in front of the script's.
+            let own = std.mem.replace(mut sh.src, [])
+            take_functions(mut sh)
+            from = sh.src.len()
+            sh.src.push_bytes(own)
+        }
+        let _ = run_script(mut sh, from)
         leave(mut sh)
     }
 }

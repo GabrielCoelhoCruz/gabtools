@@ -29,11 +29,11 @@ test "eval runs in this shell" {
 
 test "nothing of a text runs if something in it isn't known, and what bash refuses too doesn't end the script" {
     provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
-        assert said("echo a; eval 'echo b; alias c=d' 2>/dev/null; echo no") == "a" && said("(eval 'echo b; echo $$RANDOM' 2>/dev/null); echo $$?") == "2"
+        assert said("echo a; eval 'echo b; enable c' 2>/dev/null; echo no") == "a" && said("(eval 'echo b; bind x' 2>/dev/null); echo $$?") == "2"
         assert said("eval 'echo b; if' 2>/dev/null; echo $$?; eval 'f() { echo b; }; )' 2>/dev/null; echo $$?; f 2>/dev/null; echo $$?") == "2\n2\n127"
-        assert told("echo b\nshopt -s x", "echo a; . $$F 2>/dev/null; echo no")? == "a"
+        assert told("echo b\nhistory", "echo a; . $$F 2>/dev/null; echo no")? == "a"
         // A function or a value that is there by then is fine.
-        assert said("let() { echo my $$1; }; eval 'let 5'; HOSTNAME=h; eval 'echo $$HOSTNAME'") == "my 5\nh"
+        assert said("bind() { echo my $$1; }; eval 'bind 5'; HOSTNAME=h; eval 'echo $$HOSTNAME'") == "my 5\nh"
     }
 }
 
@@ -114,7 +114,7 @@ test "the status of a <( ) stays for whoever read its number" {
 test "command eval, command shopt and functions that are gone again" {
     provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         assert said("echo a\ncommand eval 'echo $$LINENO\necho $$LINENO'") == "a\n2\n3" && said("command \\\n eval 'echo $$LINENO'") == "2"
-        for text in ["eval 'echo no; command shopt -s x'", "(eval 'let() { :; }'); eval 'echo no; let x=1'", "(eval 'RANDOM=5'); eval 'echo no; echo $$RANDOM'"] {
+        for text in ["eval 'echo no; command shopt -s extdebug'", "(eval 'bind() { :; }'); eval 'echo no; bind x'"] {
             assert said("${text} 2>/dev/null; echo no") == ""
         }
     }

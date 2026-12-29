@@ -20,12 +20,13 @@ priv fn start_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, outer: 
         if !holds && sh.alive.write >= 0 { let _ = Os.close(sh.alive.write) }
         let _ = Os.close(if out { ends.write } else { ends.read })
         become_child(mut sh)
+        for h in mut sh.open { h.apart += 1 }
         sh.alone = false
         let looked = sh.looked || sh.quiet
         sh.looked = false
-        for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
+        deafen(mut sh, true)
         if out { fds.read = ends.read } else { fds.write = ends.write }
-        let done = try run_list(mut sh, code, list, fds, looked)
+        let done: Result<(), Stop> = if !out && only_file(list) { try copy_file(mut sh, code, list, fds) } else { try run_list(mut sh, code, list, fds, looked) }
         end_child(mut sh, code, done, fds)
     }
     let _ = Os.close(if out { ends.read } else { ends.write })
@@ -41,6 +42,24 @@ priv fn start_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, outer: 
     mine
 }
 
+/// `<(< file)` stands for the text of the file, as `$(< file)` does.
+@inline(never)
+priv fn copy_file(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) needs { World } fails { Stop } {
+    sh.status = 1
+    let .Some(o) = redirect(mut sh, code, list[0].stages[0].redirects, fds, false)? else { return () }
+    let piece = std.bytes.Bytes.zeroed(65_536)
+    loop {
+        let n = Os.read(o.fds.read, mut piece.slice_mut(0, 65_536))
+        if n < 0 {
+            complain(mut sh, fds, "cannot read the file in <(< )")
+            return ()
+        }
+        if n == 0 { break }
+        if !emit(mut sh, fds.write, piece.view_range(0, n.to_u64())) { return () }
+    }
+    sh.status = 0
+}
+
 /// The same with a number that programs get too, for /dev/fd. As in bash they go down from 63.
 @inline(never)
 priv fn name_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, fds: Fds) -> i32 needs { World } fails { Stop } {
@@ -49,7 +68,7 @@ priv fn name_sub(mut sh: Shell, code: Code, list: Vec<Item>, out: bool, fds: Fds
     for i: i32 in 0..190 {
         // Below 10 is what the shell opens for itself, and `start` uses those from 200 on.
         let n = if i < 54 { 63 - i } else { 10 + i }
-        if n == mine || Os.dup2(n, n) >= 0 { continue }
+        if n == mine || Os.dup2(n, n) >= 0 || sh.open.any({ h => h.n == n }) { continue }
         if Os.dup2(mine, n) < 0 { break }
         let _ = Os.close(mine)
         sh.subs.push(n)
@@ -113,9 +132,17 @@ priv fn wait_words(a: [str]) -> Waits {
 @inline(never)
 priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
     let w = wait_words(argv)
+    if w.wrong is .Some(why) {
+        complain(mut sh, fds, why)
+        return 2
+    }
     let slot: u64 = 0
     if w.name != "" {
         slot = slot_now(mut sh, w.name)
+        if sh.vars[slot].fixed {
+            complain(mut sh, fds, "wait: ${w.name} is read-only")
+            return 1
+        }
         drop_var(mut sh, slot, fds)?
     }
     let all = w.from >= argv.len()
@@ -123,12 +150,20 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
     let found: i32 = 0
     let these: Vec<i32> = []
     if all && !w.next {
+        let ended: Vec<Job> = []
         for i in 0..sh.jobs.len() {
+            // One that ended before its turn came can still be asked for.
+            look_at_all(mut sh)
+            if sh.jobs[i].code >= 0 && !sh.jobs[i].sub && !sh.jobs[i].seen && !sh.jobs[i].gone && !sh.jobs[i].past {
+                sh.jobs[i].past = true
+                ended.push(sh.jobs[i])
+            }
             let got = wait_job(mut sh, i)
-            if sh.jobs[i].code < 0 && got > 128 { return got }
+            if got > 128 && sh.guarded && calling(sh) > 0 { return got }
         }
-        sh.jobs = []
+        sh.jobs = move ended
         sh.loose = 0
+        if sh.coprocs.len() > 0 { end_coprocs(mut sh, fds)? }
         return 0
     }
     for x in argv[std.num.min(w.from, argv.len())..] {
@@ -137,12 +172,14 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
         found = 0
         // A job can end with 127 as well.
         let mine = false
-        for i in 0..sh.jobs.len() { if whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) && !(w.next && sh.jobs[i].sub) {
+        let job: Option<u64> = if x.starts_with("%") { job_place(mut sh, x) } else { .None }
+        for i in 0..sh.jobs.len() { if (whole(x) == Option.Some(sh.jobs[i].pid.to_i64()) || job == .Some(i)) && !(w.next && sh.jobs[i].sub) {
             mine = true
             if w.next { these.push(sh.jobs[i].pid) } else {
                 status = wait_job(mut sh, i)
                 found = sh.jobs[i].pid
                 sh.jobs[i].seen = sh.jobs[i].code >= 0
+                sh.jobs[i].gone = sh.jobs[i].seen
             }
         } }
         if !mine { complain(mut sh, fds, "wait: ${x} is no process of this shell") }
@@ -152,6 +189,7 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
         status = code
         found = pid
     }
+    if sh.coprocs.len() > 0 { end_coprocs(mut sh, fds)? }
     if w.name != "" && found > 0 { put_number(mut sh, slot, found.to_i64(), fds)? }
     status
 }
@@ -162,7 +200,7 @@ priv fn wait_next(mut sh: Shell, these: Vec<i32>) -> (u8, i32) needs { World } {
     let none: [i32; 2] = [0; 2]
     loop {
         if sh.guarded {
-            let signal = pending(sh)
+            let signal = calling(sh)
             if signal > 0 { return ((128 + signal).to_u8(), 0) }
         }
         let left = false
@@ -173,6 +211,7 @@ priv fn wait_next(mut sh: Shell, these: Vec<i32>) -> (u8, i32) needs { World } {
             if job.code < 0 { look_at(mut sh, i, mut s) }
             if sh.jobs[i].code < 0 { continue }
             sh.jobs[i].seen = true
+            sh.jobs[i].gone = true
             return (sh.jobs[i].code.to_u8(), job.pid)
         }
         if !left { return (127, 0) }

@@ -5,8 +5,16 @@ namespace gsh
 @inline(never)
 priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32 needs { World } {
     let fds = Fds { read: outer.read, write: solid(mut sh, outer.write), errors: solid(mut sh, outer.errors) }
-    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else { find_program(mut sh, argv[0]) }
+    if (fds.write < 0 && outer.write == MEMORY) || (fds.errors < 0 && outer.errors == MEMORY) {
+        let _ = put(2, "gsh: ${argv[0]}: too many files are open\n")
+        return -1
+    }
+    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else if given.len() > 0 && given.any({ g => g.starts_with("PATH=") }) { given_program(sh, argv[0], given) } else { find_program(mut sh, argv[0], true) }
     let .Some(path) = program else {
+        if argv[0].starts_with("%") {
+            complain(mut sh, fds, "${argv[0]}: there is no job control")
+            return -1
+        }
         complain(mut sh, fds, "${argv[0]}: no such command")
         return -127
     }
@@ -15,24 +23,23 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         return -126
     } }
     fresh_env(mut sh)
+    if sh.level == 0 && path != argv[0] { note_used(mut sh, argv[0], path) }
+    sh.env[sh.env_name] = "_=${path}"
     if sh.loose > 0 { sweep(mut sh) }
     if fds.read == sh.own { sh.own = -1 }
+    let lower = sh.tail > 0 && sh.tail != 5
+    if lower { lower = ends_with_program(mut sh) }
+    if sh.childless {
+        sh.env_old = sh.env_old || lower
+        return start_childless(mut sh, path, argv, given, fds)
+    }
     let pid = std.sys.SpawnPid { value: 0 }
     let acts = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
-    let from: [i32; 3] = [fds.read, fds.write, fds.errors]
-    let same = fds == TERMINAL && std.os.linux()
+    let same = fds == TERMINAL && std.os.linux() && sh.open.is_empty() && sh.shut.is_empty()
     if !same {
         let _ = std.sys.ProcSys.actions_init(mut acts)
-        // A file that is needed after its number was given away has to step aside first.
-        let clash = !std.os.linux() || (from[1] == 0 && from[0] != 0) || (from[2] == 0 && from[0] != 0) || (from[2] == 1 && from[1] != 1)
-        for i: i32 in 0..3 { if clash { let _ = std.sys.ProcSys.actions_dup(mut acts, from[i.to_u64()], 200 + i) } }
-        for i: i32 in 0..3 { if clash { let _ = std.sys.ProcSys.actions_dup(mut acts, 200 + i, i) } else if from[i.to_u64()] != i { let _ = std.sys.ProcSys.actions_dup(mut acts, from[i.to_u64()], i) } }
-        for i: i32 in 0..3 { if clash { let _ = Os.close_in(mut acts, 200 + i) } }
-    }
-    if !std.os.linux() {
-        for f in sh.subs { let _ = std.sys.ProcSys.actions_dup(mut acts, f, f) }
-        for f in sh.kept { let _ = std.sys.ProcSys.actions_dup(mut acts, f, f) }
+        for (from, to) in moves(sh, fds, false) { let _ = if from < 0 { Os.close_in(mut acts, to) } else { std.sys.ProcSys.actions_dup(mut acts, from, to) } }
     }
     let plain = std.os.linux() && !sh.guarded
     if !plain {
@@ -51,75 +58,267 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         }
         for g in given { env.push(g.clone()) }
     }
+    if sh.mortal { let _ = std.sys.ProcSys.signal(2, 1) }
     let code = try { std.sys.ProcSys.spawn_attrs(mut pid, path, if same { .None } else { .Some(acts) }, if plain { .None } else { .Some(attrs) }, argv, if given.is_empty() { sh.env } else { env })? } catch { std.os.Errno { code } => code }
+    if sh.mortal { let _ = std.sys.ProcSys.signal(2, 0) }
+    if lower { sh.env_old = true }
     if !same { let _ = std.sys.ProcSys.actions_destroy(mut acts) }
     if !plain { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
     if code == 0 { return pid.value }
+    if code == 8 && is_binary(path) {
+        complain(mut sh, fds, "${argv[0]}: this is no script, and no program for this machine")
+        return -126
+    }
+    if code == 8 && path != own_path(sh) {
+        // A script that doesn't say what runs it.
+        let words: Vec<str> = [own_path(sh), path.clone()]
+        for a in argv[1..] { words.push(a.clone()) }
+        return start(mut sh, words, given, outer)
+    }
     complain(mut sh, fds, "${argv[0]}: ${why_not(code)}")
     if code == 2 { -127 } else { -126 }
 }
 
+/// Starts a program that ignores SIGCHLD as the script says, which the shell itself can't do.
+@inline(never)
+priv fn start_childless(mut sh: Shell, path: str, argv: Vec<str>, given: Vec<str>, fds: Fds) -> i32 needs { World } {
+    let pid = fork_shell(mut sh)
+    if pid != 0 { return if pid < 0 { -1 } else { pid } }
+    for g in given {
+        let at = std.bytes.find_byte(g, 0, g.len(), '=')
+        for i in 0..sh.env.len() { if std.bytes.starts_with(sh.env[i], g[0..at + 1]) {
+            sh.env[i] = g.clone()
+            at = g.len()
+            break
+        } }
+        if at < g.len() { sh.env.push(g.clone()) }
+    }
+    sh.env_old = false
+    let _ = std.sys.ProcSys.signal(if std.os.linux() { 17 } else { 20 }, 1)
+    sh.base = sh.level
+    sh.tail = 1
+    let done = try become_program(mut sh, path, argv, false, fds)
+    std.sys.ProcSys._exit(if done is .Ok(code) { code.to_i32() } else { 126 })
+    0
+}
+
+/// A program that could take the place of its subshell, as in bash: SHLVL is one less for it, and an EXIT trap from a function is gone.
+/// Whether that changed the environment.
+@inline(never)
+priv fn ends_with_program(mut sh: Shell) -> bool needs { World } {
+    if sh.tail == 4 { sh.traps.retain { t => t.signal != 0 } } else if sh.traps.any({ t => t.signal < ON_ERR && t.action != "" }) { return false }
+    lower_level(mut sh)
+}
+
+priv fn lower_level(mut sh: Shell) -> bool {
+    for i in 0..sh.env.len() { if sh.env[i].starts_with("SHLVL=") {
+        let .Some(n) = plain_number(sh.env[i][6..]) else { return false }
+        sh.env[i] = "SHLVL=${n - 1}"
+        return true
+    } }
+    false
+}
+
+/// Whether a file has a zero byte in its first line, so that it can't be a script.
+priv fn is_binary(path: str) -> bool needs { World } {
+    let fd = try { std.os.Libc.open(path, std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => return false }
+    let d = std.bytes.Bytes.zeroed(128)
+    let n = std.num.max(Os.read(fd, mut d.slice_mut(0, 128)), 0).to_u64()
+    let _ = Os.close(fd)
+    if n >= 4 && d.view_of()[0] == 127 && d.view_of()[1] == 'E' { return true }
+    std.bytes.find_byte(d.view_of(), 0, std.bytes.find_byte(d.view_of(), 0, n, '\n'), 0) < std.bytes.find_byte(d.view_of(), 0, n, '\n')
+}
+
 priv fn why_not(code: i32) -> str { if code == 2 { "no such file" } else if code == 13 { "no permission to run it" } else { "cannot run it (error ${code})" } }
 
-priv fn fresh_env(mut sh: Shell) {
+priv fn fresh_env(mut sh: Shell) needs { World } {
     if !sh.env_old { return }
     let env: Vec<str> = []
     for i in 0..sh.vars.len() {
         let kind = sh.vars[i].kind
-        if sh.vars[i].exported && (kind == .Text || kind == .Number) { env.push("${name_of(sh, i)}=${read_slot(sh, i) ?? ""}") }
+        if !sh.vars[i].exported || sh.names.keys_view()[i].contains("\u{1}") { continue }
+        if kind == .Live {
+            refresh(mut sh, i)
+            env.push("${name_of(sh, i)}=${live(sh, i)}")
+        } else if kind == .Ref {
+            if sh.vars[i].text != "" { env.push("${name_of(sh, i)}=${open_name(sh.vars[i].text)}") }
+        } else if kind == .Text || kind == .Number { env.push("${name_of(sh, i)}=${read_slot(sh, i) ?? ""}") } else if kind == .Unset {
+            // A local without a value doesn't hide the one from before.
+            let k = sh.locals.len()
+            while k > 0 {
+                k -= 1
+                if sh.locals[k].slot != i || !sh.locals[k].var.exported { continue }
+                let old = sh.locals[k].var.kind
+                if old == .Text { env.push("${name_of(sh, i)}=${sh.locals[k].var.text}") } else if old == .Number { env.push("${name_of(sh, i)}=${sh.locals[k].var.n}") } else { continue }
+                break
+            }
+        }
     }
+    // The same once `unset` ended it.
+    for back in 0..sh.locals.len() {
+        let k = sh.locals.len() - 1 - back
+        let slot = sh.locals[k].slot
+        if slot >= OPTIONS || !sh.locals[k].var.exported || sh.vars[slot].exported { continue }
+        let old = sh.locals[k].var.kind
+        let line = "${name_of(sh, slot)}=${if old == .Number { "${sh.locals[k].var.n}" } else { sh.locals[k].var.text.clone() }}"
+        let head = "${name_of(sh, slot)}="
+        if (old == .Text || old == .Number) && !env.any({ x => x.starts_with(head) }) { env.push(line) }
+    }
+    // An older function of the same name doesn't count any more.
+    for i in 0..sh.functions.len() { if sh.functions[i].exported && sh.vars[sh.functions[i].slot].function == i + 1 {
+        let name = name_of(sh, sh.functions[i].slot)
+        let text = shown_function(sh, name, true)
+        let body = text[name.len() + 5..text.len() - 1].trim()
+        env.push("BASH_FUNC_${name}%%=() ${if body.starts_with("{ \n") { "{ ${body[3..]}" } else { body }}")
+    } }
+    // Each program is told its own path.
+    sh.env_name = env.len()
+    env.push("_=")
     sh.env = env
     sh.env_old = false
 }
 
-priv fn find_program(mut sh: Shell, name: str) -> Option<str> needs { std.sys.Fs } {
+/// `keep`: the script starts it, so that it's found faster the next time. Only asking doesn't count.
+priv fn find_program(mut sh: Shell, name: str, keep: bool) -> Option<str> needs { World } {
     if name == "" { return .None }
-    let path = read_slot(sh, PATH) ?? "/usr/bin:/bin"
+    // Without a PATH only the folder the shell is in counts.
+    let path = read_slot(sh, PATH) ?? ""
     let key = "${path}\n${name}"
-    if sh.found.get_cloned_str(key) is .Some(full) { return .Some(full) }
+    if has_flag(sh, 'h') && sh.found.get_cloned_str(key) is .Some(full) && (!sh.rechecks || (std.sys.Fs.exists(full) ?? false)) { return .Some(full) }
     for dir in path.split(":") {
         let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
-        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && s.kind is .File && s.mode & 0o111 != 0 {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && s.kind is .File && (s.mode & 0o111 == 0o111 || (s.mode & 0o111 != 0 && about(sh, "-x", full))) {
             // A relative folder means another place after cd.
-            if full.starts_with("/") { sh.found.insert(key, full.clone()) }
+            if keep && full.starts_with("/") { sh.found.insert(key, full.clone()) }
             return .Some(full)
         }
     }
     .None
 }
 
-/// Becomes a program, or gives the status if that doesn't work.
+/// PATH in front of a command is where it's looked for.
 @inline(never)
-priv fn become_program(mut sh: Shell, argv: Vec<str>, outer: Fds) -> u8 needs { World } {
-    // A subshell without a process of its own can't end the shell.
-    if sh.level != sh.base {
-        let pid = start(mut sh, argv, [], outer)
-        return if pid < 0 { (0 - pid).to_u8() } else { reap(pid) }
+priv fn given_program(sh: Shell, name: str, given: Vec<str>) -> Option<str> needs { World } {
+    let path = ""
+    for g in given { if g.starts_with("PATH=") { path = g[5..].clone() } }
+    for dir in path.split(":") {
+        let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
+        if about(sh, "-f", full) && about(sh, "-x", full) { return .Some(full) }
     }
-    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else { find_program(mut sh, argv[0]) }
+    .None
+}
+
+/// Becomes a program, or gives the status if that doesn't work. `own` is its name for the shell, the first of `argv` the one it
+/// sees itself. A subshell without a process of its own ends with the program.
+@inline(never)
+priv fn become_program(mut sh: Shell, own: str, argv: Vec<str>, clear: bool, outer: Fds) -> u8 needs { World } fails { Stop } {
+    // A subshell without a process of its own can't end the shell.
+    if sh.level != sh.base && own == argv[0] && !clear && (!own.contains("/") || own.starts_with("/") || sh.jobs.any({ j => j.code < 0 })) {
+        if sh.tail == 1 { sh.tail = 0 }
+        let pid = start(mut sh, argv, [], outer)
+        if pid < 0 { return (0 - pid).to_u8() }
+        fail Stop.Exit { code: reap(mut sh, pid) }
+    }
+    // A script sees its whole path in $0, as in bash.
+    let program: Option<str> = if own.starts_with("/") { .Some(own.clone()) } else if own.contains("/") { .Some("${sh.folder}/${if own.starts_with("./") { own[2..] } else { own }}") } else { find_program(mut sh, own, true) }
     let .Some(path) = program else {
-        complain(mut sh, outer, "${argv[0]}: no such command")
+        complain(mut sh, outer, "${own}: no such command")
         return 127
     }
     fresh_env(mut sh)
-    let from: [i32; 3] = [outer.read, solid(mut sh, outer.write), solid(mut sh, outer.errors)]
-    for i: i32 in 0..3 { let _ = Os.dup2(from[i.to_u64()], 200 + i) }
-    for i: i32 in 0..3 { let _ = Os.dup2(200 + i, i) }
-    for i: i32 in 0..3 { let _ = Os.close(200 + i) }
+    part(mut sh, outer)?
+    let fds = Fds { read: outer.read, write: solid(mut sh, outer.write), errors: solid(mut sh, outer.errors) }
+    for (from, to) in moves(sh, fds, true) { let _ = if from < 0 { Os.close(to) } else { Os.dup2(from, to) } }
     unguard(mut sh)
-    let code = try { std.sys.ProcSys.execve(path, argv, sh.env)? } catch { std.os.Errno { code } => code }
-    complain(mut sh, TERMINAL, "${argv[0]}: ${why_not(code)}")
+    if sh.tail != 1 { let _ = lower_level(mut sh) }
+    sh.env_old = true
+    let env: Vec<str> = if clear { [] } else { sh.env.clone() }
+    if sh.childless { let _ = std.sys.ProcSys.signal(if std.os.linux() { 17 } else { 20 }, 1) }
+    if sh.mortal { let _ = std.sys.ProcSys.signal(2, 1) }
+    let code = try { std.sys.ProcSys.execve(path, argv, env)? } catch { std.os.Errno { code } => code }
+    if code == 8 {
+        // A script that doesn't say what runs it.
+        if sh.childless { let _ = std.sys.ProcSys.signal(if std.os.linux() { 17 } else { 20 }, 0) }
+        let words: Vec<str> = [own_path(sh), path.clone()]
+        for a in argv[1..] { words.push(a.clone()) }
+        code = try { std.sys.ProcSys.execve(words[0], words, env)? } catch { std.os.Errno { code } => code }
+    }
+    if sh.childless { let _ = std.sys.ProcSys.signal(if std.os.linux() { 17 } else { 20 }, 0) }
+    complain(mut sh, TERMINAL, "${own}: ${why_not(code)}")
     if code == 2 { 127 } else { 126 }
 }
 
+/// Counts a process that ended for the trap for CHLD. `made_up`: there was none, but in bash there is.
+priv fn child_ended(mut sh: Shell, made_up: bool) needs { World } {
+    let signal: i32 = if std.os.linux() { 17 } else { 20 }
+    if sh.held & bit(signal) == 0 || !sh.traps.any({ t => t.signal == signal && t.action != "" }) { return }
+    sh.ended += 1
+    if made_up { let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), signal) }
+}
+
 /// Waits for a process, whatever signals say.
-priv fn reap(pid: i32) -> u8 needs { World } {
+priv fn reap(mut sh: Shell, pid: i32) -> u8 needs { World } {
     let s = std.sys.SpawnStatus { value: 0 }
     loop {
         let r: Option<i32> = try std.sys.ProcSys.wait(pid, mut s, 0)
-        if r is .Some(p) && p == pid { return status_of(s.value) }
+        if r is .Some(p) && p == pid {
+            sh.struck = s.value & 127
+            if sh.guarded { child_ended(mut sh, false) }
+            return status_of(s.value)
+        }
         if (try std.sys.ProcSys.send_signal(pid, 0)) is .Err(_) { return 127 }
     }
+}
+
+/// Waits for a program, or for a signal that ends the shell before that. The program goes on without it, as in bash.
+priv fn reap_unless_called(mut sh: Shell, pid: i32) -> u8 needs { World } {
+    let these = sh.fatal
+    let s = std.sys.SpawnStatus { value: 0 }
+    let none: [i32; 2] = [0; 2]
+    let one = std.sys.SigSet { words: [0; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    if std.os.linux() {
+        // Then the end of the program is a signal to wait for as well.
+        one.words[0] = bit(17)
+        let _ = std.sys.ProcSys.sigmask(0, mut one, mut old)
+    }
+    let status: Option<u8> = .None
+    while status is .None {
+        let r: Option<i32> = try std.sys.ProcSys.wait(pid, mut s, 1)
+        if r is .Some(p) && p == pid {
+            sh.struck = s.value & 127
+            status = .Some(status_of(s.value))
+        } else if r is .None { status = .Some(127) } else if among(sh, these) > 0 { status = .Some((128 + among(sh, these)).to_u8()) } else if std.os.linux() {
+            let got = std.sys.SpawnStatus { value: 0 }
+            one.words[0] = these | bit(17)
+            let _ = Os.sigwait(one, mut got)
+            // One that ends the shell is only noted here.
+            if got.value != 17 { let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), got.value) }
+        } else { let _ = Os.poll(mut none, 0, 1) }
+    }
+    if std.os.linux() { set_mask(mut old, mut one) }
+    child_ended(mut sh, false)
+    status ?? 127
+}
+
+/// The same for a program that runs in front. If Ctrl+C doesn't end it, it ends nothing: it may be an editor that knows what to do.
+priv fn reap_front(mut sh: Shell, pid: i32) -> u8 needs { World } {
+    sh.waited = sh.level == 0
+    if sh.guarded && !sh.childless && sh.fatal != 0 { return reap_unless_called(mut sh, pid) }
+    if sh.guarded || sh.level > 0 || sh.ignored & bit(2) != 0 { return reap(mut sh, pid) }
+    let one = std.sys.SigSet { words: [0; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    one.words[0] = bit(2)
+    let _ = std.sys.ProcSys.sigmask(if std.os.linux() { 0 } else { 1 }, mut one, mut old)
+    let status = reap(mut sh, pid)
+    if sh.struck != 2 {
+        let set = std.sys.SigSet { words: [0; 16] }
+        let got = std.sys.SpawnStatus { value: 0 }
+        let _ = std.sys.ProcSys.sigpending(mut set)
+        if set.words[0] & bit(2) != 0 { let _ = Os.sigwait(one, mut got) }
+    }
+    set_mask(mut old, mut one)
+    status
 }
 
 priv fn status_of(value: i32) -> u8 {
@@ -134,27 +333,95 @@ priv fn fork_shell(mut sh: Shell) -> i32 needs { Os } {
     Os.fork()
 }
 
+/// A subshell that shares the process with the shell around it gets one of its own, for what only a process has: its files, its
+/// umask, its limits and its signals. The shell waits for it here and goes on behind the subshell.
+@inline(never)
+priv fn part(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
+    if sh.level == sh.base { return () }
+    look_at_all(mut sh)
+    if sh.jobs.any({ j => j.code < 0 }) {
+        // Nobody else can wait for them.
+        complain(mut sh, fds, "changing what a process has isn't supported in a subshell that started a job")
+        fail Stop.Exit { code: 2 }
+    }
+    settle(mut sh)
+    if sh.gathers > 0 { let _ = solid(mut sh, MEMORY) }
+    let pid = fork_shell(mut sh)
+    if pid == 0 {
+        sh.base = sh.level
+        unguard(mut sh)
+        guard(mut sh)
+        no_peek(mut sh)
+        return ()
+    }
+    sh.traps = []
+    note_traps(mut sh)
+    guard(mut sh)
+    if pid < 0 {
+        complain(mut sh, fds, "cannot start another process")
+        fail Stop.Exit { code: 1 }
+    }
+    fail Stop.Exit { code: reap(mut sh, pid) }
+}
+
+/// The end of such a subshell.
+@inline(never)
+priv fn end_part(mut sh: Shell) needs { World } {
+    settle(mut sh)
+    if sh.struck == 2 && sh.status == 130 && sh.doomed == 0 { sh.doomed = 2 }
+    if sh.doomed > 0 { die(mut sh) }
+    std.sys.ProcSys._exit(sh.status.to_i32())
+}
+
+/// Two copies of the shell would write to the same pipe.
+priv fn no_peek(mut sh: Shell) needs { Os } {
+    if sh.peek.read < 0 { return }
+    let _ = Os.close(sh.peek.read)
+    let _ = Os.close(sh.peek.write)
+    sh.peek = std.sys.PipePair { read: -1, write: -1 }
+}
+
 /// A copy of the shell starts here.
 priv fn become_child(mut sh: Shell) needs { World } {
     sh.level += 1
+    sh.apart += 1
     sh.base = sh.level
     sh.loops = 0
+    sh.aims = NO_AIMS
+    if sh.jobs.len() > 0 { sh.outer_jobs = sh.jobs.clone() }
     sh.jobs = []
     sh.loose = 0
-    sh.traps.retain { t => t.action == "" && t.signal != 0 }
+    leave_traps(mut sh)
     unguard(mut sh)
     sh.leaving = -1
-    // Both would write to it.
-    if sh.peek.read >= 0 {
-        let _ = Os.close(sh.peek.read)
-        let _ = Os.close(sh.peek.write)
-        sh.peek = std.sys.PipePair { read: -1, write: -1 }
+    no_peek(mut sh)
+}
+
+/// A job in the background ignores what Ctrl+C and Ctrl+\ send, which `trap` doesn't show.
+priv fn deafen(mut sh: Shell, simple: bool) needs { World } {
+    for s: i32 in 2..4 {
+        let _ = std.sys.ProcSys.signal(s, 1)
+        sh.asked |= bit(s)
+        sh.deaf &= ~bit(s)
+        sh.ignored |= bit(s)
+        if simple { continue }
+        for t in mut sh.outer_traps { if t.signal == s { t.action = "" } }
     }
+}
+
+/// The ends of coprocesses stay with the shell that started them, and with what stands for text: `$( )` and `<( )`.
+priv fn drop_coprocs(mut sh: Shell) needs { Os } {
+    if sh.coprocs.is_empty() { return }
+    for h in sh.open { if h.own && h.fd >= 0 { let _ = Os.close(h.fd) } }
+    sh.open.retain { h => !h.own }
 }
 
 priv fn end_child(mut sh: Shell, code: Code, done: Result<(), Stop>, fds: Fds) needs { World } {
     let status = finish(mut sh, code, done, fds)
     settle(mut sh)
+    // A program at the end took the place of the shell, so what Ctrl+C did to it was done to the shell.
+    if sh.struck == 2 && status == 130 && sh.doomed == 0 { sh.doomed = 2 }
+    if sh.doomed > 0 { die(mut sh) }
     std.sys.ProcSys._exit(status.to_i32())
 }
 
@@ -163,21 +430,27 @@ priv fn wait_job(mut sh: Shell, i: u64) -> u8 needs { World } {
     if sh.jobs[i].code >= 0 { return sh.jobs[i].code.to_u8() }
     let pid = sh.jobs[i].pid
     if !sh.guarded {
-        let status = reap(pid)
+        let status = reap(mut sh, pid)
         sh.jobs[i].code = status.to_i32()
         return status
     }
     let s = std.sys.SpawnStatus { value: 0 }
     let none: [i32; 2] = [0; 2]
     loop {
+        let signal = calling(sh)
+        if signal > 0 { return (128 + signal).to_u8() }
         let r: Option<i32> = try std.sys.ProcSys.wait(pid, mut s, 1)
         if r is .Some(p) && p == pid {
+            // The process may have sent one right before it ended.
+            let signal = calling(sh)
+            if signal > 0 {
+                sh.jobs[i].code = status_of(s.value).to_i32()
+                return (128 + signal).to_u8()
+            }
             sh.jobs[i].code = status_of(s.value).to_i32()
             return status_of(s.value)
         }
         if r is .None { return 127 }
-        let signal = pending(sh)
-        if signal > 0 { return (128 + signal).to_u8() }
         let _ = Os.poll(mut none, 0, 5)
     }
 }
@@ -188,7 +461,8 @@ const SIGNALS: [str; 32] = ["EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT",
 
 /// The number of a signal by its name or number. USR1, USR2 and the like have other numbers on each system.
 priv fn signal_named(text: str) -> Option<i32> {
-    let name = if text.starts_with("SIG") { text[3..].clone() } else { text.clone() }
+    let name = std.text.upper(text)
+    if name.starts_with("SIG") { name = name[3..].clone() }
     let linux = std.os.linux()
     match name {
         "USR1" => return .Some(if linux { 10 } else { 30 })
@@ -197,6 +471,19 @@ priv fn signal_named(text: str) -> Option<i32> {
         "CONT" => return .Some(if linux { 18 } else { 19 })
         "STOP" => return .Some(if linux { 19 } else { 17 })
         "TSTP" => return .Some(if linux { 20 } else { 18 })
+        "BUS" => return .Some(if linux { 7 } else { 10 })
+        "URG" => return .Some(if linux { 23 } else { 16 })
+        "XCPU" => return .Some(24)
+        "XFSZ" => return .Some(25)
+        "VTALRM" => return .Some(26)
+        "PROF" => return .Some(27)
+        "IO" => return .Some(if linux { 29 } else { 23 })
+        "SYS" => return .Some(if linux { 31 } else { 12 })
+        "STKFLT" => return if linux { .Some(16) } else { .None }
+        "PWR" => return if linux { .Some(30) } else { .None }
+        "ERR" => return .Some(ON_ERR)
+        "DEBUG" => return .Some(ON_DEBUG)
+        "RETURN" => return .Some(ON_RETURN)
         _ => ()
     }
     if plain_number(name) is .Some(n) { return if n >= 0 && n < 32 { .Some(n.to_i32()) } else { .None } }
@@ -212,15 +499,24 @@ priv fn set_mask(mut set: std.sys.SigSet, mut old: std.sys.SigSet) needs { World
 priv fn guard(mut sh: Shell) needs { World } {
     let held: u64 = 0
     let ignored: u64 = 0
+    let child: i32 = if std.os.linux() { 17 } else { 20 }
+    sh.childless = sh.deaf & bit(child) != 0 || sh.traps.any({ t => t.signal == child && t.action == "" })
     for t in sh.traps {
+        if t.signal >= ON_ERR { continue }
         if t.signal == 0 {
             // These end the shell, but its EXIT trap comes first.
-            if sh.level == sh.base { held |= bit(1) | bit(2) | bit(15) }
-        } else if t.action == "" { ignored |= bit(t.signal) } else { held |= bit(t.signal) }
+            if sh.level == sh.base { held |= bit(1) | bit(2) | bit(15) | bit(14) | bit(24) | bit(25) | bit(26) | (if std.os.linux() { bit(10) | bit(12) } else { bit(30) | bit(31) }) }
+        } else if t.action == "" && !(t.signal == (if std.os.linux() { 17 } else { 20 })) { ignored |= bit(t.signal) } else { held |= bit(t.signal) }
+    }
+    if sh.level == sh.base {
+        // Those that are held only because an EXIT trap comes first, except Ctrl+C.
+        sh.fatal = held & ~bit(2)
+        for t in sh.traps { if t.signal > 0 && t.signal < ON_ERR { sh.fatal &= ~bit(t.signal) } }
+        if sh.traps.any({ t => t.signal == child }) { sh.fatal = 0 }
     }
     // Only the process itself gets signals, so a subshell inside of it leaves the others alone.
     if sh.level != sh.base { held |= sh.held }
-    held &= ~ignored
+    held &= ~(ignored | (if sh.mortal { sh.deaf & ~bit(2) } else { sh.deaf }))
     for s: i32 in 1..32 {
         if (ignored ^ sh.ignored) & bit(s) != 0 { let _ = std.sys.ProcSys.signal(s, if ignored & bit(s) != 0 { 1 } else { 0 }) }
     }
@@ -244,14 +540,20 @@ priv fn unguard(mut sh: Shell) needs { World } {
     let old = std.sys.SigSet { words: [0; 16] }
     set_mask(mut sh.mask, mut old)
     sh.held = 0
+    sh.fatal = 0
     sh.guarded = false
 }
 
+/// The same for `wait`, which goes on when a process has ended.
+priv fn calling(sh: Shell) -> i32 needs { World } { among(sh, ~bit(if std.os.linux() { 17 } else { 20 })) }
+
 /// A held signal that has come, or 0.
-priv fn pending(sh: Shell) -> i32 needs { World } {
+priv fn pending(sh: Shell) -> i32 needs { World } { among(sh, ~0u64) }
+
+priv fn among(sh: Shell, these: u64) -> i32 needs { World } {
     let set = std.sys.SigSet { words: [0; 16] }
     let _ = std.sys.ProcSys.sigpending(mut set)
-    let come = set.words[0] & sh.held
+    let come = set.words[0] & sh.held & these
     if come == 0 { return 0 }
     for s: i32 in 1..32 { if come & bit(s) != 0 { return s } }
     0
@@ -259,11 +561,15 @@ priv fn pending(sh: Shell) -> i32 needs { World } {
 
 /// Runs the traps of the signals that have come.
 @inline(never)
-priv fn notice(mut sh: Shell, code: Code, fds: Fds) needs { World } fails { Stop } {
+priv fn notice(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
     if sh.level != sh.base { return () }
     loop {
         let signal = pending(sh)
-        if signal == 0 { return () }
+        if signal == 0 {
+            sh.prior = sh.status
+            sh.waited = false
+            return ()
+        }
         let one = std.sys.SigSet { words: [0; 16] }
         one.words[0] = bit(signal)
         let got = std.sys.SpawnStatus { value: 0 }
@@ -271,35 +577,44 @@ priv fn notice(mut sh: Shell, code: Code, fds: Fds) needs { World } fails { Stop
         let action: Option<str> = .None
         for t in sh.traps { if t.signal == signal { action = .Some(t.action.clone()) } }
         let .Some(text) = action else {
-            run_exit_trap(mut sh, code, fds)
-            settle(mut sh)
-            let _ = std.sys.ProcSys.signal(signal, 0)
-            unguard(mut sh)
-            // sh.pid is $$, which a copy of the shell shares with the one it comes from.
-            let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), signal)
-            fail Stop.Exit { code: (128 + signal).to_u8() }
+            // Ctrl+C that a program in front has dealt with.
+            if signal == 2 && sh.waited && sh.struck != 2 && sh.level == 0 { continue }
+            // The EXIT trap runs where the shell ends, not in the middle of a function.
+            if sh.bare & bit(signal) != 0 { sh.traps.retain { t => t.signal != 0 } }
+            sh.doomed = signal
+            // The trap still sees the status of the last command that ended by itself.
+            fail Stop.Exit { code: if signal == 2 && sh.status == 130 { 130 } else { sh.prior } }
         }
         let status = sh.status
-        run_text(mut sh, code, text, fds)?
+        let pipes = kept_pipes(sh)
+        // bash runs the one for CHLD once for each process.
+        let times = if signal == (if std.os.linux() { 17 } else { 20 }) { std.num.max(sh.ended, 1) } else { 1 }
+        if times > 1 || sh.ended > 0 { sh.ended = 0 }
+        let kept = sh.command_kept.clone()
+        if sh.trapped == 0 { sh.command_kept = sh.command.clone() }
+        sh.trapped += 1
+        let done: Result<(), Stop> = .Ok(())
+        for _i in 0..times { if done is .Ok(_) { done = try run_text(mut sh, text, sh.at_line, fds) } }
+        sh.trapped -= 1
+        sh.command_kept = kept
+        put_pipes(mut sh, pipes)
+        done?
         sh.status = status
     }
 }
 
-/// Runs the action of a trap. It was read once already, but variables may have been put into it since.
-priv fn run_text(mut sh: Shell, code: Code, text: str, fds: Fds) needs { World } fails { Stop } {
-    let read = try parse_late(text, mut sh.names)
-    fit(mut sh)
-    match read {
-        .Ok(list) => run_list(mut sh, code, list, fds, false)?
-        .Err(e) => {
-            complain(mut sh, fds, "trap: ${e.why}")
-            fail Stop.Exit { code: 2 }
-        }
-    }
+/// Runs the action of a trap, or another text of the shell's own. It was read once already, but variables may have been put into
+/// it since.
+priv fn run_text(mut sh: Shell, text: str, line: u64, fds: Fds) needs { World } fails { Stop } {
+    let status = sh.status
+    run_late(mut sh, text, "trap", std.num.max(line, 1), current_file(sh), fds, false)?
+    // One without a command leaves the status alone.
+    if is_blank(text) { sh.status = status }
 }
 
 @inline(never)
-priv fn run_exit_trap(mut sh: Shell, code: Code, fds: Fds) needs { World } {
+priv fn run_exit_trap(mut sh: Shell, outer: Fds) needs { World } {
+    let fds = sh.aim ?? outer
     let action = ""
     for t in sh.traps { if t.signal == 0 { action = t.action.clone() } }
     sh.traps.retain { t => t.signal != 0 }
@@ -307,8 +622,43 @@ priv fn run_exit_trap(mut sh: Shell, code: Code, fds: Fds) needs { World } {
     let status = sh.status
     let was = sh.leaving
     sh.leaving = status.to_i32()
+    sh.command_kept = sh.command.clone()
     sh.loops = 0
-    let done = try run_text(mut sh, code, action, fds)
-    sh.status = if done is .Err(.Exit { code }) { code } else { status }
+    sh.trapped += 1
+    if sh.broken && sh.within && sh.tells && sh.running.len() == sh.sourced {
+        // As in bash, the names of functions are not all gone.
+        sh.named = true
+        tell(mut sh)
+    }
+    sh.broken = false
+    let done = try run_text(mut sh, action, 1, fds)
+    sh.named = false
+    sh.trapped -= 1
+    // Only `exit` and -e in there change it.
+    sh.status = if done is .Err(.Exit { code }) && !sh.broken { code } else if sh.broken && sh.careful { 1 } else { status }
+    sh.broken = false
     sh.leaving = was
+    if sh.aim is .Some(_) { let_go(mut sh) }
+}
+
+/// Ends the shell with the signal it got, once its EXIT trap ran.
+@inline(never)
+priv fn die(mut sh: Shell) needs { World } {
+    let _ = std.sys.ProcSys.signal(sh.doomed, 0)
+    unguard(mut sh)
+    // sh.pid is $$, which a copy of the shell shares with the one it comes from.
+    let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), sh.doomed)
+}
+
+/// Whether a signal was already ignored when the shell started. bash leaves it so, whatever the script says.
+@inline(never)
+fn Shell.deaf_to(mut sh: Shell, signal: i32) -> bool needs { World } {
+    if sh.asked & bit(signal) == 0 {
+        sh.asked |= bit(signal)
+        if sh.ignored & bit(signal) == 0 && signal != 9 && signal != 13 && signal != (if std.os.linux() { 19 } else { 17 }) {
+            let before = std.sys.ProcSys.signal(signal, 1)
+            if before == 1 { sh.deaf |= bit(signal) } else { let _ = std.sys.ProcSys.signal(signal, before) }
+        }
+    }
+    sh.deaf & bit(signal) != 0
 }

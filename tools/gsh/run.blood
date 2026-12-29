@@ -2,24 +2,26 @@
 // this process and is undone afterwards. Only a command with & and a loop, group or function in front of a | need a copy.
 namespace gsh
 
-pub fn run_list(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+pub fn run_list(mut sh: Shell, code: Code, list: [Item], fds: Fds, tested: bool) needs { World } fails { Stop } {
     // Whoever catches a failure puts this back, so nothing has to be caught here.
     sh.nest += 1
     if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
     let subs = sh.subs.len()
     for i in 0..list.len() {
         if list[i].link != .Always && (sh.status == 0) == (list[i].link == .Or) { continue }
-        if sh.guarded { notice(mut sh, code, fds)? }
+        if sh.guarded { notice(mut sh, fds)? }
         if list[i].behind {
             run_behind(mut sh, code, list[i].stages, fds, tested)?
             continue
         }
-        // Whether something looks at the status, so that -e leaves it alone.
-        let looked_at = tested || list[i].not || (i + 1 < list.len() && list[i + 1].link != .Always)
-        if list[i].stages.len() == 1 { run_command(mut sh, code, list[i].stages[0], fds, looked_at, false)? } else { run_pipe(mut sh, code, list[i].stages, fds, looked_at)? }
+        if sh.stern { sh.heeded = looks_at(list, i, tested) }
+        if list[i].not { sh.inverted = !tested && !(i + 1 < list.len() && list[i + 1].link != .Always) }
+        let easy: u8 = if list[i].stages.len() == 1 && !sh.odd { list[i].stages[0].easy } else { 0 }
+        if easy > 1 { only_values(mut sh, code, list[i].stages[0], fds)? } else if easy == 1 && at_once(mut sh, list[i].stages[0]) {} else if list[i].stages.len() == 1 { run_command(mut sh, code, list[i].stages[0], fds, looks_at(list, i, tested), false)? } else { run_pipe(mut sh, code, list[i].stages, fds, looks_at(list, i, tested))? }
         if sh.subs.len() > subs { end_subs(mut sh, subs) }
         if (sh.pipes || sh.multi) && list[i].stages.len() == 1 && ends_shell(list[i].stages[0].body) { note_status(mut sh, fds)? }
         if list[i].not {
+            sh.inverted = false
             // PIPESTATUS has it as it was before the !.
             if !sh.pipes && list[i].stages.len() == 1 {
                 sh.multi = true
@@ -28,27 +30,157 @@ pub fn run_list(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bo
             sh.status = if sh.status == 0 { 1 } else { 0 }
         }
         // Inside of { }, loops and the like -e has looked already.
-        if sh.careful && sh.status != 0 && !looked_at && (list[i].stages.len() > 1 || ends_shell(list[i].stages[0].body)) { fail Stop.Exit { code: sh.status } }
+        if sh.stern && sh.status != 0 && !looks_at(list, i, tested) && (list[i].stages.len() > 1 || ends_shell(list[i].stages[0].body)) { pipe_failed(mut sh, list[i].stages, fds)? }
     }
-    if sh.guarded { notice(mut sh, code, fds)? }
+    if sh.guarded { notice(mut sh, fds)? }
     sh.nest -= 1
 }
 
-/// The same as `run_list` for commands without a tree.
-priv fn run_lane(mut sh: Shell, code: Code, lane: Lane, fds: Fds, tested: bool) needs { World } fails { Stop } {
-    let sets: u64 = 0
-    let words: u64 = 0
+/// Whether something looks at the status of a command, so that -e leaves it alone.
+@inline
+priv fn looks_at(list: [Item], i: u64, tested: bool) -> bool { tested || list[i].not || (i + 1 < list.len() && list[i + 1].link != .Always) }
+
+/// Runs what stands behind while and if. Most often it's one [ ], and then nobody has to look at more than that. False if it isn't.
+@inline
+priv fn asked_at_once(mut sh: Shell, list: [Item]) -> bool { list.len() == 1 && list[0].stages.len() == 1 && list[0].stages[0].easy == 1 && !list[0].not && !list[0].behind && !sh.odd && !sh.guarded && !sh.stern && !sh.pipes && !sh.multi && at_once(mut sh, list[0].stages[0]) }
+
+/// Runs a command that only gives a status, as loops have at every turn. False if there is more to it.
+@inline
+priv fn at_once(mut sh: Shell, c: Command) -> bool {
+    let .Simple { head, quick, .. } = c.body else { return false }
+    let .Known { slot, .. } = head else { return false }
+    if sh.vars[slot].function > 0 { return false }
+    if c.line > 0 { sh.at_line = c.line }
+    if quick.is_empty() {
+        sh.status = 0
+        return true
+    }
+    let .Some(yes) = quick_answer(sh, quick[0]) else { return false }
+    sh.status = if yes { 0 } else { 1 }
+    true
+}
+
+/// Runs a (( )), or a command that is nothing but values for variables. The status is that of the last $( ), or 0.
+@inline
+priv fn only_values(mut sh: Shell, code: Code, c: Command, fds: Fds) needs { World } fails { Stop } {
+    if c.line > 0 { sh.at_line = c.line }
+    if c.body is .Sum { sum } {
+        // A wrong sum is only false.
+        sh.status = if sum_of(mut sh, code, sum, fds)? is .Some(x) && x != 0 { 0 } else { 1 }
+        return ()
+    }
+    let .Simple { sets, .. } = c.body else { return () }
+    sh.ran = false
+    for set in sets { assign_set(mut sh, code, set, fds)? }
+    if !sh.ran { sh.status = 0 }
+}
+
+/// The same as `run_list` for commands without a tree, from number `at` on, which counts up.
+priv fn run_lane(mut sh: Shell, code: Code, lane: Lane, mut at: u64, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    let sets: u64 = if at == 0 { 0 } else { lane.commands[at - 1].sets }
+    let words: u64 = if at == 0 { 0 } else { lane.commands[at - 1].words }
     let subs = sh.subs.len()
-    for c in lane.commands {
-        if sh.guarded { notice(mut sh, code, fds)? }
-        run_simple(mut sh, code, lane.sets[sets..c.sets], lane.words[words..c.words], c.head, [], [], fds, tested, false)?
+    while at < lane.commands.len() {
+        let c: view Untied = lane.commands[at]
+        if sh.guarded { notice(mut sh, fds)? }
+        sh.at_line = c.line
+        if sh.inherits { sh.heeded = tested }
+        run_simple(mut sh, code, lane.sets[sets..c.sets], lane.words[words..c.words], c.head, [], fds, tested, false)?
         if sh.subs.len() > subs { end_subs(mut sh, subs) }
         if sh.pipes || sh.multi { note_status(mut sh, fds)? }
-        if sh.careful && sh.status != 0 && !tested { fail Stop.Exit { code: sh.status } }
+        if sh.stern && sh.status != 0 && !tested { on_failure(mut sh, fds, true)? }
         sets = c.sets
         words = c.words
+        at += 1
     }
-    if sh.guarded { notice(mut sh, code, fds)? }
+    if sh.guarded { notice(mut sh, fds)? }
+}
+
+/// All that runs from here on is one text to bash.
+priv fn aim_whole(mut sh: Shell, fds: Fds) { sh.aims = Aims { text: .Some(fds), first: .Some(fds), behind: .None, around: .None, inner: .None, whole: true } }
+
+/// The shell ends here. If it has an EXIT trap, this says where that writes. `to`: what `Aims` has for this way to end.
+@inline(never)
+priv fn aim_at(mut sh: Shell, to: Option<Fds>, fds: Fds) {
+    if sh.aim is .None && sh.traps.any({ t => t.signal == 0 && t.action != "" }) { sh.aim = .Some(to ?? fds) }
+}
+
+/// The files of a command go, unless an EXIT trap still writes there.
+priv fn undo_unless_aimed(mut sh: Shell, done: Result<(), Stop>, o: Opened) needs { World } {
+    if sh.aim is .Some(_) && done is .Err(.Exit { .. }) { sh.left_open.push(o.clone()) } else { undo(mut sh, o) }
+}
+
+/// The EXIT trap ran.
+@inline(never)
+priv fn let_go(mut sh: Shell) needs { World } {
+    sh.aim = .None
+    if sh.left_open.len() > 0 { settle(mut sh) }
+    let i: u64 = 0
+    while i < sh.left_open.len() {
+        undo(mut sh, sh.left_open[i].clone())
+        i += 1
+    }
+    sh.left_open.clear()
+}
+
+@cold
+priv fn pipe_failed(mut sh: Shell, stages: [Command], fds: Fds) needs { World } fails { Stop } {
+    let last: view Command = stages[stages.len() - 1]
+    // A ( ) at the end of a pipe counts twice.
+    if stages.len() > 1 && !sh.careful && last.body is .Group { apart: true, .. } { run_hook(mut sh, ON_ERR, fds)? }
+    on_failure(mut sh, fds, stages.len() == 1 && !(last.body is .Group { .. } || last.body is .Test { .. } || last.body is .Sum { .. }))?
+}
+
+/// A command failed and nothing looks at that: the trap for ERR runs, and `set -e` ends the shell. `simple`: it's a single command,
+/// as opposed to a ( ), a pipeline or a test.
+@cold
+priv fn on_failure(mut sh: Shell, fds: Fds, simple: bool) needs { World } fails { Stop } {
+    let code = sh.status
+    if sh.guarded { notice(mut sh, fds)? }
+    if sh.traps.len() > 0 && !sh.noted { run_hook(mut sh, ON_ERR, fds)? }
+    sh.noted = false
+    if sh.careful && !sh.shielded {
+        sh.fell = true
+        aim_at(mut sh, if !simple { sh.aims.text } else if sh.aims.around is .Some(_) { sh.aims.around } else if sh.aims.whole && sh.calls > 0 && sh.aims.text is .None { .None } else { sh.aims.first }, fds)
+        fail Stop.Exit { code }
+    }
+}
+
+/// Runs the trap for ERR, DEBUG or RETURN, if there is one that counts here.
+@inline(never)
+priv fn run_hook(mut sh: Shell, signal: i32, fds: Fds) needs { World } fails { Stop } {
+    let which = bit(signal - 99)
+    if sh.busy & which != 0 { return () }
+    let action = ""
+    for t in sh.traps { if t.signal == signal && t.home == sh.calls { action = t.action.clone() } }
+    if action == "" { return () }
+    let status = sh.status
+    let pipes = kept_pipes(sh)
+    let line = sh.at_line
+    let kept = sh.command_kept.clone()
+    let command = sh.command.clone()
+    if sh.trapped == 0 { sh.command_kept = command.clone() }
+    sh.busy |= which
+    sh.trapped += 1
+    let done = try run_text(mut sh, action, line, fds)
+    sh.trapped -= 1
+    sh.busy &= ~which
+    sh.command_kept = kept
+    sh.command = command
+    sh.at_line = line
+    sh.status = status
+    put_pipes(mut sh, pipes)
+    done?
+}
+
+/// PIPESTATUS as it is, for a trap to leave alone.
+priv fn kept_pipes(sh: Shell) -> Vec<str> { if sh.pipes { elements(sh, sh.pipe_slot, false) } else { [] } }
+
+priv fn put_pipes(mut sh: Shell, move codes: Vec<str>) {
+    if !sh.pipes || codes.is_empty() { return }
+    touch(mut sh, sh.pipe_slot)
+    sh.vars[sh.pipe_slot].kind = .List
+    sh.vars[sh.pipe_slot].items = list_of(move codes)
 }
 
 /// PIPESTATUS after a command that is no pipe.
@@ -81,11 +213,35 @@ priv fn ends_shell(body: Body) -> bool {
 
 /// Runs a list and undoes what it did to the shell itself.
 priv fn apart(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bool) -> u8 needs { World } {
+    if (sh.copies || sh.guarded) && needs_copy(sh, list) { return copy_apart(mut sh, code, list, fds, tested) }
+    let kept = if sh.spells { sh.command.clone() } else { "" }
     let rest = enter_subshell(mut sh)
-    let done = try run_list(mut sh, code, list, fds, tested)
+    if sh.captures {
+        sh.captures = false
+        aim_whole(mut sh, fds)
+    }
+    let done: Result<(), Stop> = if sh.stern && list.len() == 1 && list[0].stages.len() == 1 && !list[0].not && !list[0].behind { try run_only(mut sh, code, list, fds, tested) } else { try run_list(mut sh, code, list, fds, tested) }
     let status = finish(mut sh, code, done, fds)
-    leave_subshell(mut sh, move rest)
+    leave_subshell(mut sh, mut rest)
+    if sh.spells { sh.command = kept }
     status
+}
+
+/// The same for one command that is all of a subshell. If it's another subshell or a program, bash doesn't start one more process for it,
+/// and its failure counts once.
+@inline(never)
+priv fn run_only(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    let c: view Command = list[0].stages[0]
+    if c.body is .Group { apart: true, body } && c.redirects.is_empty() {
+        sh.status = apart(mut sh, code, body, fds, tested)
+        sh.struck = 0
+        return ()
+    }
+    let noted = sh.noted
+    if c.body is .Simple { .. } && stage_of(sh, c) is .Program { sh.noted = true }
+    let done = try run_list(mut sh, code, list, fds, tested)
+    sh.noted = noted
+    done?
 }
 
 /// The status a shell ends with, after its EXIT trap.
@@ -93,15 +249,19 @@ priv fn finish(mut sh: Shell, code: Code, done: Result<(), Stop>, fds: Fds) -> u
     match done {
         .Err(.Exit { code }) => sh.status = code
         .Err(.Return { code }) => sh.status = code
+        .Err(.Line { .. }) => sh.status = 1
+        .Err(.Denied) => sh.status = 1
         _ => ()
     }
-    if sh.traps.len() > 0 { run_exit_trap(mut sh, code, fds) }
+    sh.fell = false
+    if sh.traps.len() > 0 { run_exit_trap(mut sh, fds) }
+    if sh.aim is .Some(_) { let_go(mut sh) }
     sh.status
 }
 
 /// The file of `$(< file)`, which stands for its text.
 priv fn only_file(list: Vec<Item>) -> bool {
-    if list.len() != 1 || list[0].stages.len() != 1 || list[0].stages[0].redirects.len() != 1 || list[0].stages[0].redirects[0].way != .Read { return false }
+    if list.len() != 1 || list[0].stages.len() != 1 || list[0].stages[0].redirects.len() != 1 || list[0].stages[0].redirects[0].way != .Read || list[0].stages[0].redirects[0].fd != 0 { return false }
     if list[0].stages[0].body is .Simple { sets, words, .. } { sets.is_empty() && words.is_empty() } else { false }
 }
 
@@ -109,20 +269,27 @@ priv fn only_file(list: Vec<Item>) -> bool {
 priv fn read_file(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str needs { World } fails { Stop } {
     sh.ran = true
     sh.status = 1
-    let .Some(o) = redirect(mut sh, code, list[0].stages[0].redirects, fds, false)? else { return "" }
+    let .Some(o) = redirect(mut sh, code, list[0].stages[0].redirects, fds, false)? else {
+        // As in bash, whatever looks at the status.
+        if sh.careful {
+            sh.fell = true
+            fail Stop.Exit { code: 1 }
+        }
+        return ""
+    }
     let text = std.bytes.Bytes.new()
     let piece = std.bytes.Bytes.zeroed(65_536)
     loop {
         let n = Os.read(o.fds.read, mut piece.slice_mut(0, 65_536))
         if n < 0 {
-            close_all(o.files)
+            undo(mut sh, o)
             complain(mut sh, fds, "cannot read the file in $$(< )")
             return ""
         }
         if n == 0 { break }
         text.push_bytes(piece.view_range(0, n.to_u64()))
     }
-    close_all(o.files)
+    undo(mut sh, o)
     sh.status = 0
     trimmed(text)
 }
@@ -140,23 +307,54 @@ priv fn trimmed(d: [u8]) -> str {
 /// What a list writes, without the line ends at its end.
 priv fn capture(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str needs { World } fails { Stop } {
     if only_file(list) { return read_file(mut sh, code, list, fds)? }
+    if list.is_empty() {
+        sh.status = 0
+        sh.ran = true
+        return ""
+    }
+    let looped = sh.looped
+    sh.looped = if sh.loops > 0 { sh.calls + 1 } else { 0 }
+    defer { sh.looped = looped }
+    if (sh.copies || sh.guarded) && needs_copy(sh, list) {
+        sh.depth += 1
+        let text = copy_capture(mut sh, code, list, fds)
+        sh.depth -= 1
+        sh.ran = true
+        if sh.struck == 2 && sh.status == 130 { interrupted(mut sh) }
+        return trimmed(text)
+    }
     // What goes to the memory of a `$( )` around this one must not end up in this one's.
     let errors = solid(mut sh, fds.errors)
     let memory = std.mem.replace(mut sh.memory, std.bytes.Bytes.new())
     let spill = sh.spill
     let alive = sh.alive
     sh.spill = -1
+    sh.gathers += 1
     sh.alive = std.sys.PipePair { read: -1, write: -1 }
     // As in bash, -e doesn't reach into $( ).
-    let careful = sh.careful
-    sh.careful = false
+    let flags = sh.flags
+    if sh.careful && !sh.inherits { turn(mut sh, 'e', false) }
+    sh.depth += 1
     let looked = sh.looked
     let alone = sh.alone
+    let tail = sh.tail
+    sh.tail = 0
+    let outside = sh.outside
+    sh.outside = false
     sh.alone = list.len() == 1 && list[0].stages.len() == 1 && !list[0].behind && stage_of(sh, list[0].stages[0]) is .Program
-    let status = apart(mut sh, code, list, Fds { read: fds.read, write: MEMORY, errors }, false)
-    sh.careful = careful
+    if sh.coprocs.len() > 0 { for h in mut sh.open { h.apart += 1 } }
+    sh.captures = true
+    let heeded = sh.heeded
+    let status = apart(mut sh, code, list, Fds { read: fds.read, write: MEMORY, errors }, sh.stern && heeded)
+    sh.heeded = heeded
+    sh.gathers -= 1
+    if sh.coprocs.len() > 0 { for h in mut sh.open { h.apart -= 1 } }
+    if sh.flags != flags { all_flags(mut sh, flags) }
+    sh.depth -= 1
     sh.looked = looked
     sh.alone = alone
+    sh.tail = tail
+    sh.outside = outside
     if sh.alive.read >= 0 {
         let _ = Os.close(sh.alive.write)
         let one = std.bytes.Bytes.zeroed(1)
@@ -172,108 +370,167 @@ priv fn capture(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str nee
     sh.alive = alive
     sh.status = status
     sh.ran = true
+    if sh.struck == 2 && sh.status == 130 { interrupted(mut sh) }
     trimmed(out)
 }
 
-/// The files of a command's redirections, to be closed after it. `own`: a `<( )` as input, which nobody else reads, or -1.
-struct Opened { fds: Fds, files: Vec<i32>, own: i32 }
-
-/// `reads`: the command is `read`, which takes the text of a << from memory, or one that doesn't look at it.
+/// What ran in a `$( )` was ended by Ctrl+C. The shell goes the same way, unless a trap says otherwise.
 @inline(never)
-priv fn redirect(mut sh: Shell, code: Code, list: Vec<Redirect>, fds: Fds, reads: bool) -> Option<Opened> needs { World } fails { Stop } {
-    let o = Opened { fds, files: [], own: -1 }
-    for r in list {
-        if r.way == .Same {
-            let target = if r.to is .Text { text: "2", .. } { o.fds.errors } else { o.fds.write }
-            if r.fd == 1 { o.fds.write = target } else if r.fd == 2 { o.fds.errors = target } else { o.fds.read = target }
-            continue
-        }
-        if r.way == .Here || r.way == .HereText {
-            let text = expand_one(mut sh, code, if r.way == .Here { code.heres[r.here] } else { r.to }, o.fds)?
-            if r.way == .HereText { text.push("\n") }
-            if reads {
-                sh.here = Ahead { fd: HERE, text: std.bytes.Bytes.from_vec(std.bytes.of_str(text)), at: 0 }
-                o.fds.read = HERE
-                continue
-            }
-            let file = scratch()
-            let _ = put(file, text)
-            let _ = Os.lseek(file, 0, 0)
-            o.files.push(file)
-            o.fds.read = file
-            continue
-        }
-        let fd: i32 = -1
-        if r.to is .Parts { parts } && parts.len() == 1 && parts[0] is .Sub { list, out } && out == (r.way != .Read) {
-            // Its name isn't needed.
-            fd = start_sub(mut sh, code, list, out, o.fds)
-            if fd < 0 {
-                close_all(o.files)
-                return .None
-            }
-            if r.fd == 0 { o.own = fd }
-        } else {
-            let words: Vec<str> = if r.to is .Text { plain: true, .. } { [expand_one(mut sh, code, r.to, o.fds)?] } else { expand(mut sh, code, [r.to.clone()], o.fds)? }
-            if words.len() != 1 {
-                complain(mut sh, o.fds, "a redirection needs one file, and here are ${words.len()}")
-                close_all(o.files)
-                return .None
-            }
-            let path = words[0].clone()
-            let flags: i32 = match r.way {
-                .Read => std.os.O_CLOEXEC
-                .Append => std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND
-                .BothAppend => std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND
-                _ => std.os.O_CLOEXEC | std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
-            }
-            fd = try { std.os.Libc.open(path, flags, 0o666)? } catch {
-                std.os.Errno { code } => {
-                    complain(mut sh, o.fds, "${path}: ${not_opened(code)}")
-                    close_all(o.files)
-                    return .None
-                }
-            }
-        }
-        o.files.push(fd)
-        if r.way == .Both || r.way == .BothAppend {
-            o.fds.write = fd
-            o.fds.errors = fd
-        } else if r.fd == 0 { o.fds.read = fd } else if r.fd == 1 { o.fds.write = fd } else { o.fds.errors = fd }
-    }
-    .Some(o)
+priv fn interrupted(mut sh: Shell) needs { World } {
+    sh.struck = 0
+    if sh.ignored & bit(2) != 0 { return }
+    if sh.held & bit(2) == 0 { let _ = std.sys.ProcSys.signal(2, 0) }
+    let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), 2)
 }
 
 priv fn not_opened(code: i32) -> str { if code == 2 { "no such file or folder" } else if code == 13 { "no permission" } else if code == 21 { "is a folder" } else { "cannot open it" } }
 
-priv fn close_all(files: Vec<i32>) needs { Os } { for f in files { let _ = Os.close(f) } }
-
 /// `staged` leaves a program running and its number in `sh.started`, for a pipe to wait for.
 priv fn run_command(mut sh: Shell, code: Code, c: Command, outer: Fds, tested: bool, staged: bool) needs { World } fails { Stop } {
-    if c.body is .Simple { sets, words, head, quick } { return run_simple(mut sh, code, sets, words, head, quick, c.redirects, outer, tested, staged)? }
-    if c.redirects.is_empty() { return run_body(mut sh, code, c.body, outer, tested)? }
-    let .Some(o) = redirect(mut sh, code, c.redirects, outer, false)? else {
+    if c.line > 0 { sh.at_line = c.line }
+    if sh.odd && sh.spells && (c.body is .For { .. } || c.body is .Case { .. } || c.body is .Select { .. } || c.body is .Count { .. } || ends_shell(c.body)) {
+        // One in a process of its own only counts for a trap for ERR.
+        if !(c.body is .Group { .. }) { sh.command = c.text.clone() } else if sh.stern && heeds(sh) { sh.command = if sh.inverted { "! ${c.text}" } else { c.text.clone() } }
+    }
+    // What `last` says only counts in a copy of the shell, or if a redirection comes with it.
+    if c.last > 0 && (c.last < 3 || sh.tail != 0 || c.redirects.len() > 0 || is_replaced(sh, c)) { return run_last(mut sh, code, c, outer, tested, staged)? }
+    if c.body is .Simple { sets, words, head, .. } { return run_simple(mut sh, code, sets, words, head, c.redirects, outer, tested, staged)? }
+    if c.redirects.is_empty() && !(c.body is .Group { apart: true, .. }) {
+        if sh.odd { sh.final = false }
+        return run_body(mut sh, code, c.body, outer, tested)?
+    }
+    run_redirected(mut sh, code, c, outer, tested)?
+}
+
+/// Whether an error in a redirection only ends the process that it belongs to: a program or a ( ).
+priv fn fails_apart(mut sh: Shell, e: Stop) -> bool {
+    if !(e is .Line { .. } || (sh.broken && e is .Exit { .. })) { return false }
+    sh.broken = false
+    sh.aim = .None
+    true
+}
+
+/// A ( ), or anything but a simple command with redirections behind it.
+@inline(never)
+priv fn run_redirected(mut sh: Shell, code: Code, c: Command, outer: Fds, tested: bool) needs { World } fails { Stop } {
+    let last = sh.final && (c.body is .Group { .. })
+    sh.final = false
+    if c.redirects.is_empty() {
+        let fed = sh.fed
+        sh.fed = false
+        let done = try run_body(mut sh, code, c.body, outer, tested)
+        sh.fed = fed
+        return done?
+    }
+    if c.body is .Group { apart: true, .. } && c.redirects.any({ r => alters(r.to) }) {
+        // Those of a ( ) belong to the subshell, and so does what they change.
+        let rest = enter_subshell(mut sh)
+        sh.apart -= 1
+        let opened = try redirect(mut sh, code, c.redirects, outer, false)
+        let status: u8 = 1
+        let ended: Result<(), Stop> = .Ok(())
+        if opened is .Ok(.Some(o)) {
+            sh.fed = feeds(c.redirects)
+            ended = try run_body(mut sh, code, c.body, o.fds, tested)
+            status = sh.status
+            undo(mut sh, o)
+        } else if opened is .Err(e) && !fails_apart(mut sh, e) { ended = .Err(e) }
+        sh.apart += 1
+        sh.status = status
+        leave_subshell(mut sh, mut rest)
+        return ended?
+    }
+    let opened = try redirect(mut sh, code, c.redirects, outer, false)
+    if c.body is .Group { apart: true, .. } && opened is .Err(e) && fails_apart(mut sh, e) { opened = .Ok(.None) }
+    let .Some(o) = opened? else {
         sh.status = 1
+        // Nobody else looks at it: a command that isn't simple has seen to its own failures.
+        if sh.stern && !tested && !ends_shell(c.body) { on_failure(mut sh, outer, true)? }
         return ()
     }
     let own = sh.own
     let forks = sh.forks
     if o.own >= 0 { sh.own = o.own }
+    let fed = sh.fed
+    sh.fed = feeds(c.redirects)
     let done = try run_body(mut sh, code, c.body, o.fds, tested)
+    // As in bash, what comes behind it still counts as fed or not, unless this was a process of its own.
+    if c.body is .Group { apart: true, .. } { sh.fed = fed }
+    if sh.stern && sh.status != 0 && !tested && done is .Ok(_) && (c.body is .Test { .. } || c.body is .Sum { .. }) && sh.traps.any({ t => t.signal == ON_ERR && t.action != "" }) {
+        // Their trap for ERR writes where they do.
+        done = try on_failure(mut sh, o.fds, false)
+        if done is .Err(.Exit { code }) { done = .Err(end_here(mut sh, code, o.fds)) }
+        sh.noted = true
+    }
+    if last || done is .Err(.Exit { .. }) { done = end_with(mut sh, done, o.fds) }
     if o.own >= 0 { sh.own = if sh.forks == forks { own } else { -1 } }
     if o.files.len() > 0 { settle(mut sh) }
-    close_all(o.files)
+    undo_unless_aimed(mut sh, done, o)
     done?
 }
+
+/// Whether a function has the name of this command.
+@inline
+priv fn is_replaced(sh: Shell, c: Command) -> bool { if c.body is .Simple { head: .Known { slot, .. }, .. } { sh.vars[slot].function > 0 } else { false } }
+
+/// The last command of a subshell or a function. In bash a program there takes the place of the shell, which programs see in SHLVL,
+/// and traps in functions notice.
+@inline(never)
+priv fn run_last(mut sh: Shell, code: Code, c: Command, outer: Fds, tested: bool, staged: bool) needs { World } fails { Stop } {
+    let .Simple { sets, words, head, .. } = c.body else { return () }
+    let was = sh.tail
+    let last = if c.last > OWN { c.last - OWN } else { c.last }
+    sh.tail = if last < 3 { last } else if was == 5 { 4 } else { 0 }
+    let done = try run_simple(mut sh, code, sets, words, head, c.redirects, outer, tested, staged)
+    sh.tail = was
+    if c.redirects.len() > 0 { sh.struck = 0 }
+    done?
+}
+
+/// Whether reading a word may give a variable a value.
+priv fn alters(w: Word) -> bool {
+    let .Parts { parts } = w else { return false }
+    for p in parts {
+        if p is .Param { op: .Keep, .. } { return true }
+        if p is .Param { words, sums, .. } { if sums.len() > 0 || words.any({ x => alters(x) }) { return true } }
+        if p is .Math { sum, .. } && (sum.text.contains("=") || sum.text.contains("++") || sum.text.contains("--")) { return true }
+    }
+    false
+}
+
+/// Whether one of these is a new input.
+priv fn feeds(list: Vec<Redirect>) -> bool {
+    for r in list { if r.fd == 0 && r.name == 0 && r.way != .Write && r.way != .Append && r.way != .Force { return true } }
+    false
+}
+
+/// A copy of the shell, or all of it, ends with this command: the EXIT trap still writes where the command did.
+@inline(never)
+priv fn end_with(mut sh: Shell, done: Result<(), Stop>, fds: Fds) -> Result<(), Stop> needs { World } {
+    let code: u8 = match done {
+        .Ok(_) => sh.status
+        .Err(.Exit { code }) => code
+        _ => return done
+    }
+    if sh.fell || sh.broken || sh.doomed > 0 || !sh.traps.any({ t => t.signal == 0 && t.action != "" }) { return done }
+    .Err(end_here(mut sh, code, fds))
+}
+
+/// Loops and the like in a copy of the shell leave an EXIT trap that they set behind. As in bash, nobody runs it.
+priv fn forget_exit(mut sh: Shell, c: Command) { if !(c.body is .Simple { .. } || c.body is .Group { .. }) { sh.traps.retain { t => t.signal != 0 } } }
 
 priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) needs { World } fails { Stop } {
     match body {
         .Simple { .. } => ()
         .Group { apart: alone, body } => {
-            if alone { sh.status = apart(mut sh, code, body, fds, tested) } else { run_list(mut sh, code, body, fds, tested)? }
+            if alone {
+                sh.status = apart(mut sh, code, body, fds, tested)
+                sh.struck = 0
+            } else { run_list(mut sh, code, body, fds, tested)? }
         }
         .If { arms, other } => {
             for arm in arms {
-                run_list(mut sh, code, arm.0, fds, true)?
+                if !asked_at_once(mut sh, arm.0) { run_list(mut sh, code, arm.0, fds, true)? }
                 if sh.status == 0 { return run_list(mut sh, code, arm.1, fds, tested)? }
             }
             if other.is_empty() { sh.status = 0 }
@@ -285,12 +542,12 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             sh.drain = if !until && drains(sh, cond, body) { fds.read } else { -1 }
             defer { sh.drain = drain }
             loop {
-                if !turn(mut sh, code, cond, fds, true)? {
+                if !asked_at_once(mut sh, cond) && !turn_of(mut sh, code, cond, fds, true)? {
                     status = 0
                     break
                 }
                 if (sh.status == 0) == until { break }
-                let more = turn(mut sh, code, body, fds, tested)?
+                let more = turn_of(mut sh, code, body, fds, tested)?
                 status = sh.status
                 if !more { break }
             }
@@ -300,33 +557,93 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             let list: Vec<str> = if given { expand(mut sh, code, over, fds)? } else { sh.args[1..].to_vec() }
             // The first turn still sees the status from before.
             if list.is_empty() { sh.status = 0 }
+            if sh.vars[slot].fixed && list.len() > 0 {
+                report(mut sh, fds, "${name_of(sh, slot)} is read-only")?
+                return failed(mut sh)
+            }
+            let line = sh.at_line
+            let head = if sh.traced || sh.spells { head_of_text(sh, "for ${name_of(sh, slot)}") } else { "" }
             for x in move list {
-                put_text(mut sh, slot, x, fds)?
-                if !turn(mut sh, code, body, fds, tested)? { break }
+                if sh.vars[slot].kind == .Ref && !is_target(x) {
+                    complain(mut sh, fds, "`${x}` is no name for a reference")
+                    return failed(mut sh)
+                }
+                if sh.spells { sh.command = head.clone() }
+                if sh.traced {
+                    sh.at_line = line
+                    sh.command = head.clone()
+                    before(mut sh, fds)?
+                    trace(mut sh, head, fds)
+                }
+                if sh.vars[slot].kind == .Ref { point_ref(mut sh, slot, x, fds)? } else { put_text(mut sh, slot, x, fds)? }
+                if !turn_of(mut sh, code, body, fds, tested)? { break }
             }
         }
+        .Select { slot, over, given, body } => {
+            let list: Vec<str> = if given { expand(mut sh, code, over, fds)? } else { sh.args[1..].to_vec() }
+            if sh.traced {
+                sh.command = head_of_text(sh, "select ${name_of(sh, slot)}")
+                before(mut sh, fds)?
+                trace(mut sh, head_of_text(sh, "select ${name_of(sh, slot)}"), fds)
+            }
+            run_select(mut sh, code, slot, list, body, fds, tested)?
+        }
+        .Timed { portable, body } => run_timed(mut sh, code, portable, body, fds, tested)?
+        .Coproc { slot, body } => run_coproc(mut sh, code, slot, body, fds, tested)?
         .Count { first, cond, step, body } => {
-            for s in first { let _ = work_out(mut sh, code, s, fds)? }
+            let line = sh.at_line
+            let atoms = sh.atoms.len()
+            let deep = sh.deep
+            for s in first {
+                watch_sum(mut sh, s, fds)?
+                if sum_of(mut sh, code, s, fds)? is .None { return failed(mut sh) }
+            }
             // The first turn still sees the status from before. Without any turn it's 0.
-            if cond.len() > 0 && work_out(mut sh, code, cond[0], fds)? == 0 {
-                sh.status = 0
-                return ()
+            if cond.len() > 0 {
+                watch_sum(mut sh, cond[0], fds)?
+                let .Some(n) = sum_of(mut sh, code, cond[0], fds)? else { return failed(mut sh) }
+                if n == 0 {
+                    sh.status = 0
+                    return ()
+                }
             }
             loop {
-                if !turn(mut sh, code, body, fds, tested)? { break }
-                for s in step { let _ = work_out(mut sh, code, s, fds)? }
-                if cond.len() > 0 && work_out(mut sh, code, cond[0], fds)? == 0 { break }
+                if !turn_of(mut sh, code, body, fds, tested)? { break }
+                sh.at_line = line
+                if sh.traced && step.len() > 0 { watch_sum(mut sh, step[0], fds)? }
+                let done = try { for s in step { let _ = work_out(mut sh, code, s, fds)? } }
+                if done is .Err(e) {
+                    sum_failed(mut sh, e, atoms, deep)?
+                    return failed(mut sh)
+                }
+                if cond.len() > 0 {
+                    if sh.traced { watch_sum(mut sh, cond[0], fds)? }
+                    match try work_out(mut sh, code, cond[0], fds) {
+                        .Ok(n) => if n == 0 { break }
+                        .Err(e) => {
+                            sum_failed(mut sh, e, atoms, deep)?
+                            return failed(mut sh)
+                        }
+                    }
+                }
             }
         }
         .Case { of, arms } => {
-            let text = expand_one(mut sh, code, of, fds)?
+            if sh.spells { sh.command = head_of_text(sh, "case") }
+            if sh.traced {
+                sh.command = head_of_text(sh, "case")
+                before(mut sh, fds)?
+                trace(mut sh, sh.command.trim(), fds)
+            }
+            let text = expand_asked(mut sh, code, of, fds)?
+            let groups = sh.glob.extended
             // Without commands the status is 0, but only once all of it is over.
             let empty = true
             let fall = false
             for arm in arms {
                 let hit = fall
                 if !hit { for p in arm.patterns {
-                    hit = fits(mut sh, code, p, text, fds)?
+                    hit = fits(mut sh, code, p, text, groups, fds)?
                     if hit { break }
                 } }
                 if !hit { continue }
@@ -337,29 +654,163 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             }
             if empty { sh.status = 0 }
         }
-        .Test { ask } => sh.status = if answer(mut sh, code, ask, fds)? { 0 } else { 1 }
-        .Sum { sum } => {
-            sh.lacking = false
-            let n = try work_out(mut sh, code, sum, fds)
-            // A wrong sum is only false, but a variable that has to be there ends the shell.
-            let lacking = sh.lacking
-            sh.status = match n {
-                .Ok(x) => if x == 0 { 1 } else { 0 }
-                .Err(.Exit { code: 1 }) if !lacking => 1
-                .Err(e) => fail e
+        .Test { ask } => {
+            if sh.traced { before(mut sh, fds)? }
+            let yes = try answer(mut sh, code, ask, fds)
+            sh.status = match yes {
+                .Ok(x) => if x { 0 } else { 1 }
+                .Err(e) => {
+                    let mild = sh.lacking && (e is .Line { .. } || e is .Denied)
+                    sh.lacking = false
+                    if sh.no_regex {
+                        // A wrong pattern for =~ is a status of its own.
+                        sh.no_regex = false
+                        sh.status = 2
+                        return ()
+                    }
+                    if !mild { fail e }
+                    sh.deep = 0
+                    1
+                }
             }
         }
+        .Sum { sum } => {
+            if sh.traced {
+                before(mut sh, fds)?
+                trace(mut sh, "(( ${shown_sum(sh, sum).trim()} ))", fds)
+            }
+            // A wrong sum is only false.
+            sh.status = if sum_of(mut sh, code, sum, fds)? is .Some(x) && x != 0 { 0 } else { 1 }
+        }
         .Function { slot, at } => {
+            if sh.vars[slot].function > 0 && sh.functions[sh.vars[slot].function - 1].fixed {
+                complain(mut sh, fds, "${name_of(sh, slot)}: this function is read-only")
+                return failed(mut sh)
+            }
+            if has_flag(sh, 'o') && !is_whole_name(name_of(sh, slot)) {
+                complain(mut sh, fds, "`${name_of(sh, slot)}` is no name for a function in POSIX mode")
+                fail Stop.Exit { code: 2 }
+            }
             touch(mut sh, slot)
+            let exported = sh.exports || (sh.vars[slot].function > 0 && sh.functions[sh.vars[slot].function - 1].exported)
             sh.vars[slot].function = at + 1
+            if exported {
+                sh.functions[at].exported = true
+                sh.env_old = true
+            }
             sh.status = 0
         }
-        .Declare { how, flags, items } => declare(mut sh, code, how, flags, items, fds)?
+        .Declare { how, sets, items } => {
+            if how == .Local && !sh.odd && sets.is_empty() && sh.calls > 0 && sh.usual && !sh.exports && are_plain(sh, items) { return declare_plain(mut sh, code, items, fds)? }
+            defer { if sh.under && items.len() > 0 { sh.last_word = match items[items.len() - 1] {
+                .Set { set } => "${name_of(sh, set.slot)}=${read_slot(sh, set.slot) ?? ""}"
+                .Word { word } => literal(word) ?? ""
+            } } }
+            if sh.traced { before(mut sh, fds)? }
+            if sets.is_empty() {
+                sh.fault = 0
+                declare(mut sh, code, how, "", items, fds)?
+                return end_faulty(mut sh, how, tested)?
+            }
+            // Its words are read before the values in front of it count.
+            let ready: Vec<Named> = []
+            for x in items { match x {
+                .Set { set } => if set.value is .One { word } {
+                    ready.push(.Set { set: Set { slot: set.slot, sub: set.sub.clone(), add: set.add, value: .One { word: .Text { text: expand_one(mut sh, code, word, fds)?, quoted: true, plain: true } } } })
+                } else { ready.push(x.clone()) }
+                .Word { word } => for t in expand(mut sh, code, [word.clone()], fds)? { ready.push(.Word { word: .Text { text: t.clone(), quoted: true, plain: true } }) }
+            } }
+            sh.fault = 0
+            run_declare(mut sh, code, how, sets, ready, fds)?
+            end_faulty(mut sh, how, tested)?
+        }
+    }
+}
+
+/// In POSIX mode a mistake in one of the special builtins ends the shell.
+@inline
+priv fn end_faulty(mut sh: Shell, b: Builtin, tested: bool) fails { Stop } {
+    if sh.fault == 0 { return () }
+    let fault = sh.fault
+    sh.fault = 0
+    if has_flag(sh, 'o') && is_special(b) && (fault == 2 || (!tested && !sh.traps.any({ t => t.signal == ON_ERR && t.action != "" }))) { fail Stop.Exit { code: sh.status } }
+}
+
+/// Whether a trap for ERR counts here: in a function only with `set -E`.
+priv fn heeds(sh: Shell) -> bool { sh.traps.any({ t => t.signal == ON_ERR && t.action != "" && t.home == sh.calls }) }
+
+priv fn failed(mut sh: Shell) { sh.status = 1 }
+
+/// What comes before each command while something watches: the trap for DEBUG.
+@cold
+priv fn before(mut sh: Shell, fds: Fds) needs { World } fails { Stop } { if sh.traps.len() > 0 { run_hook(mut sh, ON_DEBUG, fds)? } }
+
+/// The same for one of the three sums of a `for`, with its line of the trace.
+@inline
+priv fn watch_sum(mut sh: Shell, s: Sum, fds: Fds) needs { World } fails { Stop } {
+    if !sh.traced && !sh.spells { return () }
+    let text = shown_sum(sh, s)
+    sh.command = "((${text.trim()}))"
+    if !sh.traced { return () }
+    before(mut sh, fds)?
+    trace(mut sh, "((${if text.starts_with(" ") { "" } else { " " }}${text.trim()} ))", fds)
+}
+
+/// A sum as it stands in the script.
+priv fn shown_sum(sh: Shell, s: Sum) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for c in std.bytes.of_str(s.text) { if c == 1 && at < s.atoms.len() {
+        out.push_str(shown_word(sh, s.atoms[at].word).replace("\"", ""))
+        at += 1
+    } else { out.push_byte(c) } }
+    text_of(out)
+}
+
+/// The first line of a `for` or `case` as the trace shows it.
+priv fn head_of_text(sh: Shell, start: str) -> str {
+    if !sh.command.starts_with(start) { return start.clone() }
+    let end = std.bytes.find_byte(sh.command, 0, sh.command.len(), '\n')
+    let head = sh.command[0..end].clone()
+    if head.ends_with(";") { head[0..head.len() - 1].clone() } else { head }
+}
+
+/// A loop over a reference gives it another target each time.
+@inline(never)
+priv fn point_ref(mut sh: Shell, slot: u64, target: str, fds: Fds) needs { World } fails { Stop } {
+    open_var(mut sh, slot, fds)?
+    sh.vars[slot].text = target.clone()
+}
+
+/// The number of a sum that is a command of its own or part of one, or nothing if something is wrong with it.
+@inline(always)
+priv fn sum_of(mut sh: Shell, code: Code, sum: Sum, fds: Fds) -> Option<i64> needs { World } fails { Stop } {
+    let atoms = sh.atoms.len()
+    let deep = sh.deep
+    match try work_out(mut sh, code, sum, fds) {
+        .Ok(x) => .Some(x)
+        .Err(e) => {
+            sum_failed(mut sh, e, atoms, deep)?
+            .None
+        }
+    }
+}
+
+/// Whether the shell goes on after a wrong sum.
+@cold
+priv fn sum_failed(mut sh: Shell, why: Stop, atoms: u64, deep: u64) fails { Stop } {
+    match why {
+        .Line { .. } => {
+            sh.atoms.truncate(atoms)
+            sh.deep = deep
+        }
+        .Denied => ()
+        e => fail e
     }
 }
 
 /// One turn of a loop. False if it was the last.
-priv fn turn(mut sh: Shell, code: Code, body: Vec<Item>, fds: Fds, tested: bool) -> bool needs { World } fails { Stop } {
+priv fn turn_of(mut sh: Shell, code: Code, body: Vec<Item>, fds: Fds, tested: bool) -> bool needs { World } fails { Stop } {
     // An EXIT trap in there sets it to 0.
     let loops = sh.loops
     sh.loops += 1
@@ -371,6 +822,7 @@ priv fn turn(mut sh: Shell, code: Code, body: Vec<Item>, fds: Fds, tested: bool)
         .Ok(_) => true
         .Err(.Break { levels }) => {
             if levels > 1 { fail Stop.Break { levels: levels - 1 } }
+            if sh.status != 0 && sh.careful && !tested && !sh.shielded { fail Stop.Exit { code: sh.status } }
             false
         }
         .Err(.Continue { levels }) => {
@@ -422,6 +874,7 @@ priv fn side_text(sh: Shell, s: Side) -> Option<str> {
         .Number { text, .. } => .Some(text.clone())
         .Text { text } => .Some(text.clone())
         .Slot { slot, quoted } => {
+            if sh.vars[slot].kind == .Live || sh.vars[slot].kind == .Ref { return .None }
             let text = read_slot(sh, slot)
             if quoted && !(text is .None && sh.strict) { return .Some(text ?? "") }
             if text is .Some(t) && t != "" && !divides(sh, t) { .Some(t) } else { .None }
@@ -446,12 +899,12 @@ priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World 
             return put_number(mut sh, set.slot, n, fds)?
         }
         // In s="$s..." the text grows where it is. What is added is read first, for it may have $s in it as well.
-        if word is .Parts { parts } && sh.vars[set.slot].kind == .Text && grows(parts, set.slot) {
+        if word is .Parts { parts } && sh.vars[set.slot].kind == .Text && sh.vars[set.slot].marks == 0 && grows(parts, set.slot) {
             let more = ""
             for i in 1..parts.len() { match parts[i] {
                 .Text { text, .. } => more.push(text)
                 .Var { slot, .. } => {
-                    let text = read_slot(sh, slot)
+                    let text = read_now(mut sh, slot, fds)?
                     if text is .None && sh.strict { unset_name(mut sh, fds, slot)? }
                     if text is .Some(t) { more.push(t) }
                 }
@@ -462,15 +915,24 @@ priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World 
         let text = expand_one(mut sh, code, word, fds)?
         return put_text(mut sh, set.slot, text, fds)?
     }
-    if set.value is .Many { items } { return assign_list(mut sh, code, set.slot, set.add, items, fds)? }
+    if set.value is .One { word } && set.sub.is_empty() && sh.vars[set.slot].kind == .Text {
+        let more = expand_one(mut sh, code, word, fds)?
+        return add_text(mut sh, set.slot, more, fds)?
+    }
+    let to = real(mut sh, set.slot)
+    if sh.vars[to].kind == .Ref && (set.value is .Many { .. } || set.sub.len() > 0) && (sh.vars[to].text != "" || set.sub.len() > 0) {
+        complain(mut sh, fds, "`${sh.vars[to].text}` is no name for a list")
+        fail Stop.Line { far: false }
+    }
+    if set.value is .Many { items } { return assign_list(mut sh, code, to, set.add, items, fds)? }
     let text: str = match set.value {
         .Number { text, .. } => text.clone()
         .One { word } => expand_one(mut sh, code, word, fds)?
         _ => ""
     }
     if set.sub.len() > 0 {
-        let spot = spot_of(mut sh, code, set.slot, set.sub[0], fds)?
-        return put_spot(mut sh, set.slot, spot, text, set.add, fds)?
+        let spot = spot_set(mut sh, code, to, set.sub[0], fds)?
+        return put_spot(mut sh, to, spot, text, set.add, fds)?
     }
     add_text(mut sh, set.slot, text, fds)?
 }
@@ -479,98 +941,78 @@ priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World 
 priv fn assign_list(mut sh: Shell, code: Code, slot: u64, add: bool, items: Vec<Entry>, fds: Fds) needs { World } fails { Stop } {
     // All values are read before the old list goes.
     let table = sh.vars[slot].kind == .Table
-    let ready: Vec<(Option<Spot>, str)> = []
+    if !table && sh.vars[slot].marks == 0 && !items.any({ e => e.sub.len() > 0 }) {
+        let texts: Vec<str> = []
+        if items.len() == 1 { texts = expand(mut sh, code, [items[0].word.clone()], fds)? } else { for e in items { for x in move expand(mut sh, code, [e.word.clone()], fds)? { texts.push(x) } } }
+        open_var(mut sh, slot, fds)?
+        sh.vars[slot].bare = false
+        if add {
+            make_list(mut sh, slot)
+            let next = end_of(sh.vars[slot].items)
+            for x in move texts {
+                add_to(mut sh.vars[slot].items, next, x)
+                next = next.checked_add(1) ?? next
+            }
+        } else {
+            sh.vars[slot].items = list_of(move texts)
+            sh.vars[slot].kind = .List
+        }
+        return ()
+    }
+    let ready: Vec<(Option<Spot>, str, bool)> = []
+    let paired = table && items.len() > 0 && items[0].sub.is_empty()
+    if paired {
+        // A key and a value in turn.
+        for i in 0..items.len() {
+            if i % 2 == 1 { continue }
+            let key = expand_one(mut sh, code, items[i].word, fds)?
+            let value = if i + 1 < items.len() { expand_one(mut sh, code, items[i + 1].word, fds)? } else { "" }
+            if key == "" { complain(mut sh, fds, "${name_of(sh, slot)}: a key is empty") } else { ready.push((.Some(.Key { text: key }), value, false)) }
+        }
+    }
     for e in items {
+        if paired { break }
         if e.sub.len() > 0 {
-            let spot = spot_of(mut sh, code, slot, e.sub[0], fds)?
-            ready.push((.Some(spot), expand_one(mut sh, code, e.word, fds)?))
+            // One that can't be is left out.
+            if !table && !(e.sub[0].key is .Parts { .. }) && expand_one(mut sh, code, e.sub[0].key, fds)? == "" {
+                complain(mut sh, fds, "${name_of(sh, slot)}: nothing stands in the [ ]")
+                continue
+            }
+            let apiece = sh.apiece
+            sh.apiece = true
+            defer { sh.apiece = apiece }
+            // A sum without a $ is worked out once the words are done.
+            let first = !table && e.sub[0].key is .Text { .. }
+            let text = if first { expand_one(mut sh, code, e.word, fds)? } else { "" }
+            let .Some(spot) = spot_seen(mut sh, code, slot, e.sub[0], fds)? else { continue }
+            if !first { text = expand_one(mut sh, code, e.word, fds)? }
+            // What += adds to is the element from before the list.
+            if e.add && !add { text = if sh.vars[slot].marks != 0 { shaped_more(mut sh, slot, read_spot(sh, slot, spot) ?? "", text, fds)? } else { "${read_spot(sh, slot, spot) ?? ""}${text}" } }
+            ready.push((.Some(spot), text, e.add && add))
             continue
         }
-        if table { wrong(mut sh, fds, "the table ${name_of(sh, slot)} needs [key]=value")? }
-        for x in expand(mut sh, code, [e.word.clone()], fds)? { ready.push((.None, x.clone())) }
+        if table {
+            complain(mut sh, fds, "the table ${name_of(sh, slot)} needs [key]=value")
+            continue
+        }
+        for x in expand(mut sh, code, [e.word.clone()], fds)? { ready.push((.None, x.clone(), false)) }
     }
     open_var(mut sh, slot, fds)?
+    sh.vars[slot].bare = false
     if table { if !add { sh.vars[slot].table = [Map.new()] } } else {
         if add { make_list(mut sh, slot) } else { sh.vars[slot].items = new_list() }
         sh.vars[slot].kind = .List
     }
     let next: i64 = if table { 0 } else { end_of(sh.vars[slot].items) }
-    for (spot, text) in ready {
+    for (spot, text, more) in ready {
         if spot is .Some(at) {
-            put_spot(mut sh, slot, at, text.clone(), false, fds)?
+            put_spot(mut sh, slot, at, text.clone(), more, fds)?
             if at is .At { n } { next = n.checked_add(1) ?? n }
             continue
         }
         put_spot(mut sh, slot, .At { n: next }, text.clone(), false, fds)?
         next = next.checked_add(1) ?? next
     }
-}
-
-@inline(never)
-priv fn declare(mut sh: Shell, code: Code, how: Builtin, flags: str, items: Vec<Named>, fds: Fds) needs { World } fails { Stop } {
-    let status: u8 = 0
-    for x in items {
-        let slot: u64 = 0
-        let texts: Vec<str> = []
-        match x {
-            .Set { set } => slot = set.slot
-            .Word { word } => {
-                texts = expand(mut sh, code, [word.clone()], fds)?
-                if texts.is_empty() { continue }
-            }
-        }
-        for i in 0..std.num.max(texts.len(), 1) {
-            let value: Option<str> = .None
-            if texts.len() > 0 {
-                let at = std.bytes.find_byte(texts[i], 0, texts[i].len(), '=')
-                let name = texts[i][0..at].clone()
-                if !is_whole_name(name) {
-                    complain(mut sh, fds, "`${texts[i]}` is no name")
-                    status = 1
-                    continue
-                }
-                slot = slot_now(mut sh, name)
-                if at < texts[i].len() { value = .Some(texts[i][at + 1..].clone()) }
-            }
-            if sh.vars[slot].fixed && (value is .Some(_) || x is .Set { .. }) {
-                complain(mut sh, fds, "${name_of(sh, slot)} is read-only")
-                status = 1
-                continue
-            }
-            // The value is read before the name means something new: local x=$x.
-            let ready: Option<str> = value
-            let plain = false
-            if x is .Set { set } && set.sub.is_empty() && !set.add && !(set.value is .Many { .. }) {
-                ready = .Some(match set.value {
-                    .Number { text, .. } => text.clone()
-                    .One { word } => expand_one(mut sh, code, word, fds)?
-                    _ => ""
-                })
-                plain = true
-            }
-            let local = how == .Local || (how == .Declare && sh.calls > 0 && !flags.contains("g"))
-            if local && !is_local(sh, slot) { make_local(mut sh, slot) }
-            if flags.contains("A") && sh.vars[slot].kind != .Table {
-                open_var(mut sh, slot, fds)?
-                sh.vars[slot].kind = .Table
-                sh.vars[slot].table = [Map.new()]
-            } else if flags.contains("a") && sh.vars[slot].kind != .List {
-                open_var(mut sh, slot, fds)?
-                make_list(mut sh, slot)
-            }
-            if ready is .Some(text) { put_text(mut sh, slot, text, fds)? } else if x is .Set { set } && !plain { assign_set(mut sh, code, set, fds)? }
-            if how == .Export || flags.contains("x") {
-                touch(mut sh, slot)
-                sh.vars[slot].exported = true
-                sh.env_old = true
-            }
-            if how == .Readonly || flags.contains("r") {
-                touch(mut sh, slot)
-                sh.vars[slot].fixed = true
-            }
-        }
-    }
-    sh.status = status
 }
 
 /// Whether this call of a function has its own variable of that name.
@@ -581,10 +1023,23 @@ priv fn is_local(sh: Shell, slot: u64) -> bool {
 
 // Loops go through here at every turn, and a call of its own costs them a tenth of their time.
 @inline(always)
-priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: Head, quick: Vec<Quick>, redirects: Vec<Redirect>, outer: Fds, tested: bool, staged: bool) needs { World } fails { Stop } {
+priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: Head, redirects: Vec<Redirect>, outer: Fds, looked_at: bool, staged: bool) needs { World } fails { Stop } {
+    let tested = looked_at
+    let odd = sh.odd
+    let last = odd && sh.final
+    if odd { sh.final = false }
+    let watched = odd && sh.traced
+    let shows = odd && (watched || sh.under)
+    if watched && (words.len() > 0 || sets.len() > 0) { before(mut sh, outer)? }
     if words.is_empty() && redirects.is_empty() {
+        if odd && sh.under { sh.last_word = "" }
         // The status is that of the last $( ), or 0.
         sh.ran = false
+        if watched {
+            for set in sets { trace_set(mut sh, code, set, outer)? }
+            if !sh.ran { sh.status = 0 }
+            return ()
+        }
         for set in sets { assign_set(mut sh, code, set, outer)? }
         if !sh.ran { sh.status = 0 }
         return ()
@@ -595,12 +1050,8 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
         builtin = b
         function = sh.vars[slot].function
         // `:` and `true` alone, as in `while :` and `|| true`.
-        if function == 0 && words.len() == 1 && redirects.is_empty() && sets.is_empty() && b is .Some(plain) && (plain == .Colon || plain == .True) {
+        if function == 0 && !shows && words.len() == 1 && redirects.is_empty() && sets.is_empty() && b is .Some(plain) && (plain == .Colon || plain == .True) {
             sh.status = 0
-            return ()
-        }
-        if function == 0 && quick.len() > 0 && redirects.is_empty() && sets.is_empty() && quick_answer(sh, quick[0]) is .Some(yes) {
-            sh.status = if yes { 0 } else { 1 }
             return ()
         }
     } else if head is .Eval { slot, line } {
@@ -616,38 +1067,200 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
     sh.looked = tested
     let argv = expand(mut sh, code, words, outer)?
     sh.looked = false
+    // The old $_ lasts as long as the command runs.
+    let word = if odd && sh.under && argv.len() > 0 { argv[argv.len() - 1].clone() } else { "" }
+    if watched { trace_words(mut sh, argv, outer) }
     if head is .Late && argv.len() > 0 {
         builtin = builtin_named(argv[0])
+        // As in bash, a `!` doesn't count for an `eval` out of a variable.
+        if sh.inverted && builtin is .Some(b) && b == .Eval { tested = false }
         if sh.names.index_of_str_opt(argv[0]) is .Some(slot) { function = sh.vars[slot].function }
     }
-    let .Some(o) = redirect(mut sh, code, redirects, outer, function == 0 && builtin is .Some(b) && (b == .Read || harmless(b)))? else {
-        sh.status = 1
+    if redirects.is_empty() && argv.len() > 0 && !shows && !last && !(argv.len() == 1 && function == 0 && builtin is .Some(b) && b == .Exec) {
+        return run_words(mut sh, code, sets, move argv, builtin, function, outer, tested, staged)?
+    }
+    // bash opens them in the copy of itself that becomes the program, so $((n++)) in there counts for nobody else.
+    let program = argv.len() > 0 && function == 0 && (builtin is .None || (builtin is .Some(b) && b == .Command && argv.len() > 1 && !argv[1].starts_with("-") && builtin_named(argv[1]) is .None))
+    let alone = (argv.is_empty() || program) && redirects.any({ r => r.name > 0 || (program && !staged && (alters(r.to) || (r.way == .Here && alters(code.heres[r.here])))) })
+    if alone {
+        if program && builtin is .Some(_) { let _ = try argv.remove(0) }
+        return run_named(mut sh, code, sets, argv, redirects, outer, tested)?
+    }
+    if argv.is_empty() {
+        for set in sets { assign_set(mut sh, code, set, outer)? }
+        if redirect(mut sh, code, redirects, outer, true)? is .Some(o) {
+            undo(mut sh, o)
+            // As in bash, with a new input the status of a $( ) is lost.
+            if !sh.ran || redirects.any({ r => (r.fd == 0 || r.name > 0) && (r.way == .Read || r.way == .ReadWrite || (r.way == .Same && r.to is .Text { text, .. } && text == "-")) }) { sh.status = 0 }
+        } else { sh.status = 1 }
         return ()
     }
-    let done = try run_words(mut sh, code, sets, move argv, builtin, function, o.fds, tested, staged)
-    if o.files.len() > 0 {
-        if o.files.contains(sh.ahead.fd) { settle(mut sh) }
-        close_all(o.files)
+    let opened = try redirect(mut sh, code, redirects, outer, function == 0 && builtin is .Some(b) && (b == .Read || harmless(b)))
+    // Then a variable that isn't set also ends only that process.
+    if program && opened is .Err(e) && fails_apart(mut sh, e) { opened = .Ok(.None) }
+    let .Some(o) = opened? else {
+        sh.status = 1
+        if function == 0 && has_flag(sh, 'o') && builtin is .Some(b) && is_special(b) { fail Stop.Exit { code: 1 } }
+        return ()
     }
+    if argv.len() == 1 && function == 0 && builtin is .Some(b) && b == .Exec {
+        let parted = try part(mut sh, outer)
+        if parted is .Err(_) { undo(mut sh, o) }
+        parted?
+        sh.status = stay(mut sh, outer, o)?
+        return ()
+    }
+    let aims = sh.aims
+    if function > 0 || builtin is .Some(_) {
+        sh.aims.around = if sh.outside { .None } else if aims.whole && sh.calls == 0 { aims.first } else { .Some(outer) }
+        sh.aims.inner = .Some(o.fds)
+    }
+    let done = try run_words(mut sh, code, sets, move argv, builtin, function, o.fds, tested, staged)
+    sh.aims = aims
+    if last && builtin is .Some(_) { done = end_with(mut sh, done, o.fds) }
+    if o.files.len() > 0 || o.undo.len() > 0 {
+        if o.files.contains(sh.ahead.fd) { settle(mut sh) }
+        undo_unless_aimed(mut sh, done, o)
+    }
+    if odd && sh.under { sh.last_word = word }
     done?
 }
+
+/// A value on its own, with the trace of it, which comes first.
+@inline(never)
+priv fn trace_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World } fails { Stop } {
+    if !has_flag(sh, 'x') { return assign_set(mut sh, code, set, fds)? }
+    let name = name_of(sh, set.slot)
+    let sign: str = if set.add { "+=" } else { "=" }
+    if set.value is .Many { items } {
+        trace(mut sh, "${name}${sign}${shown_items(sh, items, false)}", fds)
+        return assign_set(mut sh, code, set, fds)?
+    }
+    let value = if set.value is .One { word } { expand_one(mut sh, code, word, fds)? } else if set.value is .Number { text, .. } { text.clone() } else { "" }
+    let place = if set.sub.len() > 0 { "[${shown_key(sh, set.sub[0])}]" } else { "" }
+    trace(mut sh, "${name}${place}${sign}${if value == "" { "" } else { trace_quoted(value) }}", fds)
+    assign_set(mut sh, code, Set { slot: set.slot, sub: set.sub.clone(), add: set.add, value: .One { word: .Text { text: value, quoted: true, plain: true } } }, fds)?
+}
+
+/// What stands in a `[ ]`, without quotes.
+priv fn shown_key(sh: Shell, sub: Subscript) -> str { if sub.key is .Text { text, .. } { text.clone() } else { shown_word(sh, sub.key) } }
+
+/// A word of the script, more or less as it was written.
+priv fn shown_word(sh: Shell, w: Word) -> str {
+    match w {
+        .Text { text, quoted, .. } => if quoted { "\"${text}\"" } else { text.clone() }
+        .Var { slot, quoted } => if quoted { "\"$$${name_of(sh, slot)}\"" } else { "$$${name_of(sh, slot)}" }
+        .Parts { parts } => {
+            let out = ""
+            for x in parts { match x {
+                .Text { text, .. } => out.push(text)
+                .Var { slot, .. } => out.push("$$${name_of(sh, slot)}")
+                _ => out.push("...")
+            } }
+            out
+        }
+    }
+}
+
+/// {name}> file in front of a program, or of nothing: bash opens it in a copy of itself, so the name gets nothing here.
+@inline(never)
+priv fn run_named(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, redirects: Vec<Redirect>, outer: Fds, tested: bool) needs { World } fails { Stop } {
+    if argv.is_empty() { for set in sets { assign_set(mut sh, code, set, outer)? } }
+    let rest = enter_subshell(mut sh)
+    let open = sh.open.clone()
+    let naming = sh.naming
+    sh.naming = true
+    let done: Result<(), Stop> = try {
+        if redirect(mut sh, code, redirects, outer, false)? is .Some(o) {
+            sh.status = 0
+            sh.naming = naming
+            if argv.len() > 0 { run_words(mut sh, code, sets, move argv, .None, 0, o.fds, tested, false)? }
+            undo(mut sh, o)
+        } else { sh.status = 1 }
+    }
+    for h in sh.open { if h.fd >= 0 && !open.any({ x => x.fd == h.fd }) { let _ = Os.close(h.fd) } }
+    sh.open = open
+    sh.naming = naming
+    leave_subshell(mut sh, mut rest)
+    done?
+}
+
+/// `declare` and the like with values in front, which are gone behind it unless it says something about the same names.
+@inline(never)
+priv fn run_declare(mut sh: Shell, code: Code, how: Builtin, sets: [Set], items: Vec<Named>, fds: Fds) needs { World } fails { Stop } {
+    let mark = sh.locals.len()
+    for set in sets {
+        if !set.sub.is_empty() || set.value is .Many { .. } { continue }
+        let text = if set.value is .One { word } { expand_one(mut sh, code, word, fds)? } else if set.value is .Number { text, .. } { text.clone() } else { "" }
+        if set.add { text = "${read_slot(sh, set.slot) ?? ""}${text}" }
+        make_local(mut sh, set.slot)
+        sh.vars[set.slot].temp = true
+        sh.vars[set.slot].exported = true
+        put_text(mut sh, set.slot, text, fds)?
+    }
+    let special = has_flag(sh, 'o') && is_special(how)
+    if special { for i in mark..sh.locals.len() { sh.locals[i].stays = true } }
+    let own_from = sh.own_from
+    sh.own_from = mark
+    let done = try declare(mut sh, code, how, "", items, fds)
+    sh.own_from = own_from
+    // In a function they become its own.
+    let local = sh.calls > 0 && (how == .Local || how == .Declare)
+    let mine: Vec<Aside> = []
+    while sh.locals.len() > mark {
+        let at = sh.locals.len() - 1
+        let slot = sh.locals[at].slot
+        if local && slot != GONE && items.any({ x => names(sh, x, slot) }) {
+            sh.vars[slot].temp = false
+            if sh.locals.try_pop() is .Some(a) { mine.push(a) }
+        } else { end_locals(mut sh, at) }
+    }
+    while mine.try_pop() is .Some(a) { sh.locals.push(a) }
+    done?
+}
+
+/// Whether an argument of `declare` is about a variable.
+priv fn names(sh: Shell, x: Named, slot: u64) -> bool {
+    match x {
+        .Set { set } => set.slot == slot
+        .Word { word } => {
+            let text = literal(word) ?? ""
+            text[0..std.bytes.find_byte(text, 0, text.len(), '=')] == name_of(sh, slot)
+        }
+    }
+}
+
+/// The special builtins of POSIX.
+priv fn is_special(b: Builtin) -> bool { b == .Colon || b == .Break || b == .Continue || b == .Source || b == .Eval || b == .Exec || b == .Exit || b == .Export || b == .Readonly || b == .Return || b == .Set || b == .Shift || b == .Trap || b == .Unset || b == .Times }
 
 priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, builtin: Option<Builtin>, function: u64, fds: Fds, tested: bool, staged: bool) needs { World } fails { Stop } {
     let alone = sh.alone
     sh.alone = false
-    if argv.is_empty() {
-        for set in sets { assign_set(mut sh, code, set, fds)? }
-        if !sh.ran { sh.status = 0 }
-        return ()
+    if sets.len() > 0 && sets.any({ s => s.sub.len() > 0 }) {
+        let left: Vec<Set> = []
+        for s in sets { if s.sub.is_empty() { left.push(s.clone()) } else { complain(mut sh, fds, "`${name_of(sh, s.slot)}[ ]` can't stand in front of a command") } }
+        if has_flag(sh, 'o') { fail Stop.Line { far: true } }
+        return run_words(mut sh, code, left, move argv, builtin, function, fds, tested, staged)?
     }
     if function == 0 && builtin is .None {
-        let given: Vec<str> = []
-        for set in sets { if set.value is .One { word } { given.push("${name_of(sh, set.slot)}=${expand_one(mut sh, code, word, fds)?}") } else if set.value is .Number { text, .. } { given.push("${name_of(sh, set.slot)}=${text}") } }
+        let given: Vec<str> = if sets.len() > 1 { given_in_turn(mut sh, code, sets, fds)? } else { [] }
+        if sets.len() == 1 { for set in sets { if set.value is .One { word } { given.push("${name_of(sh, set.slot)}=${if set.add { read_slot(sh, set.slot) ?? "" } else { "" }}${expand_one(mut sh, code, word, fds)?}") } else if set.value is .Number { text, .. } { given.push("${name_of(sh, set.slot)}=${if set.add { read_slot(sh, set.slot) ?? "" } else { "" }}${text}") } } }
+        for i in 0..given.len() { if sets.len() == 1 && (sh.vars[sets[i].slot].kind == .Ref || (sets[i].add && sh.vars[sets[i].slot].marks != 0)) { given[i] = given_oddly(mut sh, code, sets[i], given[i], fds)? } }
+        if sh.traced { for g in given {
+            let at = std.bytes.find_byte(g, 0, g.len(), '=') + 1
+            trace(mut sh, "${g[0..at]}${if at == g.len() { "" } else { trace_quoted(g[at..].clone()) }}", fds)
+        } }
+        for set in sets { if sh.vars[set.slot].fixed {
+            report(mut sh, fds, "${name_of(sh, set.slot)} is read-only")?
+            if has_flag(sh, 'o') { fail Stop.Exit { code: 1 } }
+        } }
         settle(mut sh)
         if alone && fds.write == MEMORY && sh.spill < 0 { return collect(mut sh, argv, given, fds) }
         let pid = start(mut sh, argv, given, fds)
         if pid < 0 { sh.status = (0 - pid).to_u8() } else if staged { sh.started = pid } else {
-            sh.status = reap(pid)
+            sh.status = reap_front(mut sh, pid)
+            // Only a program that takes the place of the shell passes on what ended it.
+            if sh.struck != 0 && (sh.tail == 0 || sh.tail == 5) { sh.struck = 0 }
             if sh.loose > 0 { sweep(mut sh) }
         }
         return ()
@@ -657,18 +1270,64 @@ priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, b
     for set in sets {
         let text = if set.value is .One { word } { expand_one(mut sh, code, word, fds)? } else if set.value is .Number { text, .. } { text.clone() } else { "" }
         if sh.vars[set.slot].fixed {
-            complain(mut sh, fds, "${name_of(sh, set.slot)} is read-only")
+            report(mut sh, fds, "${name_of(sh, set.slot)} is read-only")?
+            if has_flag(sh, 'o') { fail Stop.Exit { code: 1 } }
             continue
         }
-        make_local(mut sh, set.slot)
-        sh.vars[set.slot].exported = true
-        put_text(mut sh, set.slot, text, fds)?
+        if sh.traced { trace(mut sh, "${name_of(sh, set.slot)}=${if text == "" { "" } else { trace_quoted(text) }}", fds) }
+        let slot = real(mut sh, set.slot)
+        if set.add { text = if sh.vars[slot].marks != 0 { shaped_more(mut sh, slot, read_slot(sh, slot) ?? "", text, fds)? } else { "${read_slot(sh, slot) ?? ""}${text}" } }
+        if sh.locals.len() == mark || !sh.locals[mark..].any({ a => a.slot == slot }) { make_local(mut sh, slot) }
+        sh.vars[slot].temp = true
+        sh.vars[slot].exported = true
+        put_text(mut sh, slot, text, fds)?
     }
     let given = sh.locals.len()
-    let done: Result<(), Stop> = if function > 0 { try call(mut sh, function - 1, move argv, fds, tested) } else { try run_builtin(mut sh, code, builtin ?? .Colon, argv, fds, tested) }
+    // POSIX: what stands in front of these commands stays.
+    if given > mark && function == 0 && has_flag(sh, 'o') && builtin is .Some(b) && is_special(b) { for i in mark..given { sh.locals[i].stays = true } }
+    let own_from = sh.own_from
+    if given > mark && function == 0 { sh.own_from = mark }
+    let done: Result<(), Stop> = if function > 0 { try call(mut sh, function - 1, move argv, mark, fds, tested) } else { try run_builtin(mut sh, code, builtin ?? .Colon, argv, fds, tested) }
+    sh.own_from = own_from
     // What `eval` and `source` made local belongs to the function around them.
     if given > mark { if sh.locals.len() > given { end_some(mut sh, mark, given) } else { end_locals(mut sh, mark) } }
+    if done is .Err(.Denied) && function == 0 {
+        if has_flag(sh, 'o') && builtin is .Some(b) && is_special(b) { fail Stop.Exit { code: 1 } }
+        return failed(mut sh)
+    }
     done?
+    if function == 0 { end_faulty(mut sh, builtin ?? .True, tested)? }
+}
+
+/// Several values in front of a program. As in bash, each one sees those before it, and of two for one name the last counts.
+@inline(never)
+priv fn given_in_turn(mut sh: Shell, code: Code, sets: [Set], fds: Fds) -> Vec<str> needs { World } fails { Stop } {
+    let given: Vec<str> = []
+    let mark = sh.locals.len()
+    let done: Result<(), Stop> = try { for set in sets {
+        let text = given_oddly(mut sh, code, set, "", fds)?
+        let slot = real(mut sh, set.slot)
+        if sh.vars[slot].kind == .Ref { continue }
+        let name = "${name_of(sh, slot)}="
+        given.retain { g => !g.starts_with(name) }
+        given.push("${name}${text}")
+        if sh.vars[slot].fixed { continue }
+        if !sh.locals[mark..].any({ a => a.slot == slot }) { make_local(mut sh, slot) }
+        put_text(mut sh, slot, text, fds)?
+    } }
+    end_locals(mut sh, mark)
+    done?
+    given
+}
+
+/// A value in front of a program for a reference, or one that is added to a number.
+@inline(never)
+priv fn given_oddly(mut sh: Shell, code: Code, set: Set, text: str, fds: Fds) -> str needs { World } fails { Stop } {
+    let slot = real(mut sh, set.slot)
+    let value = if set.value is .One { word } { expand_one(mut sh, code, word, fds)? } else if set.value is .Number { text, .. } { text.clone() } else { "" }
+    if sh.vars[slot].kind == .Ref { return text.clone() }
+    if set.add { value = if sh.vars[slot].marks != 0 { shaped_more(mut sh, slot, read_slot(sh, slot) ?? "", value, fds)? } else { "${read_slot(sh, slot) ?? ""}${value}" } }
+    if text == "" { value } else { "${name_of(sh, slot)}=${value}" }
 }
 
 /// Runs a program and takes what it writes from a pipe, up to the point where nobody has it open any more.
@@ -690,37 +1349,119 @@ priv fn collect(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) need
         if n.to_u64() == most && most < 65_536 { most *= 4 }
     }
     let _ = Os.close(ends.read)
-    sh.status = if pid < 0 { (0 - pid).to_u8() } else { reap(pid) }
+    sh.status = if pid < 0 { (0 - pid).to_u8() } else { reap_front(mut sh, pid) }
+    if sh.struck != 0 && (sh.tail == 0 || sh.tail == 5) { sh.struck = 0 }
 }
 
-priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, fds: Fds, tested: bool) needs { World } fails { Stop } {
+/// The shell or a subshell ends in the middle of a function or of `source`. Its EXIT trap still sees what is there.
+@inline(never)
+priv fn end_here(mut sh: Shell, code: u8, fds: Fds) -> Stop needs { World } {
+    if !sh.traps.any({ t => t.signal == 0 && t.action != "" }) { return .Exit { code } }
+    sh.status = code
+    run_exit_trap(mut sh, fds)
+    .Exit { code: sh.status }
+}
+
+/// `mark`: where the variables in front of the call start among `locals`.
+priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, mark: u64, fds: Fds, tested: bool) needs { World } fails { Stop } {
+    if sh.functions[function].braces != has_flag(sh, 'B') {
+        // Lists in braces count when it runs.
+        sh.functions[function].ready.clear()
+        sh.functions[function].braces = !sh.functions[function].braces
+    }
     let ready: Box<Ready> = if sh.functions[function].ready.try_pop() is .Some(x) { x } else { build(mut sh, function) catch { Syntax { why, .. } => {
         complain(mut sh, fds, why)
         fail Stop.Exit { code: 2 }
     } } }
     argv[0] = sh.args[0].clone()
     let args = std.mem.replace(mut sh.args, move argv)
+    if sh.traps.len() > 0 {
+        // `set -E` and `set -T` take these traps along, but only as they are now.
+        let errors = has_flag(sh, 'E')
+        let calls = has_flag(sh, 'T')
+        let depth = sh.calls
+        for t in mut sh.traps { if t.signal >= ON_ERR && t.home == depth && (if t.signal == ON_ERR { errors } else { calls }) { t.home = depth + 1 } }
+    }
+    let args_mark = sh.args_mark
+    sh.args_mark = std.u64.MAX
     let loops = sh.loops
     let frame = sh.frame
     let nest = sh.nest
-    sh.frame = sh.locals.len()
+    let line = sh.at_line
+    sh.inverted = false
+    let tail = sh.tail
+    sh.tail = if tail == 2 { 5 } else { 0 }
+    let outside = sh.outside
+    if outside {
+        sh.outside = false
+        sh.apart += 1
+    }
+    sh.frame = mark
     sh.loops = 0
     sh.calls += 1
-    if sh.tracks { enter_file(mut sh, sh.functions[function].file) }
-    let done = try run_command(mut sh, ready.view().code, ready.view().body, fds, tested, false)
+    // Whoever changes the others puts them back.
+    let aim_text = sh.aims.text
+    let aim_behind = sh.aims.behind
+    sh.aims.text = .None
+    sh.aims.behind = .None
+    sh.running.push(Running { function: function + 1, file: sh.functions[function].file, from: current_file(sh), line })
+    if sh.tells { tell(mut sh) }
+    // With `set -T` the trap for DEBUG sees the call from inside as well.
+    let entered: Result<(), Stop> = .Ok(())
+    if sh.traced && has_flag(sh, 'T') {
+        sh.at_line = sh.functions[function].line
+        entered = try before(mut sh, fds)
+    }
+    let done = if entered is .Ok(_) { try run_command(mut sh, ready.view().code, ready.view().body, fds, tested, false) } else { entered }
+    if sh.careful && !tested && sh.status != 0 && done is .Ok(_) && ready.view().body.body is .Group { apart: true, .. } && !sh.shielded { aim_at(mut sh, .None, fds) }
     sh.functions[function].ready.push(move ready)
+    if sh.traps.len() > 0 {
+        if done is .Ok(_) || done is .Err(.Return { .. }) {
+            let hook = try run_hook(mut sh, ON_RETURN, fds)
+            if hook is .Err(_) { done = hook }
+        }
+        if done is .Err(.Exit { code }) && (!sh.broken || (sh.careful && !sh.fell)) && sh.doomed == 0 && (!sh.fell || sh.texts == 0) {
+            // After a failure under -e the trap sees no locals any more, except in a ( ).
+            if sh.fell && (sh.level == sh.base || sh.gathers > 0) {
+                end_locals(mut sh, sh.floor)
+                sh.frame = sh.locals.len()
+            }
+            done = .Err(end_here(mut sh, code, fds))
+        }
+        // What it set for itself is now its caller's.
+        for t in mut sh.traps { if t.home >= sh.calls { t.home = sh.calls - 1 } }
+    }
     end_locals(mut sh, sh.frame)
     sh.calls -= 1
-    if sh.tracks { leave_file(mut sh) }
+    sh.aims.text = aim_text
+    sh.aims.behind = aim_behind
+    let _ = sh.running.try_pop()
+    if sh.tells { tell(mut sh) }
+    sh.at_line = line
+    sh.tail = tail
+    if outside {
+        sh.outside = true
+        sh.apart -= 1
+    }
     sh.nest = nest
     sh.loops = loops
     sh.frame = frame
+    // BASH_ARGV0 may have changed it.
+    std.mem.swap(mut args[0], mut sh.args[0])
     sh.args = move args
+    sh.args_mark = args_mark
     sh.replaced = false
     match done {
         .Err(.Return { code }) => sh.status = code
         _ => done?
     }
+}
+
+/// Whether a builtin in front of a | may have to wait for what stands behind it: it opens a file, which could be a named pipe,
+/// or runs other commands first.
+priv fn waits(c: Command) -> bool {
+    let .Simple { sets, words, .. } = c.body else { return true }
+    c.redirects.any({ r => !(r.way == .Same || (r.to is .Text { text, .. } && text == "/dev/null")) }) || words.any({ w => runs_more(w) }) || sets.any({ s => s.value is .One { word } && runs_more(word) })
 }
 
 /// How a stage in front of a | runs.
@@ -732,7 +1473,7 @@ priv fn stage_of(sh: Shell, c: Command) -> Stage {
     if sh.vars[slot].function > 0 { return .Copy }
     match builtin {
         .None => .Program
-        .Some(b) => if b == .Echo || b == .Printf || b == .Pwd || b == .True || b == .Colon || b == .False || b == .Test || b == .Bracket { .Telling } else { .Copy }
+        .Some(b) => if b == .Echo || b == .Printf || b == .Pwd || b == .True || b == .Colon || b == .False || b == .Test || b == .Bracket || b == .Jobs { if waits(c) { .Copy } else { .Telling } } else { .Copy }
     }
 }
 
@@ -742,8 +1483,15 @@ priv fn open_pipe(mut ends: std.sys.PipePair) -> bool needs { Os, std.sys.ProcSy
     made is .Some(_)
 }
 
-/// What fits into a pipe everywhere without a reader.
-const PIPE_ROOM: u64 = 4096
+/// What fits into a pipe without a reader.
+priv fn pipe_room(fd: i32) -> u64 needs { Os } {
+    // F_GETPIPE_SZ
+    let n = if std.os.linux() { Os.fcntl(fd, 1032) } else { 0 }
+    std.num.max(n, 4096).to_u64()
+}
+
+/// Whether `eval` or `source` is all of a part of a pipe. In bash -e counts in there, even if something looks at the pipe.
+priv fn runs_text(c: Command) -> bool { if c.body is .Simple { head, .. } { head is .Eval { .. } || head is .Known { builtin: .Some(.Source), .. } } else { false } }
 
 @inline(never)
 priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, tested: bool) needs { World } fails { Stop } {
@@ -755,46 +1503,76 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
     let codes: Vec<u8> = []
     // A part that never ran makes the whole pipe fail.
     let broken = false
+    // What the last part says about it only counts from the next pipe on.
+    let strict = sh.pipefail
     let input = fds.read
+    let inner = false
+    // Each part still sees the status from before.
+    let status = sh.status
     for i in 0..stages.len() {
         let last = i + 1 == stages.len()
-        let stage: Stage = if last { .Program } else { stage_of(sh, stages[i]) }
+        sh.status = status
+        if sh.traced && (stages[i].body is .Simple { .. } || stages[i].body is .Declare { .. }) {
+            sh.command = stages[i].text.clone()
+            before(mut sh, fds)?
+        }
+        let copied = (sh.copies && (sh.pids || changes_in(sh, stages[i]))) || (sh.guarded && !(stage_of(sh, stages[i]) is .Program) && lasts_in(sh, stages[i]))
+        let here = last && sh.last_here && !has_flag(sh, 'm')
+        let stage: Stage = if last { if copied && !here { .Copy } else { .Program } } else if copied { .Copy } else { stage_of(sh, stages[i]) }
         let ends = std.sys.PipePair { read: -1, write: -1 }
         if stage is .Telling {
             let memory = std.mem.replace(mut sh.memory, std.bytes.Bytes.new())
             let spill = sh.spill
             sh.spill = -1
-            codes.push(run_stage(mut sh, code, stages[i], Fds { read: input, write: MEMORY, errors: fds.errors }, tested))
-            pids.push(0)
+            sh.gathers += 1
+            let code_now = run_stage(mut sh, code, stages[i], Fds { read: input, write: MEMORY, errors: fds.errors }, tested)
+            sh.gathers -= 1
             let out = std.mem.replace(mut sh.memory, memory)
             let file = sh.spill
             sh.spill = spill
             if input != fds.read { let _ = Os.close(input) }
-            if file < 0 && out.len() > PIPE_ROOM {
-                file = scratch()
-                let _ = put(file, out)
-            }
             if file >= 0 {
-                let _ = Os.lseek(file, 0, 0)
-                input = file
-                continue
+                out = read_back(file)
+                let _ = Os.close(file)
             }
             if !open_pipe(mut ends) { return no_pipe(mut sh, fds) }
-            let _ = put(ends.write, out)
+            let pid: i32 = 0
+            if out.len() <= pipe_room(ends.write) { let _ = put(ends.write, out) } else {
+                // More than a pipe holds needs somebody who goes on writing, and who notices if the reader leaves.
+                pid = fork_shell(mut sh)
+                if pid == 0 {
+                    let _ = Os.close(ends.read)
+                    unguard(mut sh)
+                    std.sys.ProcSys._exit(if put(ends.write, out) { code_now.to_i32() } else { 1 })
+                }
+                if pid < 0 {
+                    complain(mut sh, fds, "cannot start another process")
+                    broken = true
+                }
+            }
+            pids.push(std.num.max(pid, 0))
+            codes.push(code_now)
             let _ = Os.close(ends.write)
             input = ends.read
             continue
         }
         if !last && !open_pipe(mut ends) { return no_pipe(mut sh, fds) }
-        let write = if last { fds.write } else { ends.write }
+        let write = if !last { ends.write } else if stage is .Copy { solid(mut sh, fds.write) } else { fds.write }
         if stage is .Copy {
             let pid = fork_shell(mut sh)
             if pid == 0 {
-                let _ = Os.close(ends.read)
+                if !last { let _ = Os.close(ends.read) }
                 become_child(mut sh)
+                drop_coprocs(mut sh)
+                if counts_less(stages[i]) { sh.apart -= 1 }
+                sh.outside = stages[i].body is .Simple { .. }
                 // The shell it comes from closes this pipe without reading from it.
                 if input != fds.read { sh.own = input }
-                let done = try run_command(mut sh, code, stages[i], Fds { read: input, write, errors: fds.errors }, tested, false)
+                sh.final = true
+                sh.odd = true
+                if i > 0 { sh.piped_in = true }
+                let done = try run_command(mut sh, code, stages[i], Fds { read: input, write, errors: fds.errors }, tested && !runs_text(stages[i]), false)
+                forget_exit(mut sh, stages[i])
                 end_child(mut sh, code, done, Fds { read: input, write, errors: fds.errors })
             }
             if pid < 0 {
@@ -803,29 +1581,66 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
             }
             pids.push(pid)
             codes.push(if pid < 0 { 1 } else { 0 })
+        } else if here {
+            // shopt -s lastpipe: the last part runs in the shell itself.
+            let own = sh.own
+            let forks = sh.forks
+            sh.own = input
+            let done = try run_command(mut sh, code, stages[i], Fds { read: input, write, errors: fds.errors }, tested, false)
+            settle(mut sh)
+            sh.own = if sh.forks == forks { own } else { -1 }
+            if input != fds.read { let _ = Os.close(input) }
+            if done is .Err(_) {
+                for pid in pids { if pid > 0 { let _ = reap(mut sh, pid) } }
+                done?
+            }
+            codes.push(sh.status)
+            pids.push(0)
+            if sh.traps.len() > 0 && ends_shell(stages[i].body) {
+                note_stages(mut sh, stages)
+                if !(stages[i].body is .Group { .. }) { sh.command = stages[i].text.clone() }
+            }
+            inner = true
+            break
         } else {
             sh.started = 0
             let own = sh.own
             let forks = sh.forks
             if last { sh.own = input }
-            codes.push(run_stage(mut sh, code, stages[i], Fds { read: input, write, errors: fds.errors }, tested))
+            let piped_in = sh.piped_in
+            if i > 0 { sh.piped_in = true }
+            if sh.coprocs.len() > 0 { for h in mut sh.open { h.apart += 1000 } }
+            codes.push(run_stage(mut sh, code, stages[i], Fds { read: input, write, errors: fds.errors }, tested && !runs_text(stages[i])))
+            if sh.coprocs.len() > 0 { for h in mut sh.open { h.apart -= 1000 } }
             if last { sh.own = if sh.forks == forks { own } else { -1 } }
             pids.push(sh.started)
             sh.started = 0
+            sh.piped_in = piped_in
         }
         if input != fds.read { let _ = Os.close(input) }
         if !last { let _ = Os.close(ends.write) }
         input = ends.read
     }
+    if sh.spells && !inner {
+        note_stages(mut sh, stages)
+    }
     let failed: u8 = 0
     for i in 0..pids.len() {
-        if pids[i] > 0 { codes[i] = reap(pids[i]) }
+        if pids[i] > 0 { codes[i] = reap_front(mut sh, pids[i]) }
         if codes[i] != 0 { failed = codes[i] }
     }
-    sh.status = if sh.pipefail || broken { failed } else { codes[codes.len() - 1] }
+    sh.status = if strict || broken { failed } else { codes[codes.len() - 1] }
+    // What ended a part of it didn't end the shell.
+    sh.struck = 0
     if sh.pipes { return put_list(mut sh, sh.pipe_slot, ["${c}" for c in codes], fds)? }
     sh.multi = true
     sh.codes = move codes
+}
+
+/// What traps take for the last command after a pipeline. A ( ) only counts for a trap for ERR.
+priv fn note_stages(mut sh: Shell, stages: Vec<Command>) {
+    let errors = heeds(sh)
+    for i in 0..stages.len() { if stages[i].body is .Simple { .. } || (errors && stages[i].body is .Group { apart: true, .. }) { sh.command = stages[i].text.clone() } }
 }
 
 priv fn no_pipe(mut sh: Shell, fds: Fds) needs { World } {
@@ -833,20 +1648,37 @@ priv fn no_pipe(mut sh: Shell, fds: Fds) needs { World } {
     sh.status = 1
 }
 
+/// Whether BASH_SUBSHELL is one less in a copy of the shell for this command: the words of a plain one count for the shell
+/// around it, and ( ) counts itself.
+priv fn counts_less(c: Command) -> bool { c.body is .Simple { .. } || c.body is .Group { apart: true, .. } }
+
 /// Runs one part of a pipe in this process, as if it were a copy.
 @inline(never)
 priv fn run_stage(mut sh: Shell, code: Code, c: Command, fds: Fds, tested: bool) -> u8 needs { World } {
     let rest = enter_subshell(mut sh)
+    let less = counts_less(c)
+    if less { sh.apart -= 1 }
+    sh.outside = c.body is .Simple { .. }
+    sh.final = true
+    sh.odd = true
     let done = try run_command(mut sh, code, c, fds, tested, true)
+    sh.final = false
+    sh.outside = false
+    forget_exit(mut sh, c)
+    if less { sh.apart += 1 }
     let status = finish(mut sh, code, done, fds)
     settle(mut sh)
-    leave_subshell(mut sh, move rest)
+    leave_subshell(mut sh, mut rest)
     status
 }
 
 /// `command &`
 @inline(never)
 priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, tested: bool) needs { World } fails { Stop } {
+    if sh.traced && stages.len() == 1 && stages[0].body is .Simple { .. } {
+        sh.command = stages[0].text.clone()
+        before(mut sh, outer)?
+    }
     settle(mut sh)
     if stages.len() == 1 && outer.write != MEMORY && outer.errors != MEMORY && !sh.guarded && runs_behind(sh, stages[0]) { return start_behind(mut sh, code, stages[0], outer)? }
     let captured = outer.write == MEMORY
@@ -854,12 +1686,17 @@ priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, 
     // A `$( )` ends when nobody can write to it any more.
     let holds = captured && !(stages.len() == 1 && writes_elsewhere(stages[0].redirects))
     if holds && sh.alive.read < 0 { let _ = open_pipe(mut sh.alive) }
+    let grouped = has_flag(sh, 'm')
     let pid = fork_shell(mut sh)
+    if grouped && pid >= 0 { let _ = Os.setpgid(pid, pid) }
     if pid == 0 {
         if !holds && sh.alive.write >= 0 { let _ = Os.close(sh.alive.write) }
         become_child(mut sh)
-        for s: i32 in 2..4 { let _ = std.sys.ProcSys.signal(s, 1) }
-        if fds.read == 0 { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
+        drop_coprocs(mut sh)
+        turn(mut sh, 'm', false)
+        if !grouped { deafen(mut sh, stages.len() == 1 && stages[0].body is .Simple { .. }) }
+        // Only a single command loses its input, not a pipeline.
+        if stages.len() == 1 && !sh.fed && !sh.piped_in && !grouped { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
         // This process is the subshell of a ( ) already. One more inside of it would keep its traps from running.
         if stages.len() == 1 { if stages[0].body is .Group { apart: true, body } {
             let opened = try redirect(mut sh, code, stages[0].redirects, fds, false)
@@ -872,10 +1709,25 @@ priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, 
                 .Err(e) => end_child(mut sh, code, .Err(e), fds)
             }
         } }
+        if stages.len() == 1 {
+            sh.final = true
+            sh.odd = true
+        }
         let done: Result<(), Stop> = if stages.len() == 1 { try run_command(mut sh, code, stages[0], fds, tested, false) } else { try run_pipe(mut sh, code, stages, fds, tested) }
+        if stages.len() == 1 { forget_exit(mut sh, stages[0]) }
         end_child(mut sh, code, done, fds)
     }
     add_job(mut sh, pid, fds)
+    if sh.spells { note_job(mut sh, pid, stages) }
+}
+
+/// Keeps the text of a job for `jobs`.
+@inline(never)
+priv fn note_job(mut sh: Shell, pid: i32, stages: Vec<Command>) { sh.job_texts.push((pid, std.text.join([c.text.clone() for c in stages], " | "))) }
+
+priv fn job_text(sh: Shell, i: u64) -> str {
+    for (pid, text) in sh.job_texts { if pid == sh.jobs[i].pid { return text.clone() } }
+    ""
 }
 
 /// Whether a command with & is a program and nothing in its words takes time or changes anything, so that the shell can
@@ -883,7 +1735,7 @@ priv fn run_behind(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, 
 priv fn runs_behind(sh: Shell, c: Command) -> bool {
     if !(stage_of(sh, c) is .Program) || !c.redirects.is_empty() { return false }
     let .Simple { sets, words, .. } = c.body else { return false }
-    if !sets.is_empty() { return false }
+    if !sets.is_empty() || sh.spells || sh.traced || has_flag(sh, 'm') { return false }
     for w in words { match w {
         .Text { .. } => ()
         .Var { slot, .. } => if sh.strict && sh.vars[slot].kind != .Text && sh.vars[slot].kind != .Number { return false }
@@ -897,7 +1749,7 @@ priv fn start_behind(mut sh: Shell, code: Code, c: Command, outer: Fds) needs { 
     let .Simple { words, .. } = c.body else { return () }
     let argv = expand(mut sh, code, words, outer)?
     let fds = outer
-    if fds.read == 0 { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
+    if !sh.fed && !sh.piped_in { fds.read = try { std.os.Libc.open("/dev/null", std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { .. } => 0 } }
     // It ignores INT and QUIT. The shell doesn't, so meanwhile these two wait. `guarded` and `mask` give the program the
     // set of signals from before.
     let held = std.sys.SigSet { words: [0; 16] }
@@ -931,7 +1783,9 @@ priv fn add_job(mut sh: Shell, pid: i32, fds: Fds) needs { Os } {
         sh.status = 1
         return
     }
-    sh.jobs.push(Job { pid, code: -1, sub: false, seen: false, kept: false })
+    let number: u64 = 1
+    for j in sh.jobs { if !j.sub && !j.gone && j.number >= number { number = j.number + 1 } }
+    sh.jobs.push(Job { pid, code: -1, sub: false, seen: false, kept: false, number })
     sh.last = pid
 }
 

@@ -2,9 +2,9 @@
 namespace gsh
 
 @derive(Copy, Eq)
-pub enum Builtin { Colon, True, False, Echo, Printf, Pwd, Cd, Exit, Export, Local, Readonly, Declare, Unset, Set, Read, Break, Continue, Return, Shift, Exec, Test, Bracket, Wait, Kill, Trap, Getopts, Command, Eval, Source, Refused }
+pub enum Builtin { Colon, True, False, Echo, Printf, Pwd, Cd, Exit, Export, Local, Readonly, Declare, Unset, Set, Read, Break, Continue, Return, Shift, Exec, Test, Bracket, Wait, Kill, Trap, Getopts, Command, Eval, Source, Builtin, Type, Hash, Shopt, Umask, Ulimit, Let, Mapfile, Caller, Folders, Jobs, JobControl, Times, Alias, Compgen, Refused }
 
-const REFUSED: [str; 35] = ["alias", "unalias", "let", "shopt", "mapfile", "readarray", "jobs", "fg", "bg", "disown", "suspend", "type", "hash", "umask", "ulimit", "builtin", "enable", "pushd", "popd", "dirs", "times", "caller", "bind", "compgen", "complete", "compopt", "history", "fc", "logout", "help", "newgrp", "login", "coproc", "select", "time"]
+const REFUSED: [str; 9] = ["suspend", "enable", "bind", "complete", "compopt", "history", "fc", "logout", "help"]
 
 priv fn builtin_named(name: str) -> Option<Builtin> {
     match name {
@@ -39,119 +39,105 @@ priv fn builtin_named(name: str) -> Option<Builtin> {
         "eval" => .Some(.Eval)
         "source" => .Some(.Source)
         "." => .Some(.Source)
+        "builtin" => .Some(.Builtin)
+        "type" => .Some(.Type)
+        "hash" => .Some(.Hash)
+        "shopt" => .Some(.Shopt)
+        "umask" => .Some(.Umask)
+        "ulimit" => .Some(.Ulimit)
+        "let" => .Some(.Let)
+        "mapfile" => .Some(.Mapfile)
+        "readarray" => .Some(.Mapfile)
+        "caller" => .Some(.Caller)
+        "pushd" => .Some(.Folders)
+        "popd" => .Some(.Folders)
+        "dirs" => .Some(.Folders)
+        "jobs" => .Some(.Jobs)
+        "fg" => .Some(.JobControl)
+        "bg" => .Some(.JobControl)
+        "disown" => .Some(.JobControl)
+        "times" => .Some(.Times)
+        "alias" => .Some(.Alias)
+        "unalias" => .Some(.Alias)
+        "compgen" => .Some(.Compgen)
         _ => if known(REFUSED, name) { .Some(.Refused) } else { .None }
     }
 }
 
-/// What is wrong with a builtin's arguments that this shell doesn't know, or nothing.
+priv fn is_builtin(name: str) -> bool { builtin_named(name) is .Some(_) }
+
+/// What a builtin's arguments ask for that this shell doesn't know, or nothing. What bash complains about as well only counts
+/// when it runs.
 priv fn misused(b: Builtin, a: [str]) -> Option<str> {
-    let first: str = if a.len() > 1 { a[1].clone() } else { "" }
-    let flag = first.starts_with("-") && first != "-" && first != "--"
     match b {
         .Refused => .Some("`${a[0]}` isn't supported")
-        .Pwd => if a.len() > 1 { .Some("pwd takes no arguments") } else { .None }
-        .Cd => if flag { .Some("cd ${first} isn't supported") } else { .None }
-        .Exec => if a.len() < 2 || flag { .Some("exec needs a command") } else { .None }
-        .Command => if a.len() < 2 || (flag && first != "-v") { .Some("command knows -v and a command") } else { .None }
-        .Wait => wait_words(a).wrong
-        .Unset => if flag && first != "-f" && first != "-v" { .Some("unset ${first} isn't supported") } else { .None }
-        .Kill => {
-            if a.len() < 2 || first == "-l" || first == "-L" { return .Some("kill needs the number of a process") }
-            for x in a { if x.starts_with("%") { return .Some("kill ${x}: jobs aren't supported") } }
+        .Compgen => {
+            let g = given_options(a, COMPGEN, "AFCGoPSWX")
+            for c in ["F", "C", "G", "o", "j", "s"] { if g.has(c) { return .Some("compgen -${c} isn't supported") } }
+            for i in 0..g.letters.len() { if g.letters[i..i + 1] == "A" && known(UNLISTED, g.values[i]) { return .Some("compgen -A ${g.values[i]} isn't supported") } }
             .None
         }
-        .Set => if a.len() < 2 { .Some("set without arguments isn't supported") } else { set_flags(a).1 }
-        .Read => {
-            let i: u64 = 1
-            while i < a.len() && a[i].starts_with("-") && a[i].len() > 1 {
-                if a[i] != "-r" && a[i] != "-a" && a[i] != "-ra" && a[i] != "--" { return .Some("read ${a[i]} isn't supported") }
-                i += 1
+        .Set => if a.len() > 1 && a[1] == "--" { .None } else { set_words(a).unknown }
+        .Shopt => {
+            let (letters, from) = shopt_words(a)
+            if !letters.contains("s") { return .None }
+            if letters.contains("o") {
+                for x in a[from..a.len()] { if long_letter(x) is .Some(c) && (c == 'k' || c == 't' || c == 'v' || c == 2) { return .Some("shopt -so ${x} isn't supported") } }
+                return .None
             }
-            for x in a[i..a.len()] { if !is_whole_name(x) { return .Some("read: `${x}` is no name") } }
+            for x in a[from..a.len()] { if known(UNKNOWN, x) { return .Some("shopt -s ${x} isn't supported") } }
             .None
         }
         .Trap => {
-            if a.len() < 3 || (flag && first != "-") { return .Some("trap needs an action and a signal") }
-            let from: u64 = if first == "--" { 3 } else { 2 }
-            for x in a[from..a.len()] {
-                let .Some(n) = signal_named(x) else { return .Some("trap: the signal ${x} isn't supported") }
-                if n == 9 { return .Some("trap: KILL can't be held") }
-            }
+            for x in a[1..a.len()] { if x.starts_with("SIGRT") || x.starts_with("RTM") { return .Some("trap: the signal ${x} isn't supported") } }
             .None
-        }
-        .Printf => {
-            if a.len() < 2 { return .Some("printf needs a format") }
-            if flag && first != "-v" { return .Some("printf ${first} isn't supported") }
-            let k: u64 = if first == "-v" { 3 } else if first == "--" { 2 } else { 1 }
-            if k >= a.len() { return .Some("printf needs a format") }
-            bad_format(a[k])
         }
         _ => .None
     }
 }
 
-/// Refuses while the script is read what can be seen by then. Words that aren't plain text are looked at when they run.
-priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, line: u64) fails { Syntax } {
+/// Refuses while the script is read what can be seen by then, and notes what the shell has to be ready for. Words that aren't
+/// plain text are looked at when they run.
+priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, redirects: Vec<Redirect>, line: u64) fails { Syntax } {
     if b == .Refused {
         p.refused.push((literal(words[0]) ?? "", line))
         return ()
     }
     if harmless(b) { return () }
     let argv: Vec<str> = []
-    let all = true
     for w in words {
-        let text: Option<str> = if w is .Text { text, plain: true, .. } { .Some(text.clone()) } else { .None }
-        if text is .None { all = false }
         // A word that isn't known yet passes for a harmless one.
-        argv.push(text ?? (if b == .Trap && argv.len() >= 2 { "EXIT" } else { "x" }))
+        argv.push(if w is .Text { text, plain: true, .. } { text.clone() } else { "x" })
     }
-    if b == .Command {
+    let inside = p.within + p.apart > 0 || p.late
+    if b == .Command || b == .Builtin {
         // What it runs is looked at like any other command. But it passes by functions, so none can stand in for a builtin
         // that this shell doesn't know.
-        let k: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
+        let k: u64 = 1
+        while k < argv.len() && (argv[k] == "--" || argv[k] == "-p") { k += 1 }
         if k < argv.len() && words[k] is .Text { plain: true, .. } && builtin_named(argv[k]) is .Some(inner) {
             if inner == .Refused { fail Syntax { line, why: "`${argv[k]}` isn't supported" } }
-            vet(mut p, inner, words[k..].to_vec(), line)?
+            vet(mut p, inner, words[k..].to_vec(), redirects, line)?
         }
     }
-    if misused(b, argv) is .Some(why) {
-        let hidden = !all && (b == .Exec || b == .Kill || b == .Printf || b == .Set)
-        if !hidden { fail Syntax { line, why } }
+    if misused(b, argv) is .Some(why) { fail Syntax { line, why } }
+    if b == .Exec && redirects.len() > 0 && (words.len() == 1 || !(words[1] is .Text { .. })) {
+        p.asks.execs = true
+        if inside { p.asks.copies = true }
     }
+    if b == .Trap && inside && argv.len() > 1 {
+        // A signal goes to a process, so a subshell that waits for some has to be one.
+        for x in argv[1..] { if signal_named(x) is .Some(n) && n > 0 && n < ON_ERR { p.asks.copies = true } }
+    }
+    if (b == .Umask || b == .Ulimit || b == .Kill || b == .Folders || b == .Hash) && inside { p.asks.copies = true }
+    if b == .Jobs || b == .JobControl { p.asks.spells = true }
+    if b == .Set { for x in argv { if x == "xtrace" || (x.starts_with("-") && x.contains("x")) { p.asks.spells = true } } }
     if b == .Trap && argv.len() > 2 && argv[1] != "-" && words[1] is .Text { plain: true, .. } {
         let at: u64 = if argv[1] == "--" { 2 } else { 1 }
-        let read = try parse_late(argv[at], mut p.names)
-        if read is .Err(e) { fail Syntax { line, why: "trap: ${e.why}" } }
+        let read = try check_text(mut p, argv[at])
+        // What bash finds wrong it only says when the trap runs.
+        if read is .Err(e) && !e.wrong { fail Syntax { line, why: "trap: ${e.why}" } }
     }
-}
-
-/// What `set` turns on or off, as a sign and a letter each, and what is wrong with it. `=` stands for `--`.
-priv fn set_flags(a: [str]) -> (Vec<(bool, u8)>, Option<str>, u64) {
-    let out: Vec<(bool, u8)> = []
-    let i: u64 = 1
-    while i < a.len() {
-        let w = a[i].clone()
-        if w == "--" { return (out, .None, i + 1) }
-        if (!w.starts_with("-") && !w.starts_with("+")) || w.len() < 2 { return (out, .None, i) }
-        let on = w.starts_with("-")
-        i += 1
-        for k in 1..w.len() {
-            let c = w.byte(k)
-            if c == 'o' {
-                let name: str = if i < a.len() { a[i].clone() } else { "" }
-                i += 1
-                c = match name {
-                    "errexit" => 'e'
-                    "nounset" => 'u'
-                    "noglob" => 'f'
-                    "pipefail" => 'p'
-                    _ => return (out, .Some("set -o ${name} isn't supported"), i)
-                }
-            } else if c != 'e' && c != 'u' && c != 'f' { return (out, .Some("set ${w} isn't supported"), i) }
-            out.push((on, c))
-        }
-    }
-    (out, .None, std.u64.MAX)
 }
 
 /// Where the text after a \ is read. They all differ a little.
@@ -239,7 +225,7 @@ pub fn unescape(text: [u8], style: Style) -> (std.bytes.Bytes, bool) {
 priv fn echo(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     let i: u64 = 1
     let line_end = true
-    let escapes = false
+    let escapes = sh.escapes
     while i < argv.len() && argv[i].len() > 1 && argv[i].byte(0) == '-' {
         let fine = true
         for k in 1..argv[i].len() {
@@ -267,17 +253,39 @@ priv fn echo(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     if emit(mut sh, fds.write, out) { 0 } else { 1 }
 }
 
-priv fn levels(argv: Vec<str>) -> u64 {
-    if argv.len() < 2 { return 1 }
-    let n: Option<u64> = try std.num.parse_u64(argv[1])
-    std.num.max(n ?? 1, 1)
+/// How many loops `break` and `continue` mean. A number below 1 ends all of them, and then the status is 1.
+priv fn levels(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u64 needs { World } fails { Stop } {
+    sh.status = 0
+    let word = behind_dashes(argv)
+    if word >= argv.len() { return 1 }
+    let .Some(n) = whole(argv[word]) else {
+        complain(mut sh, fds, "${argv[0]}: ${argv[word]}: a number is needed")
+        fail Stop.Exit { code: 128 }
+    }
+    one_word(mut sh, argv, fds)?
+    if n > 0 { return std.num.min(n.to_u64(), sh.loops) }
+    complain(mut sh, fds, "${argv[0]}: ${argv[word]}: no such number of loops")
+    sh.status = 1
+    sh.loops
+}
+
+/// The place of the first argument, which is behind a `--` if there is one.
+priv fn behind_dashes(argv: Vec<str>) -> u64 { if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 } }
+
+/// More than one argument ends the line of the script.
+priv fn one_word(mut sh: Shell, argv: Vec<str>, fds: Fds) needs { World } fails { Stop } {
+    if argv.len() < 3 || (argv.len() == 3 && argv[1] == "--") { return () }
+    complain(mut sh, fds, "${argv[0]}: too many arguments")
+    fail Stop.Line { far: true }
 }
 
 /// The status behind `exit` and `return`.
 priv fn status_word(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
-    if argv.len() < 2 { return sh.status }
-    let .Some(n) = whole(argv[1]) else {
+    let word = behind_dashes(argv)
+    if word >= argv.len() { return sh.status }
+    let .Some(n) = whole(argv[word]) else {
         complain(mut sh, fds, "${argv[0]} takes a number")
+        sh.fault = 1
         return 2
     }
     (n & 255).to_u8()
@@ -295,8 +303,12 @@ priv fn has_steps(old: str, to: str) -> bool needs { World } {
 }
 
 priv fn change_folder(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
-    let first: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
-    let args: Vec<str> = argv[first..].to_vec()
+    let g = given_options(argv, "PLe", "")
+    if g.wrong != "" && argv[g.from - 1] != "-" { return misused_option(mut sh, argv, g, fds) }
+    // The last of -P and -L counts.
+    let real_path = sh.physical
+    for c in std.bytes.of_str(g.letters) { if c != 'e' { real_path = c == 'P' } }
+    let args: Vec<str> = argv[g.from..].to_vec()
     if args.len() > 1 {
         complain(mut sh, fds, "cd takes one folder")
         return 1
@@ -307,10 +319,23 @@ priv fn change_folder(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { Wor
         complain(mut sh, fds, "cd: ${if back { "OLDPWD" } else { "HOME" }} isn't set")
         return 1
     }
-    if to == "" { return 0 }
+    if to == "" {
+        put_text(mut sh, OLDPWD, sh.folder.clone(), fds)?
+        return 0
+    }
+    let shows = back
+    if !to.starts_with("/") && !to.starts_with("./") && !to.starts_with("../") && to != "." && to != ".." && !back {
+        if read_slot(sh, slot_now(mut sh, "CDPATH")) is .Some(places) && places != "" { for dir in places.split(":") {
+            let full = if dir == "" { to.clone() } else { "${dir}/${to}" }
+            if !about_folder(full) { continue }
+            shows = dir != ""
+            to = full
+            break
+        } }
+    }
     let old = sh.folder.clone()
-    let full = std.path.normalize(if to.starts_with("/") { to } else { "${old}/${to}" })
-    if !has_steps(old, to) || !enter(full) {
+    let full = std.path.normalize(if to.starts_with("/") { to.clone() } else { "${old}/${to}" })
+    if real_path || !has_steps(old, to) || !enter(full) {
         if !enter(to) {
             complain(mut sh, fds, "cd: ${to}: no such folder, or no permission")
             return 1
@@ -318,11 +343,21 @@ priv fn change_folder(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { Wor
         // Behind a link, .. can lead elsewhere than the text says.
         full = here()
     }
+    if sh.past_folders.len() == sh.folder_mark { sh.past_folders.push(sh.folder.clone()) }
     sh.folder = full.clone()
     put_text(mut sh, OLDPWD, old, fds)?
     put_text(mut sh, PWD, full.clone(), fds)?
-    if back { let _ = emit(mut sh, fds.write, "${full}\n") }
+    if sh.stack_slot > 0 { show_stack(mut sh) }
+    if shows { let _ = emit(mut sh, fds.write, "${if back { to } else { full }}\n") }
     0
+}
+
+priv fn pwd(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
+    let g = given_options(argv, "PL", "")
+    if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
+    let real_path = sh.physical
+    for c in std.bytes.of_str(g.letters) { real_path = c == 'P' }
+    if emit(mut sh, fds.write, "${if real_path { here() } else { sh.folder.clone() }}\n") { 0 } else { 1 }
 }
 
 /// `name` or `name[x]` as a place to unset or to write to.
@@ -331,27 +366,59 @@ priv fn put_named(mut sh: Shell, code: Code, name: str, move text: str, fds: Fds
     if !is_whole_name(name[0..end]) || (end < name.len() && !name.ends_with("]")) { return false }
     let slot = slot_now(mut sh, name[0..end])
     if end == name.len() { put_text(mut sh, slot, text, fds)? } else {
-        let spot = spot_of(mut sh, code, slot, late_subscript(mut sh, name[end + 1..name.len() - 1]), fds)?
+        slot = real(mut sh, slot)
+        let spot = spot_set(mut sh, code, slot, late_sub(mut sh, name[0..end], name[end + 1..name.len() - 1]), fds)?
         put_spot(mut sh, slot, spot, text, false, fds)?
     }
     true
 }
 
 priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
-    let functions = argv.len() > 1 && argv[1] == "-f"
-    let variables = argv.len() > 1 && argv[1] == "-v"
-    let from: u64 = if functions || variables { 2 } else { 1 }
+    let g = given_options(argv, "fvn", "")
+    if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
+    let functions = g.has("f")
+    let variables = g.has("v")
+    if functions && variables {
+        complain(mut sh, fds, "unset: -f and -v don't go together")
+        return 1
+    }
     let status: u8 = 0
-    for a in argv[from..] {
+    for a in argv[g.from..] {
         let end = std.bytes.find_byte(a, 0, a.len(), '[')
         let slot = slot_now(mut sh, a[0..end])
-        if end < a.len() && a.ends_with("]") {
-            let spot = spot_of(mut sh, code, slot, late_subscript(mut sh, a[end + 1..a.len() - 1]), fds)?
-            open_var(mut sh, slot, fds)?
-            match spot {
-                .Key { text } => if sh.vars[slot].table.len() > 0 { let _ = sh.vars[slot].table[0].shift_remove(text) }
-                .At { n } => take_from(mut sh.vars[slot].items, n)
+        if g.has("n") && sh.vars[slot].kind != .Ref { continue }
+        if !functions && !g.has("n") && sh.vars[slot].kind == .Ref && !(sh.vars[slot].text.contains("\u{1}") && end == a.len()) {
+            if meant_place(mut sh, slot, fds)? is .Some((to, spot)) {
+                drop_spot(mut sh, to, spot, fds)?
+                continue
             }
+            slot = meant(mut sh, slot)
+        }
+        if end < a.len() && a.ends_with("]") && !functions {
+            let inner = a[end + 1..a.len() - 1].clone()
+            if (inner == "@" || inner == "*") && sh.vars[slot].kind != .Table {
+                if sh.vars[slot].kind == .List { put_list(mut sh, slot, [], fds)? } else { drop_var(mut sh, slot, fds)? }
+                continue
+            }
+            if inner == "" { continue }
+            if sh.vars[slot].kind == .Unset {
+                if sh.vars[slot].said {
+                    complain(mut sh, fds, "unset: ${a}: this is no list")
+                    status = 1
+                }
+                continue
+            }
+            let spot = spot_of(mut sh, code, slot, late_sub(mut sh, a[0..end], inner), fds)?
+            if spot is .At { n } && (n < 0 || (n > 0 && sh.vars[slot].kind != .List)) {
+                complain(mut sh, fds, "unset: ${a}: there is no such element")
+                status = 1
+                continue
+            }
+            if spot is .At { .. } && sh.vars[slot].kind != .List {
+                drop_var(mut sh, slot, fds)?
+                continue
+            }
+            drop_spot(mut sh, slot, spot, fds)?
             continue
         }
         if !is_whole_name(a) && !functions {
@@ -359,9 +426,15 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
             status = 1
             continue
         }
-        let there = sh.vars[slot].kind != .Unset || sh.vars[slot].exported
+        let there = is_there(sh, slot)
         if functions || (!variables && !there) {
+            if sh.vars[slot].function > 0 && sh.functions[sh.vars[slot].function - 1].fixed {
+                complain(mut sh, fds, "unset: ${a}: this function is read-only")
+                status = 1
+                continue
+            }
             touch(mut sh, slot)
+            if sh.vars[slot].function > 0 && sh.functions[sh.vars[slot].function - 1].exported { sh.env_old = true }
             sh.vars[slot].function = 0
         } else if sh.vars[slot].fixed {
             complain(mut sh, fds, "unset: ${a} is read-only")
@@ -371,20 +444,166 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
     status
 }
 
-priv fn set_trap(mut sh: Shell, argv: Vec<str>) needs { World } {
-    let from: u64 = if argv[1] == "--" { 2 } else { 1 }
-    let action = argv[from].clone()
-    for x in argv[from + 1..] {
-        let signal = signal_named(x) ?? 0
-        sh.traps.retain { t => t.signal != signal }
-        if action != "-" { sh.traps.push(Trap { signal, action: action.clone() }) }
+priv fn drop_spot(mut sh: Shell, slot: u64, spot: Spot, fds: Fds) needs { World } fails { Stop } {
+    open_var(mut sh, slot, fds)?
+    match spot {
+        .Key { text } => if sh.vars[slot].table.len() > 0 { let _ = sh.vars[slot].table[0].shift_remove(text) }
+        .At { n } => take_from(mut sh.vars[slot].items, n)
     }
+}
+
+/// The name of a signal as `trap -p` writes it.
+priv fn signal_text(signal: i32) -> str {
+    match signal {
+        0 => "EXIT"
+        ON_ERR => "ERR"
+        ON_DEBUG => "DEBUG"
+        ON_RETURN => "RETURN"
+        _ => {
+            for name in ["USR1", "USR2", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "WINCH", "STKFLT", "PWR", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "IO", "SYS", "BUS"] { if signal_named(name) == .Some(signal) { return "SIG${name}" } }
+            if signal > 0 && signal < 32 { "SIG${SIGNALS[signal.to_u64()]}" } else { "${signal}" }
+        }
+    }
+}
+
+/// What `trap -l` and `kill -l` write.
+priv fn signal_list(sh: Shell) -> str {
+    let short = has_flag(sh, 'o')
+    let out = ""
+    let k: u64 = 0
+    let most: i32 = if std.os.linux() { 64 } else { 31 }
+    for n: i32 in 1..most + 1 {
+        if n == 32 || n == 33 { continue }
+        let name = if n < 32 { signal_text(n) } else if n == 34 { "SIGRTMIN" } else if n == 64 { "SIGRTMAX" } else if n < 50 { "SIGRTMIN+${n - 34}" } else { "SIGRTMAX-${64 - n}" }
+        k += 1
+        if short {
+            out.push("${name[3..]}${if n == most { "\n" } else { " " }}")
+            continue
+        }
+        out.push("${if n < 10 { " " } else { "" }}${n}) ${name}${if k % 5 == 0 { "\n" } else { "\t" }}")
+    }
+    if k % 5 != 0 && !short { out.push("\n") }
+    out
+}
+
+@inline(never)
+priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
+    let g = given_options(argv, "lp", "")
+    if g.wrong != "" && argv[1] != "-" { return misused_option(mut sh, argv, g, fds) }
+    if g.has("l") {
+        let _ = emit(mut sh, fds.write, signal_list(sh))
+        return 0
+    }
+    if g.has("p") || g.from >= argv.len() {
+        let depth = sh.calls
+        let list: Vec<Trap> = if sh.outer_traps.len() > 0 { sh.outer_traps.clone() } else { sh.traps.clone() }
+        list.retain { t => t.signal < ON_ERR || t.home == depth }
+        // Those that were ignored when the shell started show as if a trap had done it.
+        for s: i32 in 1..32 { if !list.any({ t => t.signal == s }) && sh.deaf_to(s) { list.push(Trap { signal: s, action: "" }) } }
+        // bash has the one for DEBUG in front of the one for ERR.
+        list.sort_by { a, b => (if a.signal == ON_ERR { ON_DEBUG } else if a.signal == ON_DEBUG { ON_ERR } else { a.signal }).cmp(if b.signal == ON_ERR { ON_DEBUG } else if b.signal == ON_DEBUG { ON_ERR } else { b.signal }) }
+        let out = ""
+        let status: u8 = 0
+        let these: Vec<i32> = []
+        for x in argv[g.from..] { if signal_named(x) is .Some(n) { these.push(n) } else {
+            complain(mut sh, fds, "trap: ${x}: no such signal")
+            status = 1
+        } }
+        let short = has_flag(sh, 'o')
+        let rows: Vec<Trap> = []
+        if g.from >= argv.len() { rows = list.clone() } else { for n in these { for t in list { if t.signal == n { rows.push(t.clone()) } } } }
+        for t in rows {
+            let name = signal_text(t.signal)
+            out.push("trap -- ${single_quoted(t.action)} ${if short && name.starts_with("SIG") { name[3..].clone() } else { name }}\n")
+        }
+        let _ = emit(mut sh, fds.write, out)
+        return status
+    }
+    sh.outer_traps = []
+    let action = argv[g.from].clone()
+    let from = g.from + 1
+    // One word alone, or a number in front, puts these signals back.
+    if from == argv.len() || (plain_number(action) is .Some(_) && signal_named(action) is .Some(_)) {
+        if signal_named(action) is .None {
+            complain(mut sh, fds, "trap: ${action}: a signal is missing")
+            return 2
+        }
+        action = "-"
+        from = g.from
+    }
+    let status: u8 = 0
+    // A signal goes to a process.
+    if argv[from..].any({ x => signal_named(x) is .Some(n) && n > 0 && n < ON_ERR }) { part(mut sh, fds)? }
+    for x in argv[from..] {
+        let .Some(signal) = signal_named(x) else {
+            complain(mut sh, fds, "trap: ${x}: no such signal")
+            status = 1
+            continue
+        }
+        if signal > 0 && signal < 32 && sh.deaf_to(signal) {
+            if signal == 2 && action == "-" {
+                // Only Ctrl+C can be had back, and only for the shell itself.
+                sh.mortal = true
+                sh.traps.retain { t => t.signal != signal }
+                let _ = std.sys.ProcSys.signal(signal, 0)
+                continue
+            }
+            // It was ignored when the shell started, as behind `nohup`, and stays so.
+            if signal == 2 && sh.mortal {
+                sh.mortal = false
+                let _ = std.sys.ProcSys.signal(signal, 1)
+            }
+            sh.traps.retain { t => t.signal != signal }
+            sh.traps.push(Trap { signal, action: "" })
+            continue
+        }
+        if signal >= ON_ERR && action == "-" {
+            // One from further out goes on when the function ends.
+            let calls = sh.calls
+            sh.traps.retain { t => t.signal != signal || t.home != calls }
+            continue
+        }
+        if signal == 0 {
+            if action != "-" && !sh.leaves {
+                // From here on the signals without a trap run this one first, and go on to do so if they get one and lose it again.
+                sh.leaves = true
+                sh.bare = 0
+                for t in sh.traps { if t.signal > 0 && t.signal < ON_ERR { sh.bare |= bit(t.signal) } }
+                // Ctrl+C always runs it.
+                sh.bare &= ~bit(2)
+                for s: i32 in 1..32 { let _ = sh.deaf_to(s) }
+            }
+        }
+        sh.traps.retain { t => t.signal != signal }
+        // Those two can't be held.
+        if action != "-" && signal != 9 && signal_named("STOP") != .Some(signal) { sh.traps.push(Trap { signal, action: action.clone(), home: sh.calls }) }
+    }
+    note_traps(mut sh)
     guard(mut sh)
+    status
 }
 
 priv fn kill(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     let signal: Option<i32> = .Some(15)
     let i: u64 = 1
+    if argv.len() < 2 {
+        complain(mut sh, fds, "kill needs the number of a process")
+        return 2
+    }
+    if argv[1] == "-l" || argv[1] == "-L" {
+        if argv.len() == 2 { let _ = emit(mut sh, fds.write, signal_list(sh)) }
+        for x in argv[2..] {
+            let n = whole(x) ?? -1
+            if n > 128 { n -= 128 }
+            let text = if n >= 0 { signal_text(n.to_i32()) } else if signal_named(x) is .Some(s) { "${s}" } else { "" }
+            if text == "" || n > 64 {
+                complain(mut sh, fds, "kill: ${x}: no such signal")
+                return 1
+            }
+            let _ = emit(mut sh, fds.write, "${if text.starts_with("SIG") { text[3..].clone() } else { text }}\n")
+        }
+        return 0
+    }
     if argv[1] == "-s" || argv[1] == "-n" {
         signal = if argv.len() > 2 { signal_named(argv[2]) } else { .None }
         i = 3
@@ -392,23 +611,30 @@ priv fn kill(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
         signal = signal_named(argv[1][1..])
         i = 2
     }
+    if i < argv.len() && argv[i] == "--" { i += 1 }
     let .Some(s) = signal else {
         complain(mut sh, fds, "kill: no such signal")
         return 1
     }
-    if i >= argv.len() {
+    if i >= argv.len() || s >= ON_ERR {
         complain(mut sh, fds, "kill needs the number of a process")
-        return 1
+        return 2
     }
+    // The system only forgets a process that has ended once somebody asked for its status.
+    look_at_all(mut sh)
     let status: u8 = 0
     for x in argv[i..] {
         let sent = false
-        if whole(x) is .Some(n) && n.to_i32().to_i64() == n { sent = std.sys.ProcSys.kill(n.to_i32(), s) == 0 }
+        if x.starts_with("%") {
+            if job_place(mut sh, x) is .Some(k) && sh.jobs[k].code < 0 { sent = std.sys.ProcSys.kill(if has_flag(sh, 'm') { 0 - sh.jobs[k].pid } else { sh.jobs[k].pid }, s) == 0 }
+        } else if whole(x) is .Some(n) && n.to_i32().to_i64() == n { sent = std.sys.ProcSys.kill(n.to_i32(), s) == 0 }
         if !sent {
             complain(mut sh, fds, "kill: ${x}: no such process, or no permission")
             status = 1
         }
     }
+    // A signal to the shell itself comes when this is over.
+    sh.prior = status
     status
 }
 
@@ -490,48 +716,46 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         .False => status = 1
         .Echo => status = echo(mut sh, argv, fds)
         .Printf => status = printf(mut sh, code, argv, fds)?
-        .Pwd => {
-            let line = "${sh.folder}\n"
-            if !emit(mut sh, fds.write, line) { status = 1 }
-        }
+        .Pwd => status = pwd(mut sh, argv, fds)
         .Cd => status = change_folder(mut sh, argv, fds)?
         .Exit => {
+            one_word(mut sh, argv, fds)?
+            aim_at(mut sh, sh.aims.text, fds)
             if argv.len() < 2 && sh.leaving >= 0 { fail Stop.Exit { code: sh.leaving.to_u8() } }
             fail Stop.Exit { code: status_word(mut sh, argv, fds) }
         }
         .Return => {
+            one_word(mut sh, argv, fds)?
             if sh.calls > 0 || sh.sourced > 0 { fail Stop.Return { code: status_word(mut sh, argv, fds) } }
             complain(mut sh, fds, "return only works in a function or in a file that `source` reads")
+            sh.fault = 1
             status = 2
         }
         .Unset => status = unset(mut sh, code, argv, fds)?
         .Set => {
-            let (flags, _why, rest) = set_flags(argv)
-            for (on, c) in flags { match c {
-                'e' => sh.careful = on
-                'u' => sh.strict = on
-                'f' => sh.literal = on
-                _ => sh.pipefail = on
-            } }
-            if rest != std.u64.MAX {
-                let args: Vec<str> = [sh.args[0].clone()]
-                for x in argv[rest..] { args.push(x.clone()) }
-                sh.args = args
-                if sh.calls == 0 { sh.replaced = true }
+            status = set(mut sh, argv, fds)
+            if has_flag(sh, 'n') {
+                // From here on nothing runs any more, not even traps.
+                sh.traps = []
+                fail Stop.Exit { code: status }
             }
         }
-        .Read => status = read(mut sh, argv, fds)?
-        .Break => if sh.loops > 0 {
-            sh.status = 0
-            fail Stop.Break { levels: std.num.min(levels(argv), sh.loops) }
+        .Read => status = read(mut sh, code, argv, fds)?
+        .Break => if sh.loops == 0 && sh.looped == sh.calls + 1 { fail Stop.Exit { code: 0 } } else if sh.loops > 0 {
+            let n = levels(mut sh, argv, fds)?
+            fail Stop.Break { levels: n }
         }
-        .Continue => if sh.loops > 0 {
-            sh.status = 0
-            fail Stop.Continue { levels: std.num.min(levels(argv), sh.loops) }
+        .Continue => if sh.loops == 0 && sh.looped == sh.calls + 1 { fail Stop.Exit { code: 0 } } else if sh.loops > 0 {
+            let n = levels(mut sh, argv, fds)?
+            if sh.status == 1 { fail Stop.Break { levels: n } }
+            fail Stop.Continue { levels: n }
         }
         .Shift => {
-            let n = if argv.len() < 2 { 1 } else { whole(argv[1]) ?? -1 }
+            one_word(mut sh, argv, fds)?
+            let word = behind_dashes(argv)
+            let n = if word >= argv.len() { 1 } else { whole(argv[word]) ?? -1 }
             if n < 0 || n.to_u64() > sh.args.len() - 1 { status = 1 } else {
+                keep_args(mut sh)
                 // $0 stays in front.
                 let own = sh.args[0].clone()
                 sh.args.drop_front(n.to_u64())
@@ -539,13 +763,29 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             }
         }
         .Exec => {
+            let e = exec_words(argv)
+            if e.wrong || e.from >= argv.len() {
+                complain(mut sh, fds, "exec: this form isn't supported")
+                fail Stop.Exit { code: 2 }
+            }
             settle(mut sh)
+            // Its trap for EXIT only runs if the program can't.
+            let traps = sh.traps.clone()
             sh.traps.retain { t => t.signal != 0 }
-            fail Stop.Exit { code: become_program(mut sh, argv[1..].to_vec(), fds) }
+            let own = argv[e.from].clone()
+            let words = argv[e.from..].to_vec()
+            if e.name is .Some(name) { words[0] = name }
+            let code = become_program(mut sh, own.clone(), words, e.clear, fds)?
+            // As in bash, only if no folder of PATH has such a program.
+            if (code == 127 && !own.contains("/")) || shopt_on(sh, "execfail") { sh.traps = traps }
+            if shopt_on(sh, "execfail") { status = code } else { fail Stop.Exit { code } }
         }
         .Wait => status = wait(mut sh, argv, fds)?
-        .Kill => status = kill(mut sh, argv, fds)
-        .Trap => set_trap(mut sh, argv)
+        .Kill => {
+            part(mut sh, fds)?
+            status = kill(mut sh, argv, fds)
+        }
+        .Trap => status = set_trap(mut sh, argv, fds)?
         .Getopts => status = getopts(mut sh, argv, fds)?
         .Command => status = command(mut sh, code, argv, fds, tested)?
         .Eval => return eval(mut sh, argv, fds, tested)?
@@ -557,10 +797,39 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
                 status = 2
             } else { status = test_status(mut sh, code, argv[1..argv.len() - 1], fds)? }
         }
-        // These are read as commands of their own; here their name came out of a variable.
+        .Builtin => status = only_builtin(mut sh, code, argv, fds, tested)?
+        .Type => status = type_of(mut sh, argv, fds)
+        .Hash => {
+            if argv.len() > 1 { part(mut sh, fds)? }
+            status = hash(mut sh, argv, fds)
+        }
+        .Shopt => status = shopt(mut sh, argv, fds)
+        .Umask => {
+            if argv.len() > 1 { part(mut sh, fds)? }
+            status = umask(mut sh, argv, fds)
+        }
+        .Ulimit => {
+            if argv.len() > 1 { part(mut sh, fds)? }
+            status = ulimit(mut sh, argv, fds)
+        }
+        .Let => status = let_sums(mut sh, argv, fds)?
+        .Mapfile => status = mapfile(mut sh, argv, fds)?
+        .Caller => status = caller(mut sh, argv, fds)
+        .Folders => {
+            if argv[0] != "dirs" || argv.len() > 1 { part(mut sh, fds)? }
+            status = folders(mut sh, argv, fds)?
+        }
+        .Jobs => status = jobs(mut sh, argv, fds)
+        .JobControl => status = job_control(mut sh, argv, fds)
+        .Times => status = times(mut sh, fds)
+        .Alias => status = alias(mut sh, argv, fds)
+        .Compgen => status = compgen(mut sh, argv, fds)?
+        .Refused => ()
+        // These are read as commands of their own; here their name came out of a variable, or behind `command`.
         _ => {
-            complain(mut sh, fds, "`${argv[0]}` from a variable isn't supported")
-            fail Stop.Exit { code: 2 }
+            let items: Vec<Named> = []
+            for x in argv[1..] { items.push(.Word { word: .Text { text: x.clone(), quoted: true, plain: true } }) }
+            return declare(mut sh, code, b, "", items, fds)?
         }
     }
     sh.status = status
@@ -576,27 +845,106 @@ priv fn test_status(mut sh: Shell, code: Code, a: [str], fds: Fds) -> u8 needs {
     }
 }
 
-const KEYWORDS: [str; 21] = ["if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "{", "}", "!", "[[", "]]", "select", "time"]
+const KEYWORDS: [str; 22] = ["if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "{", "}", "!", "[[", "]]", "select", "time", "coproc"]
 
 /// `command NAME` passes by functions, `command -v NAME` says what a name is.
 priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: bool) -> u8 needs { World } fails { Stop } {
-    if argv[1] != "-v" {
-        let from: u64 = if argv[1] == "--" { 2 } else { 1 }
-        let rest: Vec<str> = argv[from..].to_vec()
+    let g = given_options(argv, "pvV", "")
+    if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
+    if !g.has("v") && !g.has("V") {
+        let rest: Vec<str> = argv[g.from..].to_vec()
         if rest.is_empty() { return 0 }
         let b = builtin_named(rest[0])
-        run_words(mut sh, code, [], move rest, b, 0, fds, tested, false)?
+        if g.has("p") && b is .None && !rest[0].contains("/") {
+            let path = sh.vars[PATH].clone()
+            preset(mut sh, PATH, "/usr/bin:/bin:/usr/sbin:/sbin")
+            let found = find_program(mut sh, rest[0], true)
+            sh.vars[PATH] = path
+            if found is .Some(full) { rest[0] = full }
+        }
+        run_words(mut sh, code, [], move rest, b, 0, fds, tested && !(sh.inverted && b is .Some(x) && x == .Eval), false)?
         return sh.status
     }
     let status: u8 = 1
-    for name in argv[2..] {
+    for name in argv[g.from..] {
+        if g.has("V") {
+            if tell_type(mut sh, "command", name, Given { letters: "", values: [], from: 0, wrong: "" }, fds) { status = 0 }
+            continue
+        }
         let function = if sh.names.index_of_str_opt(name) is .Some(slot) { sh.vars[slot].function > 0 } else { false }
-        let shown: Option<str> = if function || known(KEYWORDS, name) || builtin_named(name) is .Some(_) { .Some(name.clone()) } else if name.contains("/") { if about(sh, "-x", name) { .Some(name.clone()) } else { .None } } else { find_program(mut sh, name) }
+        let shown: Option<str> = if function || known(KEYWORDS, name) || is_builtin(name) { .Some(name.clone()) } else if name.contains("/") { if about(sh, "-x", name) { .Some(name.clone()) } else { .None } } else { find_program(mut sh, name, false) }
+        for (alias, text) in sh.aliases { if alias == name { shown = .Some("alias ${name}=${single_quoted(text)}") } }
         if shown is .Some(x) {
             let _ = emit(mut sh, fds.write, "${x}\n")
             status = 0
         }
     }
+    status
+}
+
+/// `builtin NAME` passes by functions and programs.
+priv fn only_builtin(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: bool) -> u8 needs { World } fails { Stop } {
+    let from: u64 = if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 }
+    if from == 1 && has_option(mut sh, argv, fds) { return 2 }
+    if from >= argv.len() { return 0 }
+    let .Some(b) = builtin_named(argv[from]) else {
+        complain(mut sh, fds, "builtin: ${argv[from]}: this is no builtin")
+        return 1
+    }
+    run_words(mut sh, code, [], argv[from..].to_vec(), .Some(b), 0, fds, tested && b != .Eval, false)?
+    sh.status
+}
+
+/// The words of `exec`: the name the program is to see, whether it gets no environment, and where the command starts.
+struct Execs { name: Option<str>, clear: bool, from: u64, wrong: bool }
+
+priv fn exec_words(a: [str]) -> Execs {
+    let g = given_options(a, "cl", "a")
+    let e = Execs { name: g.value("a"), clear: g.has("c"), from: g.from, wrong: g.wrong != "" }
+    if g.has("l") && g.from < a.len() { e.name = .Some("-${e.name ?? a[g.from]}") }
+    e
+}
+
+/// `alias` and `unalias`. Scripts can have them, but nothing in a script expands them unless `shopt` says so.
+@inline(never)
+priv fn alias(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
+    let status: u8 = 0
+    let g = given_options(argv, "ap", "")
+    if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
+    if argv[0] == "unalias" {
+        if g.has("a") { sh.aliases = [] }
+        for x in argv[g.from..] {
+            if !sh.aliases.any({ a => a.0 == x }) {
+                complain(mut sh, fds, "unalias: ${x}: there is no such alias")
+                status = 1
+            }
+            sh.aliases.retain { a => a.0 != x }
+        }
+        return status
+    }
+    let out = ""
+    if g.from >= argv.len() || g.has("p") {
+        sh.aliases.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
+        for (name, text) in sh.aliases { out.push("${if has_flag(sh, 'o') { "" } else { "alias " }}${name}=${single_quoted(text)}\n") }
+    }
+    for x in argv[g.from..] {
+        let at = std.bytes.find_byte(x, 0, x.len(), '=')
+        if at > 0 && at < x.len() {
+            sh.aliases.retain { a => a.0 != x[0..at] }
+            sh.aliases.push((x[0..at].clone(), x[at + 1..].clone()))
+            continue
+        }
+        let some = false
+        for (name, text) in sh.aliases { if name == x {
+            out.push("${if has_flag(sh, 'o') { "" } else { "alias " }}${name}=${single_quoted(text)}\n")
+            some = true
+        } }
+        if !some {
+            complain(mut sh, fds, "alias: ${x}: there is no such alias")
+            status = 1
+        }
+    }
+    let _ = emit(mut sh, fds.write, out)
     status
 }
 
@@ -644,118 +992,70 @@ priv fn read_ahead(mut sh: Shell, fd: i32) -> More needs { Os, std.sys.ProcSys }
     if n > 0 { .Some } else { .End }
 }
 
-/// Reads a line, and where a \ made the next byte plain.
-priv fn next_line(mut sh: Shell, fd: i32, raw: bool, mut line: std.bytes.Bytes, mut plain: Vec<u64>) -> bool needs { Os, std.sys.ProcSys } {
-    let one = std.bytes.Bytes.zeroed(1)
-    let bytes = false
-    let escaped = false
-    loop {
-        let c: u8 = 0
-        let left = if fd == HERE { sh.here.at < sh.here.text.len() } else { sh.ahead.fd == fd && sh.ahead.at < sh.ahead.text.len() }
-        if !left && !bytes {
-            if fd == HERE { return false }
-            let more = read_ahead(mut sh, fd)
-            if more == .End { return false }
-            bytes = more == .Bytes
-        }
-        if !bytes {
-            if fd == HERE {
-                c = sh.here.text.view_of()[sh.here.at]
-                sh.here.at += 1
-            } else {
-                c = sh.ahead.text.view_of()[sh.ahead.at]
-                sh.ahead.at += 1
-            }
-        } else {
-            if Os.read(fd, mut one.slice_mut(0, 1)) != 1 { return false }
-            c = one.view_of()[0]
-        }
-        if escaped {
-            escaped = false
-            if c != '\n' {
-                plain.push(line.len())
-                line.push_byte(c)
-            }
-            continue
-        }
-        if c == '\\' && !raw {
-            escaped = true
-            continue
-        }
-        if c == '\n' { return true }
-        if c != 0 { line.push_byte(c) }
-    }
-}
-
-@inline(never)
-priv fn read(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fails { Stop } {
-    let raw = false
-    let list = false
-    let i: u64 = 1
-    while i < argv.len() && argv[i].starts_with("-") {
-        if argv[i].contains("r") { raw = true }
-        if argv[i].contains("a") { list = true }
-        i += 1
-    }
-    // Usually the whole line was read ahead already and nothing in it is special.
-    if !list && i < argv.len() && sh.ahead.fd == fds.read {
-        let text = std.mem.replace(mut sh.ahead.text, std.bytes.Bytes.new())
-        let end = std.bytes.find_byte(text.view_of(), sh.ahead.at, text.len(), '\n')
-        let line = text.view_range(sh.ahead.at, end)
-        let simple = end < text.len() && (raw || std.bytes.find_byte(line, 0, line.len(), '\\') == line.len()) && std.bytes.find_byte(line, 0, line.len(), 0) == line.len()
-        if simple { share_out(mut sh, line, [], argv, i, fds)? }
-        sh.ahead.text = move text
-        if simple {
-            sh.ahead.at = end + 1
-            return 0
-        }
-    }
-    let line = std.bytes.Bytes.new()
-    let plain: Vec<u64> = []
-    let ended = next_line(mut sh, fds.read, raw, mut line, mut plain)
-    if list {
-        let slot = slot_now(mut sh, if i < argv.len() { argv[i] } else { "REPLY" })
-        let out: Vec<str> = []
-        let at = skip_space(sh, line, plain, 0)
-        while at < line.len() {
-            let (end, next) = field(sh, line, plain, at)
-            out.push(text_of(line.view_range(at, end)))
-            at = next
-        }
-        put_list(mut sh, slot, out, fds)?
-    } else if i >= argv.len() { put_text(mut sh, REPLY, text_of(line), fds)? } else { share_out(mut sh, line, plain, argv, i, fds)? }
-    if ended { 0 } else { 1 }
-}
-
 priv fn parts_at(sh: Shell, d: [u8], plain: Vec<u64>, i: u64) -> bool { parts_words(sh, d[i]) && (plain.is_empty() || !plain.contains(i)) }
 
 /// The first byte from `at` on that isn't a blank of IFS.
 priv fn skip_space(sh: Shell, d: [u8], plain: Vec<u64>, at: u64) -> u64 {
     let i = at
-    while i < d.len() && is_blank(d[i..i + 1]) && parts_at(sh, d, plain, i) { i += 1 }
+    while i < d.len() && d[i] <= ' ' && is_blank(d[i..i + 1]) && parts_at(sh, d, plain, i) { i += 1 }
     i
 }
 
 /// Where the field at `at` ends and the next one starts: behind blanks with at most one other sign among them.
 priv fn field(sh: Shell, d: [u8], plain: Vec<u64>, at: u64) -> (u64, u64) {
     let end = at
-    while end < d.len() && !parts_at(sh, d, plain, end) { end += 1 }
+    // Most often only a blank ends it.
+    if sh.usual && plain.is_empty() { while end < d.len() && (d[end] > ' ' || (d[end] != ' ' && d[end] != '\t' && d[end] != '\n')) { end += 1 } } else { while end < d.len() && !parts_at(sh, d, plain, end) { end += 1 } }
+    if end == d.len() { return (end, end) }
     let next = skip_space(sh, d, plain, end)
-    if next < d.len() && !is_blank(d[next..next + 1]) && parts_at(sh, d, plain, next) { next = skip_space(sh, d, plain, next + 1) }
+    if !sh.usual && next < d.len() && !is_blank(d[next..next + 1]) && parts_at(sh, d, plain, next) { next = skip_space(sh, d, plain, next + 1) }
     (end, next)
 }
 
 /// Gives each name a field and the last one the rest.
-priv fn share_out(mut sh: Shell, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) needs { World } fails { Stop } {
+@inline
+priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {
+    if sh.stand_ins.is_empty() || std.bytes.is_ascii(d) { return share_cut(mut sh, code, d, plain, argv, from, fds)? }
+    if plain.is_empty() { return share_cut(mut sh, code, with_stand_ins(sh, text_of(d)), plain, argv, from, fds)? }
+    // Those behind a \ stay, and the places of all of them move.
+    let out = std.bytes.Bytes.new()
+    let moved: Vec<u64> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let n: u64 = 1
+        if plain.contains(i) { moved.push(out.len()) } else { for (long, short) in sh.stand_ins {
+            if n == 1 && std.bytes.starts_with(d[i..d.len()], long) {
+                out.push_str(short)
+                n = long.len()
+            }
+        } }
+        if n == 1 { out.push_byte(d[i]) }
+        i += n
+    }
+    share_cut(mut sh, code, out, moved, argv, from, fds)?
+}
+
+priv fn share_cut(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {
     let at = skip_space(sh, d, plain, 0)
+    let whole = sh.stand_ins.is_empty()
     for k in from..argv.len() {
-        let slot = slot_now(mut sh, argv[k])
         let (end, next) = field(sh, d, plain, at)
         if k + 1 == argv.len() && next < d.len() {
             end = d.len()
             while end > at && is_blank(d[end - 1..end]) && parts_at(sh, d, plain, end - 1) { end -= 1 }
         }
-        put_text(mut sh, slot, text_of(d[at..end]), fds)?
+        // Those in front of one that is no name have their values by then.
+        if k > from && !is_simple(argv[k]) && !is_target(argv[k]) {
+            complain(mut sh, fds, "read: `${argv[k]}` is no name")
+            return false
+        }
+        let text = text_of(d[at..end])
+        if !whole { text = without_stand_ins(sh, text) }
+        if argv[k].byte(argv[k].len() - 1) == ']' { let _ = put_named(mut sh, code, argv[k], text, fds)? } else {
+            let slot = slot_now(mut sh, argv[k])
+            put_text(mut sh, slot, move text, fds)?
+        }
         at = next
     }
+    true
 }

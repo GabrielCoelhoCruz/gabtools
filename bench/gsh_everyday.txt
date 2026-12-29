@@ -1,0 +1,2522 @@
+#-c
+set -e; { echo oops; } < /no/such/file; echo survived
+---
+#-c
+set -e; if :; then echo oops; fi < /no/such/file; echo survived
+---
+#-c
+trap 'echo top' ERR; f(){ set -E; false; }; f; false
+---
+#-c
+a=1; b=2; a=x b=$a /usr/bin/printenv a b
+---
+#-c
+a=1; a=x a=y /usr/bin/printenv a
+---
+#-c
+cd /; (pushd /tmp >/dev/null); dirs; pwd
+---
+#-c
+x=1; (f(){ umask 077; }; f); umask
+---
+#-c
+umask 022; (f(){ umask 077; }; f); umask
+---
+#-c
+umask 022; (eval 'umask 077'); umask
+---
+#-c
+umask 022; (trap 'umask 077' EXIT); umask
+---
+#-c
+cd /; pushd /tmp >/dev/null; (popd >/dev/null); popd >/dev/null; pwd
+---
+#-c
+(hash -p /bin/true mycmd); mycmd; echo $?
+---
+#-c
+hash -p /bin/false mycmd; (hash -r); mycmd; echo $?
+---
+#-c
+hash -p /bin/false cat; PATH=$PATH; cat; echo $?
+---
+#-c
+hash -p /bin/false cat; (hash -p /bin/true cat); cat; echo $?
+---
+#-c
+unset PATH; cat /dev/null; echo $?
+---
+#-c
+exec 3</dev/null; [[ -e /dev/fd/3 ]]; echo $?
+---
+#-c
+ulimit -Sn 64; exec 3>&1; echo hi >&3; echo done
+---
+#-c
+ulimit -Sn 64; exec >/dev/null; echo should-not-print
+---
+#-c
+ulimit -Sn 64; exec /bin/echo should-not-print >/dev/null
+---
+#-c
+shopt -u globskipdots; echo .*
+---
+#-c
+echo first; builtin -h history
+---
+#-c
+echo "${a[@]@A}"
+---
+#-c
+declare -n ref=arr; echo "${ref[@]@A}"
+---
+#-c
+a=(a b); i=0; echo "${!a[i++]} $i"
+---
+#-c
+a=(foo bar); declare -n ref='a[1]'; [[ -v ref ]]; echo $?
+---
+#-c
+declare -n a=b; declare -n b=a; echo "${a[@]}"
+---
+#-c
+declare -n a=b; declare -n b=a; a=hello; echo "$a"
+---
+#-c
+declare -A a; k=x; a[$k]=42; echo "${a[x]}"; unset 'a[$k]'; echo "${a[x]}"
+---
+#-c
+echo first; (eval 'ulimit -Sn 64'); ulimit -Sn
+---
+#-c
+trap 'echo cleanup' EXIT; shopt -s execfail; exec no_such_program; echo after
+---
+#-c
+trap 'echo cleanup' EXIT; exec no_such_program; echo after
+---
+#-c
+set +B; f(){ echo {1,2}; }; set -B; f
+---
+#-c
+umask 022; echo $(eval 'umask 077'); umask
+---
+#-c
+shopt -s execfail; (exec /bin/false; echo wrong); echo $?
+---
+#-c
+GLOBIGNORE=; shopt -q dotglob; echo $?
+---
+#-c
+set -o pipefail; printf "%1000000s" x | head -c 1; echo "$? ${PIPESTATUS[*]}"
+---
+#-c
+set -o pipefail; printf "%1000000s" x | true; echo "$? ${PIPESTATUS[*]}"
+---
+#-c
+set -o pipefail; printf "%1000000s" x | test -p /dev/stdin; echo "$? ${PIPESTATUS[*]}"
+---
+#-c
+printf "%10000s" x | test -p /dev/stdin; echo $?
+---
+#-c
+: | eval 'umask 077'; umask
+---
+#-c
+set -o pipefail; printf "%99999s" x | true; echo "$? ${PIPESTATUS[*]}"
+---
+#-c
+set -o pipefail; printf "%99999s" x | head -c 1; echo "$? ${PIPESTATUS[*]}"
+---
+#-c
+set -o pipefail; printf "%99999s" x | head -c 0; echo $?
+---
+#-c
+set -o pipefail; printf "%99999s" x | /bin/true; echo $?
+---
+#-c
+exec 3>&1; for i in 1 2 3; do exec 1>&-; exec 1>&3; done; ls /proc/self/fd
+---
+#-c
+exec 3>&1; exec 1>&-; if [[ -e /dev/stdout ]]; then echo open >&3; fi
+---
+#-c
+exec 3>&1; exec 1>&-; if /bin/test -e /dev/stdout; then echo open >&3; fi
+---
+#-c
+exec 3<<<abc; source /dev/fd/3; echo $?
+---
+#-c
+exec 3<<<'echo test'; source /dev/fd/3
+---
+#-c
+exec 3<<<'echo test'; . /dev/fd/3
+---
+#-c
+read -N 3 -a a <<<"a b"; echo "${a[0]}:${a[1]}"
+---
+#-c
+printf 'a\0bc' | { read -N 2 x; echo "$x"; }
+---
+#-c
+printf 'a\0bc\n' | { read -n 2 x; echo "$x"; }
+---
+#-c
+printf 'a\0bc\n' | { mapfile -n 1 -t x; echo "${x[*]}"; }
+---
+#-c
+mapfile -t -c 0 a <<<"hello"; echo "$? ${a[*]}"
+---
+#-c
+coproc C { cat; }; /bin/test -e /dev/fd/${C[1]}; echo $?; exec {C[1]}>&-; wait
+---
+#-c
+exec 3>&1; coproc C { read x; }; p=$C_PID; echo hi >&${C[1]}; C[0]=3; wait "$p"; echo hi >&3
+---
+#-c
+cd /; CDPATH=.; cd tmp; pwd
+---
+#-c
+shopt -u sourcepath; PATH=/dev; source null; echo $?
+---
+#-c
+f(){ echo hi; }; export -f f; (export -n -f f); bash -c f; echo $?
+---
+#-c
+f(){ echo hi; }; (export -f f); bash -c f; echo $?
+---
+#-c
+f(){ echo hi; }; export -f f; bash -c f; f(){ echo bye; }; bash -c f; echo $?
+---
+#-c
+hash -p /bin/false cat; hash -p /bin/true bar; hash -d bar; cat /dev/null; echo $?
+---
+#-c
+hash -p /bin/false cat; set +h; cat /dev/null; echo $?
+---
+#-c
+hash -p /no/such cat; shopt -s checkhash; cat /dev/null; echo $?
+---
+#-c
+f(){ echo before; }; (readonly -f f); f(){ echo after; }; f
+---
+#-c
+f(){ echo before; }; (readonly -f f); unset -f f; echo $?
+---
+#-c
+set -e; shopt -s inherit_errexit; x=$(false; echo wrong) || echo ok; echo $x
+---
+#-c
+set -e; shopt -s inherit_errexit; if x=$(false; echo wrong); then echo "$x"; fi
+---
+#-c
+set -e; shopt -s inherit_errexit; if x=$(eval 'false; echo wrong'); then echo "$x"; fi
+---
+#-c
+set -e; shopt -s inherit_errexit; if x=$(false; echo wrong); then echo yes; else echo no; fi
+---
+#-c
+set -e; shopt -s inherit_errexit; if x=$(umask 022; false; echo wrong); then echo yes; else echo no; fi
+---
+#-c
+set -e; shopt -s inherit_errexit; f(){ x=$(false; echo wrong); }; f || echo ok; echo $x
+---
+#-c
+set -e; true | eval 'false; echo ok' && echo after
+---
+#-c
+coproc A { cat; }; p=$A_PID; (read -t 0.05 -u "${A[0]}" x); echo $?; exec {A[1]}>&-; wait
+---
+#-c
+coproc A { cat; }; p=$A_PID; cat <&${A[0]} & q=$!; exec {A[1]}>&-; wait "$p"; wait "$q"; echo end
+---
+#-c
+coproc A { cat; }; p=$A_PID; exec 3<&${A[0]}; cat <&3 & q=$!; exec {A[1]}>&-; wait "$p"; wait "$q"; echo end
+---
+#-c
+coproc A { cat; }; exec 3<&${A[0]}; cat <&3 & exec {A[1]}>&-; wait; echo end
+---
+#-c
+coproc A { cat; }; exec 3<&${A[0]}; echo hi >&${A[1]}; cat <&3 & exec {A[1]}>&-; wait; echo end
+---
+#-c
+umask 077; (eval 'umask 000'); umask
+---
+#-c
+umask 077; (source <(echo 'umask 000')); umask
+---
+#-c
+umask 077; (cmd=umask; "$cmd" 000); umask
+---
+#-c
+exec 3>&1; for i in 1 2 3 4 5 6; do exec 1>&-; exec 1>&3; done; /bin/test -e /dev/fd/5; echo $?
+---
+#-c
+names=(a b); a=ok; b=bad; i=0; echo "${!names[i++]} $i"
+---
+#-c
+a=(x); declare -n ref='a[0]'; [[ -v ref ]]; echo $?
+---
+#-c
+a=(x y); declare -n ref='a[1]'; [[ -v ref ]]; echo $?
+---
+#-c
+a=(x y); declare -n ref='a[1]'; [ -v ref ]; echo $?
+---
+#-c
+set -e; shopt -s inherit_errexit; if x=$(false; echo ready); then echo yes; else echo no; fi
+---
+#-c
+trap 'echo error' ERR; f(){ set -E; false; echo end; }; f
+---
+#-c
+trap 'echo error' ERR; f(){ set -E; false; echo end; }; f; false
+---
+#-c
+PATH=/nonexistent; printf '%.1f\n' 1.25; echo $?
+---
+#-c
+hash -p /bin/false printf; printf '%.1f\n' 1.25; echo $?
+---
+#-c
+printf '%*s\n' bad x; echo $?
+---
+#-c
+printf '%.*s\n' bad x; echo $?
+---
+#-c
+printf 'hello%n\n' 'a[0]'; echo "$? ${a[0]}"
+---
+#-c
+printf '%(%Y)T\n' invalid; echo $?
+---
+#-c
+printf '%T\n' 1; echo $?
+---
+#-c
+printf -v x 'foo%Zbar'; echo "$? <$x>"
+---
+#-c
+shopt -s nocasematch; [[ X == [[:upper:]] ]]; echo $?
+---
+#-c
+shopt -u patsub_replacement; x=abc; echo "${x/b/\&}"
+---
+#-c
+shopt -u patsub_replacement; x=abc; echo "${x/b/"&"}"
+---
+#-c
+set -- foo; [[ -v 1 ]]; echo $?
+---
+#-c
+set -- a b; test -v 2; echo $?
+---
+#-c
+export SHELLOPTS; set -e; printenv SHELLOPTS; echo after
+---
+#-c
+export BASHOPTS; shopt -s nullglob; printenv BASHOPTS; echo after
+---
+#-c
+export SHELLOPTS; set -u; bash -c 'echo $missing; echo after'; echo $?
+---
+#-c
+export SHELLOPTS; set -e; bash -c 'false; echo wrong'; echo done
+---
+#-c
+export SHELLOPTS; set -o pipefail; bash -c 'false | true'; echo $?
+---
+#-c
+export BASHOPTS; shopt -s nullglob; bash -c 'echo a no_match*'; echo $?
+---
+#-c
+set -o pipefail; export SHELLOPTS; bash -c 'false | true'; echo $?
+---
+#-c
+x=$BASH_EXECUTION_STRING; eval '[[ $x == "$BASH_EXECUTION_STRING" ]]'; echo $?
+---
+#-c
+x=$BASH_EXECUTION_STRING; eval 'f(){ :; }'; [[ $x == "$BASH_EXECUTION_STRING" ]]; echo $?
+---
+#-c
+BASH_SUBSHELL=5; echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL)
+---
+#-c
+BASH_ARGV0=hi; f(){ BASH_ARGV0=other; }; f; echo $0
+---
+#-c
+declare -A a=([key]=yes); [[ -v a[@] ]]; echo $?
+---
+#-c
+declare -A a=([key]=yes); k=key; [[ -v 'a[$k]' ]]; echo $?
+---
+#-c
+declare -A a=([key]=yes); k=key; printf -v 'a[$k]' '%s' new; echo "${a[key]}"
+---
+#-c
+declare -A a=([key]=yes); k=key; read 'a[$k]' <<<new; echo "${a[key]}"
+---
+#-c
+trap 'echo E' ERR; { echo x; } < /no; echo $?
+---
+#-c
+trap 'echo E' ERR; while :; do break; done < /no; echo $?
+---
+#-c
+set -e; for i in 1 2; do { echo x; } < /no; echo in; done; echo after
+---
+#-c
+unset PATH; cat /dev/null; echo $?; PATH=/bin; cat /dev/null; echo $?
+---
+#-c
+unset PATH; type cat; command -v cat; hash cat; echo $?
+---
+#-c
+p(){ echo $#; printf '<%s>' "$@"; }; declare -a c; p "${c[@]@A}"; declare -A d; p "${d[@]@A}"; p ${a[@]@A} x
+---
+#-c
+declare -n a=b; declare -n b=a; a=hello; echo after
+---
+#-c
+declare -n a=b; declare -n b=a; read a <<< x; echo $?; printf -v a x; echo $?; (( a++ )); echo $?; declare -p a b
+---
+#-c
+set -e; true | eval 'false; echo ok' || echo after
+---
+#-c
+set -e; eval 'false; echo ok' | cat && echo after
+---
+#-c
+set -e; ! true | eval 'false; echo ok'; echo after
+---
+#-c
+coproc A { cat; }; echo hi >&${A[1]}; (read -u ${A[0]} x; echo "$? $x"); read -u ${A[0]} x; echo "$x"
+---
+#-c
+coproc A { cat; }; echo hi | cat >&${A[1]}; read -t 1 -u ${A[0]} x; echo "$? $x"
+---
+#-c
+coproc A { cat; }; echo hi >&${A[1]}; echo b | { cat; read -t 1 -u ${A[0]} x; echo "$? $x"; }
+---
+#-c
+coproc A { cat; }; echo hi >&${A[1]}; { read -t 1 -u ${A[0]} x; echo "$? $x"; } & wait $!
+---
+#-c
+coproc A { cat; }; echo hi >&${A[1]}; head -1 <&${A[0]} & wait $!; echo $?
+---
+#-c
+coproc A { cat; }; echo hi >&${A[1]}; (head -1 <&${A[0]}); echo $?
+---
+#-c
+printf '%T|' abc 1 ''; echo $?; printf '%5T|' abc; printf '%.1T|\n' abc
+---
+#-c
+printf 'hello%n|' v; echo "$? $v"; printf 'a%n b\n' '1x'; echo "$?"; printf 'a%n b\n'; echo $?
+---
+#-c
+printf '%(%Y)T|%s\n' invalid b; echo $?; printf '%*s|%s\n' 3x a b; echo $?; printf '%.*f\n' -2 1.5
+---
+#-c
+[[ x == [[:upper:]] ]]; echo $?; shopt -s nocasematch; [[ x == [[:upper:]] ]]; echo $?; [[ X == [[:lower:]] ]]; echo $?; [[ a == [A-C] ]]; echo $?; [[ B == [a-c] ]]; echo $?; [[ é == [É] ]]; echo $?; case X in [[:lower:]]) echo l;; esac
+---
+#-c
+shopt -s nocasematch; x=aBc; echo ${x/b/-} ${x//[[:upper:]]/-} ${x#A} ${x/#A/-}
+---
+#-c
+shopt -u patsub_replacement; x=abc; echo "${x/b/\&}" "${x/b/\\&}" "${x/b/'&'}" ${x/b/\\} "${x/b/\\}"; r='\&'; echo "${x/b/$r}" ${x/b/$r} "${x/b/"$r"}"
+---
+#-c
+BASH_SUBSHELL=5; echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL; BASH_SUBSHELL=9; echo $BASH_SUBSHELL); echo $BASH_SUBSHELL; unset BASH_SUBSHELL; echo "[$BASH_SUBSHELL]"
+---
+#-c
+declare -A a=([key]=y [@]=z); [[ -v a[@] ]]; echo $?; [[ -v a[*] ]]; echo $?; a=(); declare -a l=(1); [[ -v l[@] ]]; echo $?; [[ -v l[*] ]]; echo $?; unset 'l[@]'; echo ${#l[@]}
+---
+#-c
+set -- a b; [[ -v 0 ]]; echo $?; [[ -v 3 ]]; echo $?; [[ -v @ ]]; echo $?; [[ -v '#' ]]; echo $?; test -v 1; echo $?
+---
+#-c
+shopt; echo; shopt -o
+---
+#-c
+set +B; f(){ echo {1,2}; }; f; set -B; f; echo {1,2}
+---
+#-c
+declare -A t; k='a b'; t[$k]=1; unset "t[$k]"; echo ${#t[@]}; t['x$y']=2; unset 't[x$y]'; echo ${#t[@]}; k=']'; t[$k]=3; unset 't[$k]'; echo ${#t[@]}
+---
+#-c
+a=(1 2 3); i=1; unset 'a[$i]'; echo ${a[@]}; unset 'a[i+1]'; echo ${a[@]}; read 'a[$i]' <<< q; echo ${a[@]}; printf -v 'a[i]' z; echo ${a[@]}
+---
+#-c
+CDPATH=.; mkdir d; cd d; cd ..; CDPATH=; cd d; cd ..; CDPATH=:/; cd d; cd ..; CDPATH=/:.; cd d; CDPATH=/; cd usr
+---
+#-c
+shopt | awk '{print $1}' | tr '\n' ' '
+---
+#-c
+shopt | wc -l; shopt varredir_close xpg_echo shift_verbose restricted_shell syslog_history bash_source_fullpath
+---
+#-c
+shopt -u globskipdots; echo .*; mkdir d; touch d/.x d/y; echo d/.*; shopt -s dotglob; echo d/*; echo .*/; echo d/.[.x]*
+---
+#-c
+exec 300>f; echo $?; echo a >&300; cat f; exec 300>&-; echo b >&300; echo $?
+---
+#-c
+ulimit -n 256; exec 255>f; echo $?; echo a >&255; exec 256>g; echo $?; echo end
+---
+#-c
+ulimit -n 256; echo a 300>f; echo $?; exec 300>f; echo here
+---
+#-c
+exec 200>lock; flock 200; echo $?; (flock -n 200 && echo same) 200>>lock; (flock -n 201 || echo busy) 201>lock; flock -u 200; (flock -n 201 && echo free) 201>lock
+---
+#-c
+( flock -n 200 || exit 1; echo in ) 200>lock; echo $?
+---
+#-c
+exec 100>a 150>b 199>c; echo 1 >&100; echo 2 >&150; echo 3 >&199; cat a b c; bash -c 'echo 4 >&150; echo 5 >&199'; cat a b c
+---
+#-c
+exec 200>f; exec 201>&200; echo a >&201; sh -c 'echo b >&201'; cat f; exec 200>&- 201>&-; sh -c 'echo c >&200'; echo $?
+---
+#-c
+cat 101<f0 <&101; echo z >f0; cat 101<f0 <&101; read x 150<f0 <&150; echo $x
+---
+#-c
+while read -r -u 200 l; do echo "l=$l"; done 200<<< $'a\nb'; echo done
+---
+#-c
+trap 'echo top' EXIT; (eval 'umask 077'; echo a); f(){ (eval 'umask 077'; exit 5); echo $?; }; f; umask
+---
+#-c
+(eval 'exec 1>f'; echo hi); cat f; x=$(eval 'exec 2>&1'; echo hi; echo err >&2); echo "[$x]"; echo out
+---
+#-c
+x=$(eval 'exec >f2'; echo hi); echo "[$x]"; cat f2
+---
+#-c
+cmd='kill -TERM'; (eval "$cmd \$BASHPID"; echo no); echo $?; (eval 'echo $BASHPID') | grep -c $$
+---
+#-c
+(cd /; pushd /tmp >/dev/null; pushd /usr >/dev/null; dirs); dirs | wc -w; x=$(pushd /tmp); echo ${#DIRSTACK[@]}
+---
+#-c
+f(){ echo old; }; (export -f f; bash -c f); bash -c f 2>/dev/null; echo $?; (f(){ echo new; }; f); f
+---
+#-c
+hash -p /bin/echo foo; (foo a; hash -d foo; foo b) 2>/dev/null; foo c; hash -t foo
+---
+#-c
+for i in 1 2; do x=$(echo $i; continue; echo no); echo $? $x; done; for i in 1 2; do echo a | { continue; echo no; }; echo $?; done
+---
+#-c
+i=1; cat a > o$((i++)) 2>/dev/null; echo $i; echo hi > o$((i++)); echo $i; /bin/echo x > "f${n:=q}"; echo "[$n]"; ls
+---
+#-c
+i=1; f(){ echo f; }; f > o$((i++)); echo $i; { echo g; } > o$((i++)); echo $i; (echo h) > o$((i++)); echo $i; ls
+---
+#-c
+a=(1 2); f(){ local -n a=$1; a+=(3); echo ${#a[@]} ${a[*]}; unset 'a[0]'; for x in "${a[@]}"; do echo $x; done; local b=("${a[@]}"); echo ${#b[@]}; g a; declare -p a; }; g(){ local -n a=$1; a[9]=n; }; f a; declare -p a
+---
+#-c
+x=1; f(){ local -n x=x; x=2; h; unset x; }; h(){ echo $x; x=3; }; f; echo "[$x]"; g(){ local -n r=x x=y; r=5; }; g; echo $x $y
+---
+#-c
+declare -A m=([a]=1); f(){ local -n m=m; m[b]=2; echo ${!m[@]}; k=c; m[$k]=3; echo "${m[c]} ${#m[@]}"; }; f; f(){ local -n m=$1; unset 'm[a]'; for k in "${!m[@]}"; do echo "$k=${m[$k]}"; done | sort; }; f m; echo ${#m[@]}
+---
+#-c
+f(){ local -n out=$1; out="v$2"; }; out=o; f out 1; echo $out; g(){ local out; f out 2; echo $out; }; g; echo $out
+---
+#-c
+f(){ local -n x=$1; local y=$x; x=z; }; x=q; f x; echo $x; f(){ local x=in; g x; echo $x; }; g(){ local -n x=$1; x+=1; }; f; echo $x; declare -n x=x; echo $?
+---
+#-c
+set -C; ln -s nowhere d; echo x > d; echo $?; echo a > f; echo $?; echo b > f; echo $?; echo c >| f; cat f; echo d > /dev/null; echo $?; echo e >> f; cat f; mkfifo p; exec 3<>p; echo x > p; echo $?; echo y &> f; echo $?
+---
+#-c
+TZ=Asia/Tokyo; printf '%(%H)T\n' 0; export TZ; printf '%(%H)T\n' 0; unset TZ; printf '%(%H)T\n' 0; f() { local TZ=Asia/Tokyo; printf '%(%H)T\n' 0; }; f; TZ=Asia/Tokyo printf '%(%H)T\n' 0; TZ=Asia/Tokyo date -d @0 +%H
+---
+#-c
+f(){ local x=l; declare -a x; declare -p x; }; f; f(){ local x=l; local -A x; declare -p x; }; f; f(){ local x=l; declare -a x=(q); declare -p x; }; f; f(){ local -a x; x+=(1); declare -p x; }; f; x=1; f(){ declare -ga x; }; f; declare -p x
+---
+#-c
+(trap '' CHLD; bash -c '/bin/false; echo $?; x=$(exit 3); echo $?; sleep .1 & wait $!; echo $?; trap')
+---
+#-c
+echo hi > /proc/self/fd/1; x=$(echo hi >/proc/self/fd/1); echo "[$x]"; echo err 2>&1 >/proc/self/fd/2; { echo a > /proc/self/fd/3; } 3>f; cat f; cat < /proc/self/fd/0 <<< q
+---
+#-c
+read -t 99999999999 x <<< a; echo $? $x; read -t 1x x <<< b; echo $? $x; read -t .5 x <<< c; echo $? $x; read -t -1 x <<<d; echo $? $x; read -n 99999999999 x <<< e; echo $? $x; read -n 1x x <<<f; echo $? $x; read -t '' x <<< g; echo $? $x; read -t 99999999999999999999 x <<< h; echo $? $x
+---
+#-c
+declare -i i; echo ${i:=1+1} $i; declare -u u; echo ${u:=abc} $u; declare -a l; echo ${l[2]:=x} ${#l[@]}; readonly r; : ${r:=d}; echo after $?
+---
+#-c
+for s in INT TERM; do env --ignore-signal=$s "$BASH" -c "trap '' $s; trap -p; trap - $s; trap -p;  kill -$s \$\$; echo on"; echo "$s $?"; env --ignore-signal=$s "$BASH" -c "(trap - $s; kill -$s \$BASHPID; echo on); echo \$?; kill -$s \$\$; echo on"; echo "$s $?";  env --ignore-signal=$s "$BASH" -c "trap 'echo x' EXIT; kill -$s \$\$; echo on"; echo "$s $?";done
+---
+#-c
+for r in '(false) >out' '(false)' '! (false)' '! (false) >out' 'true | (false)' '(true) | (exit 3)' 'false | true' '{ false; }' 'true | { false; }' 'f' '(true) && (false)' 'if (false); then :; fi' 'x=$(false)' '(false) || (exit 2)' 'false | (exit 3)' '(true) | false' '(exit 2) & wait $!' 'true | while :; do break; done; (false)'; do for t in EXIT 'ERR EXIT'; do "$BASH" -c "f() { echo f; false; }; trap 'echo \"\$? \$BASH_COMMAND\"' $t; echo a; $r"; echo "- $t $r"; done; done 2>&1
+---
+#-c
+set -e; trap 'echo "exit $?"' EXIT; echo 'exit 3' > lib; . ./lib >out
+---
+#-c
+set -e; trap 'echo "exit $?"' EXIT; f() { false; }; f >out
+---
+#-c
+set -e; trap 'echo "exit $?"' EXIT; { exit 3; } >out
+---
+#-c
+set -e; trap 'echo "exit $?"' EXIT; for i in 1; do exit 3; done >out
+---
+#-c
+trap 'echo "exit $?"' EXIT; if exit 3; then :; fi >out
+---
+#-c
+trap 'echo "exit $?"' EXIT; f() { eval 'exit 3' >o1; }; { f; } > out
+---
+#-c
+trap 'echo "exit $?"' EXIT; echo '{ exit 3; } > o2' > lib; . ./lib >o1
+---
+#-c
+trap 'echo "exit $?"' EXIT; echo '{ exit 3; } > o2' > lib; . ./lib
+---
+#-c
+trap 'echo "exit $?"' EXIT; eval '{ exit 3; } > o2'
+---
+#-c
+trap 'echo "exit $?"' EXIT; { { exit 3; } > o2; } > o1
+---
+#-c
+trap 'echo "exit $?"' EXIT; { eval 'exit 3'; } > o1
+---
+#-c
+trap 'echo "exit $?"' EXIT; { eval 'exit 3' > o2; } > o1
+---
+#-c
+trap 'echo "exit $?"' EXIT; { . /dev/stdin <<< 'exit 3'; } > o1
+---
+#-c
+(trap 'echo "exit $?"' EXIT; { eval 'exit 3'; } > o1); (trap 'echo "exit $?"' EXIT; f() { exit 3; }; f > o1); (trap 'echo "exit $?"' EXIT; eval 'exit 3' > o2)
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' 'echo $((1/0))'; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c f; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r '{ B; } >o1'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' 'echo $((1/0))'; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c f; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'f() { B; }; f >o1'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' 'echo $((1/0))'; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c f; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'eval "B" >o1'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' 'echo $((1/0))'; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c f; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'f() { B; }; { f >o1; } >o2'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' 'echo $((1/0))'; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c f; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'for i in 1; do B; done >o1'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r '(trap "echo Y" EXIT; { B; } >o1)'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r '(trap "echo Y" EXIT; f() { B; }; f >o1)'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'eval "{ B; } >o1"'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'f() { B; }; eval "f >o1"'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r '{ eval "B" >o1; } >o2'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'f() { eval B >o1; }; f >o2'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'f() { eval B; }; f >o2'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'if { B; } >o1; then :; fi'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'echo "$(trap "echo Y" EXIT; { B; } >o1)"'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'f() { { B; } >o1; }; f'
+---
+#-c
+r() { rm -f o1 o2 o3; for b in 'false' 'exit 3' 'echo ${n?}' ; do for e in "" "set -e; "; do for after in "" "; echo on"; do for m in c; do rm -f o1 o2; t="${e}trap 'echo X' EXIT; ${1//B/$b}$after"; if [ $m = c ]; then x=$("$BASH" -c "$t" 2>/dev/null); else printf '%s\n' "$t" > sc; x=$("$BASH" ./sc 2>/dev/null); fi; echo "$1 [$b|$e|$after|$m] out:${x//$'\n'/,} o1:$(cat o1 2>/dev/null) o2:$(cat o2 2>/dev/null)"; done; done; done; done; }; r 'f() { { B; } >o1; }; f >o2'
+---
+#-c
+set -- a b c; IFS=,; x="$@"; echo "$x"; x="${@:2}"; echo "$x"; x=${@:2}; echo "$x"; x="${*:2}"; echo "$x"; f() { local y="${@:2}"; echo "$y"; local z=${@:2}; echo "$z"; }; f 1 2 3; export v="${@:1}"; echo "$v"; x="a ${@:2} b"; echo "$x"; x="a $@ b"; echo "$x"; x+="${@:2}"; echo "$x"; case "${@:2}" in "b c") echo sp;; "b,c") echo co;; esac
+---
+#-c
+a=(x.c y.c z.c); IFS=:; o="${a[@]/.c/.o}"; echo "$o"; o="${a[@]%.c}"; echo "$o"; o=${a[@]%.c}; echo "$o"; o="${a[@]^^}"; echo "$o"; for i in "${a[@]/.c/.o}"; do echo "<$i>"; done; b=("${a[@]:1}"); echo ${#b[@]}; b=(${a[@]:1}); echo ${#b[@]}; declare -A m=([k]="${a[@]:1}"); echo "${m[k]}"; b[0]="${a[@]:1}"; echo "${b[0]}"; echo "$((1))${a[@]:1}"; printf '%s\n' x"${a[@]:1}"y
+---
+#-c
+s='a b/ü&'; f() { local LC_ALL=C c; for ((i=0;i<${#s};i++)); do c=${s:i:1}; printf '%q ' "$c"; done; echo; }; f
+---
+#-c
+s='ü&'; LC_ALL=C; c=${s:0:1}; printf '%d\n' "'$c"
+---
+#-c
+s='ü&'; LC_ALL=C; c=${s:0:1}; case $c in [a-z]) echo let;; *) printf '%%%02X\n' "'$c";; esac
+---
+#-c
+s='aü'; LC_ALL=C; c=${s:1:1}; o=x; o+=$c; printf '%s' "$o" | od -An -tx1
+---
+#-c
+s='aü'; LC_ALL=C; c=${s#?}; c=${c#?}; printf '%s' "$c" | od -An -tx1; echo "${#s} ${#c}"; echo "${s%?}" | od -An -tx1; echo "${s/?/x}"; echo "${s//[!a-z]/_}"
+---
+#-c
+s='aü'; LC_ALL=C; [[ $s == a?? ]]; echo $?; [[ ${s:2:1} == ? ]]; echo $?; echo "${s^^}"; x=${s:2}; [ "$x" = $'\xbc' ]; echo $?; y="$x$x"; echo ${#y}; echo "$y" | od -An -tx1
+---
+#-c
+while IFS= read -r -n1 c; do printf '%s' "$c" | od -An -tx1; done < <(printf 'a\xffb')
+---
+#-c
+LC_ALL=C; while IFS= read -r -n1 c; do printf '%s' "$c" | od -An -tx1; done <<< 'aüb'; read -r -n 2 c <<< 'aü'; echo "${#c}"
+---
+#-c
+LC_ALL=C; x=$(head -c 300 /dev/urandom | tr -d '\0'); for ((i=0;i<${#x};i++)); do c=${x:i:1}; y+=$c; done; [ "$x" = "$y" ]; echo $?; echo "${x:3}" | cat >/dev/null; echo "${x%?}" >/dev/null; echo "${x//?/.}" | tr -d '.' | wc -c
+---
+#-c
+f() { local LC_ALL=C; echo ${#1} "${1:1:1}" | od -An -tx1; }; f é; g() { local LANG=C LC_CTYPE=C; echo ${#1}; }; g é; LC_CTYPE=C; echo "${#1}"; s=é; echo ${#s}; LC_ALL=C.UTF-8; echo ${#s}
+---
+#-c
+unset LC_ALL LANG LC_CTYPE; x=é; echo "${#x} ${x:0:1}" | od -An -tx1; LANG=C.UTF-8; echo ${#x}; unset LANG; echo ${#x}; env -i "$BASH" -c 'x=é; echo ${#x}'; env -i LANG=C.UTF-8 "$BASH" -c 'x=é; echo ${#x}'; env -i LC_CTYPE=POSIX LANG=C.UTF-8 "$BASH" -c 'x=é; echo ${#x}; [[ é == ? ]]; echo $?; [[ é =~ ^.$ ]]; echo $?; [[ é =~ ^..$ ]]; echo $?; echo ${x^^}; case é in ??) echo two;; esac; printf "%d\n" "'"'"'é"'
+---
+#-c
+LC_ALL=C; hexs() { local s=$1 i o=; for ((i=0;i<${#s};i++)); do printf -v h '%02x' "'${s:i:1}"; o+=$h; done; echo $o; }; hexs 'añ€😀'; a=(ü é); echo "${#a[0]} ${a[@]:0:1}"; declare -A m=([ü]=1); echo "${m[ü]}"; k=ü; echo "${m[${k:0:1}${k:1:1}]}"; echo "${k:0:1}${k:1:1}"; [ "${k:0:1}${k:1}" = ü ]; echo $?; set -- "${k:0:1}${k:1}"; [ "$1" = ü ]; echo $?; echo "$(echo "${k:0:1}")${k:1}"
+---
+#-c
+IFS=é; x=aèbéc; for i in $x; do echo "<$i>"; done; read a b <<< xéyéz; echo "$b"; set -- 1 2; echo "$*"; read -ra z <<< aèbéc; echo ${#z[@]} ${z[0]}; IFS='·,'; read -r p q r <<< 'α·β,γ'; echo "$p $q $r"; echo ${x//è/_}; v='1·2'; w=($v); echo "${w[1]}"; echo "${w[*]}"
+---
+p='[^]]'; s='a]b'; echo "${s//$p/z}"
+---
+x=$(echo hi >/dev/stdout); echo "[$x]"
+---
+echo data | if [ -s /dev/stdin ]; then echo full; else echo empty; fi; echo x > f; if [ -s /dev/stdin ]; then echo full; else echo empty; fi < f
+---
+set -- a b c; IFS=:; for i in $*; do echo "<$i>"; done; for i in "$*"; do echo "<$i>"; done
+---
+echo FOO >foo; cat <(<foo); tr A-Z a-z < <(<foo)
+---
+x=1; echo "${x:+$'a\tb'}" "${y:-$'c\nd'}"
+---
+f() { local OPTIND=1 o; while getopts abc o; do echo "f$o"; g -x -y; done; }; g() { local OPTIND=1 o; while getopts xy o; do echo "g$o"; done; }; f -abc | head -20
+---
+f() { local OPTIND o; while getopts ab: o "$@"; do case $o in a) echo a; g -xy;; b) echo "b=$OPTARG";; esac; done; shift $((OPTIND-1)); echo "rest $*"; }; g() { local OPTIND o; while getopts xy o; do echo "g$o"; done; }; f -a -b v r1 r2 | head -20
+---
+echo hi > a; exec < a; cat & wait
+---
+echo hi > a; f() { cat & wait; }; f < a
+---
+printf "%'d\n" 1234567
+---
+trap 'rm -f "$tmp"; echo cleaned' EXIT; tmp=$(mktemp); echo x > "$tmp"; set -e; false; echo no
+---
+set -euo pipefail; IFS=$'\n\t'; cd "$(dirname "${BASH_SOURCE[0]}")"; pwd; ls; f=(*.none); echo "${#f[@]} ${f[0]}"
+---
+set -euo pipefail; a=(); echo "${#a[@]}"; for x in "${a[@]}"; do echo "$x"; done; echo "${a[@]+"${a[@]}"}"; echo end
+---
+usage() { cat <<EOF
+Usage: $(basename "$0") [-h] [--name NAME]
+  \$HOME stays, $1 goes
+EOF
+}
+usage x; while [[ $# -gt 0 ]]; do case "$1" in -h|--help) usage;; one) echo first;; *) echo "arg: $1";; esac; shift; done
+---
+log() { printf '[%s] %s\n' "$(date +%Y | wc -c | tr -d ' ')" "$*" >&2; }; log a b; log "c  d" 2>&1
+---
+while IFS=, read -r a b c; do echo "$c|$b|$a"; done <<< $'1,2,3\n4,,6\n7'
+---
+declare -A m; while read -r k v; do m[$k]=$v; done < <(printf 'a 1\nb 2 3\n'); for k in $(printf '%s\n' "${!m[@]}" | sort); do echo "$k=${m[$k]}"; done
+---
+mapfile -t l < <(printf 'x y\n\nz\n'); echo "${#l[@]}"; printf '<%s>' "${l[@]}"; echo; unset 'l[1]'; echo "${!l[@]}"; l=("${l[@]}"); echo "${!l[@]}"
+---
+f=path/to/file.tar.gz; echo "${f##*/} ${f%/*} ${f%%.*} ${f#*.} ${f^^} ${f/to/from} ${f: -2} ${#f}"
+---
+retry() { local n=0; until "$@"; do n=$((n+1)); [ $n -ge 3 ] && return 7; done; }; retry false; echo $?; retry true; echo $?
+---
+( set -e; false; echo no ); echo $?; if ( set -e; false; echo yes ); then echo t; fi; f() { set -e; false; echo in; }; f || echo or; echo after
+---
+exec 3>&1 4>&2 >log 2>&1; echo inlog; ls nosuch; exec 1>&3 2>&4 3>&- 4>&-; echo back; wc -l < log | tr -d ' '
+---
+exec 9>lock; flock -n 9 && echo locked; ( flock -n 8 || echo busy ) 8>lock; exec 9>&-; ( flock -n 8 && echo free ) 8>lock
+---
+for i in {01..03} {a..c} {10..1..4}; do printf '%s ' "$i"; done; echo; echo x{1,2}{a,b} pre{,.bak}
+---
+sleep 0.2 & p=$!; kill $p; wait $p 2>/dev/null; echo $?; (exit 5) & wait $!; echo $?; for i in 1 2 3; do (exit $i) & done; wait; echo $?
+---
+x=5; ((x++)); ((x>5)) && echo gt; let x+=2; echo $x $((x**2)) $((x<<1)) $((0x1f)) $((2#101)) $((x>7?1:2)); ((x=0)); echo $?
+---
+s="a b  c"; read -ra w <<< "$s"; echo "${#w[@]} ${w[-1]}"; printf -v z '%05.1f|%-4s|%x' 3.14159 ab 255; echo "$z"; printf '%q\n' "a b'c" '$x'; printf '%b\n' 'a\tb'
+---
+cat <<'A' | sed 's/x/y/' > out; cat out
+x $HOME `id`
+A
+---
+cat <<-A
+	tab $((1+1))
+	  two
+	A
+echo done
+---
+if [[ "abc-123" =~ ^([a-z]+)-([0-9]+)$ ]]; then echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"; fi; [[ a.txt == *.txt && ! -e a.txt ]] && echo y; [[ "a b" == "a "* ]] && echo q; [[ 2 -lt 10 && 2 > 10 ]] && echo s
+---
+v=name; name=val; echo "${!v}"; declare -n r=name; r=new; echo "$name"; readonly K=1; (K=2) 2>/dev/null; echo $?
+---
+touch "a b.txt" c.txt; for f in *.txt; do mv -- "$f" "${f%.txt}.md"; done; ls; find . -name '*.md' -print0 | while IFS= read -r -d '' f; do echo "<$f>"; done; find . -type f -print0 | xargs -0 rm; ls | wc -l
+---
+out=$(ls nosuch 2>&1 >/dev/null) || echo "failed $? ${#out}" | sed 's/[0-9]*$//'
+---
+d=$(mktemp -d); pushd "$d" >/dev/null; touch x; ls; popd >/dev/null; rm -r "$d"; ls "$d" 2>/dev/null || echo gone
+---
+f() { return 3; }; f; echo $?; g() { local x=$(false); echo $?; local y; y=$(false); echo $?; }; g
+---
+set -x; a=1; echo "$a b" 2>/dev/null; set +x; echo end
+---
+echo "${1:?need one}" "${2}"; echo "${9:?need nine}"; echo no
+---
+select x in a b; do echo "$x"; break; done <<< 2 2>/dev/null
+---
+a=(1 2 3 4 5); echo "${a[@]:1:2} ${a[*]: -2} ${#a[@]} ${a[@]/3/x}"; a+=(6); a[9]=z; echo "${!a[@]}"; IFS=,; echo "${a[*]}"
+---
+trap 'echo "line $LINENO rc $?"' ERR; false; f() { false; }; f; set -E; f; echo x
+---
+trap 'echo int' INT; kill -INT $$; echo after; trap - INT; trap 'echo u; exit 4' USR1; kill -USR1 $$; echo no
+---
+x="a;b"; case $x in *\;*) echo semi;; esac; case abc in a*) echo 1;;& *c) echo 2;& z) echo 3;; *) echo 4;; esac
+---
+eval "$(printf 'A=%q\nB=%q\n' 'x y' "it's")"; echo "$A $B"; echo 'C=3; ret() { return 2; }' > lib.sh; . ./lib.sh; ret; echo "$C $?"
+---
+tee out <<< hello | tr a-z A-Z; cat out; { echo 1; echo 2; } | tee >(cat > copy) >/dev/null; sleep 0.1; cat copy
+---
+coproc C { read x; echo "got $x"; }; echo hey >&${C[1]}; read y <&${C[0]}; echo "$y"
+---
+export A=1; bash -c 'echo $A'; env -i B=2 bash -c 'echo ${A-none} $B'; A=5 bash -c 'echo $A'; echo $A; unset A; bash -c 'echo ${A-none}'
+---
+time_it() { local s=$SECONDS; echo $((SECONDS-s)); }; time_it; [ "$RANDOM" != "$RANDOM$RANDOM" ] && echo r; echo "$0" | sed 's/.*\///'; echo ${FUNCNAME[0]-none}; f() { echo "${FUNCNAME[0]} ${BASH_LINENO[0]}"; }; f
+---
+shopt -s nullglob dotglob globstar; mkdir -p a/b; touch a/.h a/b/c; echo **; echo none*; for f in a/**/*; do echo "$f"; done
+---
+echo a > f; echo b >> f; > e; [ -s e ] || echo empty; [ f -nt e ] ; echo $?; cat f - <<< in; cat < f > g; cmp f g && echo same; set -C; echo z > f; echo $?; echo z >| f; cat f
+---
+n=0; while :; do ((++n >= 3)) && break; done; echo $n; seq 3 | while read -r i; do ((n+=i)); done; echo $n; shopt -s lastpipe; seq 3 | while read -r i; do ((n+=i)); done; echo $n
+---
+printf '%s\n' "$*" "$@" "$#"; set -- "${@:2}"; echo "$1"; set --; echo $#; echo "[$*]" "$@" x
+---
+json='{"a":1}'; echo "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["a"])'; echo "$(cat <<X
+in $(echo "deep") "q"
+X
+)"
+---
+f() { echo out; echo err >&2; return 2; }; x=$(f 2>/dev/null); echo "$? $x"; { x=$(f 2>&1 1>&3); } 3>&1; echo "$x"; if ! f >/dev/null 2>&1; then echo bad; fi
+---
+wait_for() { local i; for ((i=0;i<20;i++)); do [ -e flag ] && return 0; sleep 0.05; done; return 1; }; (sleep 0.1; touch flag) & wait_for && echo ok
+---
+set -o pipefail; false | cat; echo $?; echo "${PIPESTATUS[@]}"; true | false | true; echo "${PIPESTATUS[*]}"; ! false | true; echo $?
+---
+name="World"; msg="Hello, ${name:-you}! $(printf '%03d' 7) `echo tick`"; echo "$msg"; echo 'single $x' "dou\"ble" back\\slash \$x "${name,,} ${name^^}"
+---
+set -euo pipefail; tmp=$(mktemp -d); trap 'rm -r "$tmp"; echo bye' EXIT; cd "$tmp"; printf 'b\na\n' > l; sort l | while read -r x; do echo "$x"; done; [ -f no ] || echo none; x=$(grep -c z l || true); echo "$x"; grep z l; echo no
+---
+while [ $# -gt 0 ]; do case $1 in one) a=$2; shift 2;; --) shift; break;; -*) echo bad; exit 1;; *) break;; esac; done; echo "$a $#"
+---
+while getopts ":ab:c" o; do case $o in a) echo a;; b) echo "b $OPTARG";; :) echo "needs $OPTARG";; \?) echo "no $OPTARG";; esac; done; set -- -a -bx -z -b; OPTIND=1; while getopts ":ab:c" o; do echo "$o ${OPTARG-}"; done; echo $OPTIND
+---
+f() { local -r a=1; local b=2 c; c=$((a+b)); echo $c; }; f; echo "${a-unset} ${b-unset}"; g() { local x=in; h; echo $x; }; h() { x=changed; }; x=out; g; echo $x
+---
+s='one  two'; for w in $s; do echo "[$w]"; done; set -f; for w in * $s; do echo "[$w]"; done; set +f; IFS=o; for w in $s; do echo "[$w]"; done
+---
+rm -rf d; mkdir d; cd d; touch 'a b' '*' '-x'; for f in *; do printf '<%s>' "$f"; done; echo; rm -- *; ls | wc -l
+---
+a=("x y" z); f() { echo $#; }; f "${a[@]}"; f ${a[@]}; f "${a[*]}"; f "pre${a[@]}post"; b=("${a[@]/#/--}"); printf '<%s>' "${b[@]}"; echo; e=(); f "${e[@]}"; f "x${e[@]}"
+---
+cp /etc/passwd p; n=$(wc -l < p); [ "$n" -gt 0 ] && echo many; awk -F: '$3==0{print $1}' p; sed -n '1p' p | cut -d: -f1; IFS=: read -r u _ id rest < p; echo "$u $id"
+---
+export LC_ALL=C; printf '%s\n' b A a B | sort; date -u -d @0 +%F; echo $((10#08 + 1)); echo $((08)) 2>/dev/null; echo "rc $?"
+---
+x=$(cat <<'EOF'
+a 'quote' $no
+  $(no)
+EOF
+); echo "$x"; y=$(cat <<EOF
+$x and $(echo yes)
+EOF
+); echo "$y"
+---
+{ echo a; echo b >&2; } 2>&1 | sort -r; { echo a; echo b >&2; } 2>/dev/null; echo c >&2 2>/dev/null; echo d 2>&1 >/dev/null
+---
+(sleep 0.1; echo late) & (echo early); wait; echo done; { sleep 0.05; echo x; } & pid=$!; kill -0 $pid && echo alive; wait $pid; kill -0 $pid 2>/dev/null || echo dead
+---
+timeout 0.2 sleep 5; echo $?; (trap 'echo term; exit 9' TERM; sleep 2 & wait) & sleep 0.1; kill $!; wait $!; echo $?
+---
+if output=$(false); then echo y; else echo "n $?"; fi; until true; do :; done; echo $?; case x in x) false;; esac; echo $?; [ 1 = 1 ] && [ 2 = 3 ]; echo $?
+---
+echo "${UNSET:-$(echo default)}" "${UNSET:=set}" "$UNSET"; echo ${#UNSET} "${UNSET%t}" "${UNSET/e/E}"; unset UNSET; echo "${UNSET+x}" "${UNSET-"a b"}"; echo ${UNSET-"a  b"}
+---
+v='a/b/c'; IFS=/ read -ra p <<< "$v"; echo "${p[1]} ${#p[@]}"; echo "${v//\//.}" "${v//b/}" "${v/#a/X}" "${v/%c/Z}"; old=$IFS; IFS=,; set -- 1,2 3; echo $* "$*"; IFS=$old
+---
+declare -A n=([a]=1 [b]=2); n[c]=3; unset 'n[a]'; for k in b c; do echo "$k ${n[$k]}"; done; [[ -v n[b] ]] && echo has; [[ -v n[zz] ]] || echo hasnt; echo ${#n[@]}; ((n[b]+=5)); echo ${n[b]}
+---
+f() { echo "$@" >&2; exit 3; }; (f oops) 2>&1; echo $?; x=$(f oops 2>&1); echo "$? $x"; f end 2>&1; echo no
+---
+echo 'echo "$0 $1 $#"; exit 6' > t.sh; bash t.sh a b; echo $?; sh ./t.sh; chmod +x t.sh; ./t.sh q 2>/dev/null; echo $?; . ./t.sh z | sed 's/^[^ ]* //'; echo "${PIPESTATUS[0]}"
+---
+i=0; while read -r l || [ -n "$l" ]; do i=$((i+1)); echo "$i:$l"; done < <(printf 'a\nb'); echo $i; printf 'x\0y\0' | while IFS= read -r -d '' z; do echo "z$z"; done
+---
+set -e; f() { false; echo in; }; if f; then echo ok; fi; f && echo and; ! f; x=$(f); echo "x=$x"; f; echo no
+---
+set -e; trap 'echo "err $LINENO"' ERR; true; (exit 2) || echo "or $?"; [ -d nodir ] && echo dir; echo go; cat nofile 2>/dev/null; echo no
+---
+exec 5<>io; echo hello >&5; exec 5>&-; cat io; exec 6<io; read -r a <&6; echo "$a"; exec 6<&-; { echo to3 >&3; } 3>three; cat three; echo x >&7
+---
+a=1; b=2; (( a < b )) && echo lt; echo $(( a++ + ++b )) $a $b; echo $((a==2 && b==3)) $((~5)) $((7&3|8)) $((-5/2)) $((2**10)); let 'c = a * b'; echo $c; echo $((a,b)); echo $(( (a>b) ? a : b ))
+---
+str="key=value=x"; echo "${str%%=*} ${str#*=} ${str##*=}"; [[ $str == key=* ]] && echo m; [[ $str =~ =([a-z]+)= ]] && echo "${BASH_REMATCH[1]}"; [[ -z ${str//[a-z=]/} ]] && echo only
+---
+mkdir -p a/b; touch a/1.txt a/b/2.txt; for f in a/*.txt a/*/*.txt; do echo "$(dirname "$f") $(basename "$f" .txt)"; done; ls a/{1,2}.txt 2>/dev/null; echo a/?.txt a/[0-9].txt 'a/*'; cd a && pwd | sed 's/.*\///'; cd - >/dev/null; [ -d a ] && echo d
+---
+printf '%-10s|%5d|%05d|%x|%o|%e|%.3f|%c|%%\n' abc 42 42 255 8 1234.5 3.14159 xyz; printf '%s %s\n' a b c; printf '%d\n' "'A" 0x10; printf '%s\n'; printf 'no newline'; echo; printf '%(%Y)T\n' 0; printf '%*d|%-*d|\n' 5 1 5 2
+---
+cat > conf <<E
+# comment
+NAME="some name"
+PORT=80
+E
+set -a; . ./conf; set +a; env | grep -E '^(NAME|PORT)=' | sort; while IFS='=' read -r k v; do [[ $k == \#* || -z $k ]] && continue; echo "$k -> $v"; done < conf
+---
+function name { echo "fn $1"; }; name x; type -t name; type -t ls; type -t echo; type -t if; command -v name; command -v nosuch || echo none; unset -f name; type name 2>/dev/null || echo gone
+---
+read -r first rest <<< "a b c d"; echo "$first|$rest"; read -r x y <<< "one"; echo "$x|$y|"; read -n 2 z <<< hello; echo $z; read -t 0.1 q < /dev/null || echo eof; echo "a:b" | { IFS=: read l r; echo "$r$l"; }
+---
+echo {1..3}{a,b}; echo {z..x}; echo a{,b}c; echo {1..10..3}; echo '{1..2}' "{1..2}"; x=3; echo {1..$x}; for i in $(seq 1 $x); do printf $i; done; echo
+---
+n=5; fact() { if (( $1 <= 1 )); then echo 1; else echo $(( $1 * $(fact $(( $1 - 1 ))) )); fi; }; fact $n; fib() { local n=$1; ((n<2)) && { echo $n; return; }; echo $(( $(fib $((n-1))) + $(fib $((n-2))) )); }; fib 8
+---
+trap 'echo exit $?' EXIT; f() { trap 'echo ret' RETURN; echo f; }; f; g() { exit 5; }; g; echo no
+---
+diff <(printf 'a\nb\n') <(printf 'a\nc\n'); echo $?; cat <(echo 1) - <(echo 3) <<< 2; paste -d, <(seq 2) <(seq 3 4); wc -l < <(seq 5)
+---
+seq 1 5 | xargs -n2 echo; echo "a b" | xargs -I{} echo "<{}>"; seq 3 | paste -sd+ | bc 2>/dev/null; yes 2>/dev/null | head -1; echo $?; seq 1000 | tail -n 1
+---
+ls -d /tmp /nosuch > o 2> e; echo $?; cat o; [ -s e ] && echo err; ls /nosuch &>> o; wc -l < o; : > o; stat -c %s o; echo hi | tee -a o o2 >/dev/null; cat o o2
+---
+x='$HOME `date` "q"'; echo "$x"; eval "y=\"$(echo safe)\""; echo $y; z="a\nb"; echo "$z"; echo -e "$z"; echo $'a\nb' | wc -l; echo "a
+b"
+---
+nohup true >/dev/null 2>&1; echo $?; command ls -d . ; \ls -d .; builtin echo b; env X=1 sh -c 'echo $X'; X=2 sh -c 'echo $X'; echo "${X-none}"; exec sh -c 'echo last; exit 4'; echo no
+---
+a=(3 1 2); IFS=$'\n' s=($(sort <<<"${a[*]}")); unset IFS; echo "${s[@]}"; printf '%s\n' "${a[@]}" | sort -n | tr '\n' ' '; echo; echo "${a[-1]} ${a[@]: -2:1}"; a=("${a[@]:1}"); echo "${a[0]} ${#a[@]}"; [[ " ${a[*]} " == *" 2 "* ]] && echo in
+---
+join() { local d=$1; shift; echo -n "$1"; shift; printf '%s' "${@/#/$d}"; }; join , a b c; echo; upper() { tr a-z A-Z <<< "$1"; }; upper abc; trim() { local v=$1; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"; echo "<$v>"; }; trim "  a b  "
+---
+echo $BASHPID | grep -c .; echo "${BASH_VERSINFO[0]}"; [[ $BASH_VERSION == 5.* ]] && echo five; echo $-  | grep -c h; echo "$_" | wc -l; echo "${#PWD}" | grep -c .; echo $PPID | grep -c .; echo ${GROUPS[0]} | grep -c .; echo $OSTYPE
+---
+exec 200>lk; flock 200; echo in; flock -u 200; mkfifo p; (echo thru > p) & cat p; wait; rm p; mkdir lockd && echo got; mkdir lockd 2>/dev/null || echo busy; rmdir lockd
+---
+if [ "$1" == "one" ]; then echo eq; fi; [ "$1" \< "two" ] && echo less; [ -n "$1" -a -z "$9" ] && echo both; [ ! "$9" ] && echo empty; test -e / -o -e /no && echo or; [ "" ] || echo f; [ a = b ]; echo $?; [ 1 -eq x ] 2>/dev/null; echo $?
+---
+x=10; while ((x --> 7)); do echo $x; done; for ((i=0,j=9;i<3;i++,j--)); do echo "$i$j"; done; for ((;;)); do break; done; do_it() { for f; do [ "$f" = b ] && return 1; echo $f; done; }; do_it a b c; echo $?
+---
+msg=$(printf 'line1\nline2\n\n'); echo "[$msg]"; echo "[$(printf 'a\n\n\n')]"; v=$(</dev/null); echo "[$v]"; t=`echo \`echo nested\``; echo $t; echo "$(echo "a  b")" $(echo "a  b")
+---
+date +%s | grep -cE '^[0-9]+$'; sleep 0.01; start=$(date +%s%N); end=$(date +%s%N); [ $end -gt $start ] && echo ok; printf '%s\n' "${EPOCHSECONDS}" | grep -c .; [[ $EPOCHREALTIME == *.* ]] && echo r
+---
+ssh_opts=(-o "A b" -i key); printf '<%s>' cmd "${ssh_opts[@]}" "x y"; echo; cmd=(echo "a  b" c); "${cmd[@]}"; ${cmd[0]} z; c="echo q"; $c; "$c" 2>/dev/null; echo $?
+---
+unset a b; [ -z "${a:-}" ] && echo unset; : "${b:=dflt}"; echo $b; : ${a?}; echo no
+---
+umask 022; touch u; stat -c %a u; (umask 077; touch v); stat -c %a v; umask; ln -s u l; [ -L l ] && readlink l; [ u -ef l ] && echo same; [ -x u ] || echo nox; chmod +x u; [ -x u ] && echo x
+---
+echo hi > a; f() { cat & wait; }; f < a; echo =; { cat & wait; } < a; echo =; if :; then cat & wait; fi < a; echo =; ( cat & wait ) < a; echo =; exec < a; cat & wait
+---
+echo hi > a; f() { cat & wait; }; for i in 1; do f; done < a; echo =; echo q | f; echo =; echo q | { cat & wait; }; echo =; echo q | ( cat & wait )
+---
+echo hi > a; f() { cat & wait; }; g() { f; }; g < a; echo =; f() { { cat & wait; } < a; }; f; echo =; while read x; do cat & wait; done < a
+---
+echo hi > a; exec 0< a; f() { cat & wait; }; f; echo =; exec < a; { cat & wait; }
+---
+echo hi > a; eval 'cat & wait' < a; echo =; echo 'cat & wait' > s; . ./s < a; echo =; x=$(cat & wait) < a; echo "$x"
+---
+f() { local OPTIND o; while getopts abc o; do echo "f$o"; g -x -y; done; }; g() { local OPTIND o; while getopts xy o; do echo "g$o"; done; }; f -abc | head -12
+---
+f() { local OPTIND=1 o; while getopts abc o "$@"; do echo "f$o"; g -xy; done; }; g() { local OPTIND=1 o; getopts xy o; echo "g$o"; }; f -abc | head -12; f -ab | head -5
+---
+getopts abc o -abc; echo $o; f() { local OPTIND; getopts xy p -xy; echo $p; }; f; getopts abc o -abc; echo $o; f() { local OPTIND=1; :; }; f; getopts abc o -abc; echo $o $OPTIND
+---
+getopts abc o -abc; echo $o; f() { local OPTIND; }; f; getopts abc o -abc; echo $o; f() { local -i OPTIND=2; }; f; getopts abc o -abc; echo $o; OPTIND=1 true; getopts abc o -abc; echo $o; OPTIND=1; getopts abc o -abc; echo $o
+---
+getopts abc o -abc; echo $o; (getopts abc o -abc; echo $o); getopts abc o -abc; echo $o; x=$(getopts abc o -abc; echo $o); echo $x; getopts abc o -abc; echo $o
+---
+y=; echo ${y:-$'a\tb'} "${y:=$'a\nb'}" "$y"; x=aXb; echo "${x/X/$'\t'}" "${x//$'X'/$'-'}" "${x#$'a'}" "${x%$'b'}"; echo "${x/$'X'/"$'c'"}"
+---
+echo FOO > foo; cat <(<foo); echo "$(<foo)"; cat <(<foo) <(<foo); cat <(< foo cat); cat <(<nofile); echo $?; (<foo); echo "x$(<foo;)"; echo "y$(<foo >&1)"; echo "z$(< foo; echo)"; x=$( (<foo) ); echo "[$x]"
+---
+echo FOO > foo; <foo; echo $?; : <(<foo); wc -c < <(<foo) | tr -d ' '; cat <( <foo ); while read x; do echo "r$x"; done < <(<foo); mapfile -t a < <(<foo); echo ${a[0]}; diff <(<foo) <(<foo) && echo same
+---
+printf "%'d|%'10d|%-'10d|%'.2f|%'i|%'u|%'x|%'s\n" 1234567 12 34 1234.5 9 10 255 abc; printf "%'5.3s|%'c|%'q|%'b\n" abcdef xy 'a b' 'a\tb'; printf "%''d\n" 5
+---
+set -euo pipefail
+log() { printf '[%s] %s\n' "$1" "${*:2}" >&2; }
+die() { log ERROR "$@"; exit 1; }
+trap 'rc=$?; echo "exit $rc"; exit $rc' EXIT
+need() { command -v "$1" >/dev/null 2>&1 || die "missing $1"; }
+need cat; need sed
+need this-is-not-there
+echo unreachable
+---
+set -euo pipefail
+usage() { cat <<EOF
+Usage: ${0##*/} [-v] [-o FILE] ARG...
+  -v   be loud
+  -o   where to write (default: ${OUT:-out.txt})
+EOF
+}
+verbose=0 out=out.txt
+while getopts ':vo:h' opt; do
+  case $opt in
+    v) verbose=$((verbose + 1)) ;;
+    o) out=$OPTARG ;;
+    h) usage; exit 0 ;;
+    :) echo "needs a value: -$OPTARG" >&2; exit 2 ;;
+    \?) echo "unknown: -$OPTARG" >&2; usage >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+printf '%s\n' "$verbose" "$out" "$#" "$@"
+usage
+set -- -v -v -o x.log -- -q a
+OPTIND=1
+while getopts ':vo:h' opt; do echo "$opt ${OPTARG-none} $OPTIND"; done
+---
+set -Eeuo pipefail
+err() { echo "error on line $1: $2 (status $3)"; }
+trap 'err "$LINENO" "$BASH_COMMAND" "$?"' ERR
+step() { echo "== $*"; "$@"; }
+build() { step true; step grep -q nothing /dev/null || echo "grep said $?"; }
+build
+deploy() {
+  local target=$1
+  step mkdir -p "$target"
+  step cp /etc/hostname "$target/host"
+  step cp /no/such/file "$target/"
+}
+deploy srv
+echo not here
+---
+declare -A conf=([host]=localhost [port]=8080 [name]="my app")
+cat > app.conf <<'EOF'
+# a comment
+host = example.org
+port=9090
+
+name =  "quoted value"
+bad line
+path = /usr/local/share:/opt
+EOF
+while IFS='=' read -r k v || [[ -n $k ]]; do
+  k=${k//[[:space:]]/}
+  [[ -z $k || $k == \#* ]] && continue
+  v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}
+  v=${v%\"}; v=${v#\"}
+  [[ -n $v ]] || { echo "skipped: $k"; continue; }
+  conf[$k]=$v
+done < app.conf
+for k in $(printf '%s\n' "${!conf[@]}" | sort); do printf '%-6s -> [%s]\n' "$k" "${conf[$k]}"; done
+echo "${#conf[@]} entries"
+---
+set -u
+files=()
+while IFS= read -r -d '' f; do files+=("$f"); done < <(mkdir -p t/"a b" t/c; touch t/"a b"/1.txt t/c/2.txt t/c/"3 .txt"; find t -name '*.txt' -print0 | sort -z)
+echo "${#files[@]}"
+for f in "${files[@]}"; do d=${f%/*}; b=${f##*/}; echo "$d|${b%.txt}|${f//\//_}"; done
+printf '%q ' "${files[@]}"; echo
+(IFS=,; echo "${files[*]}")
+unset 'files[1]'; echo "${!files[@]}"; files=("${files[@]}"); echo "${!files[@]}"
+copy=("${files[@]:1}" extra); echo "${copy[-1]} ${#copy[@]}"
+---
+retry() {
+  local -r max=$1 delay=$2; shift 2
+  local n=1
+  until "$@"; do
+    if (( n >= max )); then echo "gave up after $n: $*" >&2; return 1; fi
+    echo "try $n failed"; ((n++)); sleep "$delay"
+  done
+  echo "ok after $n"
+}
+count=0
+flaky() { count=$((count + 1)); [ "$count" -ge "$1" ]; }
+retry 5 0.01 flaky 3
+retry 2 0.01 false || echo "status $?"
+echo "$count"
+---
+set -euo pipefail
+pids=() names=()
+job() { sleep "0.0$1"; echo "job $1" > "job$1.log"; return "$2"; }
+for spec in "1 0" "2 3" "3 0"; do read -r id rc <<< "$spec"; job "$id" "$rc" & pids+=($!); names+=("job$id"); done
+fail=0
+for i in "${!pids[@]}"; do
+  if wait "${pids[$i]}"; then echo "${names[$i]}: ok"; else rc=$?; echo "${names[$i]}: failed with $rc"; fail=1; fi
+done
+cat job?.log
+exit "$fail"
+---
+set -e
+changed() { printf 'src/main.c\nREADME.md\nsrc/a b.c\nlib/x.h\n'; }
+bad=0
+while IFS= read -r file; do
+  case "$file" in
+    *.c|*.h) ;;
+    *) echo "skip $file"; continue ;;
+  esac
+  mkdir -p "$(dirname "$file")"; printf 'int x; \t\n' > "$file"
+  if grep -nE '[[:space:]]+$' "$file" >/dev/null; then echo "trailing blanks: $file"; bad=$((bad+1)); fi
+done < <(changed)
+[ "$bad" -eq 0 ] || { echo "$bad file(s) need work"; exit 1; }
+---
+msg='feat(api)!: add thing
+ 
+Body text here
+Refs: #123'
+subject=$(head -n1 <<< "$msg")
+re='^(feat|fix|docs|chore)(\([a-z-]+\))?(!)?: .{1,60}$'
+if [[ $subject =~ $re ]]; then echo "type=${BASH_REMATCH[1]} scope=${BASH_REMATCH[2]} breaking=${BASH_REMATCH[3]:-no}"; else echo "bad subject"; exit 1; fi
+[[ $msg =~ Refs:\ #([0-9]+) ]] && echo "issue ${BASH_REMATCH[1]}"
+[[ "fixup! x" =~ $re ]] || echo "rejected: ${#BASH_REMATCH[@]}"
+v=v1.22.3-rc.1
+if [[ $v =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then printf '%s\n' "${BASH_REMATCH[@]:1}"; fi
+---
+semver_gt() { local a b i; IFS=. read -ra a <<< "${1#v}"; IFS=. read -ra b <<< "${2#v}"; for i in 0 1 2; do (( ${a[i]:-0} > ${b[i]:-0} )) && return 0; (( ${a[i]:-0} < ${b[i]:-0} )) && return 1; done; return 1; }
+semver_gt 1.10.0 1.9.9 && echo newer
+semver_gt v2.0 2.0.0 || echo "not newer"
+max=0.0.0; for v in 1.2.3 1.10.1 1.9; do if semver_gt "$v" "$max"; then max=$v; fi; done; echo "$max"
+printf '%s\n' 1.10 1.9 1.2 | sort -V | tail -1
+IFS=. read -r major minor _ <<< "5.2.37(1)-release"; echo "$major-$minor"
+echo "$(( ${max%%.*} + 1 )).0.0"
+---
+set -o errexit -o nounset -o pipefail
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly NAME=$(basename "${BASH_SOURCE[0]}" .sh)
+[[ -f "$SCRIPT_DIR/$NAME.sh" ]] && echo "found myself: $NAME"
+mkdir lib; cat > lib/util.sh <<'EOF'
+_loaded=${_loaded:-0}
+[ "$_loaded" = 1 ] && return 0
+_loaded=1
+util::say() { echo "util: $*"; }
+util::dir() { dirname "${BASH_SOURCE[0]}"; }
+EOF
+source lib/util.sh; . ./lib/util.sh
+util::say "hello from $NAME"; util::dir
+NAME=other 2>/dev/null || echo no
+echo end
+---
+out=$(cat <<EOF | sed 's/^/> /'
+one $((1 + 2))
+two "$(echo "in 'quotes'")"
+three \$HOME \`x\`
+EOF
+)
+echo "$out"
+sql() { cat <<-SQL
+	SELECT *
+	  FROM t
+	 WHERE id = '${1//\'/\'\'}';
+	SQL
+}
+sql "o'neil"
+json=$(printf '{"name":"%s","tags":[%s]}' "x" "$(printf '"%s",' a b c | sed 's/,$//')"); echo "$json"
+---
+args=(); flags=()
+while (( $# )); do case $1 in --) shift; args+=("$@"); break;; --*=*) flags+=("${1%%=*}" "${1#*=}"); shift;; --*) flags+=("$1"); shift;; *) args+=("$1"); shift;; esac; done
+echo "${args[@]}" / "${#flags[@]}"
+parse() { local opts=() rest=(); while [[ $# -gt 0 ]]; do case "$1" in -[a-z]?*) set -- "${1:0:2}" "-${1:2}" "${@:2}"; continue;; -n) opts+=("n=$2"); shift 2;; -*) opts+=("${1#-}"); shift;; *) rest+=("$1"); shift;; esac; done; echo "opts: ${opts[*]:-none} rest: ${rest[*]:-none}"; }
+parse -xvz file -n 5 "a b"
+parse
+parse --long x
+---
+set -eu
+version=${1:?need a version}
+echo "building $version for ${2:-nobody}"
+arch=$(uname -m); case "$arch" in x86_64|amd64) arch=amd64;; aarch64|arm64) arch=arm64;; *) echo "no: $arch"; exit 1;; esac
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+echo "tool_${version}_${os}_${arch}.tar.gz"
+mkdir -p dist; echo x > dist/tool; tar -C dist -czf "tool_${version}.tgz" tool; tar -tzf "tool_${version}.tgz"
+sha256sum "tool_${version}.tgz" | awk '{print length($1), $2}'
+echo "${3?third is missing}"
+---
+progress() { local i=$1 n=$2 w=20; local f=$(( i * w / n )); printf '\r[%-*s] %3d%%' "$w" "$(printf '#%.0s' $(seq 1 "$f"))" $(( i * 100 / n )); }
+for i in 1 5 10; do progress $i 10; done; echo
+bytes() { local b=$1 u=(B K M G) i=0; while (( b >= 1024 && i < 3 )); do b=$((b/1024)); i=$((i+1)); done; echo "$b${u[$i]}"; }
+bytes 500; bytes 2048; bytes 5368709120
+printf '%05.1f|%+d|%x|%o|%e|%-8s|%8s|\n' 3.14159 7 255 8 12345.678 ab cd
+printf '%s=%s\n' a 1 b 2 c
+printf '%(%Y-%m-%d)T\n' 0
+---
+set -euo pipefail
+backup() {
+  local src=$1 dest=$2 keep=${3:-2}
+  mkdir -p "$dest"
+  local stamp; for stamp in 01 02 03 04; do cp "$src" "$dest/$(basename "$src").$stamp"; done
+  local -a old; mapfile -t old < <(ls -1 "$dest" | sort -r | tail -n +$((keep + 1)))
+  for f in ${old[@]+"${old[@]}"}; do echo "remove $f"; rm -- "${dest:?}/${f:?}"; done
+  ls "$dest"
+}
+echo data > db.sql
+backup db.sql ./bk
+backup db.sql "with space" 4
+---
+trap 'echo "caught TERM"; kill $child 2>/dev/null; wait $child 2>/dev/null; echo "child gone"; exit 143' TERM
+sleep 5 & child=$!
+( sleep 0.1; kill -TERM $$ ) &
+wait $child
+echo "not reached"
+---
+mkfifo pipe
+producer() { for i in 1 2 3; do echo "item $i"; done > pipe; }
+producer &
+while read -r a b; do echo "got $b"; done < pipe
+wait
+exec 3<>pipe; echo hello >&3; read -r -t 1 x <&3; echo "$x"; read -t 0.05 x <&3; echo "timeout $(( $? > 128 ))"; exec 3>&-
+[ -p pipe ] && echo there
+---
+set -e
+x=$(false) || echo "caught $?"
+if ! out=$(ls /nope 2>&1); then echo "ls failed"; fi
+local_test() { local v=$(false); echo "local hides: $?"; local w; w=$(false) || echo "seen: $?"; }
+local_test
+y=$(exit 7) && echo no || echo "y $?"
+( false; echo "in subshell" ) && echo yes || echo "sub $?"
+set +e; false; echo "after $?"; set -e
+{ false || true; echo brace; }
+cmd="exit 5"; ( eval "$cmd" ) || echo "eval $?"
+false | true; echo "pipe ok"
+set -o pipefail; false | true; echo never
+---
+menu() { PS3='pick: '; select o in start stop quit; do case $o in start) echo S;; stop) echo T;; quit) echo Q; break;; *) echo "bad $REPLY";; esac; done; }
+menu <<< $'1\n9\n2\n3' 2>/dev/null
+confirm() { local r; read -r -p "sure? " r; [[ ${r,,} =~ ^(y|yes)$ ]]; }
+confirm <<< YES && echo confirmed; confirm <<< n || echo no
+read -r -n1 k <<< xyz; echo "$k"; read -rsn2 k <<< xyz; echo "$k"
+IFS= read -r line <<< "  keep blanks  "; echo "[$line]"; read -r line <<< "  drop blanks  "; echo "[$line]"
+---
+declare -a stack=(); push() { stack+=("$1"); }; pop() { local n=${#stack[@]}; (( n )) || return 1; popped=${stack[n-1]}; unset "stack[n-1]"; }
+push a; push "b c"; push d; pop; echo "$popped"; pop; echo "$popped"; echo "${stack[@]}"; pop; pop || echo empty
+declare -A seen; for w in a b a c b; do [[ ${seen[$w]+x} ]] && continue; seen[$w]=1; printf '%s ' "$w"; done; echo
+sum=0; for n in {1..10}; do ((sum+=n)); done; echo $sum
+a=(5 3 9 1); IFS=$'\n' sorted=($(sort -n <<< "${a[*]}")); unset IFS; echo "${sorted[@]}"
+contains() { local e; for e in "${@:2}"; do [[ $e == "$1" ]] && return 0; done; return 1; }; contains 9 "${a[@]}" && echo has; contains 4 "${a[@]}" || echo hasnt
+declare -p a sorted | sed 's/^declare//'
+---
+if [ -t 1 ]; then color=1; else color=0; fi; echo "color $color"
+if [[ -n ${NO_COLOR:-} || ${TERM:-dumb} == dumb ]]; then R= G= N=; else R=$'\e[31m' G=$'\e[32m' N=$'\e[0m'; fi
+printf '%s%s%s\n' "$G" ok "$N" | od -c | head -2
+info() { local IFS=' '; echo "[info] $*"; }; IFS=:; info a b c; IFS=$' \t\n'
+tee_log() { tee -a run.log; }; { echo out; echo err >&2; } 2>&1 | tee_log | sort; wc -l < run.log
+exec 3>&1; result=$( { echo progress >&3; echo value; } ); exec 3>&-; echo "[$result]"
+---
+set -eu
+env -i HOME=/tmp PATH="$PATH" sh -c 'echo "$HOME ${USER-nobody}"'
+FOO=bar sh -c 'echo $FOO'; echo "${FOO-unset}"
+export A=1; B=2; sh -c 'echo "$A ${B-}"'; export B; sh -c 'echo $B'; export -n A; sh -c 'echo "${A-gone}"'
+cat > vars.conf <<'EOF'
+KEY=value with spaces
+# comment
+QUOTED="a b"
+URL=http://x/?a=1&b=2
+EOF
+while IFS= read -r l; do [[ $l =~ ^[A-Z]+= ]] || continue; export "$l"; done < vars.conf; echo "$KEY|$QUOTED|$URL"
+set -a; eval "$(grep '^QUOTED' vars.conf)"; set +a; sh -c 'echo "$QUOTED"'
+env | grep -c '^KEY='
+---
+f() { local a=$1 b; b=${2:-$a}; shift; echo "$a $b $# ${FUNCNAME[0]} ${FUNCNAME[1]}"; return $(( ${#a} )); }
+f abc; echo $?; f a b c || echo "rc $?"
+outer() { local v=outer; inner; echo "$v"; }; inner() { v=changed; local v=inner; echo "$v"; }; v=global; outer; echo $v
+fact() { (( $1 <= 1 )) && { echo 1; return; }; echo $(( $1 * $(fact $(( $1 - 1 )) ) )); }; fact 6
+ret() { return 300; }; ret; echo $?
+g() { echo "$@"; }; h() { g "$@" "${@:2}"; }; h 1 "2 3" 4
+unset -f g; h 2>/dev/null || echo "no g: $?"
+---
+set -euo pipefail
+mkdir -p work/.git; cd work
+root=$PWD; mkdir -p a/b/c; cd a/b/c
+find_up() { local d=$PWD; while [[ $d != / ]]; do [[ -e $d/$1 ]] && { echo "$d"; return 0; }; d=$(dirname "$d"); done; return 1; }
+[[ $(find_up .git) == "$root" ]] && echo "root found"
+find_up nothing || echo "not found"
+pushd "$root" >/dev/null; echo "${PWD##*/}" | wc -l; popd >/dev/null; echo "${PWD#"$root"}"
+cd - >/dev/null; cd "$root"; cd a && cd ..; [[ $PWD == "$root" ]] && echo back
+---
+hosts=$'web1 10.0.0.1 up\nweb2 10.0.0.2 down\ndb1 10.0.1.1 up'
+awk '$3=="up"{print $1}' <<< "$hosts" | while read -r h; do echo "check $h"; done
+up=0; while read -r name ip state; do [[ $state == up ]] && up=$((up+1)); done <<< "$hosts"; echo "up: $up"
+total=0; echo "$hosts" | while read -r _; do total=$((total+1)); done; echo "lost in a pipe: $total"
+shopt -s lastpipe; echo "$hosts" | while read -r _; do total=$((total+1)); done; echo "kept: $total"
+column=$(cut -d' ' -f2 <<< "$hosts" | paste -sd,); echo "$column"
+IFS=, read -ra ips <<< "$column"; echo "${#ips[@]} ${ips[1]}"
+---
+check() { local desc=$1; shift; if "$@" >/dev/null 2>&1; then printf 'ok   %s\n' "$desc"; pass=$((pass+1)); else printf 'FAIL %s (%d)\n' "$desc" "$?"; fail=$((fail+1)); fi; }
+pass=0 fail=0
+check "true works" true
+check "file there" test -e /etc/passwd
+check "grep finds" grep -q root /etc/passwd
+check "bad one" ls /nope
+check "in shell" bash -c 'exit 0'
+echo "$pass passed, $fail failed"; (( fail == 0 ))
+---
+{ echo "a b"; echo "c d"; } > in.txt
+while read -r x y; do echo "$y $x"; done < in.txt > out.txt; cat out.txt
+n=0; while read -r l; do n=$((n+1)); [ $n = 1 ] && head -1; done < in.txt; echo "n=$n"
+exec 4< in.txt; read -r a <&4; read -r b <&4; exec 4<&-; echo "$a/$b"
+sed -i 's/a/X/' in.txt; cat in.txt; cp in.txt{,.bak}; ls *.bak
+diff <(sort in.txt) <(sort out.txt) > d.txt || echo "differ $?"; wc -l < d.txt
+paste -d: in.txt out.txt | while IFS=: read -r l r; do [[ $l == "$r" ]] && echo same || echo "$l != $r"; done
+---
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+declare -A OPTS=([env]=staging [dry]=0)
+declare -a TARGETS=()
+usage() { sed -n '/^# usage/,/^# end/p' "$0" | sed 's/^# \{0,1\}//'; }
+# usage
+#   deploy [--env E] [--dry-run] target...
+# end
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --env) OPTS[env]="$2"; shift 2 ;;
+    --env=*) OPTS[env]="${1#*=}"; shift ;;
+    --dry-run) OPTS[dry]=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; TARGETS+=("$@"); break ;;
+    -*) echo "bad option $1" >&2; usage >&2; exit 64 ;;
+    *) TARGETS+=("$1"); shift ;;
+  esac
+done
+usage
+run() { if (( OPTS[dry] )); then printf 'would run:'; printf ' %q' "$@"; echo; else "$@"; fi; }
+for t in "${TARGETS[@]}"; do run echo "deploy $t to ${OPTS[env]}"; done
+OPTS[dry]=1; run rsync -a --exclude '*.tmp' "a b/" "host:/x y"
+---
+#!/bin/bash
+# parallel jobs with a limit
+max=3; running=0; ok=0; failed=()
+work() { sleep "0.0$(( $1 % 4 ))"; [ $(( $1 % 4 )) -ne 3 ]; }
+for i in $(seq 1 10); do
+  work "$i" &
+  pid[$i]=$!
+  if (( ++running >= max )); then wait -n || true; ((running--)); fi
+done
+for i in "${!pid[@]}"; do if wait "${pid[$i]}"; then ok=$((ok+1)); else failed+=("$i"); fi; done
+echo "ok=$ok failed=${failed[*]}"
+---
+set -eu
+cat > template.txt <<'EOF'
+Hello {{NAME}}, welcome to {{PLACE}}.
+{{NAME}} owes $5 & "more".
+EOF
+render() { local text; text=$(cat "$1"); shift; local kv; for kv in "$@"; do text=${text//"{{${kv%%=*}}}"/${kv#*=}}; done; printf '%s\n' "$text"; }
+render template.txt NAME='Jo & Co' PLACE='/usr/$HOME'
+export WHO=me; envsubst() { local l; while IFS= read -r l; do while [[ $l =~ \$\{([A-Za-z_]+)\} ]]; do l=${l//"${BASH_REMATCH[0]}"/${!BASH_REMATCH[1]-}}; done; echo "$l"; done; }
+echo 'hi ${WHO} and ${NOBODY}.' | envsubst
+---
+status_of() { local name=$1; if pgrep -x "$name" >/dev/null 2>&1; then echo running; else echo stopped; fi; }
+status_of nosuchthing-at-all
+case "${1:-}" in start|one) echo starting ;;& one) echo "also one" ;; stop) echo stop ;; *) echo "usage"; esac
+pidfile=app.pid
+start() { [[ -f $pidfile ]] && kill -0 "$(<"$pidfile")" 2>/dev/null && { echo already; return 1; }; sleep 3 & echo $! > "$pidfile"; echo started; }
+stop() { local p; p=$(<"$pidfile") || return 1; kill "$p" && wait "$p" 2>/dev/null; echo "stopped $?"; rm -f "$pidfile"; }
+start; start || echo "rc $?"; stop; stop 2>/dev/null || echo "rc $?"
+ls
+---
+set -o pipefail
+gen() { for i in {1..5}; do echo "line $i"; done; }
+gen | tee >(wc -l > count.txt) >(grep 3 > three.txt) | tail -1
+wait; sleep 0.05
+cat count.txt three.txt
+gen > >(sed 's/^/out: /' > o.txt) 2> >(sed 's/^/err: /' > e.txt); sleep 0.05
+cat o.txt; wc -c < e.txt
+paste <(gen) <(gen | tac) | head -2
+comm -12 <(printf '%s\n' a b c) <(printf '%s\n' b c d)
+---
+declare -r RED=$'\033[31m' OFF=$'\033[0m'
+level=${LOG_LEVEL:-2}
+_log() { local l=$1 n=$2; shift 2; (( n <= level )) || return 0; printf '%s %-5s %s\n' "T" "$l" "$*"; }
+err() { _log ERROR 0 "$@" >&2; }; warn() { _log WARN 1 "$@"; }; info() { _log INFO 2 "$@"; }; debug() { _log DEBUG 3 "$@"; }
+info "hello  world"; debug hidden; level=3; debug "seen $((1+1))"; warn "${RED}hot${OFF}" | cat -v; err x 2>&1
+for f in info debug; do $f "via $f"; done
+fn=warn; "$fn" dyn; "${fn}" "$(info nested)"
+---
+set -u
+join_by() { local d=${1-} f=${2-}; if shift 2; then printf %s "$f" "${@/#/$d}"; fi; }
+join_by , a b c; echo; join_by ' - ' "x y" z; echo; join_by ,; echo "rc $?"
+arr=(one "two three" four); echo "$(join_by '|' "${arr[@]}")"
+rev() { local -n src=$1 dst=$2; local i; dst=(); for ((i=${#src[@]}-1;i>=0;i--)); do dst+=("${src[i]}"); done; }
+rev arr out; declare -p out
+uniq_arr() { local -A s=(); local x; for x; do [[ -v s[$x] ]] || { s[$x]=1; printf '%s\n' "$x"; }; done; }
+mapfile -t u < <(uniq_arr b a b "c d" a "c d"); echo "${#u[@]}: ${u[*]}"
+echo "${arr[@]/%/!}" "${arr[@]: -1}" "${arr[@]:0:1}"
+min=${arr[0]}; for x in "${arr[@]}"; do [[ $x < $min ]] && min=$x; done; echo "$min"
+---
+set -e
+mkdir -p repo/{src,test}/{a,b} && touch repo/src/a/{x,y}.c repo/test/b/t.sh repo/.hidden
+shopt -s nullglob globstar dotglob
+c=(repo/**/*.c); echo "${#c[@]} ${c[@]}"
+n=(repo/*.nothing); echo "${#n[@]}"
+all=(repo/*); echo "${all[@]##*/}"
+shopt -u dotglob; all=(repo/*); echo "${all[@]##*/}"
+for d in repo/*/; do echo "dir ${d%/}"; done
+(cd repo/src; for f in **/*; do [[ -f $f ]] && echo "$f"; done; true)
+find repo -name '*.c' -exec sh -c 'for f; do echo "[$f]"; done' _ {} +
+---
+input="name=foo;size=10;flags=a,b,c"
+IFS=';' read -ra parts <<< "$input"
+declare -A kv; for p in "${parts[@]}"; do kv[${p%%=*}]=${p#*=}; done
+IFS=, read -ra fl <<< "${kv[flags]}"
+printf '%s|' "${fl[@]}"; echo "${kv[name]}" "$(( kv[size] * 2 ))"
+unset 'kv[size]'; echo "${#kv[@]}"
+line='  a  "b c"   d '; set -- $line; echo "$#: $1 $2 $4"
+eval "set -- $line"; echo "$#: $2"
+IFS=: read -r u _ id _ <<< 'root:x:0:0:root:/root:/bin/bash'; echo "$u $id"
+echo 'a,b,,d' | { IFS=, read -r a b c d; echo "[$a][$b][$c][$d]"; }
+echo 'a:b:' | { IFS=: read -r -a z; echo "${#z[@]}"; }
+---
+set -euo pipefail
+on() { trap 'echo "inner cleanup"' RETURN; echo working; }
+on; echo between; trap - RETURN 2>/dev/null
+with_tmp() ( t=$(mktemp); trap 'rm -f "$t"; echo "removed"' EXIT; "$@" "$t"; )
+with_tmp sh -c 'echo data > "$1"; cat "$1"' _ 
+rc=0; with_tmp false || rc=$?; echo "rc $rc"
+lockdir=./lock.d
+if mkdir "$lockdir" 2>/dev/null; then echo locked; else echo busy; fi
+if mkdir "$lockdir" 2>/dev/null; then echo locked; else echo busy; fi
+rmdir "$lockdir"
+---
+v=1.2.3
+IFS=. read -r a b c <<< "$v"
+bump() { case $1 in major) a=$((a+1)) b=0 c=0;; minor) b=$((b+1)); c=0;; patch) ((c++));; esac; echo "$a.$b.$c"; }
+bump patch; bump minor; bump major
+printf -v next '%d.%d.%d' "$a" "$b" $((c+1)); echo "$next"
+sed "s/^version = .*/version = \"$next\"/" <<'EOF'
+[package]
+name = "x"
+version = "0.0.0"
+EOF
+date -u -d @0 +%F 2>/dev/null; printf '%(%F %T)T\n' 86400
+[[ $v == [0-9]*.[0-9]*.[0-9]* ]] && echo looks fine
+---
+ask() { local prompt=$1 default=${2:-} reply; if [[ -n $default ]]; then prompt+=" [$default]"; fi; read -r -p "$prompt: " reply || true; echo "${reply:-$default}"; }
+{ ask name joe; ask city; } <<< $'\nparis'
+n=$(ask num 7 </dev/null); echo "$n"
+yes_no() { while true; do read -r a || return 2; case ${a,,} in y|yes) return 0;; n|no) return 1;; *) echo "again";; esac; done; }
+yes_no <<< $'maybe\nYES'; echo $?; yes_no <<< no; echo $?; yes_no </dev/null; echo $?
+---
+exec 3>trace.log
+BASH_XTRACEFD=3
+set -x
+a=1; b="x y"; echo "$a" "$b" >/dev/null
+f() { local z=$1; [[ $z == q* ]] && echo yes; }; f quick
+for i in 1 2; do : "$i"; done
+{ set +x; } 2>/dev/null
+cat trace.log
+PS4='+${BASH_SOURCE##*/}:${LINENO}: '; exec 2>&1; unset BASH_XTRACEFD
+set -x; echo hi; set +x
+---
+set -e
+out=$(mktemp); { echo "a"; echo "b" >&2; } >"$out" 2>&1; cat "$out"
+{ echo to3 >&3; echo to1; } 3>&1 1>"$out"; cat "$out"
+swap() { "$@" 3>&1 1>&2 2>&3 3>&-; }; swap sh -c 'echo o; echo e >&2' 2>/dev/null
+v=$( { echo out; echo err >&2; } 2>&1 >/dev/null ); echo "$v"
+exec {log}>>app.log; echo one >&$log; echo two >&"$log"; exec {log}>&-; cat app.log
+cat <<A; cat <<B
+first
+A
+second
+B
+if { echo x; false; } | grep -q x; then echo found; fi
+---
+trap 'echo "INT seen"; exit 130' INT
+trap 'echo usr; reload=1' USR1
+reload=0
+kill -USR1 $$; echo "reload $reload"
+( trap - INT; kill -INT $BASHPID; echo no ) ; echo "sub $?"
+( trap '' TERM; kill -TERM $BASHPID; echo survived )
+timeout 0.1 sleep 2; echo "timeout $?"
+timeout 1 bash -c 'exit 3'; echo $?
+kill -INT $$
+echo never
+---
+readonly -a STEPS=(prepare build test)
+prepare() { echo p; }; build() { echo b; return 0; }; test_() { echo t; }
+declare -F prepare build >/dev/null && echo defined
+for s in "${STEPS[@]}"; do if declare -F "$s" >/dev/null; then "$s"; elif declare -F "${s}_" >/dev/null; then "${s}_"; else echo "no $s"; fi; done
+type -t prepare ls cd if nosuch; type -P sh >/dev/null && echo has sh
+compgen -A function | sort | tr '\n' ' '; echo
+unset -f build; build 2>/dev/null || echo "gone $?"
+x=5; f() { unset x; echo "${x-none}"; x=6; }; f; echo $x
+---
+{
+  printf 'id,name,qty\n'
+  printf '%s,%s,%d\n' 1 bolt 10 2 "nut, hex" 5 3 screw 0
+} > data.csv
+total=0
+while IFS=, read -r id name qty; do [[ $id == id ]] && continue; echo "$id/$name/$qty"; (( total += ${qty##*,} )) || true; done < data.csv
+echo "$total"
+awk -F, 'NR>1{s+=$NF} END{print s}' data.csv
+{ read -r header; while read -r row; do echo "${row%%,*}: ${row#*,}"; done; } < data.csv; echo "$header"
+sort -t, -k3,3n data.csv | head -2
+---
+path_add() { case ":$PATH:" in *":$1:"*) ;; *) PATH="$1${PATH:+:$PATH}";; esac; }
+PATH=/bin:/usr/bin; path_add /opt/x; path_add /bin; echo "$PATH"
+which_all() { local IFS=: d; for d in $PATH; do [ -x "$d/$1" ] && echo "$d/$1"; done; }; which_all sh | head -1
+rel() { local from=$1 to=$2; while [[ $to != "$from"* ]]; do from=${from%/*}; r+=../; done; echo "$r${to#"$from"/}"; }; r=; rel /a/b/c /a/d/e
+base() { local p=${1%/}; echo "${p##*/}"; }; base /x/y/; base file; base /
+ext() { local f=${1##*/}; [[ $f == *.* ]] && echo "${f##*.}" || echo none; }; ext a.tar.gz; ext /b.c/plain
+---
+set -- -a 1 --beta=2 -c "x y" pos1 -- -d
+parsed=$(getopt -o a:c:d --long beta: -n test -- "$@") || exit 1
+echo "$parsed"
+eval set -- "$parsed"
+while true; do case "$1" in -a) echo "a=$2"; shift 2;; --beta) echo "beta=$2"; shift 2;; -c) echo "c=$2"; shift 2;; -d) echo d; shift;; --) shift; break;; esac; done
+echo "rest: $*"
+---
+coproc BC { while read -r l; do echo "$((l))"; done; }
+echo "2+3" >&"${BC[1]}"; read -r r <&"${BC[0]}"; echo "$r"
+echo "6*7" >&"${BC[1]}"; read -r r <&"${BC[0]}"; echo "$r"
+exec {BC[1]}>&-; wait "$BC_PID"; echo "done $?"
+---
+umask 027; touch f; mkdir d; stat -c '%a %n' f d; umask; umask -S
+chmod u+x f; [[ -x f && ! -d f && -s f ]] || echo "empty or so"; [ -r f -a -w f ] && echo rw
+echo x > f; [[ f -nt d || f -ef f ]] && echo ok; ln -s f l; [[ -L l && -e l ]] && readlink l; rm f; [[ -L l && ! -e l ]] && echo dangling
+test -z "" -a -n "x"; echo $?; [ ! -e nothing ]; echo $?; [ "a" = "a" -o 1 -eq 2 ]; echo $?
+---
+set -euo pipefail
+main() {
+  local cmd=${1:-help}; shift || true
+  case $cmd in
+    one) cmd_one "$@" ;;
+    *) echo "unknown $cmd"; return 1 ;;
+  esac
+}
+cmd_one() {
+  local OPTIND=1 opt n=1 q=
+  while getopts "n:q" opt; do case $opt in n) n=$OPTARG;; q) q=1;; *) return 2;; esac; done
+  shift $((OPTIND-1))
+  echo "n=$n q=${q:-0} rest=$* ($#)"
+}
+main "$@"
+main one -n 4 -q a "b c"
+main one -x 2>/dev/null || echo "rc $?"
+main two || echo "rc $?"
+---
+s='The quick brown fox'
+read -ra w <<< "$s"; printf '%s\n' "${#w[@]}" "${w[@]^}" | paste -sd' '
+echo "${s//[aeiou]/}" "${s//[^aeiou]/}" ; c=${s//[^o]/}; echo "${#c}"
+while read -r -n1 ch; do printf '%s.' "$ch"; done <<< "abc"; echo
+printf '%s\n' {a..e}{1..2} | paste -sd, ; echo {01..10..3} {z..w} {5..1..2}
+printf '%q\n' "it's" 'a b' '$x' '' $'t\tb'
+[[ $s == *quick* ]] && echo has; [[ $s =~ (q[a-z]+)\ (b[a-z]+) ]] && echo "${BASH_REMATCH[2]} ${BASH_REMATCH[1]}"
+echo "${s:4:5}|${s%% *}|${s##* }|${s#* }|${s% *}"
+---
+conf() { cat <<-EOF
+	server {
+	    listen ${1:-80};
+	    root "${2:-/var/www}";
+	    $(for i in "${@:3}"; do echo "location /$i { }"; done)
+	}
+	EOF
+}
+conf 8080 /srv a b > site.conf; cat site.conf
+grep -c location site.conf || true
+while read -r k v; do case $k in listen) echo "port ${v%;}";; root) eval "echo root ${v%;}";; esac; done < site.conf
+---
+i=0; while :; do i=$((i+1)); [ $i -eq 3 ] && continue; [ $i -gt 5 ] && break; echo -n "$i "; done; echo
+for ((i=0, j=10; i<j; i+=3, j-=2)); do echo -n "$i/$j "; done; echo
+until [ $i -le 0 ]; do ((i-=2)); done; echo $i
+for x in a b; do for y in 1 2 3; do [ $y = 2 ] && continue 2; echo $x$y; done; done
+n=5; while ((n--)); do ((n==2)) && break; done; echo $n
+for f in *.none; do echo "$f"; done; for i; do echo "arg $i"; done
+let "z = 3 * (2 + 1)"; echo $z $((z % 4)) $((z > 5 ? 1 : 0)) $((0x1f + 010)) $((2**10)) $((~5 & 0xF)) $((1<<4|1))
+---
+retry_curl() { local attempt=0 max=3; while ! fake_curl "$1"; do attempt=$((attempt + 1)); [ "$attempt" -lt "$max" ] || { echo "giving up"; return 1; }; echo "retry $attempt"; done; echo fetched; }
+fake_curl() { local n; n=$(cat n 2>/dev/null || echo 0); echo $((n + 1)) > n; [ "$n" -ge "$1" ]; }
+retry_curl 2; rm n; retry_curl 9 || echo "rc $?"
+sum=$(sha256sum n | cut -d' ' -f1); [ ${#sum} -eq 64 ] && echo sum ok
+echo "$sum  n" | sha256sum -c - ; echo "bad  n" | sha256sum -c - >/dev/null 2>&1 || echo mismatch
+---
+set -e
+f() { echo "in f"; return 3; }
+f || echo "or $?"
+if f; then :; else echo "else $?"; fi
+f && echo and || echo "andor"
+! f; echo "not $?"
+x=$(f) || echo "sub $? $x"
+echo "$(f)" "still $?"
+local_masks() { local y=$(f); echo "masked"; }; local_masks
+while f; do :; done; echo "while done"
+f | cat; echo "pipe masks"
+(f) || echo "subshell"
+f
+echo "never"
+---
+export LC_ALL=C
+printf '%s\n' b A a B _ 1 | sort | tr '\n' ' '; echo
+[[ a < B ]] && echo lt || echo ge
+echo "${#LC_ALL}"; x=$'caf\xc3\xa9'; echo ${#x}; unset LC_ALL; LC_ALL=C.UTF-8; echo ${#x}
+printf '%5s|%-5s|\n' é é; echo "${x^^}"; echo "${x: -1}"
+echo {A..C} "$(printf '\x41\u00e9\n')" $'\u00e9'
+---
+bg_and_trap() { trap 'kill $(jobs -p) 2>/dev/null; echo killed' EXIT; sleep 5 & sleep 5 & echo "$(jobs -p | wc -l) jobs"; }
+( bg_and_trap; exit 4 ); echo $?
+sleep 0.05 & wait $!; echo $?; false & wait $! || echo "f $?"
+( exit 7 ) & p1=$!; ( exit 0 ) & p2=$!; wait $p1 $p2; echo "last $?"; wait $p1; echo "again $?"
+wait 99999 2>/dev/null; echo "none $?"
+---
+declare -i total=0; add() { total+=$1; }; add 5; add "3*2"; echo $total
+declare -l low=ABC; declare -u up=abc; echo $low $up
+declare -x EXP=1; bash -c 'echo ${EXP:-no}'; declare +x EXP; bash -c 'echo ${EXP:-no}'
+declare -p total low EXP; readonly K=1; K=2 2>/dev/null; echo "after"; (K=3) 2>/dev/null || echo "ro $?"
+declare -A m=([a]=1 [b]=2); m+=([c]=3); for k in a b c; do echo -n "${m[$k]} "; done; echo "${#m[@]}"
+f() { declare -g G=1; declare L=2; }; f; echo "${G-} ${L-none}"
+---
+log=build.log
+{ echo start; make_it() { echo "cc $1"; [ "$1" != bad ]; }; for t in a bad c; do make_it $t || echo "FAILED $t"; done; echo end; } |& tee "$log" | grep -c cc
+grep FAILED "$log"; tail -n1 "$log"
+exec > >(tee -a full.log) 2>&1; echo "to both"; echo "err too" >&2; sleep 0.05
+exec > /dev/null; echo hidden; exec >&2
+---
+json_escape() { local s=$1; s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}; printf '"%s"' "$s"; }
+json_escape $'a "q" \\ b\n\tc'; echo
+obj() { local first=1; printf '{'; while (( $# )); do (( first )) || printf ','; first=0; json_escape "$1"; printf ':'; json_escape "$2"; shift 2; done; printf '}\n'; }
+obj name "x y" path 'C:\tmp' empty ""
+get() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }; obj a 1 b 2 | get b
+---
+if [[ "$OSTYPE" == linux* ]]; then echo linux; fi; [[ $(uname) = Linux ]] && echo "$HOSTTYPE" | grep -c .
+echo "$BASH_VERSINFO" "${BASH_VERSION%%.*}"; (( BASH_VERSINFO[0] >= 4 )) && echo modern
+[ -n "$RANDOM" ] && [ "$RANDOM" != "$RANDOM$RANDOM" ] && echo rnd; echo $(( SECONDS < 5 )); [[ $UID -eq $(id -u) ]] && echo uid
+echo "$#" "$0" "${0##*/}" "$-" | sed 's/[^ ]*$/x/'; echo "${PIPESTATUS[@]}"; false | true | (exit 3); echo "${PIPESTATUS[*]}"
+echo $_ ; : a b; echo $_; echo "$PPID" | grep -qE '^[0-9]+$' && echo ppid
+---
+f=$(mktemp ./x.XXX); printf 'k1=v1\nk2=v2\n' > "$f"
+set_kv() { if grep -q "^$2=" "$1"; then sed -i "s|^$2=.*|$2=$3|" "$1"; else echo "$2=$3" >> "$1"; fi; }
+set_kv "$f" k1 new; set_kv "$f" k3 a/b; cat "$f"; mv "$f" conf
+source conf; echo "$k1 $k2 $k3"; . ./conf; ( source conf; k1=sub ); echo $k1
+source /dev/stdin <<< 'inline() { echo "from stdin $1"; }'; inline ok
+source <(echo 'gen=7'); echo $gen
+source nofile 2>/dev/null || echo "missing $?"
+---
+set -euo pipefail
+declare -A DEPS=([app]="lib util" [lib]="core" [util]="core" [core]="")
+declare -A state=(); order=()
+visit() {
+  local n=$1 d
+  case ${state[$n]:-new} in done) return 0 ;; busy) echo "cycle at $n" >&2; return 1 ;; esac
+  state[$n]=busy
+  for d in ${DEPS[$n]}; do visit "$d" || return; done
+  state[$n]=done; order+=("$n")
+}
+visit app; echo "${order[@]}"
+DEPS[core]=app; state=(); order=(); visit app || echo "rc $?"
+for k in "${!state[@]}"; do echo "$k=${state[$k]}"; done | sort
+---
+set -e
+readonly LOG=deploy.log
+exec 3>&1 4>&2 > >(tee -a "$LOG") 2>&1
+echo "building"; ls /nope || true
+exec 1>&3 2>&4 3>&- 4>&-
+sleep 0.05; echo "lines: $(wc -l < "$LOG")"
+grep -c nope "$LOG"
+---
+cleanup_stack=()
+defer() { cleanup_stack+=("$(printf '%q ' "$@")"); }
+run_deferred() { local i; for ((i=${#cleanup_stack[@]}-1; i>=0; i--)); do eval "${cleanup_stack[i]}"; done; }
+trap run_deferred EXIT
+defer echo "first in, last out"; defer echo 'with "quotes" and $dollar'; defer printf '%s|' a 'b c'
+echo body
+---
+set -u
+parse_url() {
+  local url=$1 re='^(([^:/?#]+)://)?(([^:/@]*)(:([^@]*))?@)?([^:/?#]+)(:([0-9]+))?(/[^?#]*)?(\?([^#]*))?(#(.*))?$'
+  [[ $url =~ $re ]] || return 1
+  printf '%s=%s\n' scheme "${BASH_REMATCH[2]}" user "${BASH_REMATCH[4]}" pass "${BASH_REMATCH[6]}" host "${BASH_REMATCH[7]}" port "${BASH_REMATCH[9]}" path "${BASH_REMATCH[10]}" query "${BASH_REMATCH[12]}" frag "${BASH_REMATCH[14]}"
+}
+parse_url 'https://me:pw@example.org:8443/a/b?x=1&y=2#top'; parse_url example.org/x
+urldecode() { local s=${1//+/ }; printf '%b\n' "${s//%/\\x}"; }; urldecode 'a%20b+c%2Fd'
+urlencode() { local LC_ALL=C s=$1 o= c; for ((i=0;i<${#s};i++)); do c=${s:i:1}; case $c in [a-zA-Z0-9.~_-]) o+=$c;; *) printf -v c '%%%02X' "'$c"; o+=$c;; esac; done; echo "$o"; }; urlencode 'a b/ü&'
+---
+main() {
+  local -a args=("$@"); local -i n=${#args[@]}
+  while ((n > 0)); do ((n -= 1)); printf '%s ' "${args[n]}"; done; echo
+}
+main "$@" x 'y  z'
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "run directly"; else echo "sourced"; fi
+( . ./../script.sh a b ) 2>/dev/null | tail -2
+---
+set -eo pipefail
+stage() { printf '\n--- %s ---\n' "$1"; }
+stage lint; printf 'a\nb \n' > f.txt; if grep -n ' $' f.txt; then echo "trailing"; fi
+stage test; (cd / && test -d etc) && echo "ok etc"
+stage pack; tar cf - f.txt | tar tf -
+stage count; total=$(find . -type f | wc -l | tr -d ' '); echo "$total files"
+stage fail; cat f.txt | grep zzz | wc -l
+echo "unreached because pipefail"
+---
+IFS=: ; set -- a:b c; echo $1 "$*"; x="1:2:3"; for i in $x; do echo -n "<$i>"; done; echo; unset IFS
+f() { local IFS=,; echo "$*"; }; f 1 2 3; echo "$*"
+IFS=$'\n' read -r -d '' -a lines < <(printf 'one\ntwo words\n\nfour\0'); echo "${#lines[@]}|${lines[1]}"
+oldifs=$IFS; IFS='|'; parts=($(echo 'a|b c|d')); IFS=$oldifs; echo "${#parts[@]} ${parts[1]}"
+printf '%s\n' "a=1" "b=2" | while IFS='=' read -r k v; do declare "v_$k=$v"; echo "$k $((v+1))"; done
+v="  lead and trail  "; echo "[${v}]" [$v]; read -r a b c d <<< "$v"; echo "$a,$b,$c,$d"
+---
+set -euo pipefail
+prompt_cmd() { case ${1-} in --version) echo "tool 1.2" ;; --fail) echo "bad" >&2; return 7 ;; *) echo "args: $#" ;; esac; }
+ver=$(prompt_cmd --version | awk '{print $2}'); echo "$ver"
+if out=$(prompt_cmd --fail 2>&1); then echo no; else rc=$?; echo "$out/$rc"; fi
+out=$(prompt_cmd a b) && echo "$out"
+{ prompt_cmd --fail || true; } 2>&1 | sed 's/^/E: /'
+set +e; prompt_cmd --fail 2>/dev/null; rc=$?; set -e; echo "$rc"
+output=$(prompt_cmd --fail 2>/dev/null) || { echo "exit was $?"; }
+---
+tree() { local p=$1 pre=${2-} e; local -a es=("$p"/*); for i in "${!es[@]}"; do e=${es[i]}; [[ -e $e ]] || continue; if ((i == ${#es[@]}-1)); then echo "$pre\`-- ${e##*/}"; [[ -d $e ]] && tree "$e" "$pre    "; else echo "$pre|-- ${e##*/}"; [[ -d $e ]] && tree "$e" "$pre|   "; fi; done; return 0; }
+mkdir -p r/{a/{x,y},b,'c d'/z}; touch r/a/x/1 r/b/2 "r/c d/z/3"; tree r
+du -a r | wc -l; find r -type d -empty -print | sort; find r -name '[0-9]' -print0 | xargs -0 -n1 basename | sort | paste -sd+ | sed 's/^/=/'
+---
+set -e
+kv=(a=1 "b=two words" c=); for e in "${kv[@]}"; do export "CFG_${e%%=*}=${e#*=}"; done
+env | grep ^CFG_ | sort
+bash -c 'echo "${CFG_b}|${CFG_c-unset}|${CFG_d-unset}"'
+for v in ${!CFG_@}; do printf '%s->%s\n' "$v" "${!v}"; done
+unset "${!CFG_@}"; echo "left: ${!CFG_*}"
+name=CFG_x; declare "$name=dyn"; echo "${!name}"; printf -v "$name" '%03d' 7; echo "$CFG_x"; read -r "$name" <<< "from read"; echo "$CFG_x"
+---
+log() { echo "[$(printf '%(%H)T' 0)] $*"; }
+export -f log; bash -c 'log from child'
+sudo_like() { "$@"; }; sudo_like bash -c 'echo "$0 $1"' zero one
+alias ll='ls -l' 2>/dev/null; type ll >/dev/null 2>&1; echo "alias rc $?"
+nohup sh -c 'echo nohup' 2>/dev/null; echo done > /dev/stderr 2>/dev/null; echo "to fd" > /dev/fd/1
+xargs -n2 echo <<< "1 2 3 4 5"; seq 3 | xargs -I{} echo "item {}"
+---
+set -euo pipefail
+trap 'echo "line $LINENO: exit $?"' EXIT
+check() {
+  local -i errors=0
+  [[ -f missing ]] || { echo "no missing"; errors+=1; }
+  [[ -d . ]] || errors+=1
+  ((errors == 0)) || return "$errors"
+}
+check || echo "errors: $?"
+check
+---
+shopt -s extglob
+for f in photo.JPG notes.txt.bak archive.tar.gz .hidden "sp ace.md"; do
+  case $f in
+    *.@(jpg|JPG|png)) k=image ;;
+    *.tar.@(gz|xz)) k=tarball ;;
+    .*) k=hidden ;;
+    !(*.*)) k=plain ;;
+    *) k=other ;;
+  esac
+  echo "$f: $k ${f%%+(.*)} ${f//+([aeiou])/_}"
+done
+v="000123"; echo "${v##+(0)}"; s="a   b    c"; echo "${s//+( )/ }"; echo "${s/+( )/-}"; p="x--y---z"; echo "${p//-+(-)/=}"
+---
+set -u
+stack=(); push() { stack=("$1" ${stack[@]+"${stack[@]}"}); }; push a; push "b c"; echo "${#stack[@]} ${stack[0]}"
+m=(); m[5]=x; m[2]=y; echo "${!m[@]} ${m[@]}"; m+=(z); echo "${!m[@]}"; m=([3]=q r [1]=s); echo "${!m[@]}: ${m[@]}"
+a=({1..10}); echo "${a[@]:2:3}" "${a[@]: -2}" "${#a[@]}"; b=("${a[@]/#/n}"); echo "${b[@]:0:3}"; echo "${a[-1]}" "${a[$((2+1))]}" "${a[a[0]]}"
+unset 'a[0]' 'a[9]'; echo "${a[@]}"; a=("${a[@]:0:2}" new "${a[@]:2}"); echo "${a[@]}"
+matrix=("1 2" "3 4"); for r in "${matrix[@]}"; do read -ra c <<< "$r"; echo $((c[0]*c[1])); done
+[[ " ${a[*]} " == *" new "* ]] && echo member; echo "${a[*]@Q}"
+---
+cat > input.ini <<'EOF'
+[db]
+host = localhost
+port=5432
+; note
+[web]
+host=0.0.0.0
+EOF
+sec=; declare -A ini
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%%;*}"; line="${line#"${line%%[![:space:]]*}"}"
+  [[ -z $line ]] && continue
+  if [[ $line =~ ^\[(.*)\]$ ]]; then sec=${BASH_REMATCH[1]}; continue; fi
+  if [[ $line =~ ^([^=[:space:]]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then ini["$sec.${BASH_REMATCH[1]}"]=${BASH_REMATCH[2]}; fi
+done < input.ini
+for k in db.host db.port web.host web.port; do echo "$k: ${ini[$k]:-(none)}"; done
+[[ -v ini[db.port] && ! -v ini[x.y] ]] && echo keys
+---
+t0=$SECONDS; start=$(date +%s); sleep 0.01; (( $(date +%s) - start <= 1 && SECONDS - t0 <= 1 )) && echo quick
+time_it() { local TIMEFORMAT='%0R'; time "$@"; }; time_it true 2>&1
+{ time -p true; } 2>&1 | cut -d' ' -f1
+TZ=UTC printf '%(%Y-%m-%dT%H:%M:%SZ)T\n' 1700000000; date -u -d '2024-02-29 +1 year' +%F
+age() { local s=$1; ((s<60)) && { echo "${s}s"; return; }; ((s<3600)) && { echo "$((s/60))m"; return; }; echo "$((s/3600))h$((s%3600/60))m"; }; age 42; age 600; age 7260
+---
+set -m 2>/dev/null; set +m
+work() { trap 'echo "w$1 stopped"; exit 0' TERM; while :; do sleep 0.02; done; }
+work 1 & a=$!; work 2 & b=$!
+sleep 0.1; kill $a; wait $a; echo "a $?"; kill $b; wait $b; echo "b $?"
+kill -0 $a 2>/dev/null || echo "a gone"
+( sleep 0.3 & sleep 0.3 & wait ) & g=$!; kill $g; wait $g; echo "g $?"
+---
+read_secret() { local s; stty -echo 2>/dev/null; read -r s; stty echo 2>/dev/null; echo "${#s} chars"; }
+read_secret <<< hunter2
+mask() { local s=$1; printf '%s%s\n' "${s:0:2}" "$(printf '*%.0s' $(seq 1 $(( ${#s} - 2 ))))"; }; mask password
+gen() { LC_ALL=C tr -dc 'a-z' < /dev/urandom | head -c "${1:-8}"; }; p=$(gen 12); echo "${#p}"; [[ $p =~ ^[a-z]{12}$ ]] && echo shape
+base64 <<< "user:pw"; base64 -d <<< "dXNlcjpwdwo="; printf 'x' | md5sum | cut -c1-8
+---
+set -o errexit
+function with_keyword { echo "kw $1"; }
+function both() { echo "both $1"; }
+with_keyword a; both b
+nested() { inner() { echo "inner $1 of ${FUNCNAME[1]}"; }; inner "$1"; }; nested x; inner y
+rec() { local n=$1; [ "$n" -eq 0 ] && return; echo -n "$n "; rec $((n-1)); echo -n "$n "; }; rec 3; echo
+ret_arr() { local -n _o=$1; _o=(p "q r"); }; ret_arr got; echo "${#got[@]} ${got[1]}"
+default_args() { local a=${1:-x} b=${2-y} c=${3:=z}; echo "$a$b$c"; }; default_args 1 "" 3
+exit_in_sub() ( exit 9 ); exit_in_sub || echo "sub $?"
+---
+#!/bin/sh
+# posix style
+set -eu
+: "${PREFIX:=/usr/local}" "${DESTDIR:=}"
+bindir=${BINDIR:-$PREFIX/bin}
+echo "install to $DESTDIR$bindir"
+while [ $# -gt 0 ]; do case $1 in *=*) eval "${1%%=*}=\${1#*=}";; *) echo "arg $1";; esac; shift; done
+n=0; while [ "$n" -lt 3 ]; do n=$((n + 1)); [ "$n" = 2 ] && continue; printf %s "$n,"; done; echo
+if command -v printf >/dev/null; then echo have; fi
+sum=0; for i in 1 2 3; do sum=$(expr $sum + $i); done; echo $sum
+set -- $(echo a b c); echo $#; shift 2; echo "$1"
+x=`echo "back \`echo tick\`"`; echo "$x"
+[ -t 0 ] || echo "no tty"; test "$x" != "" && echo set
+---
+set -Eeuo pipefail
+shopt -s inherit_errexit
+trap 'echo "ERR $BASH_COMMAND -> $? depth ${#FUNCNAME[@]}"' ERR
+a() { b; }; b() { false; }
+x=$(false; echo never) || echo "caught $?"
+(a) || echo "sub caught"
+y=$(a)
+echo never
+---
+json='{"items":[{"id":1,"name":"a"},{"id":2,"name":"b c"}]}'
+while [[ $json =~ \{\"id\":([0-9]+),\"name\":\"([^\"]*)\"\} ]]; do echo "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"; json=${json#*"${BASH_REMATCH[0]}"}; done
+s='key: "value: with colon"'; k=${s%%:*}; v=${s#*: }; v=${v//\"/}; echo "$k=$v"
+csv='a,"b,c",d'; f=(); while [[ -n $csv ]]; do if [[ $csv == \"* ]]; then csv=${csv#\"}; f+=("${csv%%\"*}"); csv=${csv#*\"}; csv=${csv#,}; else f+=("${csv%%,*}"); [[ $csv == *,* ]] && csv=${csv#*,} || csv=; fi; done; printf '[%s]' "${f[@]}"; echo
+---
+mkdir -p a/b; echo 1 > a/one; echo 2 > a/b/two
+snapshot() { (cd "$1" && find . -type f -exec cksum {} + | sort -k3); }
+before=$(snapshot a); cp -r a c; [[ "$(snapshot c)" == "$before" ]] && echo same; echo x >> c/one
+diff <(snapshot a) <(snapshot c) >/dev/null; echo "diff $?"
+for f in a/**/* a/*; do [ -f "$f" ] && echo "$f"; done | sort -u
+while read -r f; do n=${f/#a/new}; mkdir -p "${n%/*}"; mv "$f" "$n"; done < <(find a -type f); find new | sort
+---
+set -e
+retry=0
+until [ $retry -ge 3 ]; do retry=$((retry+1)); case $retry in 1) continue;; 2) echo two;; 3) echo three; break;; esac; done
+i=10; { i=20; }; echo $i; ( i=30 ); echo $i; echo x | { i=40; }; echo $i; i=50 | true; echo $i
+while read -r w; do last=$w; done <<< $'p\nq'; echo "$last"
+printf 'a b\nc d\n' | { while read -r x y; do z+=$y; done; echo "$z"; }; echo "${z-}"
+for x in 1 2 3; do if ((x==2)); then continue; fi; echo "x$x"; done > loop.txt; cat loop.txt
+case abc in a*) echo 1;& zzz) echo 2;;& *c) echo 3;; *) echo 4;; esac
+---
+w() { "${1:?command needed}" "${@:2}"; }
+( w ) 2>/dev/null; echo "rc $?"; w echo hi there
+opt=; echo ${opt:+--flag "$opt"} end; opt="v w"; printf '<%s>' ${opt:+--flag "$opt"}; echo
+args=(); [ -n "$opt" ] && args+=(--opt "$opt"); args+=(-x); printf '<%s>' cmd "${args[@]}"; echo
+flags="-a -b"; printf '<%s>' $flags "$flags"; echo; e=(); printf '<%s>' "${e[@]}"; echo; printf '<%s>' "x${e[@]}"; echo
+printf '<%s>' "$@" "$*" "${@:1:1}" "${#@}"; echo; set --; printf '<%s>' "$@"; echo; printf '<%s>' "$*"; echo
+---
+exec 9>lockfile
+if flock -n 9; then echo "locked"; fi
+( if flock -n 9; then echo "shared fd"; fi )
+bash -c 'exec 8>lockfile; flock -n 8 || echo busy'
+exec 9>&-
+bash -c 'exec 8>lockfile; flock -n 8 && echo free'
+with_lock() { ( flock -x 200; "$@" ) 200>"$1.lock"; }; with_lock echo
+for n in 1 2 3; do ( flock 201; echo "job $n" >> out.txt ) 201>q.lock & done; wait; wc -l < out.txt; rm out.txt
+---
+num() { [[ $1 =~ ^[-+]?[0-9]+$ ]]; }; for x in 5 -3 +2 1.5 a ''; do num "$x" && echo "$x int" || echo "'$x' no"; done
+hex() { printf '%02x' "$@"; echo; }; hex 10 255 0; echo $((16#ff)) $((2#1010)) $((8#17)) $((36#z))
+pct() { echo "$(( ($1 * 1000 / $2 + 5) / 10 ))%"; }; pct 1 3; pct 2 3; calc() { awk "BEGIN{printf \"%.2f\", $*}"; echo; }; calc 10/3
+max() { local m=$1; for i; do ((i>m)) && m=$i; done; echo $m; }; max 3 9 2; a=7; ((a+=3, a*=2)); echo $a; ((a%=6)); echo $a; echo $((a++ + ++a)) $a
+echo $((1==1)) $((1!=1)) $((5>3 && 2>3)) $((!0)) $((-7/2)) $((-7%3)) $((1?2:3)); ((0)) || echo zero
+---
+trap 'st=$?; rm -f tmp.$$; exit $st' EXIT INT TERM
+echo data > tmp.$$; ls tmp.* | wc -l
+sort_unique() { sort -u -o "$1" "$1"; }; printf 'b\na\nb\n' > l; sort_unique l; cat l
+awk -v who="$USER" -v n=3 'BEGIN{for(i=0;i<n;i++) printf "%d%s", i, (i<n-1?",":"\n")}'
+sed -n -e '/a/{s//A/;p;}' -e '$!d' l; tr -s ' ' <<< 'a   b'; cut -d: -f1,7 <<< 'r:x:0:0:r:/r:/bin/sh'
+head -c 3 <<< abcdef; echo; tail -n +2 l; nl -ba l | tr -s ' \t' ' '; rev <<< abc; fold -w2 <<< abcde | paste -sd'|'
+exit 3
+---
+set -euo pipefail
+hooks=(pre-commit commit-msg); mkdir -p .git/hooks
+for h in "${hooks[@]}"; do
+cat > ".git/hooks/$h" <<EOF
+#!/usr/bin/env bash
+# generated for $h
+echo "\$0 ran with \$# args" | sed 's|.*/||'
+exec "\$(dirname "\$0")/../../tools/$h.sh" "\$@"
+EOF
+chmod +x ".git/hooks/$h"; mkdir -p tools; printf '#!/bin/sh\necho "%s: $*"; exit %d\n' "$h" $(( ${#h} % 2 )) > "tools/$h.sh"; chmod +x "tools/$h.sh"
+done
+.git/hooks/pre-commit a b && echo ok
+.git/hooks/commit-msg msg || echo "blocked $?"
+staged=$'M\ta.py\nA\tb c.py\nD\tgone.py'; while IFS=$'\t' read -r st f; do [[ $st == D ]] || echo "check $f"; done <<< "$staged"
+---
+[ $# -eq 2 ] && echo two; echo "$1-$2"; shift; echo "$1" $#; set -- "$@" more; echo "$#:$*"; echo "${@: -1}" "${!#}"
+for a do echo "a=$a"; done; f() { echo "$# ${1-none}"; set -- x y z; echo $#; }; f; f 1; echo $#
+g() { while getopts :ab: o; do case $o in a) echo A;; b) echo "B=$OPTARG";; \?) echo "?$OPTARG";; :) echo ":$OPTARG";; esac; done; shift $((OPTIND-1)); echo "rest $*"; }
+OPTIND=1; g -ab val -x rest -a; OPTIND=1; g -b; OPTIND=1; g -a -- -b
+---
+#!/usr/bin/env bash
+set -Eeuo pipefail
+shopt -s inherit_errexit nullglob
+declare -a TMPS=()
+mktmp() { local -n __out=$1; __out=$(mktemp -d ./t.XXXXXX); TMPS+=("$__out"); }
+finish() { local rc=$?; trap - EXIT; for d in "${TMPS[@]}"; do [[ -d $d ]] && rm -r -- "${d:?}"; done; echo "cleaned ${#TMPS[@]} rc=$rc"; exit "$rc"; }
+trap finish EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+mktmp A; mktmp B; [[ $A != "$B" ]] && echo distinct
+( cd "$A"; echo hi > f; ls ); cp "$A"/* "$B"/; [[ -s $B/f ]] && echo copied
+kill -TERM $$; echo not here
+---
+set -euo pipefail
+source_env() { local f=$1 line k; [[ -r $f ]] || return 0; while IFS= read -r line || [[ -n $line ]]; do line=${line%$'\r'}; [[ $line =~ ^[[:space:]]*(#|$) ]] && continue; k=${line%%=*}; k=${k//export /}; export "$k=$(eval "echo ${line#*=}")"; done < "$f"; }
+printf '# c\r\nexport A="x y"\r\nB=$A/z\nC='"'"'lit $A'"'"'\nD=last' > e; source_env e; echo "[$A] [$B] [$C] [$D]"; source_env nofile; echo fine
+---
+usage() { echo "usage: ${0##*/} <cmd>"; echo "cmds:"; declare -F | awk '$3 ~ /^cmd_/ {sub("cmd_","",$3); print "  " $3}'; }
+cmd_build() { echo "building ${*:-all}"; }; cmd_clean() { echo "cleaning"; }; cmd_x_y() { echo xy; }
+dispatch() { local c=${1:-}; shift || true; if [[ -n $c ]] && declare -F "cmd_${c//-/_}" >/dev/null; then "cmd_${c//-/_}" "$@"; else usage; return 1; fi; }
+dispatch build a b; dispatch clean; dispatch x-y; dispatch; echo $?; dispatch nope >/dev/null || echo "bad $?"
+---
+set -e
+git() { echo "git $*"; case $1 in rev-parse) echo abc123;; status) return 0;; diff) return 1;; esac; }
+sha=$(git rev-parse HEAD | tail -1); echo "$sha"
+if ! git diff --quiet; then dirty=-dirty; fi; tag="v1-${sha:0:4}${dirty:-}"; echo "$tag"
+branch=feature/ABC-12_do.it; ticket=$(sed -nE 's|.*/([A-Z]+-[0-9]+).*|\1|p' <<< "$branch"); echo "$ticket"; [[ $branch =~ ([A-Z]+-[0-9]+) ]] && echo "${BASH_REMATCH[1]}"
+safe=${branch//[^a-zA-Z0-9]/-}; echo "${safe,,}"
+command git --version >/dev/null 2>&1 || echo "no git"; unset -f git
+---
+pipeline() { sort | uniq -c | sort -rn | awk '{printf "%s=%s ", $2, $1}'; echo; }
+printf '%s\n' b a b c b a | pipeline
+sum=0; while read -r n; do ((sum+=n)); done < <(seq 1 100 | grep -v 5); echo $sum
+{ echo 3; echo 1; echo 2; } | sort | { mapfile -t x; echo "${x[*]}"; }
+echo "a:b:c" | tr : '\n' | while read -r l; do echo "$l"; done | tac | paste -sd-
+seq 10 | awk 'NR%2' | head -3 | xargs; yes | head -2 | wc -l; seq 1000000 | head -1
+false | true | false; echo "${PIPESTATUS[*]} $?"; ! true | false; echo $?
+---
+set -u
+wait_for() { local tries=$1; shift; until "$@"; do ((--tries > 0)) || return 1; sleep 0.02; done; }
+( sleep 0.05; touch ready ) & wait_for 50 test -e ready && echo ready; wait
+wait_for 2 test -e never || echo "timeout $?"
+port_free() { ! (exec 3<>/dev/null) 2>/dev/null; }; port_free || echo open
+coproc CAT { cat; }; echo ping >&"${CAT[1]}"; read -r -t 1 r <&"${CAT[0]}"; echo "$r"; kill "$CAT_PID"; wait "$CAT_PID" 2>/dev/null; echo "coproc $?"
+---
+print_table() { local -a rows=("$@"); local w=0 r; for r in "${rows[@]}"; do ((${#r} > w)) && w=${#r}; done; local line; printf -v line '%*s' $((w+2)) ''; echo "+${line// /-}+"; for r in "${rows[@]}"; do printf '| %-*s |\n' "$w" "$r"; done; echo "+${line// /-}+"; }
+print_table "short" "a longer row" "mid row"; print_table é
+center() { local s=$1 w=$2; local l=$(( (w-${#s})/2 )); printf '%*s%s%*s|\n' $l '' "$s" $((w-${#s}-l)) ''; }; center hi 10; center odd 10
+printf '%-10.3s|%.2f|%5d|%-5d|%05d\n' abcdef 2.345 42 42 42; printf '%s\n' "${@/#/arg:}"
+---
+set -euo pipefail
+readonly CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/tool; mkdir -p "$CONFIG"; [[ $CONFIG == "$HOME"* ]] && echo "~${CONFIG#"$HOME"}"
+echo '{"a": 1}' > "$CONFIG/c.json"; val=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["a"])' "$CONFIG/c.json"); echo "$val"
+python3 - "$val" <<'PY'
+import sys
+print("py got", sys.argv[1], "$HOME")
+PY
+perl -e 'print "perl $ARGV[0]\n"' x 2>/dev/null || true
+cat <<'EOF' | bash -s -- one two
+echo "nested $1 $2 $#"
+EOF
+---
+log() { local lvl=$1; shift; printf '%-5s %s\n' "${lvl^^}" "$*" >&"${LOGFD:-2}"; }
+exec {LOGFD}>log.txt; log info started; ( log warn "in subshell" ); log error "x=$((1+1))" & wait; exec {LOGFD}>&-; unset LOGFD; cat log.txt; log info "to stderr" 2>&1
+{ log a b; } 2>err.txt; cat err.txt; exec 5>&1; f() { echo "to five" >&5; echo out; }; v=$(f); echo "v=$v"; exec 5>&-
+if { true >&5; } 2>/dev/null; then echo open; else echo closed; fi
+---
+set -e
+x=1
+f() { local x=2; g; echo "f:$x"; }; g() { x=3; local y=1; h; echo "g:$x$y"; }; h() { y=9; x=4; }; f; echo "top:$x ${y-none}"
+sub() ( x=5; echo "sub:$x" ); sub; echo $x; x=6 bash -c 'echo env:$x'; echo $x
+{ x=7; }; echo $x; if x=8; then echo $x; fi; while x=9; do break; done; echo $x; case ${x:=10} in 9) x=11;; esac; echo $x
+eval 'x=12; k() { echo "k:$x"; }'; k; for x in a b; do :; done; echo $x; echo $((x=5, x*2)) $x; read -r x <<< z; echo $x
+---
+set -eu
+s="path/to/some file.tar.gz"; d=${s%/*} b=${s##*/}; echo "$d|$b|${b%%.*}|${b#*.}|${b%.*}|${b##*.}"
+echo "${s:0:4}" "${s: -2}" "${s/some/SOME}" "${s//\//|}" "${s^}" "${s^^[a-f]}"; echo ${#s} "${s:+set}" "${nope:-def}" "${nope-}"
+t="a.b.c"; echo "${t//./ }" ${t//./ }; IFS=. read -r one rest <<< "$t"; echo "$one + $rest"; echo "${t%.*}.${t##*.}"
+p='*'; echo "${s//$p/x}" "${s//"$p"/x}"; v='a*b'; echo "${v%\**}" "${v%'*'*}" "${v/\*/+}"; r='&'; echo "${v/b/[$r]}" "${v/b/[&]}" "${v/b/[\&]}"
+q="it's"; echo "${q//\'/\'\\\'\'}"; echo "'${q//\'/\'\\\'\'}'"; echo "${q@Q}"; w="${s:$((1+1)):$((2*2))}"; echo "$w"
+---
+n() { nginx_ok=0; [ -f "$1" ] || return 3; grep -q "listen" "$1" && nginx_ok=1; [ $nginx_ok = 1 ]; }
+echo "listen 80;" > a.conf; : > b.conf; for c in a.conf b.conf c.conf; do n $c; case $? in 0) echo "$c ok";; 1) echo "$c no listen";; 3) echo "$c missing";; esac; done
+[ -f a.conf ] && [ ! -s b.conf ] && ! [ -e c.conf ] && echo all; [ -f a.conf -a ! -s b.conf ] && echo old; [[ -f a.conf && ( -s b.conf || ! -e c.conf ) ]] && echo mixed
+test 5 -gt 3 && test 3 -lt 5 && test a \< b && echo cmp; [[ 10 -gt 9 && 10 < 9 ]] && echo lex; (( 10 > 9 )) && echo num; [[ -z $nothing && -n x ]] && echo empty; [ "$nothing" = "" ] && echo eq
+---
+trap 'echo "d:$BASH_COMMAND"' DEBUG
+a=1
+if [ $a = 1 ]; then echo yes; fi
+for i in 1 2; do : $i; done
+f() { echo in; }; f
+trap - DEBUG; echo off
+---
+set -o nounset
+declare -A cfg; load() { local k v; while IFS='=' read -r k v; do [[ -n $k && $k != \#* ]] && cfg["$k"]="$v"; done; }
+load <<'E'
+#x=1
+name=My App
+path=/a=b
+empty=
+E
+for k in name path empty; do echo "$k=<${cfg[$k]}>"; done; echo "${#cfg[@]}"; [[ -v cfg[empty] ]] && echo there; [[ -v cfg[none] ]] || echo not; echo "${cfg[none]-dflt}"
+( echo "${cfg[none]}" ) 2>/dev/null || echo "unset $?"; unset "cfg[name]"; echo "${!cfg[@]}" | tr ' ' '\n' | sort | xargs; cfg=(); echo "${#cfg[@]}"
+---
+mkdir -p src dst; echo v1 > src/a; echo v1 > src/b
+sync_dir() { local s=$1 d=$2 f n=0; for f in "$s"/*; do if ! cmp -s "$f" "$d/${f##*/}"; then cp -p "$f" "$d/"; ((++n)); fi; done; echo "$n copied"; }
+sync_dir src dst; sync_dir src dst; echo v2 > src/a; sync_dir src dst; cat dst/a
+old=$(ls -t dst | tail -n +2); echo "$old" | wc -l; [ dst/a -nt src/zz ] && echo newer; touch -d '2 days ago' dst/b; find dst -mtime +1 -name b -exec basename {} \;
+stat -c %Y dst/b | awk -v n="$(date +%s)" '{print int((n-$1)/86400)}'; du -k dst | awk '{print ($1>0)}'
+---
+#!/bin/bash -e
+false || true
+echo "flag e: $-" | grep -o 'e: .*' | tr -d 'a-df-z :' | head -c 1; echo
+set -- "$@" three; while (($#)); do echo "$1"; shift; done
+---
+f() { echo "args:$#"; }; f "" ''; f $nothing; f "$nothing"; f a"$nothing"b; f $nothing""; x="a  b"; f $x; f "$x"; f $x"$x"; f "$@"; f "$*"; f ${1+"$@"}; f {a,b}{1,2}; f 'a b'c"d e"; f $'a\nb'; f \ ; f a\ b; f -- -x; f "${@:2}"; set --; f "$@"; f "$*"; f "${@:-d}"; f ${x:+"a b" c}; f "${x:+"a b" c}"
+---
+b=$(cat <<'EOF'
+line1 "q" $x
+  line2 \n
+EOF
+); echo "$b"; echo $b; c=$(cat <<EOF
+$b
+$(echo sub)
+EOF
+); echo "$c" | wc -l; f() { cat <<EOF
+$1 $(cat <<IN
+inner $1
+IN
+)
+EOF
+}; f z; cat <<"E1" - <<E2 2>/dev/null | head -3
+a $x
+E1
+b
+E2
+while read -r l; do echo "> $l"; done <<EOF
+$(printf 'p\nq')
+EOF
+---
+set -e; : "${1:?}"; [[ $1 == one ]] || exit 1
+timeout_cmd() { local t=$1; shift; ( "$@" & c=$!; ( sleep "$t"; kill "$c" 2>/dev/null ) & k=$!; wait "$c"; r=$?; kill "$k" 2>/dev/null; exit "$r" ); }
+timeout_cmd 2 sh -c 'exit 4' || echo "r $?"; timeout_cmd 0.05 sleep 3 || echo "r $?"
+out=$(timeout_cmd 1 echo quick); echo "$out"
+---
+#!/bin/bash
+# kubernetes-ish wrapper
+ns=default; args=(); while (($#)); do case $1 in -n|--namespace) ns=$2; shift 2;; -n*) ns=${1#-n}; shift;; --namespace=*) ns=${1#*=}; shift;; *) args+=("$1"); shift;; esac; done
+kc() { echo kubectl -n "$ns" "$@"; }; kc get pods "${args[@]}"; pods=$'a 1/1 Running\nb 0/1 CrashLoop\nc 1/1 Running'
+bad=$(awk '$3!="Running"{print $1}' <<< "$pods"); for p in $bad; do kc logs "$p"; done
+mapfile -t up < <(grep Running <<< "$pods" | cut -d' ' -f1); echo "${#up[@]} up: ${up[*]}"; (( ${#up[@]} == 3 )) || echo degraded
+readarray -t -d, r < <(printf 'x,y,z'); echo "${r[2]}"; mapfile -t -s1 -n1 r <<< "$pods"; echo "$r"
+---
+set -euo pipefail
+exec 2>&1
+g() { return 1; }
+v=$(g) || true; echo "a"
+local_fail() { local v; v=$(g); echo unreachable; }
+if local_fail; then echo "in if: errexit off"; fi
+arr=($(g)); echo "arr ok ${#arr[@]}"
+export E=$(g); echo "export hides"
+[[ $(g) ]] || echo "test hides"
+echo $(g) "echo hides"
+: $(g); echo "colon hides"
+z=$(g); echo "never"
+---
+(exit 4) & p=$!; sleep .1; wait; echo $?; wait $p; echo "A $?"; wait $p; echo "A2 $?"
+(sleep .1; exit 5) & p=$!; wait; echo $?; wait $p; echo "B $?"
+(sleep .1; exit 6) & p=$!; (exit 7) & q=$!; wait; wait $p; echo "C $?"; wait $q; echo "D $?"; wait -n; echo "E $?"
+(sleep .1; exit 6) & p=$!; (exit 7) & q=$!; wait $p $q; echo "F $?"; wait $p; echo "G $?"; wait; wait $q; echo "H $?"; wait $p; echo "H2 $?"
+(exit 3) & p=$!; sleep .1; wait -n; echo "I $?"; wait $p; echo "J $?"; wait -n $p; echo "K $?"; wait; wait $p; echo "L $?"
+(exit 3) & p=$!; sleep .1; jobs; wait $p; echo "M $?"; jobs; wait $p; echo "N $?"
+(exit 3) & p=$!; sleep .1; wait -n $p; echo "O $?"; wait -n $p; echo "P $?"; wait $p; echo "Q $?"
+---
+trap 'a' USR1; trap 'b' INT; trap 'c' ERR; trap -p USR1 INT ERR USR1; trap -p TERM; trap -p INT ERR
+---
+set -o posix; f() { :; }; return 3; echo on $?
+---
+a.b() { echo x; }; echo "$?"; set -o posix; eval 'c.d() { echo y; }; echo in'; echo "on $?"
+---
+trap 'echo "ERR $? $BASH_COMMAND"' ERR
+f() { ( exit 3 ); }; f
+f() { echo a; (exit 4) ; }; f
+f() { [[ a == b ]]; }; f
+f() { ((0)); }; f
+f() { false; }; f
+f() { true | false; }; f
+(exit 5)
+[[ a == b ]]
+((0))
+for i in 1; do (exit 6); done
+{ (exit 7); }
+x=$(exit 8)
+f() { for i in 1; do (exit 6); done; }; f
+---
+trap 'echo "[$BASH_COMMAND]"' EXIT
+f() { ( exit 3 ); }; f
+---
+trap 'echo "[$BASH_COMMAND]"' EXIT
+( exit 3 )
+---
+trap 'echo "ERR $BASH_COMMAND"' ERR
+( { false; } )
+( { echo a; false; } )
+( { echo a; false; } > x )
+( { echo a; { false; } } )
+( if true; then false; fi )
+( for i in 1; do false; done )
+( while true; do false; break; done; false )
+( case a in a) false;; esac )
+( (false) )
+( f() { false; }; f )
+( { echo a
+echo b; false; } 2>&1 )
+f() { { echo a; false; } }; ( f )
+---
+trap 'echo "exit $?"' EXIT
+(sleep 0.1; kill -USR1 $$) & wait $!; echo no
+---
+trap 'echo "exit $?"' EXIT
+(sleep 0.1; kill -TERM $$) & false; wait; echo no
+---
+trap 'echo "exit $?"' EXIT
+(sleep 0.1; kill -TERM $$) & (exit 4); sleep 0.3; echo no
+---
+trap 'echo "exit $?"' EXIT
+(sleep 0.1; kill -TERM $$) & (exit 3); read -t 1 x < <(sleep 0.4); echo no
+---
+trap 'echo "ERR $? $BASH_COMMAND"' ERR
+f() { for i in 1 2; do (exit 6); done; }; f
+f() { case a in a) (exit 6);; esac; }; f
+f() { for ((i=0;i<1;i++)); do (exit 6); done; }; f
+f() { while true; do (exit 6); break; done; (exit 6); }; f
+f() { if true; then (exit 6); fi; }; f
+f() { for i in 1 2; do echo x; (exit 6); done; }; f
+f() { for i in 1 2; do [[ a == b ]]; done; }; f
+f() { case a in a) [[ a == b ]];; esac; }; f
+---
+trap 'echo "[$BASH_COMMAND]"' EXIT
+for i in 1 2; do (exit 6); done
+---
+trap 'echo "[$BASH_COMMAND]"' EXIT
+case a in a) (exit 6);; esac
+---
+trap 'echo "[$BASH_COMMAND]"' EXIT
+for ((i=0;i<1;i++)); do (exit 6); done
+---
+trap 'echo "[$BASH_COMMAND]"' EXIT
+f() { for i in 1 2; do (exit 6); done; }; f
+---
+set -u; cat <<E
+$n
+E
+echo "on $?"
+---
+set -u; trap 'echo bye $?' EXIT; cat <<E
+$n
+E
+echo "on $?"
+---
+set -u; trap 'echo bye $?' EXIT; trap 'echo err $?' ERR; cat <<E
+$n
+E
+echo "on $?"
+---
+set -u; trap 'echo bye $?' EXIT; cat <<< "$n"; echo "on $?"
+---
+set -eu; trap 'echo bye $?' EXIT; f() { cat <<E
+$n
+E
+echo in; }; f || echo or; echo "on $?"
+---
+v='\n'; k=a; t='@a@ b'; echo "${t//@$k@/$v}|${t//@$k@/"$v"}|${t//@a@/$v}|${t/a/\n}|${t/a/"\n"}|"; x=${t//@$k@/$v}; echo "$x"; x=${t//@$k@/${v}}; echo "$x"; v='\&'; echo "${t/a/$v}"; v='\\'; echo "${t/a/$v}"; v='a\b\\c&d\&'; echo "${t/a/$v}" ${t/a/$v}; declare -A m=([a]='\n'); x=${t/a/${m[a]}}; echo "$x" "${t/a/${m[a]}}" "${t/a/${m[$k]}}" "${t/a/x${v}y}"
+---
+set -e; trap 'echo "err $?"' ERR; . ./nofile; echo on
+---
+i=0; cat < f$((i++)); echo $i; echo a > g$((i++)); cat g$((i++)) > h$((i++)); echo $i; ls
+---
+i=0; echo x > f0; cat <<E > f$((i+=5))
+$((i++)) ${z:=new}
+E
+echo "$i $z"; ls; read a <<< $((i++)); echo $i; cat <<< $((i++)); echo $i; command cat <<< $((i++)); echo $i
+---
+set -u; cat > "$n"; echo on $?
+---
+set -u; cat <<< a | cat > "$n"; echo on $? "${PIPESTATUS[@]}"
+---
+set -u; x=$(cat <<< "$n"); echo on $?; x=$(cat <<< "$n"; echo in); echo on $? $x
+---
+set -u; x=$(cat < "$n") || echo or; (cat < "$n"; echo in); echo $?
+---
+set -u; v=1 cat <<< "$n"; echo on $?; env <<< "$n"; echo on $?; exec cat <<< "$n"; echo no
+---
+set -u; ls > "${n?gone}"; echo on $?; ls > "${n:?gone}"; echo $?; ls > $((1/0)); echo $?
+---
+set -eu; trap 'echo err' ERR; trap 'echo bye' EXIT; cat <<< "$n"; echo no
+---
+set -u; ls > a b > "$n"; echo on; ls
+---
+set -u; ls > $n; echo $?
+---
+set -u; command cat <<< "$n"; echo $?; time cat <<< "$n"; echo $?; if cat <<< "$n"; then echo y; else echo n; fi; ! cat <<< "$n"; echo $?
+---
+set -e; trap 'echo "bye $?"' EXIT; trap 'echo err' ERR; . nofile; echo on
+---
+set -e; trap 'echo "bye $?"' EXIT; trap 'echo err' ERR; echo '. ./no' > l; . ./l; echo on
+---
+set -eu; trap 'rc=$?; rm -f "$LOG"; exit $rc' EXIT; echo a
+---
+set -eu; trap 'rc=$?; echo "$LOG"; exit $rc' EXIT; echo a
+---
+set -eu; trap 'echo "$LOG"; echo b' EXIT; echo a
+---
+set -eu; trap 'echo "$LOG"' EXIT; exit 4
+---
+set -eu; trap 'echo "$LOG"' EXIT; (exit 5)
+---
+set -eu; f() { echo "$LOG"; }; trap f EXIT; exit 4
+---
+set -eu; trap 'echo "$LOG"' EXIT; { echo a; } & wait $!; echo $?
+---
+set -eu; trap 'x=$(echo $LOG); echo in' EXIT; exit 6
+---
+trap 'echo "[$BASH_COMMAND]"' ERR
+false <<E
+a $x
+E
+grep -q zz <<E
+b
+E
+f() { grep -q zz <<E
+c
+E
+}; f; set -E; f
+false <<-'E' >o
+	tab
+	E
+{ false; } <<E
+d
+E
+grep -q a <<E | false
+x
+E
+---
+trap 'echo "[$BASH_COMMAND]"' EXIT; cat <<E
+a $x
+E
+---
+trap 'echo "[$BASH_COMMAND]"' DEBUG; cat <<E
+a $x
+E
+echo b
+---
+set -Eeo pipefail; trap 'echo "ERR $?"' ERR
+if o=$(false | true); then :; else echo "no [$o]"; fi
+if o=$(false | true 2>&1); then :; else echo "no [$o]"; fi
+o=$(false | true) || echo "or [$o]"
+if o=$(false); then :; else echo "no [$o]"; fi
+if o=$( (false | true) ); then :; else echo "no [$o]"; fi
+if o=$( [[ a == b ]] ); then :; else echo "no [$o]"; fi
+if o=$( false; echo a ); then echo "y [$o]"; else echo "no [$o]"; fi
+if (false | true); then :; else echo "no"; fi
+if (false); then :; else echo "no"; fi
+if o=$( { false | true; } ); then :; else echo "no [$o]"; fi
+o=$( false | true )
+---
+i=0; read a <<< $((i++)); echo $i; cat <<< $((i++)); echo $i; command cat <<< $((i++)); echo $i
+---
+echo hi > b
+for r in '<b' '0<b' '3<b' '<<< a' '<>b' '0<>b' '3<>b' '>f' '2>f' '<&0' '<&-' '3<&0' '3<&-' '>&2' '2>&1' '<b >f' '>f <b' '&>f' '0>f' '<&3' '<nofile' '{v}<b' '<<X
+X
+'; do for c in 'x=$(exit 4)' 'x=$(exit 4) y=1' 'x=1' 'x=$(cat)' ; do eval "$c $r" 2>/dev/null; echo "$c $r = $? $x"; done; done
+---
+set -e; x=$(exit 4) < /dev/null; echo on
+---
+(echo a) >${e:?bad}; echo "1 $?"; (echo a) >$((1/0)); echo "2 $?"; n=0; (echo a) > "f$((n++))"; echo $n; { echo a; } > "g$((n++))"; echo $n; (cat) <<< "$((n++))"; echo $n; set -u; (cat) <<< "$nope"; echo "3 $?"; if (cat) <<< $nope; then echo y; else echo n; fi; ls; { cat; } <<< "$nope"; echo no
+---
+set -eu; trap 'echo "bye $?"' EXIT; (cat) <<< "$nope" || echo or; (echo x) > "$nope"; echo no
+---
+set -e; v=o; f() { local v=in; trap 'echo "e $v $FUNCNAME"' EXIT; false; }; (f); echo no
+---
+set -eu; v=o; f() { local v=in; trap 'echo "e $v $FUNCNAME"' EXIT; g; }; g() { echo $nope; }; f
+---
+set -e; trap 'echo "u $?"' USR1; sh -c 'kill -USR1 $PPID; exit 3'; echo no
+---
+export x=3; e() { env | grep '^x='; echo "$1 $?"; }; e 0; declare -a x; e a; unset x; export x=3; x=(1 2); e b; unset x; export x=3; x[1]=2; e c; unset x; export x=3; x+=(4); e d; unset x; export x=3; read -a x <<< 'a b'; e e; unset x; x=(1 2); export x; e f
+---
+trap 'echo t; exit 5' USR1; mkfifo p; exec 3<>p; (sleep .1; kill -USR1 $$) & read x <&3; echo "$? $x"
+---
+trap 'exec nosuch' EXIT; trap 'echo b' EXIT; exec nosuch
+---
+f() { trap 'echo b' EXIT; exec nosuch; }; (f); f
+---
+for s in 'Olá — “Mundo” ½ × 日本語 Ärger' 'ABC déjà ÉTÉ' $'a\u00a0b\u2003c\u3000d'; do for k in alpha upper lower digit alnum space punct print graph blank cntrl xdigit; do echo "$k ${s//[[:$k:]]/-} ${s//[^[:$k:]]/_}"; done; done; [[ ß == [[:lower:]] ]]; echo $?; x='Über Größe'; echo "${x,,} ${x^^} ${x//[[:upper:]]/U}"
+---
+trap 'echo "D $BASH_COMMAND"' DEBUG; select y in q; do break; done <<<1
+---
+[[ abbc =~ (b)(b) ]]; [[ abbc =~ '' ]]; echo "$? ${BASH_REMATCH[*]-none} ${#BASH_REMATCH[@]}"; r=; [[ abbc =~ $r ]]; echo "$? ${BASH_REMATCH[*]-none} ${#BASH_REMATCH[@]}"; [[ a =~ b ]]; echo "$? ${#BASH_REMATCH[@]}"; [[ a =~ a(x)? ]]; echo "$? ${#BASH_REMATCH[@]}"
+---
+printf '#!/bin/sh\necho "$0 $1"\n' >r; echo 'echo "$0 $1"' >p; mkdir d; chmod +x r p; cp r p d; (exec ./r a); (exec ./p a); (exec d/../p b); (cd d; exec ../r c); PATH=$PWD/d:$PATH; (exec r d); r e; (exec -a name ./r x); (exec ././r x); (exec .//r x); (exec d//r x); ./r a; d/../p b; exec ./p f
+---
+j=0; f() { local x=([j++]=a [j++]=b c); declare -p x; echo $j; }; f; j=0; f() { local x=([$((j++))]=a [$((j++))]=b c); declare -p x; echo $j; }; f; f() { local -a x=($((j++)) $((j++))); declare -p x; echo $j; }; f; f() { local y=$((j++)) x=($j); declare -p x y; echo $j; }; f; declare z=([j++]=1); declare -p z; echo $j; readonly w=([j++]=1); echo $j; declare -A m=([$((j++))]=q); declare -p m; echo $j; f() { local -A m=([$((j++))]=q [k$j]=$((j++))); declare -p m; echo $j; }; f; export v=([j++]=2); echo $j
+---
+j=0; f() { local x=([$((j++))]=a); declare -p x; echo $j; }; f
+---
+j=0; f() { local x=([$((j++))]=a [7]=$((j++))); declare -p x; echo $j; }; f
+---
+j=0; x=([$((j++))]=a [j++]=$((j++))); declare -p x; echo $j
+---
+j=0; declare x=([$((j++))]=a [j++]=$((j++))); declare -p x; echo $j
+---
+mkdir d e; touch d/file; mkdir e/file; echo */file/; echo d/*/ */*/; echo ./*/file/; ln -s ../e d/ln; echo */ln/ */l*/; ln -s nowhere d/bad; echo */bad/ */bad
+---
+x="/a/b/c"; echo "${x///a/X}" "${x///a}" "${x///}" "${x////}" "${x////_}" "${x/\//_}" "${x//\//_}" "${x///b/}" "${x/\/a/X}"; p=/b; echo "${x//$p/Y}" "${x///"b"/Z}"
+---
+x="/a/b/c"; echo "${x//\/[ab]/X}" "${x///[ab]/X}" "${x///*/X}"; a=(/a/x /b); echo "${a[@]///a/Q}" "${a[@]////-}"
+---
+declare -i s=10; s="${s}5"; echo "$s"; declare -i t=2; t="$t*3"; echo "$t"; t=$t+1; echo $t; declare -i n; n="${n}7"; echo $n; f() { local -i k=1; k="${k}2"; echo $k; }; f; declare -u w=a; w="${w}b"; echo $w
+---
+mkdir -p b1 b2; printf '#!/bin/sh\necho two\n' > b2/mycmd; chmod +x b2/mycmd; PATH="$PWD/b1:$PWD/b2:$PATH"; command -v mycmd >/dev/null; type mycmd >/dev/null; type -p mycmd >/dev/null; type -a mycmd >/dev/null
+printf '#!/bin/sh\necho one\n' > b1/mycmd; chmod +x b1/mycmd; mycmd
+---
+mkdir -p b1 b2; printf '#!/bin/sh\necho one\n' > b1/mycmd; printf '#!/bin/sh\necho two\n' > b2/mycmd; chmod +x b?/mycmd; PATH="$PWD/b1:$PWD/b2:$PATH"; set +h; mycmd; rm b1/mycmd; mycmd; echo $?
+---
+mkdir -p b1 b2; printf '#!/bin/sh\necho one\n' > b1/mycmd; printf '#!/bin/sh\necho two\n' > b2/mycmd; chmod +x b?/mycmd; PATH="$PWD/b1:$PWD/b2:$PATH"; shopt -s checkhash; mycmd; rm b1/mycmd; mycmd; echo $?; shopt -u checkhash; mycmd; rm b2/mycmd; mycmd 2>/dev/null; echo $?
+---
+mkdir -p b1 b2; printf '#!/bin/sh\necho one\n' > b1/mycmd; printf '#!/bin/sh\necho two\n' > b2/mycmd; chmod 0001 b1/mycmd; chmod 0755 b2/mycmd; PATH="$PWD/b1:$PWD/b2:$PATH"; mycmd; echo $?; command -v mycmd | sed 's/.*b/b/'; chmod 0 b2/mycmd; mycmd 2>/dev/null; echo $?; chmod 700 b?/mycmd
+---
+declare -A m; printf '\nb\nc\n' | { ( set -e; while read -r k; do m[$k]=1; done ) 2>/dev/null || true; echo "left:$(cat)"; }
+---
+declare -A arr; printf 'a\nb\nc\n' | { while read -a arr; do :; done; echo "left:$(cat)"; } 2>/dev/null
+---
+declare -n REPLY=ro; readonly ro=1; printf 'a\nb\nc\n' | { while read; do :; done; echo "left:$(cat)"; } 2>/dev/null
+---
+fd=1; exec {fd}>&-; echo "should_not_print"; echo "rc $?" >&2
+---
+exec 5>keep; fd=2; exec {fd}>&-; echo err >&2; echo "rc $?"; fd=0; exec {fd}<&-; cat 2>/dev/null; echo "cat $?"; fd=5; echo x >&5; exec {fd}>&-; { echo y >&5; } 2>/dev/null; echo $?; cat keep
+---
+mkfifo p; echo hi >p | cat p
+---
+mkfifo p; echo "$(cat p)" | { echo hi >p; cat; }
+---
+mkfifo p q; printf '%s\n' "$(cat p)" | tr a-z A-Z | { echo lo > p; cat; }; pwd >q | sed 's#.*#w#' q; [ -n "$(cat p)" ] | echo z >p; echo done
+---
+{ exec >out; echo hi; echo err >&2; } &>both; cat out both
+---
+f() { eval "exec 2>err"; echo out; echo err >&2; }; f 2>&1; cat err; f() { exec >o2; echo in; }; f >log 2>&1; echo after; cat o2 log
+---
+main() { exec > >(sed 's/^/> /') 2>&1; echo a; echo b >&2; exec >&-  2>&-; }; ( main ) &> all; sleep 0.1; cat all; { exec 2>&1; echo x >&2; } >b1 2>&1; cat b1; { exec 2>/dev/null; echo lost >&2; echo kept; } >b2 2>&1; cat b2
+---
+mkdir -p d1; ( sleep 0.1 & pushd d1 >/dev/null; echo ${PWD##*/}; wait ); echo $?; ( sleep 0.1 & hash -r; wait ); echo $?; fn() { :; }; ( sleep 0.1 & export -f fn; wait ); echo $?; ( sleep 0.1 & readonly -f fn; wait ); echo $?; ( sleep 0.1 & umask 077; wait; umask ); ( sleep 0.1 & cd d1; popd; dirs -c; wait ) 2>/dev/null; echo $?
+---
+set -- a b c; shift -- 1; echo $? "$@"; f() { return -- 0; }; f; echo $?; f() { return -- 3; }; f; echo $?; ( exit -- 4 ); echo $?; for i in 1 2; do echo $i; break -- 1; done; echo $?; for i in 1 2; do continue -- 1; done; echo $?; shift --; echo $? $#
+---
+mkdir -- "-dash"; pushd -- "-dash" >/dev/null; pushd .. >/dev/null; popd >/dev/null; echo "rc=$? base=${PWD##*/}"
+---
+export HOSTNAME PPID BASH SECONDS; /usr/bin/env | grep -E '^(HOSTNAME|PPID|SECONDS)=' | sed "s/=$PPID$/=P/" | sort; /usr/bin/env | grep -c '^BASH=/'; export LINENO RANDOM EPOCHSECONDS UID OLDPWD; /usr/bin/env | grep -cE '^(LINENO|RANDOM|EPOCHSECONDS|UID)=[0-9]+$'
+---
+f() { echo old; }; export -f f; f() { echo new; }; /usr/bin/env | grep -c '^BASH_FUNC_f%%='; bash -c f; unset -f f; f() { echo x; }; /usr/bin/env | grep -c '^BASH_FUNC_f%%='
+---
+alias foo=bar; ( alias baz=qux; unalias foo ); alias; x=$(alias q=w; alias | wc -l); echo $x; alias | wc -l
+---
+x=orig; h() { unset x; echo "global_seen=$x"; }; g() { local x=loc; ( declare -g x=outer; ( declare -g x=inner ); h ); }; g; echo "end=$x"
+---
+x=5; echo $(( ++ x )) "$x"; echo $(( -- x )) $x; echo $(( - - x )) $((+ +x)) $((1 - -1)) $((x ++)) $x; echo $((3 -- x)) 2>/dev/null; echo $((1 + ++ x)) $x; echo $((++1)) $((--5)) $((+ + 3)) $(( 4 - --x )) $x
+---
+x='1"2'; (echo $(( x ))) 2>/dev/null; echo $?; y='"3"'; (echo $((y + 1))) 2>/dev/null; echo $?; echo $(( "3" + 1 )); z="4"; echo $(("$z"*2))
+---
+shopt -s extglob; x=hello; echo "${x^^@(h|l)}" "${x^@(h|e)}" "${x^^[el]}"; y=HELLO; echo "${y,,@(H|L)}" "${y,,!(H)}"; shopt -u extglob; echo "${x^^@(h|l)}"
+---
+shopt -s nocasematch; x="@(a)bc"; echo "${x/@(a)/X}"; y=ABab; echo "${y//a/X}" "${y/b/_}"; shopt -s extglob; echo "${x/@(a)/X}"
+---
+shopt -s extglob
+if false; then shopt -u extglob; fi
+case a in @(a|b)) echo matched ;; esac
+---
+declare -A m; m[a\ b]=1; echo "${#m[@]}" "${m[a b]:-no}" "${m[a\ b]}"; m["c d"]=2; m['e\f']=3; m[g\\h]=4; for k in "${!m[@]}"; do echo "<$k>${m[$k]}"; done | sort; k='x y'; m[$k]=5; m[\$k]=6; echo "${m[$k]}" "${m[\$k]}" "${m['$k']}"; unset 'm[a b]'; echo ${#m[@]}; m=([p\ q]=7 [r"s t"]=8); for k in "${!m[@]}"; do echo "<$k>"; done | sort
+---
+echo {x,$'a\'b,c'}; echo {1,$'}'} {a,"b,c",'d}'}; echo ~}; echo ~/x}; echo ~{a,b}; echo {~,x}
+---
+x=1; unset -f -v x 2>/dev/null; echo $? "$x"; umask 0022; umask u=rwx,g=u-w,o= 2>/dev/null; echo $?; umask; umask g+w,o-rx; umask; umask u=g 2>/dev/null; echo $?; touch my_local_cmd; chmod +x my_local_cmd; PATH=":$PATH"; compgen -c my_local_cmd; echo $?
+---
+set -euo pipefail
+die() { printf '%s\n' "error: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "need $1"; }
+need sed; need awk
+VERSION=${VERSION:-$(printf 'v1.2.3\n' | sed 's/^v//')}
+IFS=. read -r major minor patch <<<"$VERSION"
+printf '%s\n' "$major" "$minor" "$((patch + 1))"
+need nosuchthing
+echo unreachable
+---
+set -Eeuo pipefail
+trap 'echo "line $LINENO: $BASH_COMMAND failed with $?"' ERR
+step() { echo "== $1"; shift; "$@"; }
+step one true
+step two test -d /nope || echo handled
+step three false
+echo no
+---
+backup() {
+  local src=$1 dest=$2 stamp=20260101 keep=2
+  mkdir -p "$dest"
+  tar -czf "$dest/b-$stamp.tgz" -C "$(dirname "$src")" "$(basename "$src")"
+  touch "$dest/b-20250101.tgz" "$dest/b-20250102.tgz"
+  ls -1 "$dest"/b-*.tgz | sort -r | tail -n +$((keep + 1)) | while IFS= read -r old; do rm -v -- "$old"; done
+}
+mkdir -p "my data/x"; echo 1 > "my data/x/f"; backup "my data" "out dir"; ls "out dir"
+---
+declare -A deps=([app]="lib util" [lib]="util" [util]="") seen=()
+order=()
+visit() { local n=$1 d; [[ ${seen[$n]:-} ]] && return 0; seen[$n]=1; for d in ${deps[$n]}; do visit "$d"; done; order+=("$n"); }
+for t in app lib util; do visit "$t"; done
+echo "${order[@]}"; echo "${#seen[@]}"
+---
+cat > .env <<'E'
+# comment
+FOO=bar
+QUOTED="a b"
+export BAZ='x$y'
+E
+set -a; . ./.env; set +a
+env | grep -E '^(FOO|QUOTED|BAZ)=' | sort
+while IFS='=' read -r k v; do [[ $k == \#* || -z $k ]] && continue; echo "$k -> $v"; done < .env
+---
+n=0
+while read -r a b _; do ((n+=b)) || true; done < <(printf '%s\n' "x 1 z" "y 2 z w" "q 0")
+echo $n
+( set -e; ((n=0)); echo no ) || echo "rc $?"
+---
+tmp=$(mktemp) || exit
+trap 'rm -f "$tmp"; echo cleaned' EXIT INT TERM
+echo hi > "$tmp"
+kill -TERM $$
+echo after
+---
+f() { local x=${1:?usage: f NAME}; echo "$x"; }
+f a; (f) 2>/dev/null; echo "rc $?"; f "" 2>/dev/null; echo never
+---
+args=()
+for a in "$@" "--flag=va lue" -abc -- rest; do args+=("${a@Q}"); done; echo "${args[*]}"
+eval "set -- ${args[*]}"; printf '<%s>' "$@"; echo; echo $#
+---
+mkdir a b; touch a/1.o a/2.o b/3.o "b/x y.o"
+shopt -s globstar nullglob
+objs=(**/*.o); echo "${#objs[@]}"; printf '%s\n' "${objs[@]/%.o/.c}"
+rm -f -- **/*.o; left=(**/*.o); echo "${#left[@]}"
+---
+exec 3>log 4>&1 1>&3
+echo to log; echo to out >&4
+exec 1>&4 3>&- 4>&-
+echo back; cat log
+---
+if ! out=$(sh -c 'echo partial; exit 7' 2>&1); then rc=$?; echo "[$out] $rc"; fi
+out=$(sh -c 'echo partial; exit 7') || { rc=$?; echo "[$out] $rc"; }
+local_test() { local o=$(false); echo $?; local p; p=$(false); echo $?; }; local_test
+---
+printf '%s\0' "a b" c $'d\ne' > l0
+while IFS= read -r -d '' f; do printf '[%q]' "$f"; done < l0; echo
+mapfile -d '' -t arr < l0; echo "${#arr[@]}"; xargs -0 -n1 echo < l0
+---
+url='https://user:pw@example.com:8080/p/a/t/h.tar.gz?q=1#frag'
+proto=${url%%://*}; rest=${url#*://}; auth=${rest%%@*}; host=${rest#*@}; host=${host%%/*}; port=${host##*:}; file=${url##*/}; file=${file%%[?#]*}
+echo "$proto|$auth|${host%:*}|$port|$file|${file%%.*}|${file#*.}"
+[[ $url =~ ^([a-z]+)://([^/@]+@)?([^/:]+)(:([0-9]+))?(/[^?#]*)? ]] && printf '%s\n' "${BASH_REMATCH[@]}"
+---
+max=3 run=0; worker() { sleep 0.0$1; echo "w$1" > "w$1.txt"; return $(( $1 % 2 )); }
+for i in 1 2 3 4 5; do worker $i & while (( $(jobs -rp | wc -l) >= max )); do wait -n || ((run++)); done; done
+while (( $(jobs -p | wc -l) )); do wait -n || true; jobs >/dev/null; [ -z "$(jobs -rp)" ] && break; done; wait
+cat w*.txt
+---
+usage() { cat <<EOF
+Usage: ${0##*/} [-v] [-o FILE] ARG...
+  -v        more (now: ${v:-off})
+  -o FILE   \$HOME stays
+EOF
+}
+while getopts ':vo:h' o -v -o out.txt -x -o; do case $o in v) v=on;; o) of=$OPTARG;; \?) echo "bad -$OPTARG";; :) echo "-$OPTARG needs a value"; usage;; esac; done
+echo "$OPTIND $v $of"
+---
+x=5; case $x in [0-4]) echo low;;& [5-9]) echo high;;& 5) echo five;& 6) echo fall;; *) echo no;; esac
+select w in a b; do echo "$w"; break; done <<< 2 2>/dev/null
+---
+hex() { local i s=$1; for ((i=0;i<${#s};i++)); do printf '%02x' "'${s:i:1}"; done; echo; }
+hex "Az 9"; printf -v pad '%-10s|' ab; echo "$pad"; printf '%05.1f %x %o %e\n' 3.14159 255 8 12345.678; printf '%(%Y)T\n' 0
+---
+diff <(sort <<<$'b\na') <(printf 'a\nc\n'); echo "rc $?"; paste -d, <(seq 3) <(seq 4 6)
+tee >(tr a-z A-Z > up) <<< shout >/dev/null; sleep 0.1; cat up
+---
+set -u; a=(); echo "n=${#a[@]}"; for x in "${a[@]}"; do echo never; done; echo "${a[@]+set}" "${b-unset}"; echo "$c"; echo no
+---
+set -e
+f() { false; echo "still in f"; }
+if f; then echo yes; fi
+f || echo or; f && echo and
+! f; echo "neg $?"
+x=$(f); echo "got $x"
+f
+echo no
+---
+count=0; { while :; do ((++count >= 5)) && break 1; done; echo $count; } | cat; echo "outer $count"
+shopt -s lastpipe; echo 7 | read -r z; echo "z=$z"
+---
+json='{"name":"x","tags":["a","b"]}'
+name=$(sed -n 's/.*"name":"\([^"]*\)".*/\1/p' <<<"$json"); echo "$name"
+tags=${json#*\[}; tags=${tags%%\]*}; IFS=, read -ra t <<<"${tags//\"/}"; printf '%s;' "${t[@]}"; echo; echo "${t[-1]}" "${#t[@]}"
+---
+cat > lib.sh <<'E'
+[[ ${BASH_SOURCE[0]} == "$0" ]] && echo direct || echo sourced
+echo "$# $1 ${BASH_SOURCE[0]} ${FUNCNAME[0]:-main}"
+return 4
+echo never
+E
+. ./lib.sh p q; echo "rc $? $#"; bash -c 'echo ok'; f() { . ./lib.sh; echo "in f $?"; }; f z
+---
+spin() { local -i i=0; local s='|/-\'; while ((i<5)); do printf '\r%s' "${s:i++%4:1}"; done; printf '\rdone\n'; }; spin | od -c | head -3
+---
+cat <<A; cat <<'B'; cat <<-C
+a $((1+2)) `echo bt` \$x
+A
+b $x `no` \
+B
+	c tab
+	C
+echo end
+---
+a=(1 2 3 4 5); echo "${a[@]:1:3}" "${a[@]: -2}"; a=("${a[@]:0:2}" x "${a[@]:2}"); echo "${a[@]}"; unset 'a[1]'; echo "${!a[@]}"; a=("${a[@]}"); echo "${!a[@]}"; b=("${a[@]/#/-}"); echo "${b[*]}"; IFS=+; echo "$((${a[*]//x/0}))"
+---
+lock=./lockdir; if mkdir "$lock" 2>/dev/null; then trap 'rmdir "$lock"' EXIT; echo got; fi; mkdir "$lock" 2>/dev/null || echo held
+( flock -n 9 || exit 1; echo locked; ( flock -n 9 && echo same ) ; ) 9>l.lock; exec {fd}>two.lock; flock "$fd"; echo $((fd >= 10)); exec {fd}>&-
+---
+s="  trim me  "; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; echo "[$s]"; echo "${s^^} ${s^} ${s,,}"; r=; for ((i=${#s}-1;i>=0;i--)); do r+=${s:i:1}; done; echo "$r"
+---
+mkdir -p d/bin; printf '#!/bin/sh\necho "tool $*"; exit 3\n' > d/bin/tool; chmod +x d/bin/tool; PATH=$PWD/d/bin:$PATH; tool a "b c"; echo $?; hash -r; type -t tool cd if ls nope_x; type -P tool | sed "s#$PWD#.#"
+---
+v1=1.10.0 v2=1.9.3; [[ $v1 < $v2 ]] && echo "text less"; [ "$(printf '%s\n' "$v1" "$v2" | sort -V | head -n1)" = "$v2" ] && echo "v2 older"
+arr=(b10 b9 a1); IFS=$'\n' sorted=($(sort -V <<<"${arr[*]}")); unset IFS; echo "${sorted[@]}"
+---
+log() { echo "[$(date -u -d @0 +%FT%TZ)] $*"; }; log start |& tee -a run.log; { log one; log two >&2; } >> run.log 2>&1; wc -l < run.log; exec > >(sed 's/^/> /'); echo x; echo y; exec >&-; wait
+---
+f() { return 300; }; f; echo $?; g() { (exit 5); return; }; g; echo $?; h() { trap 'echo ret' RETURN; echo in; }; h; true & wait $!; echo $?; sh -c 'exit 9' & wait %1; echo $?
+---
+cmd=(grep -c -- '-x'); printf -- '-x\ny\n' | "${cmd[@]}"; opts=(); [[ -n ${DEBUG-} ]] && opts+=(-v); echo a "${opts[@]}" b; declare -f f >/dev/null || echo nofunc; nl=$'\n'; echo "a${nl}b" | while read -r l; do echo "<$l>"; done
+---
+mkdir -p "x y"; cd "x y" && pwd | sed 's#.*/##'; cd - >/dev/null; for d in */; do echo "${d%/}"; done; for f in *.none; do echo "$f"; done; [ -e *.none ] || echo none; echo [xy]* "[xy]*"; touch -- -rf; ls; rm -- *f 2>&1; ls
+---
+timeout 0.1 sleep 5; echo $?; ( sleep 5 & p=$!; kill $p; wait $p; echo $? ) 2>/dev/null; time_it() { local s=$SECONDS; "$@"; (( SECONDS - s < 5 )) && echo fast; }; time_it true
+---
+readonly R=1; (R=2) 2>/dev/null; echo "rc $?"; R=2 2>/dev/null; echo "not here"
+---
+declare -i num=5; num+=3; echo $num; num=abc; echo $num; let "num = 2 ** 10 % 1000"; echo $num; echo $((0x1f + 010 + 2#101)) $((5/2)) $((-5%3)) $((1<<4|1)) $((num>3?1:0)); echo $((08)) 2>/dev/null; echo "after $?"
+---
+while read -r line; do case $line in '['*']') s=${line//[][]/};; *=*) printf -v "cfg_${s}_${line%%=*}" '%s' "${line#*=}";; esac; done <<< $'[db]\nhost=h1\nport=5\n[web]\nhost=h2'
+for v in "${!cfg_@}"; do echo "$v=${!v}"; done; declare -n ref=cfg_db_host; ref=new; echo "$cfg_db_host"
