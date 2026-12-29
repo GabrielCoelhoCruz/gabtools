@@ -89,7 +89,7 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "
   - `=~` uses the C library's patterns, and those of `gabsed` for what C libraries see differently, such as `\b`, `\1` and `{,2}`. What POSIX leaves open, such as `\d` or `[[=ab=]]`, can be an error or not (4).
   - And what no script should depend on, one by one: `cat &` in a `{ }` with its own input, numbers beyond 32 bits, `break` out of a `$( )`, `pushd` with too many folders, dates of more than 128 letters and the like (27).
   - A signal that ends the shell while it waits to open a named pipe only counts once the pipe is open.
-  - Files with a number from 10 on lie at 100 and up as long as only the shell has them, which `ls /proc/$$/fd` shows. Programs find them under their own number. With `ulimit -n 256`, as on macOS, about 120 of them fit, and in bash 245.
+  - Files that `exec` opens with a number from 3 on lie at 100 and up as long as only the shell has them, which `ls /proc/$$/fd` shows. Programs find them under their own number. With `ulimit -n 256`, as on macOS, about 120 of them fit, and in bash 245.
   - It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces. Other loops are slower there than in Maria's shell.
   - It has no line editing, history or completion. Don't use it as `/bin/sh`.
 - `gabsed`, `gabawk` and `gabjq` refuse what they don't know in the same way. In a group with `|`, `gabsed` takes the longest choice, as POSIX and macOS do, and GNU's the first. `gabawk` counts bytes, not letters.
