@@ -60,7 +60,7 @@ fn Record.field(r: Record, d: [u8], n: u64) -> [u8] from { r, d } {
 }
 
 /// How fields are told apart.
-enum Split { Blank, Byte { b: u8 }, Each, Pattern { re: gabsed.Regex } }
+enum Split { Blank, Byte { b: u8 }, Each, Pattern { re: posix.Regex } }
 
 fn split_by(d: [u8], wide: bool) -> Split fails { Stop } {
     if std.bytes.eq(d, " ") { return .Blank }
@@ -71,7 +71,7 @@ fn split_by(d: [u8], wide: bool) -> Split fails { Stop } {
 
 /// Finds up to `most` fields in `d[from..to]`. With `paragraph` a line end separates too, except where
 /// the separator is a pattern: no awk does that, whatever POSIX says.
-fn split_text(d: [u8], from: u64, to: u64, how: Split, paragraph: bool, most: u64, mut work: gabsed.Work, mut out: Vec<Part>) {
+fn split_text(d: [u8], from: u64, to: u64, how: Split, paragraph: bool, most: u64, mut work: posix.Work, mut out: Vec<Part>) {
     if from >= to { return }
     match how {
         .Blank => split_blank(d, from, to, most, mut out),
@@ -82,7 +82,7 @@ fn split_text(d: [u8], from: u64, to: u64, how: Split, paragraph: bool, most: u6
 }
 
 /// Finds the parts of `t` between the places where a pattern matches. `base` is where `t` starts.
-fn split_pattern(t: [u8], base: u64, re: gabsed.Regex, most: u64, mut work: gabsed.Work, mut out: Vec<Part>) {
+fn split_pattern(t: [u8], base: u64, re: posix.Regex, most: u64, mut work: posix.Work, mut out: Vec<Part>) {
     if t.is_empty() { return }
     let start: u64 = 0
     let at: u64 = 0
@@ -166,7 +166,7 @@ priv fn split_byte(d: [u8], from: u64, to: u64, b: u8, lines: bool, most: u64, m
 }
 
 /// What ends a record.
-enum Ending { Byte { b: u8 }, Paragraph, Pattern { re: gabsed.Regex } }
+enum Ending { Byte { b: u8 }, Paragraph, Pattern { re: posix.Regex } }
 
 fn ending_by(d: [u8], wide: bool) -> Ending fails { Stop } {
     if d.is_empty() { return .Paragraph }
@@ -177,7 +177,7 @@ fn ending_by(d: [u8], wide: bool) -> Ending fails { Stop } {
 /// The record that starts at `at`: where its text starts and ends, and where the next one starts. Nothing if there is
 /// none, or if it could go on: unless the text is `whole`, more of it may come.
 @inline
-fn next_record(d: [u8], at: u64, how: Ending, whole: bool, mut work: gabsed.Work) -> Option<(u64, u64, u64)> {
+fn next_record(d: [u8], at: u64, how: Ending, whole: bool, mut work: posix.Work) -> Option<(u64, u64, u64)> {
     match how {
         .Byte { b } => {
             if at >= d.len() { return .None }

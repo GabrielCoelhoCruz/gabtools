@@ -120,7 +120,7 @@ pub struct Program {
     texts: Vec<std.bytes.Bytes>
     /// What each constant text is as a number.
     values: Vec<f64>
-    regexes: Vec<gabsed.Regex>
+    regexes: Vec<posix.Regex>
     shapes: Vec<Shape>
     names: Vec<str>
     arrays: Vec<bool>
@@ -207,8 +207,8 @@ priv fn Parser.regex(mut s: Parser, d: [u8]) -> u32 fails { Stop } {
     (s.p.regexes.len() - 1).to_u32()
 }
 
-fn pattern(d: [u8], wide: bool) -> gabsed.Regex fails { Stop } {
-    gabsed.compile(d, .Awk, gabsed.Options { wide }) catch { gabsed.Bad { why } => { fail Stop { why: "the pattern /${std.text.from_utf8_lossy(d)}/ is refused: ${why}" } } }
+fn pattern(d: [u8], wide: bool) -> posix.Regex fails { Stop } {
+    posix.compile(d, .Awk, posix.Options { wide }) catch { posix.Bad { why } => { fail Stop { why: "the pattern /${std.text.from_utf8_lossy(d)}/ is refused: ${why}" } } }
 }
 
 /// The number of a name. A function's own names hide the others.

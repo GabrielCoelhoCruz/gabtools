@@ -54,7 +54,7 @@ Each tool has `--help`.
 
 ## Install
 
-`./install.sh` builds the tools and links them into `~/.local/bin`. For Linux on x86-64, `./linux.sh FOLDER` builds small static files that start faster; it needs Blood 0.0.25, clang, lld and musl. `fetch` also needs cmake, ninja, the headers of a C++ library and, the first time, the network: `linux/fetch/libs.sh` builds libcurl, AWS-LC and zlib from pinned sources. A security fix in one of them needs a new build; that file says how, and `fetch --version` shows what is inside. `./install.sh` on Linux uses the system's libcurl instead and needs `libcurl4-openssl-dev` or the like. `web/build.sh` builds the WebAssembly module and needs `brew install lld`.
+`./install.sh` builds the tools and links them into `~/.local/bin`. For Linux on x86-64, `./linux.sh FOLDER` builds small static files that start faster; it needs Blood 0.0.26, clang, lld and musl. `fetch` also needs cmake, ninja, the headers of a C++ library and, the first time, the network: `linux/fetch/libs.sh` builds libcurl, AWS-LC and zlib from pinned sources. A security fix in one of them needs a new build; that file says how, and `fetch --version` shows what is inside. `./install.sh` on Linux uses the system's libcurl instead and needs `libcurl4-openssl-dev` or the like. `web/build.sh` builds the WebAssembly module and needs `brew install lld`.
 
 ## Numbers
 
@@ -111,7 +111,7 @@ Linux on a virtual server with 12 processors of an AMD EPYC, 28 and 29 December 
 
 ## Work on it
 
-`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), the other `bench/*_check.py` (`tree_check.py` needs a folder, and `agentstat_check.py` only prints the reference that `bench/bench.py` compares with). `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` walks folders, with every worker working as it goes. `lib/clock` writes and reads dates. `bench/dif_check.py` needs GNU diff; for a machine without it, `RECORD=FILE` on one that has it writes down the answers and `ANSWERS=FILE` compares with them. `linux/memory.c` is the memory for the static build, and `linux/steps.c` finds the functions that a start needs, which `linux.sh` puts next to each other. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.
+`blood test && blood check && blood lint`, then `bench/core_check.py` (again with `BIG=80000` for the parallel code), the other `bench/*_check.py` (`tree_check.py` needs a folder, and `agentstat_check.py` only prints the reference that `bench/bench.py` compares with). `lib/lines` reads, splits and sorts large texts on all cores. `lib/tree` walks folders, with every worker working as it goes. `lib/clock` writes and reads dates. `lib/posix` has the regular expressions of `sed` and `awk`. `bench/dif_check.py` needs GNU diff; for a machine without it, `RECORD=FILE` on one that has it writes down the answers and `ANSWERS=FILE` compares with them. `linux/memory.c` is the memory for the static build, and `linux/steps.c` finds the functions that a start needs, which `linux.sh` puts next to each other. `bench/three.py --json FILE` runs the race on Linux, and `bench/chart.py FILE` draws the charts and pages in `docs` from it.
 
 ## Licence
 

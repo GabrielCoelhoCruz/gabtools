@@ -35,8 +35,8 @@ struct Call {
 }
 
 /// Reads the words of the command line. Anything unknown is refused.
-priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Bad, std.sys.IoError } {
-    let c = Call { settings: Settings { wide: is_wide() }, text: .None, files: [], in_place: false, suffix: "" }
+priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { posix.Bad, std.sys.IoError } {
+    let c = Call { settings: Settings { wide: posix.is_wide() }, text: .None, files: [], in_place: false, suffix: "" }
     let i: u64 = 0
     let plain = false
     while i < args.len() {
@@ -56,7 +56,7 @@ priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Env, std.s
             let value = if eq < a.len() { a[eq + 1..].clone() } else { "" }
             let given = eq < a.len()
             if (name == "--expression" || name == "--file" || name == "--line-length") && !given {
-                if i == args.len() { fail wrong("${name} needs a value") }
+                if i == args.len() { fail posix.wrong("${name} needs a value") }
                 value = args[i].clone()
                 i += 1
             }
@@ -73,7 +73,7 @@ priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Env, std.s
                     c.in_place = true
                     c.suffix = value.clone()
                 }
-                _ => fail wrong("there is no option ${name}"),
+                _ => fail posix.wrong("there is no option ${name}"),
             }
             continue
         }
@@ -97,19 +97,19 @@ priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Env, std.s
                 }
                 'e' | 'f' | 'l' => {
                     if rest == "" {
-                        if i == args.len() { fail wrong("-${std.text.from_utf8_lossy([f])} needs a value") }
+                        if i == args.len() { fail posix.wrong("-${std.text.from_utf8_lossy([f])} needs a value") }
                         rest = args[i].clone()
                         i += 1
                     }
                     if f == 'e' { c.add(rest) } else if f == 'f' { c.add_file(rest)? } else { c.settings.width = width(rest)? }
                     k = a.len()
                 }
-                _ => fail wrong("there is no option -${std.text.from_utf8_lossy([f])}"),
+                _ => fail posix.wrong("there is no option -${std.text.from_utf8_lossy([f])}"),
             }
         }
     }
     if c.text is .None {
-        if c.files.is_empty() { fail wrong("a script is missing. See gabsed --help") }
+        if c.files.is_empty() { fail posix.wrong("a script is missing. See gabsed --help") }
         let script = c.files[0].clone()
         let _ = c.files.remove(0) ?? ""
         c.add(script)
@@ -121,7 +121,7 @@ priv fn read_call(args: Vec<str>) -> Call needs { std.sys.Fs, std.sys.Env, std.s
     c
 }
 
-priv fn width(text: str) -> u64 fails { Bad } { std.num.parse_u64(text) catch { _ => { fail wrong("-l needs a number") } } }
+priv fn width(text: str) -> u64 fails { posix.Bad } { std.num.parse_u64(text) catch { _ => { fail posix.wrong("-l needs a number") } } }
 
 priv fn Call.add(mut c: Call, script: str) { c.add_bytes(script) }
 
@@ -138,17 +138,6 @@ priv fn Call.add_file(mut c: Call, path: str) needs { std.sys.Fs, std.sys.Stdio 
     let n = text.len()
     if n > 0 && text.byte(n - 1) == '\n' { text.truncate(n - 1) }
     c.add_bytes(text.view_of())
-}
-
-/// Whether the locale's characters are UTF-8.
-pub fn is_wide() -> bool needs { std.sys.Env } {
-    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        let value = std.sys.Env.var(name) ?? ""
-        if value == "" { continue }
-        let low = std.text.ascii_lower_str(value)
-        return low.contains("utf-8") || low.contains("utf8")
-    }
-    false
 }
 
 /// One file with its own line numbers. What comes out goes to standard output, or into the file.
@@ -304,7 +293,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let s = read_script(script.view_of(), c.settings)?
         provide { std.os.Libc, std.tasks.PoolTasks } { run_all(c, s)? }
     } catch {
-        Bad { why } => {
+        posix.Bad { why } => {
             std.sys.Stdio.eprintln("gabsed: ${why}")
             1
         }

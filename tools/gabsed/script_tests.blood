@@ -1,11 +1,11 @@
 namespace gabsed
 
-priv fn read(text: str) -> Script fails { Bad } { read_script(text, Settings {})? }
+priv fn read(text: str) -> Script fails { posix.Bad } { read_script(text, Settings {})? }
 
 priv fn refused(text: str) -> bool { (try read(text)) is .Err(_) }
 
 /// What a script makes of a text.
-priv fn made(script: str, text: str, quiet: bool) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.sys.IoError } {
+priv fn made(script: str, text: str, quiet: bool) -> str needs { std.sys.Fs, std.sys.Stdio } fails { posix.Bad, std.sys.IoError } {
     let s = read_script(script, Settings { quiet, extended: true })?
     let m = Machine.new(s)
     m.keep = true

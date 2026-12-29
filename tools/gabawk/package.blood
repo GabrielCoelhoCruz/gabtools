@@ -7,6 +7,6 @@ Package {
         Dep { name: "clock" }
         Dep { name: "regex", source: .Blood, caps: [] }
         Dep { name: "lines", caps: [.Fs] }
-        Dep { name: "gabsed", caps: [.Fs, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "posix", caps: [.Env] }
     ]
 }

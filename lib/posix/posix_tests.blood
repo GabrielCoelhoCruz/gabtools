@@ -1,4 +1,4 @@
-namespace gabsed
+namespace posix
 
 /// The match and its groups, each in `<>`.
 priv fn shown(p: str, how: Dialect, text: str) -> str {

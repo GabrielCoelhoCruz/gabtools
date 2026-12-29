@@ -41,9 +41,9 @@ struct Machine {
     ofmt: Shape
     /// The format that was worked out last.
     shape: Shape
-    work: gabsed.Work
+    work: posix.Work
     /// Patterns that were worked out.
-    seen: Vec<(std.bytes.Bytes, gabsed.Regex)>
+    seen: Vec<(std.bytes.Bytes, posix.Regex)>
     /// Buffers and values to use again.
     spare: Vec<std.bytes.Bytes>
     values: Vec<Value>
@@ -82,7 +82,7 @@ fn Machine.new(p: Program, now: f64) -> Machine {
     let m = Machine {
         vars, arrays, free_arrays: [], stack: [], base: 0, top: 0, used: 0, room: ROOM, result: Value.new(), rec: Record.new(), split: .Blank, ending: .Byte { b: '\n' }, paragraph: false,
         most: p.most_fields(), nr: 0.0, fnr: 0.0, out: std.bytes.Bytes.new(), keep: false, closed: false, ofs: bytes(" "), ors: bytes("\n"), subsep: bytes("\x1c"),
-        convfmt: six.twin(), ofmt: six.twin(), shape: move six, work: gabsed.Work.new(), seen: [], spare: [], values: [], readers: [], sinks: [], children: Children.new(), input: .None, next_arg: 1, opened: false,
+        convfmt: six.twin(), ofmt: six.twin(), shape: move six, work: posix.Work.new(), seen: [], spare: [], values: [], readers: [], sinks: [], children: Children.new(), input: .None, next_arg: 1, opened: false,
         inside: Vec.filled<bool>(p.ranges, false), code: 0, sure: NOTHING, random: [], random_at: 0, seed: 1.0, now, sums: [], whole: true, weight: 0.0, log: false, added: [],
     }
     for (name, text) in [(FS, " "), (OFS, " "), (ORS, "\n"), (RS, "\n"), (SUBSEP, "\x1c"), (CONVFMT, "%.6g"), (OFMT, "%.6g")] { m.vars[name.to_u64()].set_text(text, .Text) }
@@ -718,7 +718,7 @@ fn Machine.truth(mut m: Machine, p: Program, d: [u8], e: u32) -> bool needs { Wo
 
 /// Whether a node's text matches.
 @inline
-priv fn Machine.matches(mut m: Machine, p: Program, d: [u8], e: u32, re: gabsed.Regex) -> bool needs { World } fails { Stop } {
+priv fn Machine.matches(mut m: Machine, p: Program, d: [u8], e: u32, re: posix.Regex) -> bool needs { World } fails { Stop } {
     let s = m.spot(p, d, e)?
     m.work.ready = false
     if s != .Nowhere { return re.find(lying(s, d, m.vars, m.stack, m.rec, m.arrays), 0, mut m.work) is .Some(_) }

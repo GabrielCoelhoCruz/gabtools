@@ -72,7 +72,7 @@ pub struct Asked {
     tabs: bool = false
     cut_cr: bool = false
     blank: bool = false
-    ignored: Vec<gabsed.Regex> = []
+    ignored: Vec<posix.Regex> = []
     recursive: bool = false
     new_files: bool = false
     new_in_second: bool = false
@@ -82,7 +82,7 @@ pub struct Asked {
     text: bool = false
     minimal: bool = false
     functions: bool = false
-    titles: Vec<gabsed.Regex> = []
+    titles: Vec<posix.Regex> = []
     labels: Vec<std.bytes.Bytes> = []
     color: bool = false
     bare: bool = false
@@ -128,7 +128,7 @@ pub fn own(d: [u8]) -> std.bytes.Bytes {
 
 priv fn number(d: [u8], what: str) -> u64 fails { Wrong } { std.num.parse_u64(text_of(d)) catch { _ => { fail Wrong { why: "${what} takes a number, not '${text_of(d)}'" } } } }
 
-priv fn pattern(d: [u8], wide: bool) -> gabsed.Regex fails { Wrong } { gabsed.compile(d, .Basic, gabsed.Options { wide }) catch { gabsed.Bad { why } => { fail Wrong { why: "${text_of(d)}: ${why}" } } } }
+priv fn pattern(d: [u8], wide: bool) -> posix.Regex fails { Wrong } { posix.compile(d, .Basic, posix.Options { wide }) catch { posix.Bad { why } => { fail Wrong { why: "${text_of(d)}: ${why}" } } } }
 
 /// Sets the style. A second one would have to win over the first without saying so.
 priv fn Asked.choose(mut o: Asked, style: Style) fails { Wrong } {

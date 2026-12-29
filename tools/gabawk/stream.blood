@@ -115,7 +115,7 @@ priv fn read_part(path: str, from: u64, mut text: std.bytes.Bytes) -> u64 needs 
 }
 
 /// The next record, into `out`. Says whether there was one.
-fn Reader.next(mut r: Reader, how: Ending, mut work: gabsed.Work, mut out: std.bytes.Bytes, mut c: Children) -> bool needs { World } fails { Stop } {
+fn Reader.next(mut r: Reader, how: Ending, mut work: posix.Work, mut out: std.bytes.Bytes, mut c: Children) -> bool needs { World } fails { Stop } {
     let whole = false
     loop {
         if next_record(r.text.view_range(r.at, r.text.len()), 0, how, whole, mut work) is .Some((from, to, next)) {

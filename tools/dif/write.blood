@@ -76,7 +76,7 @@ fn plain_unified(o: Asked, a: Side, b: Side, old: [u8], new: [u8]) -> std.bytes.
 }
 
 /// Looks for the line that names the function a change is in, and remembers how far it looked.
-priv struct Titles { seen: u64 = 0, last: Option<u64> = .None, work: gabsed.Work = gabsed.Work.new() }
+priv struct Titles { seen: u64 = 0, last: Option<u64> = .None, work: posix.Work = posix.Work.new() }
 
 /// A letter, `_` or `$` at the start of a line begins a function in C, and in most languages like it.
 priv fn names_function(line: [u8]) -> bool { line.len() > 0 && (std.text.is_ascii_alpha(line[0]) || line[0] == '_' || line[0] == '$') }
