@@ -7,8 +7,8 @@ import json, sys
 from html import escape as esc
 from pathlib import Path
 R = Path(__file__).resolve().parent.parent; D = R/'docs'; B = R/'bench/results'
-RACE = json.loads(Path(sys.argv[1] if len(sys.argv) > 1 else B/'2026-12-28-vps-0.0.25.json').read_text())
-SIZES = json.loads((B/'2026-12-28-sizes-mac.json').read_text())
+RACE = json.loads(Path(sys.argv[1] if len(sys.argv) > 1 else B/'2026-12-29-vps-0.0.25.json').read_text())
+SIZES = json.loads((B/'2026-12-29-sizes-mac.json').read_text())
 TIE = 1.03  # closer than this is level
 
 # job: (my tool, the usual one). Every job of the race has to be in one group.
@@ -57,7 +57,7 @@ def svg(ink, soft, mine, other):
 
 def markdown():
     o = ['# All numbers', '', '<!-- bench/chart.py writes this file. -->', '',
-     '28 December 2026, a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container. gabtools by `linux.sh` and the tools of Blood\'s repository are built with Blood 0.0.25, Maria\'s by their own scripts with Blood 0.0.22. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form. The web server is a small one on the same machine. The jobs of `core`, `procs`, `fetch` and `gsh` are from a second race an hour later, after the last corrections to them. Jobs of less than a millisecond change places from race to race.', '',
+     '28 and 29 December 2026, a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container. gabtools by `linux.sh` and the tools of Blood\'s repository are built with Blood 0.0.25, Maria\'s by their own scripts with Blood 0.0.22. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form. The web server is a small one on the same machine. The jobs of `core`, `procs` and `fetch` are from a second race an hour later, after the last corrections to them. Those of the shells are from 29 December, after `gsh` learned what real bash scripts use, and the server had other work beside them. Jobs of less than a millisecond change places from race to race.', '',
      '- **Blood repo**: the tools in [Blood\'s own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.', '- **Maria**: [Maria\'s tools](https://github.com/maria-rcks), in their versions of the same day. What they don\'t know themselves they pass on to the usual tool. In the git summary that was `status`; `diff` and `log` were their own.', '- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips, bat, sqlite3, cmark-gfm, Python\'s tomllib and GNU\'s tools, curl, ss and procps.', '',
      'The last column compares with the fastest of the others. Within 3 in 100 counts as level.', '', f'**{SCORE}**', '',
      'Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.', '', 'To repeat it: `bench/three.py --runs 11 --json FILE`, then `bench/chart.py FILE`. With `CONTAINER=1`, and only in a container that is thrown away, it also adds a certificate authority to the system for the https job.', '']

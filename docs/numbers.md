@@ -2,7 +2,7 @@
 
 <!-- bench/chart.py writes this file. -->
 
-28 December 2026, a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container. gabtools by `linux.sh` and the tools of Blood's repository are built with Blood 0.0.25, Maria's by their own scripts with Blood 0.0.22. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form. The web server is a small one on the same machine. The jobs of `core`, `procs`, `fetch` and `gsh` are from a second race an hour later, after the last corrections to them. Jobs of less than a millisecond change places from race to race.
+28 and 29 December 2026, a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container. gabtools by `linux.sh` and the tools of Blood's repository are built with Blood 0.0.25, Maria's by their own scripts with Blood 0.0.22. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form. The web server is a small one on the same machine. The jobs of `core`, `procs` and `fetch` are from a second race an hour later, after the last corrections to them. Those of the shells are from 29 December, after `gsh` learned what real bash scripts use, and the server had other work beside them. Jobs of less than a millisecond change places from race to race.
 
 - **Blood repo**: the tools in [Blood's own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.
 - **Maria**: [Maria's tools](https://github.com/maria-rcks), in their versions of the same day. What they don't know themselves they pass on to the usual tool. In the git summary that was `status`; `diff` and `log` were their own.
@@ -10,7 +10,7 @@
 
 The last column compares with the fastest of the others. Within 3 in 100 counts as level.
 
-**Fastest in 79 of 100 jobs, level in 9, behind in 12.**
+**Fastest in 77 of 100 jobs, level in 9, behind in 14.**
 
 Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.
 
@@ -143,38 +143,38 @@ To repeat it: `bench/three.py --runs 11 --json FILE`, then `bench/chart.py FILE`
 
 | Job | gabtools | bash | dash | Maria | Against the best other |
 |---|--:|--:|--:|--:|---|
-| Start, `gsh` | 0.58 | 2.2 | 1.4 | 0.86 | 1.48x faster than Maria |
-| Count to 300,000, `gsh` | 21.2 | 897.7 | 338.7 | 59.7 | 2.82x faster than Maria |
-| read 20,000 lines, `gsh` | 4.9 | 110.8 | 134.1 | 6.2 | 1.25x faster than Maria |
-| Start 300 programs, `gsh` | 255.5 | 358.6 | 250.3 | 248.1 | level with Maria |
-| 300 pipes, `gsh` | 260.6 | 437.5 | 376.8 | 282.6 | 1.08x faster than Maria |
-| 3,000 $(echo), `gsh` | 2.9 | 1,825.9 | 1,020.3 | 3.1 | 1.09x faster than Maria |
-| Start two programs, `gsh` | 2.3 | 4.3 | 3.2 | 2.5 | 1.09x faster than Maria |
-| eval, 5,000 times, `gsh` | 11.6 | 35.6 | 10.8 | 7.2 | 1.61x slower than Maria |
-| source, 1,000 times, `gsh` | 9.3 | 15.3 | 11.0 | 9.8 | 1.06x faster than Maria |
-| read <(echo), 200 times, `gsh` | 34.4 | 82.2 | - | 48.5 | 1.41x faster than Maria |
-| for over 30,000 words, `gsh` | 5.7 | 51.1 | 15.0 | 6.9 | 1.20x faster than Maria |
-| for ((;;)), `gsh` | 2.4 | 44.5 | - | 4.0 | 1.71x faster than Maria |
-| Nested loops with break, `gsh` | 3.1 | 88.3 | 28.5 | 6.9 | 2.26x faster than Maria |
-| Build a 100 KB string, `gsh` | 2.1 | 3,580.7 | 766.2 | 4.0 | 1.89x faster than Maria |
-| s+=text, 50,000 times, `gsh` | 5.4 | 103.7 | - | 6.7 | 1.23x faster than Maria |
-| ${x#} ${x%}, `gsh` | 3.7 | 96.7 | 32.2 | 8.2 | 2.21x faster than Maria |
-| ${x//a/b} ${x:1:3}, `gsh` | 4.6 | 57.6 | - | 8.0 | 1.74x faster than Maria |
-| case with patterns, `gsh` | 5.2 | 80.8 | 29.2 | 8.9 | 1.69x faster than Maria |
-| [[ == ]] and =~, `gsh` | 5.0 | 72.8 | - | 7.0 | 1.41x faster than Maria |
-| Primes below 3,000, `gsh` | 4.2 | 55.1 | - | 5.2 | 1.26x faster than Maria |
-| Arrays, 20,000, `gsh` | 10.6 | 100.0 | - | 12.8 | 1.22x faster than Maria |
-| Tables, 5,000 keys, `gsh` | 3.1 | 28.9 | - | 4.1 | 1.30x faster than Maria |
-| Function calls, `gsh` | 5.7 | 127.4 | 34.5 | 9.0 | 1.58x faster than Maria |
-| fib 17, `gsh` | 4.5 | 53.5 | - | 5.3 | 1.19x faster than Maria |
-| echo 30,000 lines, `gsh` | 46.8 | 168.7 | 80.6 | 46.0 | level with Maria |
-| printf, four fields, `gsh` | 17.7 | 71.3 | 35.0 | 20.5 | 1.16x faster than Maria |
-| $(/bin/true) 100 times, `gsh` | 87.6 | 142.8 | 107.4 | 82.2 | 1.07x slower than Maria |
-| $(basename), `gsh` | 97.3 | 149.9 | 125.9 | 94.7 | level with Maria |
-| cat into while read, `gsh` | 7.1 | 260.7 | 197.4 | 9.3 | 1.32x faster than Maria |
-| A script with 3,300 functions, `gsh` | 5.7 | 27.3 | 9.5 | 7.9 | 1.39x faster than Maria |
-| A script with 20,000 commands, `gsh` | 5.4 | 28.9 | 9.2 | 5.6 | 1.04x faster than Maria |
-| Its own input from a pipe, `gsh` | 7.6 | 265.3 | 192.1 | 8.7 | 1.14x faster than Maria |
+| Start, `gsh` | 0.39 | 1.4 | 0.80 | 0.52 | 1.33x faster than Maria |
+| Count to 300,000, `gsh` | 17.0 | 925.5 | 319.9 | 55.9 | 3.29x faster than Maria |
+| read 20,000 lines, `gsh` | 5.5 | 109.8 | 143.9 | 6.5 | 1.18x faster than Maria |
+| Start 300 programs, `gsh` | 245.3 | 332.1 | 232.5 | 225.3 | 1.09x slower than Maria |
+| 300 pipes, `gsh` | 262.2 | 413.8 | 349.2 | 259.8 | level with Maria |
+| 3,000 $(echo), `gsh` | 2.9 | 1,717.7 | 953.5 | 3.5 | 1.22x faster than Maria |
+| Start two programs, `gsh` | 2.0 | 3.9 | 2.6 | 2.4 | 1.16x faster than Maria |
+| eval, 5,000 times, `gsh` | 10.7 | 32.6 | 10.9 | 7.9 | 1.35x slower than Maria |
+| source, 1,000 times, `gsh` | 10.6 | 13.9 | 10.1 | 9.3 | 1.14x slower than Maria |
+| read <(echo), 200 times, `gsh` | 39.0 | 74.8 | - | 42.7 | 1.10x faster than Maria |
+| for over 30,000 words, `gsh` | 5.2 | 46.6 | 14.0 | 5.6 | 1.08x faster than Maria |
+| for ((;;)), `gsh` | 2.5 | 45.7 | - | 3.8 | 1.50x faster than Maria |
+| Nested loops with break, `gsh` | 2.8 | 95.0 | 30.9 | 6.9 | 2.45x faster than Maria |
+| Build a 100 KB string, `gsh` | 1.9 | 3,362.4 | 746.4 | 3.9 | 2.04x faster than Maria |
+| s+=text, 50,000 times, `gsh` | 5.0 | 103.6 | - | 6.9 | 1.38x faster than Maria |
+| ${x#} ${x%}, `gsh` | 3.3 | 87.4 | 29.1 | 7.0 | 2.13x faster than Maria |
+| ${x//a/b} ${x:1:3}, `gsh` | 5.8 | 58.8 | - | 7.4 | 1.27x faster than Maria |
+| case with patterns, `gsh` | 5.4 | 81.8 | 31.0 | 7.8 | 1.46x faster than Maria |
+| [[ == ]] and =~, `gsh` | 4.8 | 74.9 | - | 6.4 | 1.33x faster than Maria |
+| Primes below 3,000, `gsh` | 4.1 | 50.7 | - | 4.0 | level with Maria |
+| Arrays, 20,000, `gsh` | 8.2 | 90.5 | - | 11.0 | 1.33x faster than Maria |
+| Tables, 5,000 keys, `gsh` | 2.6 | 26.5 | - | 3.2 | 1.24x faster than Maria |
+| Function calls, `gsh` | 5.2 | 122.7 | 34.4 | 9.1 | 1.74x faster than Maria |
+| fib 17, `gsh` | 3.5 | 52.6 | - | 4.1 | 1.16x faster than Maria |
+| echo 30,000 lines, `gsh` | 44.3 | 167.6 | 83.6 | 49.8 | 1.12x faster than Maria |
+| printf, four fields, `gsh` | 16.3 | 68.5 | 33.5 | 21.1 | 1.29x faster than Maria |
+| $(/bin/true) 100 times, `gsh` | 80.0 | 119.1 | 95.5 | 70.2 | 1.14x slower than Maria |
+| $(basename), `gsh` | 81.0 | 120.4 | 99.7 | 86.5 | 1.07x faster than Maria |
+| cat into while read, `gsh` | 7.8 | 246.7 | 187.0 | 10.8 | 1.39x faster than Maria |
+| A script with 3,300 functions, `gsh` | 5.5 | 25.2 | 8.6 | 7.1 | 1.28x faster than Maria |
+| A script with 20,000 commands, `gsh` | 5.2 | 24.5 | 8.2 | 5.1 | level with Maria |
+| Its own input from a pipe, `gsh` | 8.7 | 275.2 | 201.3 | 10.3 | 1.18x faster than Maria |
 
 ## Size
 
@@ -184,8 +184,8 @@ The program file on an Apple M5 Pro, only the part for its processor. Shared lib
 |---|--:|---|--:|
 | `look` | 1.7 MB | `rg` | 6.6 MB |
 | `files` | 1.2 MB | `fd` | 3.0 MB |
-| `gsh` | 817 KB | `bash` | 668 KB |
-| `dif` | 799 KB | `diff` | 122 KB |
+| `gsh` | 2.1 MB | `bash` | 668 KB |
+| `dif` | 1.4 MB | `diff` | 122 KB |
 | `weigh` | 1.1 MB | `du` | 70 KB |
 | `shrink` | 1.1 MB | `gzip` | 89 KB |
 | `fetch` | 767 KB | `curl` | 273 KB |
