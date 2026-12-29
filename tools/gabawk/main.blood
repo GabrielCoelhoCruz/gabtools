@@ -194,7 +194,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         }
         let c = read_call(args)?
         let text = std.mem.take(mut c.text) ?? std.bytes.Bytes.new()
-        let p = parse(text.view_of(), gabsed.is_wide())?
+        let p = parse(text.view_of(), posix.is_wide())?
         let m = Machine.new(p, (std.sys.Clock.wall().ns / 1_000_000_000).to_f64())
         for e in std.sys.Env.vars_bytes() { m.put(ENVIRON, e.key.view_of(), e.value.view_of()) }
         m.put(ARGV, "0", "gabawk")

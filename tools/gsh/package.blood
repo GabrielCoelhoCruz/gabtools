@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     entry: "gsh.main"
     ffi: Ffi { symbols: ["pipe", "read", "write", "close", "dup2", "ioctl", "fork", "isatty", "access", "chdir", "getcwd", "getuid", "geteuid", "mkstemp", "memfd_create", "tee", "unlink", "lseek", "poll", "sigwait", "regcomp", "regexec", "regfree", "setlocale", "posix_spawn_file_actions_addclose", "dup3", "fcntl", "umask", "getgid", "getegid", "getgroups", "getppid", "gethostname", "gettimeofday", "proc_pidpath", "getrlimit", "setrlimit", "getrusage", "setenv", "unsetenv", "tzset", "localtime_r", "strftime", "setpgid"] }
-    deps: [Dep { name: "gabsed", caps: [.Fs, .Env, .Stdio], allow_ffi: true }]
+    deps: [Dep { name: "posix", caps: [.Env] }]
 }

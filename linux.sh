@@ -2,7 +2,7 @@
 # Builds the tools for Linux on x86-64 as small static files: linux.sh OUT_FOLDER [TOOL]...
 #
 # Blood writes LLVM IR, clang and lld link it against musl as one piece. A program that loads no C library starts sooner.
-# Needs Blood 0.0.25, clang 16 or newer, lld and musl-dev. The binaries need a processor with AVX2. `fetch` also needs cmake,
+# Needs Blood 0.0.26, clang 16 or newer, lld and musl-dev. The binaries need a processor with AVX2. `fetch` also needs cmake,
 # ninja, the headers of a C++ library, and the network the first time, to build the libraries in linux/fetch/libs.sh.
 set -eu
 out=$(realpath -m "$1"); shift; cd "$(dirname "$0")"; mkdir -p "$out"

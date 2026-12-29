@@ -139,7 +139,7 @@ pub fn changes_of(o: Asked, a: [u8], b: [u8]) -> Changes {
         out.all[last].b_end += e.b_len
     }
     if o.skips() {
-        let work = gabsed.Work.new()
+        let work = posix.Work.new()
         for k in 0..out.all.len() {
             let c = out.all[k]
             out.all[k].idle = idle(o, a, out.left, c.a, c.a_end, mut work) && idle(o, b, out.right, c.b, c.b_end, mut work)
@@ -149,7 +149,7 @@ pub fn changes_of(o: Asked, a: [u8], b: [u8]) -> Changes {
 }
 
 /// Whether none of these lines counts.
-priv fn idle(o: Asked, d: [u8], starts: Vec<u64>, from: u64, to: u64, mut work: gabsed.Work) -> bool {
+priv fn idle(o: Asked, d: [u8], starts: Vec<u64>, from: u64, to: u64, mut work: posix.Work) -> bool {
     for i in from..to {
         let line = line_at(d, starts, i)
         if o.blank && (if o.space == .Exact { line.is_empty() } else { !(line.any { b => !is_blank(b) }) }) { continue }
@@ -158,7 +158,7 @@ priv fn idle(o: Asked, d: [u8], starts: Vec<u64>, from: u64, to: u64, mut work: 
     true
 }
 
-pub fn matches(all: Vec<gabsed.Regex>, line: [u8], mut work: gabsed.Work) -> bool {
+pub fn matches(all: Vec<posix.Regex>, line: [u8], mut work: posix.Work) -> bool {
     for r in all {
         work.ready = false
         if r.find(line, 0, mut work) is .Some(_) { return true }

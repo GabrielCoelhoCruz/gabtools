@@ -1,9 +1,9 @@
-/// Regular expressions as POSIX has them, for `gabsed` and `gabawk`.
+/// Regular expressions as POSIX has them, for `gabsed`, `gabawk`, `gsh` and `dif`.
 ///
 /// A pattern is parsed here, once. The package `regex` gets it in its own notation and finds the leftmost longest match.
 /// What the groups of a match hold, which that package answers by other rules, is found by a small matcher of our own.
 /// It also takes the patterns the package can't: those with `\1`, `\<` or `\>`.
-namespace gabsed
+namespace posix
 
 /// How a pattern is written: `sed`, `sed -E` or `awk`.
 @derive(Copy, Eq)
@@ -48,7 +48,7 @@ enum Node {
 enum Place { Start, End, TextStart, TextEnd, Edge, Inside, WordStart, WordEnd }
 
 /// No upper limit, or no place.
-const NONE: u64 = std.u64.MAX
+pub const NONE: u64 = std.u64.MAX
 const ENDLESS: u32 = std.u32.MAX
 
 /// A step of our own matcher.
@@ -510,7 +510,7 @@ priv fn Parser.set(mut s: Parser, ranges: Vec<(u32, u32)>, classes: Vec<str>, ex
     s.add(.One { set: (s.sets.len() - 1).to_u32() })
 }
 
-fn matcher(text: str, options: Options) -> regex.Matcher fails { Bad } {
+pub fn matcher(text: str, options: Options) -> regex.Matcher fails { Bad } {
     let whole = if options.fold { "(?i)" } else { "" }
     whole.push(text)
     regex.Matcher.compile(whole, regex.CompileOptions { unicode: options.wide, budget: .Runtime, longest: true }) catch { regex.Refused { why, .. } => { fail wrong("${why}") } }
@@ -1030,4 +1030,15 @@ fn Regex.in_lines(r: Regex) -> Option<regex.Matcher> {
     if r.empty { return .None }
     let .Some(text) = r.lined else { return .None }
     (try matcher(text, Options { wide: r.wide })).ok()
+}
+
+/// Whether the locale's characters are UTF-8.
+pub fn is_wide() -> bool needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if value == "" { continue }
+        let low = std.text.ascii_lower_str(value)
+        return low.contains("utf-8") || low.contains("utf8")
+    }
+    false
 }

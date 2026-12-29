@@ -45,7 +45,7 @@ struct Machine {
     spans: Vec<Span>
     replaced: bool
     used: u32
-    work: Work
+    work: posix.Work
     /// The rest of the file's text is `at..end`.
     at: u64
     end: u64
@@ -83,8 +83,8 @@ fn Machine.new(s: Script) -> Machine {
     for _f in s.files { waiting.push(std.bytes.Bytes.new()) }
     Machine {
         own: std.bytes.Bytes.new(), cut: 0, owned: false, from: 0, to: 0, ended: true, hold: std.bytes.Bytes.new(), hold_cut: 0, hold_ended: true, spare: std.bytes.Bytes.new(), line: 0,
-        out: std.bytes.Bytes.new(), open: false, keep: false, queue: [], spans, replaced: false, used: LAST_USED, work: Work.new(), at: 0, end: 0,
-        fed: false, feed: Feed { paths: [], next: 0, text: std.bytes.Bytes.new(), at: 0, input: false, lacking: NONE, missing: false }, waiting, lacks: Vec.filled<bool>(s.files.len(), false), known: false, code: 0, quit: false, name: "-", closed: false,
+        out: std.bytes.Bytes.new(), open: false, keep: false, queue: [], spans, replaced: false, used: LAST_USED, work: posix.Work.new(), at: 0, end: 0,
+        fed: false, feed: Feed { paths: [], next: 0, text: std.bytes.Bytes.new(), at: 0, input: false, lacking: posix.NONE, missing: false }, waiting, lacks: Vec.filled<bool>(s.files.len(), false), known: false, code: 0, quit: false, name: "-", closed: false,
     }
 }
 
@@ -183,7 +183,7 @@ priv fn Machine.take_fed(mut m: Machine, stop: u64, ended: bool, add: bool, mark
     m.feed.at = std.num.min<u64>(stop + 1, m.feed.text.len())
     m.owned = true
     m.ended = ended && stop != m.feed.lacking
-    m.feed.lacking = NONE
+    m.feed.lacking = posix.NONE
     m.line += 1
 }
 
@@ -226,7 +226,7 @@ priv fn Machine.refill(mut m: Machine, s: Script) -> bool needs { std.sys.Fs, st
             return true
         }
         if short {
-            m.feed.lacking = NONE
+            m.feed.lacking = posix.NONE
             m.feed.text.truncate(had)
         }
     }
@@ -334,13 +334,13 @@ priv fn Machine.in_range(mut m: Machine, s: Script, d: [u8], c: Command) -> bool
                 .Line { n } => n,
                 .More { n } => m.line + n,
                 .Multiple { n } => if n == 0 { m.line } else { (m.line / n + 1) * n },
-                .Last => if m.is_last(s, d)? { m.line } else { NONE },
-                _ => NONE,
+                .Last => if m.is_last(s, d)? { m.line } else { posix.NONE },
+                _ => posix.NONE,
             }
             m.spans[k] = Span { on: until > m.line, until }
             return true
         }
-        m.spans[k] = Span { on: true, until: NONE }
+        m.spans[k] = Span { on: true, until: posix.NONE }
     }
     let ends = match c.to {
         .Match { re } => m.matches(s, d, re)?,
@@ -632,7 +632,7 @@ priv fn Machine.replace(mut m: Machine, s: Script, d: [u8], x: Replace) -> bool 
     let at: u64 = 0
     let copied: u64 = 0
     let count: u64 = 0
-    let before = NONE
+    let before = posix.NONE
     let done = false
     while at <= t.len() {
         m.work.ready = false
@@ -670,7 +670,7 @@ priv fn Machine.replace(mut m: Machine, s: Script, d: [u8], x: Replace) -> bool 
 
 /// Writes what a match is replaced by.
 @inline
-priv fn put(x: Replace, r: Regex, t: [u8], hit: regex.Span, wide: bool, mut work: Work, mut out: std.bytes.Bytes) {
+priv fn put(x: Replace, r: posix.Regex, t: [u8], hit: regex.Span, wide: bool, mut work: posix.Work, mut out: std.bytes.Bytes) {
     if x.groups { r.groups_of(t, hit, mut work) }
     if x.cased {
         put_cased(x, t, hit, wide, work, mut out)
@@ -681,14 +681,14 @@ priv fn put(x: Replace, r: Regex, t: [u8], hit: regex.Span, wide: bool, mut work
             .Text { text } => out.push_bytes(text.view_of()),
             .Group { n } => if n == 0 { out.push_bytes(t[hit.lo..hit.hi]) } else {
                 let k = n * 2
-                if k + 1 < work.at.len() && work.at[k + 1] != NONE { out.push_bytes(t[work.at[k]..work.at[k + 1]]) }
+                if k + 1 < work.at.len() && work.at[k + 1] != posix.NONE { out.push_bytes(t[work.at[k]..work.at[k + 1]]) }
             }
             _ => {}
         }
     }
 }
 
-priv fn put_cased(x: Replace, t: [u8], hit: regex.Span, wide: bool, work: Work, mut out: std.bytes.Bytes) {
+priv fn put_cased(x: Replace, t: [u8], hit: regex.Span, wide: bool, work: posix.Work, mut out: std.bytes.Bytes) {
     let all: Case = .Keep
     let next: Case = .Keep
     for b in x.bits {
@@ -698,7 +698,7 @@ priv fn put_cased(x: Replace, t: [u8], hit: regex.Span, wide: bool, work: Work, 
             .Text { text } => cased(text.view_of(), all, mut next, wide, mut out),
             .Group { n } => {
                 let k = n * 2
-                if n == 0 { cased(t[hit.lo..hit.hi], all, mut next, wide, mut out) } else if k + 1 < work.at.len() && work.at[k + 1] != NONE { cased(t[work.at[k]..work.at[k + 1]], all, mut next, wide, mut out) }
+                if n == 0 { cased(t[hit.lo..hit.hi], all, mut next, wide, mut out) } else if k + 1 < work.at.len() && work.at[k + 1] != posix.NONE { cased(t[work.at[k]..work.at[k + 1]], all, mut next, wide, mut out) }
             }
         }
     }
@@ -821,7 +821,7 @@ priv fn Machine.replace_piece(mut m: Machine, s: Script, d: [u8], x: Replace, tr
         while c.at < to {
             let start = c.at
             let end = c.line_end(d)
-            let .Some(hi) = r.walk(whole, start, end, NONE, mut m.work) else { continue }
+            let .Some(hi) = r.walk(whole, start, end, posix.NONE, mut m.work) else { continue }
             m.work.ready = true
             m.out.push_bytes(d[copied..start])
             put(x, r, whole, regex.Span { lo: start, hi }, s.settings.wide, mut m.work, mut m.out)

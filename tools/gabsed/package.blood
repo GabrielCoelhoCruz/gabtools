@@ -5,6 +5,7 @@ Package {
     ffi: Ffi { symbols: [] }
     deps: [
         Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "posix", caps: [.Env] }
         Dep { name: "lines", caps: [.Fs] }
     ]
 }

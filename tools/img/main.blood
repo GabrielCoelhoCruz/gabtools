@@ -18,7 +18,7 @@ pub struct Args {
 pub enum Refusal { Kind { path: str }, There { path: str } }
 
 priv fn name_of(f: image.Format) -> str {
-    match f { .Png => "png", .Jpeg => "jpeg", .Gif => "gif", .Webp => "webp", .Bmp => "bmp", .Qoi => "qoi", .Ppm => "ppm" }
+    match f { .Png => "png", .Jpeg => "jpeg", .Gif => "gif", .Webp => "webp", .Bmp => "bmp", .Qoi => "qoi", .Ppm => "ppm", .Tga => "tga", .Tiff => "tiff" }
 }
 
 pub fn describe(path: str, bytes: [u8]) -> str fails { image.Error } {

@@ -14,7 +14,7 @@ priv fn plan_of(text: str) -> Plan fails { Stop } { make_plan(parse(text, true)?
 
 priv fn split(how: str, text: str) -> str fails { Stop } {
     let parts: Vec<Part> = []
-    let w = gabsed.Work.new()
+    let w = posix.Work.new()
     split_text(text, 0, text.len(), split_by(how, true)?, false, NONE, mut w, mut parts)
     let out = ""
     for p in parts { out.push("<${text[p.from..p.to]}>") }

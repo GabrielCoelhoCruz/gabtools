@@ -309,9 +309,9 @@ priv fn beyond_c(d: [u8]) -> bool {
 /// The same with the patterns of `gabsed`, which are those of GNU. Nothing if it doesn't take this one.
 @inline(never)
 priv fn own_regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> Option<bool> needs { World } fails { Stop } {
-    let made = try gabsed.compile(raw_of(pattern), .Extended, gabsed.Options { fold: sh.any_case, wide: !sh.bytewise })
+    let made = try posix.compile(raw_of(pattern), .Extended, posix.Options { fold: sh.any_case, wide: !sh.bytewise })
     let .Ok(r) = made else { return .None }
-    let work = gabsed.Work.new()
+    let work = posix.Work.new()
     let raw = raw_of(text)
     let d = raw.view_of()
     let found: Vec<str> = []

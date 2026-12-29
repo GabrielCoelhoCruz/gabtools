@@ -7,17 +7,33 @@ pub enum Sum { Md5, Sha1, Sha256, Sha384, Sha512, Blake2b, Blake3 }
 pub fn blake3(d: [u8]) -> [u8; 32] needs { std.tasks.Tasks } { if d.len() < lines.LARGE * 2 { std.hash.blake3(d) } else { in_branches(d, 8) } }
 
 /// BLAKE3 is a tree with leaves of 1024 bytes, so workers do its branches side by side, each of 2 to the power of
-/// `height` leaves. The last piece finishes the hash and stays out of them.
+/// `height` leaves. The last piece can be shorter, so it stays out of them.
 pub fn in_branches(d: [u8], height: u64) -> [u8; 32] needs { std.tasks.Tasks } {
     let leaves = 1u64 << height
     let size = leaves * std.hash.BLAKE3_CHUNK_LEN
     let tiles = (d.len() - 1) / size
+    if tiles == 0 { return std.hash.blake3(d) }
     let starts: Vec<u64> = [i for i in 0..tiles]
-    let branches = std.tasks.par_map_dynamic(starts, 4) { i => std.hash.blake3_subtree_cv(d[i * size..(i + 1) * size], i * leaves) }
-    let h = std.hash.Blake3.new()
-    for b in branches { h.push_subtree_cv(b, height) }
-    h.update(d[tiles * size..d.len()])
-    h.finish()
+    let done = std.tasks.par_map_dynamic(starts, 4) { i => std.hash.blake3_subtree_cv(d[i * size..(i + 1) * size], i * leaves) }
+    let cut = left_part(d.len())
+    std.hash.blake3_parent_root(branch(d[0..cut], 0, done.view_of(), size), branch(d[cut..d.len()], cut, done.view_of(), size))
+}
+
+/// The branch of `d`, which starts at byte `from` of the text. `done` has the first ones of `size` bytes.
+priv fn branch(d: [u8], from: u64, done: [[u32; 8]], size: u64) -> [u32; 8] {
+    let leaf = from / std.hash.BLAKE3_CHUNK_LEN
+    if d.len() <= std.hash.BLAKE3_CHUNK_LEN { return std.hash.blake3_chunk_cv(d, leaf) }
+    if d.len() == size && from / size < done.len() { return done[from / size] }
+    if d.len() <= size && d.len() & (d.len() - 1) == 0 { return std.hash.blake3_subtree_cv(d, leaf) }
+    let cut = left_part(d.len())
+    std.hash.blake3_parent_cv(branch(d[0..cut], from, done, size), branch(d[cut..d.len()], from + cut, done, size))
+}
+
+/// The left side of a branch is the largest full one that leaves something for the right.
+priv fn left_part(n: u64) -> u64 {
+    let cut = std.hash.BLAKE3_CHUNK_LEN
+    while cut * 2 < n { cut *= 2 }
+    cut
 }
 
 /// Texts of this size are worth a second worker. Of larger ones than the last, the start might be gone from memory again

@@ -223,7 +223,7 @@ fn tell(w: Answer) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
         let words = std.os.args_bytes()
-        let o = provide { std.os.Libc } { read_words(words.view_of(), std.sys.Stdio.is_tty(1), gabsed.is_wide())? }
+        let o = provide { std.os.Libc } { read_words(words.view_of(), std.sys.Stdio.is_tty(1), posix.is_wide())? }
         if o.show != "" {
             std.sys.Stdio.write_out(o.show)?
             return 0

@@ -8,7 +8,7 @@
 | [AWS-LC](https://github.com/aws/aws-lc) | 5.19.0 | Apache 2.0, ISC, MIT and MIT-0 |
 | [zlib](https://zlib.net) | 1.4 | zlib |
 | [musl](https://musl.libc.org) | the one installed where it's built | MIT |
-| [Blood](https://github.com/anomalyco/blood) (runtime, standard library, `cli`) | 0.0.25 | MIT |
+| [Blood](https://github.com/anomalyco/blood) (runtime, standard library, `cli`) | 0.0.26 | MIT |
 
 A little of GCC's libgcc or LLVM's compiler-rt can be in it too. The exceptions in their licences allow that without a notice.
 
@@ -497,7 +497,7 @@ obstacle to adoption, that text has been removed.
 
 ## Blood
 
-Blood lists its own third parties in [THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood/blob/v0.0.25/THIRD-PARTY-NOTICES.md).
+Blood lists its own third parties in [THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood/blob/v0.0.26/THIRD-PARTY-NOTICES.md).
 
 ```text
 MIT License
