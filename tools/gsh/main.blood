@@ -21,7 +21,7 @@ Knows: programs, pipes and |&, && || ! ; &  > >> >| < <> 2> 2>&1 &> &>> << <<- <
        traps for signals, EXIT, ERR, DEBUG and RETURN, set -x and the other letters but k, t and v
        $RANDOM, $SECONDS, $BASHPID, $FUNCNAME, $BASH_SOURCE, $BASH_LINENO, $BASH_COMMAND, $PIPESTATUS and the like
 Refuses before it runs anything: expanding aliases, compgen -F -C -G -o, complete, bind, enable, history, fc, help, suspend, logout,
-       /dev/tcp, /dev/udp, set -k -t -v, declare -t -I
+       /dev/tcp, /dev/udp, set -k -t -v, declare -t -I, and a ; behind a here-document in $( ), which bash 5.2 loses
        What eval and source run is read at that moment: if there is something in it that gsh doesn't know, none of it runs
        and the script ends with 2
 "#

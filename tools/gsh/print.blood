@@ -31,7 +31,8 @@ priv fn function_body(sh: Shell, at: u64) -> str {
     let text = std.text.from_utf8_lossy(if f.text.len() > 0 { f.text[f.from..f.to] } else { sh.src[f.from..f.to] })
     let k: u64 = 0
     for h in f.open { if k < f.late.len() {
-        text = "${text}\n${f.late[k].text}\n${h.end}\n"
+        if k == 0 { text.push("\n") }
+        text = "${text}${f.late[k].text}${h.end}\n"
         k += 1
     } }
     text
@@ -491,6 +492,8 @@ priv fn print_redirect(mut w: Printer) -> str fails { Syntax } {
 /// The text of a here-document and its last line, read from where the next line starts. `at` moves to its end.
 priv fn here_text(p: Parser, h: Waiting, mut at: u64) -> str {
     at = std.bytes.find_byte(p.src, at, p.end, '\n') + 1
+    // A \ joins the next line to it.
+    while at < p.end && at > 1 && p.src[at - 2] == '\\' { at = std.bytes.find_byte(p.src, at, p.end, '\n') + 1 }
     let out = ""
     while at < p.end {
         while h.tabs && at < p.end && p.src[at] == '\t' { at += 1 }

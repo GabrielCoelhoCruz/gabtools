@@ -75,3 +75,36 @@ test "quotes around nothing, getopts inside of getopts, and files in <( )" {
         assert said("cat <(< /dev/null); cat <(</etc/shells) | cmp - /etc/shells && echo same") == "same"
     }
 }
+
+test "a ; that bash 5.2 loses behind a here-document in a command substitution is refused" {
+    for x in ["x=$$(cat <<E\na\nE\necho b; echo c)", "x=$$(cat <<E; echo b; echo c\na\nE\n)", "cat <(if a; then cat <<E\na\nE\nfi; echo c)", "x=$$(if cat <<E\na\nE\nthen b; fi)", "x=$$(a && cat <<E && b\na\nE\n)"] { assert why(x).contains("here-document") }
+    for x in ["x=$$(cat <<E\na\nE\necho b\necho c)", "x=$$(cat <<E; echo b\na\nE\n)", "x=$$(cat <<E | tr a b\na\nE\n)", "x=`cat <<E\na\nE\necho b; echo c`", "cat <<E\na\nE\necho b; echo c", "f() { cat <<E\na\nE\nb; c; }; x=$$(f; a; b)"] { assert why(x) == "" }
+}
+
+test "letters beyond ASCII have their classes, and what replaces a pattern keeps its backslashes" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("LC_ALL=C.UTF-8; x='É — “ß” ½'; echo \"$${x//[^[:alnum:]]/-} $${x//[[:upper:]]/U} $${x//[[:punct:]]/.}\"") == "É----ß--- U — “ß” ½ É . .ß. ."
+        assert said("t=@a@ v='\\n'; echo \"$${t/@a@/$$v}|$${t/a/\"$$v\"}|$${t/a/\\n}|$${t/a/<&>}|$${t/a/\\&}\"") == "\\n|@\\n@|@n@|@<a>@|@&@"
+    }
+}
+
+test "a function that is shown keeps what joins its commands" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("f() { cat <<A && cat <<B || echo no; echo c\\\nd; }\na\nA\nb\nB\neval \"$$(declare -f f)\"; f") == "a\nb\ncd"
+        assert said("f() { cat <<A && echo yes; }\na\nA\ndeclare -f f") == "f () \n{ \n    cat <<A && \na\nA\n echo yes\n}"
+    }
+}
+
+test "the files of a program and of a subshell belong to it, and so does what fails in them" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("i=0; cat <<< $$((i++)); read x <<< $$((i++)); echo $$i; (cat) <<< $$((i++)); echo $$i") == "0\n1\n1\n1"
+        assert said("(set -u; cat <<< $$no; echo a$$?; (cat) <<< $$no; echo b$$?; { cat; } <<< $$no; echo c); echo $$?") == "a1\nb1\n1"
+        assert said("x=$$(exit 4) < /dev/null; echo $$?; x=$$(exit 4) > /dev/null; echo $$?") == "0\n4"
+    }
+}
+
+test "sums in the brackets of a list count once" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("j=0; f() { local x=([$$((j++))]=a [j++]=b); echo $${!x[@]} $$j; }; f; x=([j++]=$$((j++))); echo $${!x[@]} $${x[@]}") == "0 1 2\n3 2"
+    }
+}

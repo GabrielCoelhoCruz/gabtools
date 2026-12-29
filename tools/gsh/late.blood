@@ -239,11 +239,12 @@ priv fn run_looked_at(mut sh: Shell, text: [u8], name: str, line: u64, file: u64
     let careful = sh.careful
     let quiet = sh.quiet
     let kept: Vec<Trap> = []
-    for t in sh.traps { if t.signal == ON_ERR { kept.push(t.clone()) } }
+    // Behind a ! it still runs, unless `set -e` is on.
+    if !negated || careful { for t in sh.traps { if t.signal == ON_ERR { kept.push(t.clone()) } } }
     if kept.len() > 0 { sh.traps.retain { t => t.signal != ON_ERR } }
     if negated && careful { turn(mut sh, 'e', false) }
     sh.shielded = shielded || !negated
-    sh.quiet = true
+    sh.quiet = !negated || careful
     note_traps(mut sh)
     let done = try run_late(mut sh, text, name, line, file, fds, false)
     sh.quiet = quiet
