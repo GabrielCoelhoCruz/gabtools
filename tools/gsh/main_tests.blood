@@ -112,7 +112,10 @@ test "a loop that only changes variables takes all of its input" {
             assert drained("n=0; while read x; do ${body}; done")
         }
         assert drained("while IFS= read -r x || [ -n \"$$x\" ]; do s=$$x; done")
-        assert drained("declare -A t; while read k v; do t[$$k]=$$v; done")
+        assert drained("declare -A t; while read k v; do t[k$$k]=$$v; done")
+        // An empty key is an error that ends the loop, and what the loop left belongs to the next command.
+        assert !drained("declare -A t; while read k v; do t[$$k]=$$v; done") && !drained("declare -A t; while read -a t; do :; done")
+        assert !drained("declare -n REPLY=x; while read; do :; done")
         assert drained("set -u; while read x; do y=$$x; done")
         assert drained("set -e; while read x; do [ \"$$x\" = 1 ] && n=1; done")
     }

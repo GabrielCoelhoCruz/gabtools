@@ -9,7 +9,7 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         let _ = put(2, "gsh: ${argv[0]}: too many files are open\n")
         return -1
     }
-    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else if given.len() > 0 && given.any({ g => g.starts_with("PATH=") }) { given_program(sh, argv[0], given) } else { find_program(mut sh, argv[0]) }
+    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else if given.len() > 0 && given.any({ g => g.starts_with("PATH=") }) { given_program(sh, argv[0], given) } else { find_program(mut sh, argv[0], true) }
     let .Some(path) = program else {
         if argv[0].starts_with("%") {
             complain(mut sh, fds, "${argv[0]}: there is no job control")
@@ -131,13 +131,16 @@ priv fn is_binary(path: str) -> bool needs { World } {
 
 priv fn why_not(code: i32) -> str { if code == 2 { "no such file" } else if code == 13 { "no permission to run it" } else { "cannot run it (error ${code})" } }
 
-priv fn fresh_env(mut sh: Shell) {
+priv fn fresh_env(mut sh: Shell) needs { World } {
     if !sh.env_old { return }
     let env: Vec<str> = []
     for i in 0..sh.vars.len() {
         let kind = sh.vars[i].kind
         if !sh.vars[i].exported || sh.names.keys_view()[i].contains("\u{1}") { continue }
-        if kind == .Live { env.push("${name_of(sh, i)}=${live(sh, i)}") } else if kind == .Ref {
+        if kind == .Live {
+            refresh(mut sh, i)
+            env.push("${name_of(sh, i)}=${live(sh, i)}")
+        } else if kind == .Ref {
             if sh.vars[i].text != "" { env.push("${name_of(sh, i)}=${open_name(sh.vars[i].text)}") }
         } else if kind == .Text || kind == .Number { env.push("${name_of(sh, i)}=${read_slot(sh, i) ?? ""}") } else if kind == .Unset {
             // A local without a value doesn't hide the one from before.
@@ -161,8 +164,9 @@ priv fn fresh_env(mut sh: Shell) {
         let head = "${name_of(sh, slot)}="
         if (old == .Text || old == .Number) && !env.any({ x => x.starts_with(head) }) { env.push(line) }
     }
-    for f in sh.functions { if f.exported && sh.vars[f.slot].function > 0 {
-        let name = name_of(sh, f.slot)
+    // An older function of the same name doesn't count any more.
+    for i in 0..sh.functions.len() { if sh.functions[i].exported && sh.vars[sh.functions[i].slot].function == i + 1 {
+        let name = name_of(sh, sh.functions[i].slot)
         let text = shown_function(sh, name, true)
         let body = text[name.len() + 5..text.len() - 1].trim()
         env.push("BASH_FUNC_${name}%%=() ${if body.starts_with("{ \n") { "{ ${body[3..]}" } else { body }}")
@@ -174,25 +178,23 @@ priv fn fresh_env(mut sh: Shell) {
     sh.env_old = false
 }
 
-priv fn find_program(mut sh: Shell, name: str) -> Option<str> needs { std.sys.Fs } {
+/// `keep`: the script starts it, so that it's found faster the next time. Only asking doesn't count.
+priv fn find_program(mut sh: Shell, name: str, keep: bool) -> Option<str> needs { World } {
     if name == "" { return .None }
     // Without a PATH only the folder the shell is in counts.
     let path = read_slot(sh, PATH) ?? ""
     let key = "${path}\n${name}"
-    if sh.found.get_cloned_str(key) is .Some(full) && !(sh.pinned && !holds_good(sh, full)) { return .Some(full) }
+    if has_flag(sh, 'h') && sh.found.get_cloned_str(key) is .Some(full) && (!sh.rechecks || (std.sys.Fs.exists(full) ?? false)) { return .Some(full) }
     for dir in path.split(":") {
         let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
-        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && s.kind is .File && s.mode & 0o111 != 0 {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && s.kind is .File && (s.mode & 0o111 == 0o111 || (s.mode & 0o111 != 0 && about(sh, "-x", full))) {
             // A relative folder means another place after cd.
-            if full.starts_with("/") { sh.found.insert(key, full.clone()) }
+            if keep && full.starts_with("/") { sh.found.insert(key, full.clone()) }
             return .Some(full)
         }
     }
     .None
 }
-
-/// Whether what `hash -p` said still counts: not without `set -h`, and with `shopt -s checkhash` only if the file is there.
-priv fn holds_good(sh: Shell, full: str) -> bool needs { std.sys.Fs } { has_flag(sh, 'h') && (!shopt_on(sh, "checkhash") || (std.sys.Fs.exists(full) ?? false)) }
 
 /// PATH in front of a command is where it's looked for.
 @inline(never)
@@ -218,7 +220,7 @@ priv fn become_program(mut sh: Shell, own: str, argv: Vec<str>, clear: bool, out
         fail Stop.Exit { code: reap(mut sh, pid) }
     }
     // A script sees its whole path in $0, as in bash.
-    let program: Option<str> = if own.starts_with("/") { .Some(own.clone()) } else if own.contains("/") { .Some("${sh.folder}/${if own.starts_with("./") { own[2..] } else { own }}") } else { find_program(mut sh, own) }
+    let program: Option<str> = if own.starts_with("/") { .Some(own.clone()) } else if own.contains("/") { .Some("${sh.folder}/${if own.starts_with("./") { own[2..] } else { own }}") } else { find_program(mut sh, own, true) }
     let .Some(path) = program else {
         complain(mut sh, outer, "${own}: no such command")
         return 127

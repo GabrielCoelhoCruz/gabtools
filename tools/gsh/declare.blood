@@ -20,7 +20,7 @@ priv fn shaped(mut sh: Shell, slot: u64, text: str, fds: Fds) -> str needs { Wor
     if marks & WHOLE != 0 { return "${work_text(mut sh, EMPTY_CODE, text, fds)?}" }
     if marks & LOWER != 0 { return std.text.lower(text) }
     if marks & UPPER != 0 { return std.text.upper(text) }
-    change_case(.Up, std.text.lower(text), "")
+    change_case(.Up, std.text.lower(text), "", false)
 }
 
 /// The same for what is added to a value. `old` is what is there.
@@ -780,7 +780,7 @@ priv fn remade(mut sh: Shell, how: u8, text: str, place: Option<u64>, fds: Fds) 
         'Q' => single_quoted(text)
         'U' => std.text.upper(text)
         'L' => std.text.lower(text)
-        'u' => change_case(.Up, text, "")
+        'u' => change_case(.Up, text, "", false)
         'E' => {
             let out = std.bytes.Bytes.new()
             let d: [u8] = text

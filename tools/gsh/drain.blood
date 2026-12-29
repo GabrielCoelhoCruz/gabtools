@@ -30,7 +30,7 @@ priv fn drains(sh: Shell, cond: Vec<Item>, body: Vec<Item>) -> bool {
     for i in 1..cond.len() { if cond[i].link != .Or || !calm(sh, cond[i], true, mut u, 1) { return false } }
     if !calm_list(sh, body, false, mut u, 1) { return false }
     // Those that do more with a value than keep it.
-    for slot in u.read { if odd_var(sh, slot) { return false } }
+    for slot in u.read { if odd_var(sh, slot) || sh.vars[slot].kind == .Table { return false } }
     for slot in u.texts { if odd_var(sh, slot) { return false } }
     for slot in u.numbers {
         if odd_var(sh, slot) { return false }
@@ -71,7 +71,9 @@ priv fn only_reads(sh: Shell, i: Item, mut u: Uses) -> bool {
             u.read.push(to)
         }
     }
-    named || can_set(sh, REPLY)
+    if named { return true }
+    u.read.push(REPLY)
+    can_set(sh, REPLY)
 }
 
 /// Whether a variable can get a value without a complaint and without changing how words are read.
@@ -162,8 +164,17 @@ priv fn calm_set(sh: Shell, s: Set, mut u: Uses) -> bool {
         }
     }
     u.texts.push(s.slot)
-    // The number of an element could be one there can't be. A table takes any key.
-    s.sub.is_empty() || (sh.vars[s.slot].kind == .Table && calm_word(sh, s.sub[0].key, false, mut u))
+    // The number of an element could be one there can't be. A table takes any key but an empty one.
+    s.sub.is_empty() || (sh.vars[s.slot].kind == .Table && calm_word(sh, s.sub[0].key, false, mut u) && never_empty(s.sub[0].key))
+}
+
+/// Whether a word has a text in it, so that it can't be empty.
+priv fn never_empty(w: Word) -> bool {
+    match w {
+        .Text { text, .. } => text != ""
+        .Var { .. } => false
+        .Parts { parts } => parts.any({ p => p is .Text { text, .. } && text != "" })
+    }
 }
 
 /// A number, or a variable that has one from the start and never gets anything else.

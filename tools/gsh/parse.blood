@@ -379,7 +379,7 @@ priv fn check_script(mut sh: Shell, from: u64, line: u64, file: u64) fails { Syn
     }
     let _ = got?
     sh.missing = move p.missing
-    if p.asks.execs { sh.execs = true }
+    if p.asks.execs || sh.names.contains("eval") || sh.names.contains("source") || sh.names.contains(".") { sh.execs = true }
     if p.asks.copies || (p.starts && (sh.names.contains("eval") || sh.names.contains("source") || sh.names.contains("."))) { sh.copies = true }
     if p.asks.spells {
         sh.spells = true
@@ -1239,10 +1239,11 @@ priv fn matching(p: Parser, from: u64) -> u64 {
     let i = from
     while i < p.end {
         let c = p.src[i]
-        if c == '\\' { i += 1 } else if c == '\'' || c == '"' {
-            i += 1
-            while i < p.end && p.src[i] != c { i += 1 }
-        } else if c == '[' { depth += 1 } else if c == ']' {
+        if c == '\\' || c == '\'' || c == '"' || c == '$' || c == '`' {
+            i = step_over(p.src.view_range(0, p.end), i)
+            continue
+        }
+        if c == '[' { depth += 1 } else if c == ']' {
             depth -= 1
             if depth == 0 { return i }
         } else if c == '\n' { return p.end }
@@ -1376,6 +1377,7 @@ priv fn read_simple(mut p: Parser) -> Command fails { Syntax } {
     }
     if words.is_empty() && sets.is_empty() && redirects.is_empty() { fail Syntax { wrong: true, line, why: "a command is missing" } }
     if declaring && (p.check || p.late) {
+        if (p.within + p.apart > 0 || p.late) && marks_functions(known_as ?? .Declare, items) { p.asks.copies = true }
         for item in items {
             let .Word { word: .Text { text, plain: true, .. } } = item else { break }
             if !text.starts_with("-") || text == "--" || text == "-" { break }
@@ -1408,7 +1410,10 @@ priv fn switched(mut p: Parser, b: Builtin, words: [Word]) {
     for i in 1..words.len() {
         let .Some(w) = literal(words[i]) else { continue }
         if b == .Shopt {
-            if w.starts_with("-") && w != "--" { on = if w.contains("s") { .Some(true) } else if w.contains("u") { .Some(false) } else { on } } else if w == "extglob" && on is .Some(x) { p.later = x } else if w == "braceexpand" && on is .Some(x) { turn_braces(mut p, x) }
+            if w.starts_with("-") && w != "--" { on = if w.contains("s") { .Some(true) } else if w.contains("u") { .Some(false) } else { on } } else if w == "extglob" && on is .Some(x) {
+                // What stands in an `if` or the like may never run, so it turns nothing off for the lines behind it.
+                if x || (p.depth <= 1 && p.within + p.apart == 0) { p.later = x }
+            } else if w == "braceexpand" && on is .Some(x) { turn_braces(mut p, x) }
         } else if w.len() > 1 && (w.starts_with("-") || w.starts_with("+")) {
             if w == "--" { return }
             on = .Some(w.starts_with("-"))
@@ -1576,7 +1581,8 @@ priv fn skim_redirect(mut p: Parser, from: u64) -> u64 {
     if out && i < p.end && p.src[i] == '>' { i += 1 }
     while i < p.end && (p.src[i] == ' ' || p.src[i] == '\t') { i += 1 }
     // It may be /dev/tcp or /dev/udp.
-    if i + 6 < p.end && p.src[i] == '/' && p.src[i + 4] == '/' && (p.src[i + 5] == 't' || p.src[i + 5] == 'u') { return 0 }
+    let k = if i < p.end && (p.src[i] == '"' || p.src[i] == '\'') { i + 1 } else { i }
+    if k + 6 < p.end && p.src[k] == '/' && p.src[k + 4] == '/' && (p.src[k + 5] == 't' || p.src[k + 5] == 'u') { return 0 }
     if i == p.end || p.src[i] == '#' || is_in(ENDS, p.src[i]) { 0 } else { skim_word(mut p, i) }
 }
 
@@ -1744,10 +1750,24 @@ priv fn read_redirect(mut p: Parser, mut into: Vec<Redirect>) -> bool fails { Sy
     let from = p.at
     let to = read_word(mut p, "")?
     let raw = piece(p, from, p.at)
-    if raw.starts_with("/dev/tcp/") || raw.starts_with("/dev/udp/") { fail Syntax { line, why: "${raw} isn't supported" } }
+    let head = first_text(to)
+    if head.starts_with("/dev/tcp/") || head.starts_with("/dev/udp/") { fail Syntax { line, why: "${raw} isn't supported" } }
     if p.braces && raw.contains("{") && braces(raw).len() > 1 { fail Syntax { line, why: "a redirection needs one file" } }
     into.push(Redirect { fd, way, to, here: 0, name, bare, spot })
     true
+}
+
+/// The text a word starts with, up to its first variable.
+priv fn first_text(w: Word) -> str {
+    match w {
+        .Text { text, .. } => text.clone()
+        .Var { .. } => ""
+        .Parts { parts } => {
+            let out = ""
+            for part in parts { if part is .Text { text, .. } { out.push(text) } else { break } }
+            out
+        }
+    }
 }
 
 /// The word behind <<, and whether any of it is quoted.
@@ -1927,7 +1947,7 @@ priv fn read_word(mut p: Parser, stops: str) -> Word fails { Syntax } {
             while is_name(after, false) && (is_name(peek(p, n), false) || peek(p, n) == '-' || peek(p, n) == '.') { n += 1 }
             if after == '+' || after == '-' { n = 2 }
             let behind = peek(p, n)
-            if behind == '/' || behind == 0 || ends_word(behind) || behind == '}' || behind == ':' {
+            if behind == '/' || behind == 0 || ends_word(behind) || (behind == '}' && stops.starts_with("}")) || behind == ':' {
                 flush(mut parts, mut text, p.literal)
                 parts.push(.Home { of: piece(p, p.at + 1, p.at + n) })
                 p.at += n
@@ -2252,7 +2272,15 @@ priv fn read_param(mut p: Parser, quoted: bool) -> Part fails { Syntax } {
             let lead = twice && peek(p, 0) == '/'
             if lead { p.at += 1 }
             let pattern = read_word(mut p, "}/")?
-            if lead { pattern = .Text { text: "/", quoted: true, plain: true } }
+            if lead {
+                let parts: Vec<Part> = [.Text { text: "/", quoted: true }]
+                match pattern {
+                    .Text { text, quoted, .. } => if text != "" { parts.push(.Text { text: text.clone(), quoted }) }
+                    .Var { slot, quoted } => parts.push(.Var { slot, quoted })
+                    .Parts { parts: more } => for x in more { parts.push(x.clone()) }
+                }
+                pattern = word_of(move parts)
+            }
             words.push(pattern)
             if peek(p, 0) == '/' {
                 p.at += 1
@@ -2375,6 +2403,16 @@ priv fn gather(mut p: Parser, until: u8) -> Gathered fails { Syntax } {
         if c == '\\' && next == '\n' {
             p.at += 2
             p.line += 1
+            continue
+        }
+        if c == '\\' && until == ']' && p.at + 1 < p.end {
+            // Between " it only means something in front of a few.
+            if quote == 0 || next == '$' || next == '`' || next == '"' || next == '\\' { p.at += 1 } else {
+                g.text.push_byte(c)
+                p.at += 1
+            }
+            g.text.push_byte(next)
+            p.at += 1
             continue
         }
         if c == '(' { round += 1 } else if c == ')' && round > 0 { round -= 1 } else if c == '[' { square += 1 } else if c == ']' && square > 0 { square -= 1 } else if c == '?' { picks += 1 } else if c == ':' && picks > 0 { picks -= 1 } else if c == '\n' { p.line += 1 }

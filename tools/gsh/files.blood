@@ -121,6 +121,14 @@ priv fn give_file(mut sh: Shell, mut o: Opened, both: bool, n: i32, fd: i32, min
         if both {
             o.fds.write = fd
             o.fds.errors = fd
+            // An `exec` further in may turn one of the two somewhere else.
+            if sh.execs && fd >= 0 {
+                let other = high(fd)
+                if other >= 0 {
+                    o.files.push(other)
+                    o.fds.errors = other
+                }
+            }
         } else if n == 0 { o.fds.read = fd } else if n == 1 { o.fds.write = fd } else { o.fds.errors = fd }
         return true
     }
@@ -323,6 +331,7 @@ priv fn open_one(mut sh: Shell, code: Code, r: Redirect, reads: bool, mut o: Ope
             return false
         }
         if closing && number == 65_536 { return true }
+        if closing && number < 3 { return give_file(mut sh, mut o, false, number, CLOSED, false) }
         // It stays open when the command is over.
         let copy = if closing { CLOSED } else { high(solid(mut sh, fd)) }
         if mine && fd >= 0 { let _ = Os.close(fd) }
@@ -460,7 +469,7 @@ priv fn changes_in(sh: Shell, c: Command) -> bool {
             if words.is_empty() { return false }
             let .Known { slot, builtin } = head else { return true }
             if sh.vars[slot].function > 0 { return true }
-            if builtin is .Some(b) { b == .Exec || b == .Umask || b == .Ulimit || b == .Kill || (b == .Trap && signals_in(words)) || b == .Command || b == .Builtin || b == .Source || b == .Eval || b == .Wait } else { false }
+            if builtin is .Some(b) { b == .Exec || b == .Umask || b == .Ulimit || b == .Kill || b == .Folders || b == .Hash || (b == .Trap && signals_in(words)) || b == .Command || b == .Builtin || b == .Source || b == .Eval || b == .Wait } else { false }
         }
         .If { arms, other } => {
             for arm in arms { if changes(sh, arm.0) || changes(sh, arm.1) { return true } }
@@ -477,8 +486,16 @@ priv fn changes_in(sh: Shell, c: Command) -> bool {
         .Group { body, .. } => changes(sh, body)
         .Timed { body, .. } => changes(sh, body)
         .Coproc { .. } => true
+        .Declare { how, items, .. } => marks_functions(how, items)
         _ => false
     }
+}
+
+/// `export -f` and `readonly -f`, by any name.
+priv fn marks_functions(how: Builtin, items: Vec<Named>) -> bool {
+    let letters = ""
+    for x in items { if x is .Word { word } && literal(word) is .Some(w) && w.starts_with("-") { letters.push(w) } }
+    letters.contains("f") && (how == .Export || how == .Readonly || letters.contains("x") || letters.contains("r"))
 }
 
 priv fn close_all(files: Vec<i32>) needs { Os } { for f in files { let _ = Os.close(f) } }

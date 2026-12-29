@@ -8,7 +8,7 @@ test "every name that changes by itself is told by its length" {
 }
 
 test "what a script asks for is seen while it is read, wherever it is" {
-    for x in ["declare -t x", "echo a > /dev/tcp/h/1", "f() { cat < /dev/udp/$$h/1; }", "echo a 70000> f", "set -k", "set -t", "shopt -s extdebug", "trap a RTMIN", "x=$$(history)", "command -- complete a"] {
+    for x in ["declare -t x", "echo a > /dev/tcp/h/1", "echo a > \"/dev/tcp/$$h/1\"", "echo a >'/dev/tcp/h/1'", "f() { cat < /dev/udp/$$h/1; }", "echo a 70000> f", "set -k", "set -t", "shopt -s extdebug", "trap a RTMIN", "x=$$(history)", "command -- complete a"] {
         assert why(x).contains("supported") || why(x).contains("set -")
     }
     for x in ["shopt -s nullglob", "exec 3< f; cat <&3-", "exec {fd}> f", "exec 200> f; flock 200", "echo a 255> f", "read -t 1 -d : x", "declare -niu x", "trap a ERR DEBUG RETURN", "coproc N { cat; }", "time -p ls", "a |& b", "echo $${x@Q} $${!x*}", "shopt -s extglob\n[ !(a|b) ]", "set -Eeuxo pipefail", "ulimit -n 5; umask -S; let x=1; pushd /; hash -r; type a; times"] { assert why(x) == "" }
@@ -113,5 +113,27 @@ test "the files of a program and of a subshell belong to it, and so does what fa
 test "sums in the brackets of a list count once" {
     provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         assert said("j=0; f() { local x=([$$((j++))]=a [j++]=b); echo $${!x[@]} $$j; }; f; x=([j++]=$$((j++))); echo $${!x[@]} $${x[@]}") == "0 1 2\n3 2"
+    }
+}
+
+test "patterns, texts and sums that a second look found wrong" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("d=$$(mktemp -d); cd \"$$d\"; mkdir a b; touch a/x; mkdir b/x; echo */x/ */x; cd /; rm -r \"$$d\"") == "b/x/ a/x b/x"
+        assert said("x=/a/b/c; echo $${x///a/X} $${x///b} $${x////} $${x///\"c\"/-}") == "X/b/c /a/c abc /a/b-"
+        assert said("declare -i s=10; s=\"$${s}5\"; echo $$s; s=\"$$s*2\"; echo $$s") == "105\n210"
+        assert said("x=5; echo $$(( ++ x )) $$x $$(( - - x )); x='\"3\"'; (echo $$((x)); echo no); echo $$?") == "6 6 6\n1"
+        assert said("declare -A m; m[a\\ b]=1; m[\"c\\\"d\"]=2; echo $${m[a b]} $${m['c\"d']}; echo {x,$$'a\\'b,c'} ~}") == "1 2\nx a'b,c ~}"
+        assert said("x=hello; echo $${x^^@(h|l)}; shopt -s nocasematch; x='@(a)bc'; echo $${x/@(a)/X}") == "HeLLo\nXbc"
+        assert said("shopt -s extglob; if false; then shopt -u extglob; fi\ncase a in @(a|b)) echo yes;; esac") == "yes"
+    }
+}
+
+test "what a subshell, a pipe and a wrapped command keep apart" {
+    provide { Os, std.sys.ProcSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        assert said("d=$$(mktemp -d); cd \"$$d\"; mkfifo p; echo hi > p | cat p; echo \"$$(cat p)\" | { echo lo > p; cat; }; cd /; rm -r \"$$d\"") == "hi\nlo"
+        assert said("d=$$(mktemp -d); cd \"$$d\"; x=$$({ exec > out; echo a; echo b >&2; } &> both; f() { eval 'exec 2> err'; echo c; echo d >&2; }; (f) 2>&1; cat out both err); echo \"$$x\"; cd /; rm -r \"$$d\"") == "c\na\nb\nd"
+        assert said("alias a=b; (alias c=d; unalias a); alias; set -- 1 2 3; shift -- 2; echo $$1; f() { return -- 4; }; f; echo $$?") == "alias a='b'\n3\n4"
+        assert said("f() { echo old; }; export -f f; f() { echo new; }; env | grep -c '^BASH_FUNC_f%%='; export PPID; env | grep -c '^PPID=[1-9]'") == "1\n1"
+        assert said("d=$$(mktemp -d); mkdir $$d/a $$d/b; PATH=$$d/a:$$d/b:$$PATH; printf '#!/bin/sh\\necho b' > $$d/b/cmd1; chmod +x $$d/b/cmd1; command -v cmd1 > /dev/null; printf '#!/bin/sh\\necho a' > $$d/a/cmd1; chmod +x $$d/a/cmd1; cmd1; rm $$d/a/cmd1; shopt -s checkhash; cmd1; rm -r $$d") == "a\nb"
     }
 }

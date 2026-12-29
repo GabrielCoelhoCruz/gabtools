@@ -193,6 +193,7 @@ priv fn note_shopts(mut sh: Shell) {
     sh.glob.extended = shopt_on(sh, "extglob")
     sh.any_case = shopt_on(sh, "nocasematch")
     sh.last_here = shopt_on(sh, "lastpipe")
+    sh.rechecks = shopt_on(sh, "checkhash")
     sh.inherits = shopt_on(sh, "inherit_errexit") || has_flag(sh, 'o')
     sh.hands_down = shopt_on(sh, "localvar_inherit")
     sh.ampersand = shopt_on(sh, "patsub_replacement")

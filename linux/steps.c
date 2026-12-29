@@ -24,28 +24,29 @@ int main(int n, char **a) {
     if (!p) {
         int none = open("/dev/null", O_RDWR);
         for (int fd = 0; fd < 3; fd++) dup2(none, fd);
+        if (none > 2) close(none);
         if (ptrace(PTRACE_TRACEME, 0, 0, 0)) _exit(126);
         execv(a[1], a + 1);
         _exit(127);
     }
-    int s, first = 1, live = 1;
+    int s, first = 1;
+    long left = 3000000;
     pid_t at;
-    /* A start takes far fewer. This only ends a run that would go on for ever. */
-    for (long left = 3000000; left && live && (at = waitpid(-1, &s, __WALL)) > 0; left--) {
-        if (!WIFSTOPPED(s)) { live--; continue; }
-        /* Copies of the program that it makes itself count as well, but no other program that one of them becomes. */
+    /* A start takes far fewer. This only ends a run that would go on for ever. waitpid says when nothing is left to watch. */
+    for (; left && (at = waitpid(-1, &s, __WALL)) > 0; left--) {
+        if (!WIFSTOPPED(s)) continue;
+        /* Copies of the program that it makes itself count as well, but no other program that it or one of them becomes. */
         if (first && ptrace(PTRACE_SETOPTIONS, p, 0, PTRACE_O_EXITKILL | PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXEC)) return 1;
         first = 0;
         int event = s >> 16, sig = WSTOPSIG(s);
-        if (event == PTRACE_EVENT_EXEC && at != p) { ptrace(PTRACE_DETACH, at, 0, 0); live--; continue; }
-        if (event == PTRACE_EVENT_FORK) live++;
+        if (event == PTRACE_EVENT_EXEC) { ptrace(PTRACE_DETACH, at, 0, 0); continue; }
         struct user_regs_struct r;
-        if (ptrace(PTRACE_GETREGS, at, 0, &r)) continue;
-        unsigned long place = r.rip - FROM;
+        unsigned long place = ptrace(PTRACE_GETREGS, at, 0, &r) ? SPAN : r.rip - FROM;
         if (place < SPAN && !seen[place / 16]) { seen[place / 16] = 1; printf("%016llx\n", (unsigned long long)r.rip); }
         /* A copy starts with a SIGSTOP of its own, which isn't for it. */
         ptrace(PTRACE_SINGLESTEP, at, 0, sig == SIGTRAP || sig == SIGSTOP || event ? 0 : sig);
     }
+    if (!left) fprintf(stderr, "steps: %s takes too many steps, so only its start counts\n", a[1]);
     /* Without a first stop it was never watched: it couldn't start, or the system doesn't allow this. */
     return first;
 }

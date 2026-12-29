@@ -129,7 +129,7 @@ priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, redirects: Vec<Redirect
         // A signal goes to a process, so a subshell that waits for some has to be one.
         for x in argv[1..] { if signal_named(x) is .Some(n) && n > 0 && n < ON_ERR { p.asks.copies = true } }
     }
-    if (b == .Umask || b == .Ulimit || b == .Kill) && inside { p.asks.copies = true }
+    if (b == .Umask || b == .Ulimit || b == .Kill || b == .Folders || b == .Hash) && inside { p.asks.copies = true }
     if b == .Jobs || b == .JobControl { p.asks.spells = true }
     if b == .Set { for x in argv { if x == "xtrace" || (x.starts_with("-") && x.contains("x")) { p.asks.spells = true } } }
     if b == .Trap && argv.len() > 2 && argv[1] != "-" && words[1] is .Text { plain: true, .. } {
@@ -256,17 +256,21 @@ priv fn echo(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
 /// How many loops `break` and `continue` mean. A number below 1 ends all of them, and then the status is 1.
 priv fn levels(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u64 needs { World } fails { Stop } {
     sh.status = 0
-    if argv.len() < 2 { return 1 }
-    let .Some(n) = whole(argv[1]) else {
-        complain(mut sh, fds, "${argv[0]}: ${argv[1]}: a number is needed")
+    let word = behind_dashes(argv)
+    if word >= argv.len() { return 1 }
+    let .Some(n) = whole(argv[word]) else {
+        complain(mut sh, fds, "${argv[0]}: ${argv[word]}: a number is needed")
         fail Stop.Exit { code: 128 }
     }
     one_word(mut sh, argv, fds)?
     if n > 0 { return std.num.min(n.to_u64(), sh.loops) }
-    complain(mut sh, fds, "${argv[0]}: ${argv[1]}: no such number of loops")
+    complain(mut sh, fds, "${argv[0]}: ${argv[word]}: no such number of loops")
     sh.status = 1
     sh.loops
 }
+
+/// The place of the first argument, which is behind a `--` if there is one.
+priv fn behind_dashes(argv: Vec<str>) -> u64 { if argv.len() > 1 && argv[1] == "--" { 2 } else { 1 } }
 
 /// More than one argument ends the line of the script.
 priv fn one_word(mut sh: Shell, argv: Vec<str>, fds: Fds) needs { World } fails { Stop } {
@@ -277,8 +281,9 @@ priv fn one_word(mut sh: Shell, argv: Vec<str>, fds: Fds) needs { World } fails 
 
 /// The status behind `exit` and `return`.
 priv fn status_word(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
-    if argv.len() < 2 { return sh.status }
-    let .Some(n) = whole(argv[1]) else {
+    let word = behind_dashes(argv)
+    if word >= argv.len() { return sh.status }
+    let .Some(n) = whole(argv[word]) else {
         complain(mut sh, fds, "${argv[0]} takes a number")
         sh.fault = 1
         return 2
@@ -373,6 +378,10 @@ priv fn unset(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs {
     if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
     let functions = g.has("f")
     let variables = g.has("v")
+    if functions && variables {
+        complain(mut sh, fds, "unset: -f and -v don't go together")
+        return 1
+    }
     let status: u8 = 0
     for a in argv[g.from..] {
         let end = std.bytes.find_byte(a, 0, a.len(), '[')
@@ -743,7 +752,8 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         }
         .Shift => {
             one_word(mut sh, argv, fds)?
-            let n = if argv.len() < 2 { 1 } else { whole(argv[1]) ?? -1 }
+            let word = behind_dashes(argv)
+            let n = if word >= argv.len() { 1 } else { whole(argv[word]) ?? -1 }
             if n < 0 || n.to_u64() > sh.args.len() - 1 { status = 1 } else {
                 keep_args(mut sh)
                 // $0 stays in front.
@@ -848,7 +858,7 @@ priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: boo
         if g.has("p") && b is .None && !rest[0].contains("/") {
             let path = sh.vars[PATH].clone()
             preset(mut sh, PATH, "/usr/bin:/bin:/usr/sbin:/sbin")
-            let found = find_program(mut sh, rest[0])
+            let found = find_program(mut sh, rest[0], true)
             sh.vars[PATH] = path
             if found is .Some(full) { rest[0] = full }
         }
@@ -862,7 +872,7 @@ priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: boo
             continue
         }
         let function = if sh.names.index_of_str_opt(name) is .Some(slot) { sh.vars[slot].function > 0 } else { false }
-        let shown: Option<str> = if function || known(KEYWORDS, name) || is_builtin(name) { .Some(name.clone()) } else if name.contains("/") { if about(sh, "-x", name) { .Some(name.clone()) } else { .None } } else { find_program(mut sh, name) }
+        let shown: Option<str> = if function || known(KEYWORDS, name) || is_builtin(name) { .Some(name.clone()) } else if name.contains("/") { if about(sh, "-x", name) { .Some(name.clone()) } else { .None } } else { find_program(mut sh, name, false) }
         for (alias, text) in sh.aliases { if alias == name { shown = .Some("alias ${name}=${single_quoted(text)}") } }
         if shown is .Some(x) {
             let _ = emit(mut sh, fds.write, "${x}\n")
@@ -1006,7 +1016,23 @@ priv fn field(sh: Shell, d: [u8], plain: Vec<u64>, at: u64) -> (u64, u64) {
 @inline
 priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {
     if sh.stand_ins.is_empty() || std.bytes.is_ascii(d) { return share_cut(mut sh, code, d, plain, argv, from, fds)? }
-    share_cut(mut sh, code, with_stand_ins(sh, text_of(d)), plain, argv, from, fds)?
+    if plain.is_empty() { return share_cut(mut sh, code, with_stand_ins(sh, text_of(d)), plain, argv, from, fds)? }
+    // Those behind a \ stay, and the places of all of them move.
+    let out = std.bytes.Bytes.new()
+    let moved: Vec<u64> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let n: u64 = 1
+        if plain.contains(i) { moved.push(out.len()) } else { for (long, short) in sh.stand_ins {
+            if n == 1 && std.bytes.starts_with(d[i..d.len()], long) {
+                out.push_str(short)
+                n = long.len()
+            }
+        } }
+        if n == 1 { out.push_byte(d[i]) }
+        i += n
+    }
+    share_cut(mut sh, code, out, moved, argv, from, fds)?
 }
 
 priv fn share_cut(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {

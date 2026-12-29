@@ -179,6 +179,7 @@ priv fn joined(sh: Shell, parts: Vec<Part>, split: bool) -> Option<str> {
             if kind == .Text {
                 if split && !quoted {
                     let d: [u8] = sh.vars[slot].text
+                    if sh.stand_ins.len() > 0 && !std.bytes.is_ascii(d) { return .None }
                     for c in d { if is_in(FILES, c) || parts_words(sh, c) { return .None } }
                 }
                 out.push(sh.vars[slot].text)
@@ -210,7 +211,7 @@ priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
             }
             let .Param { of: .Slot { slot }, op, fixed, quoted, .. } = parts[0] else { return .None }
             if fixed.is_empty() || sh.vars[slot].kind != .Text || sh.vars[slot].text == "" { return .None }
-            if sh.glob.extended || sh.any_case || !sh.ampersand || (sh.bytewise && !std.bytes.is_ascii(sh.vars[slot].text)) { return .None }
+            if sh.glob.extended || (fixed[0].len() > 2 && has_groups(fixed[0])) || sh.any_case || !sh.ampersand || (sh.bytewise && !std.bytes.is_ascii(sh.vars[slot].text)) { return .None }
             let text = reshape(op, sh.vars[slot].text, fixed[0], fixed[1])
             if quoted || !split || (text != "" && !divides(sh, text)) { .Some(text) } else { .None }
         }
@@ -536,8 +537,10 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
                 pattern = single_bytes(pattern)
                 for i in 0..list.len() { list[i] = single_bytes(list[i]) }
             }
-            let odd = (sh.glob.extended && has_groups(pattern)) || (sh.any_case && new_kind(op))
-            for i in 0..list.len() { list[i] = if list[i] == "" && new_kind(op) { filled(sh, op, pattern, new, set) } else if odd { group_reshape(op, list[i], pattern, new, sh.any_case) } else { reshape(op, list[i], pattern, new) } }
+            // For ^ and , bash always knows groups.
+            let groups = (sh.glob.extended || op == .Up || op == .UpAll || op == .Down || op == .DownAll) && has_groups(pattern)
+            let odd = groups || (sh.any_case && new_kind(op))
+            for i in 0..list.len() { list[i] = if list[i] == "" && new_kind(op) { filled(sh, op, pattern, new, set) } else if odd { group_reshape(op, list[i], pattern, new, groups, sh.any_case) } else { reshape(op, list[i], pattern, new) } }
             if sh.torn { for i in 0..list.len() { list[i] = together(std.mem.take(mut list[i])) } }
         }
     }

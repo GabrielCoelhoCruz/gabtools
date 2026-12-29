@@ -85,6 +85,13 @@ priv fn sign(mut r: Reader) -> u8 {
 
 priv fn after(r: Reader, ahead: u64) -> u8 { if r.at + ahead < r.d.len() { r.d[r.at + ahead] } else { 0 } }
 
+/// Whether a name starts behind the two signs here, with blanks in between or not.
+priv fn names_next(r: Reader) -> bool {
+    let k: u64 = 2
+    while after(r, k) == ' ' || after(r, k) == '\t' || after(r, k) == '\n' { k += 1 }
+    is_name(after(r, k), true)
+}
+
 priv fn comma(mut r: Reader, mut names: Map<str, u64>) -> u64 fails { BadMath } {
     let x = assign(mut r, mut names)?
     while sign(mut r) == ',' {
@@ -156,8 +163,8 @@ priv fn operator(mut r: Reader) -> (Do, u64, u64) {
         '!' => if next == '=' { (.NotEqual, 6, 2) } else { (.NotEqual, 0, 0) }
         '<' => if next == '<' { if sets { (.Left, 0, 0) } else { (.Left, 8, 2) } } else if next == '=' { (.LessEqual, 7, 2) } else { (.Less, 7, 1) }
         '>' => if next == '>' { if sets { (.Right, 0, 0) } else { (.Right, 8, 2) } } else if next == '=' { (.GreaterEqual, 7, 2) } else { (.Greater, 7, 1) }
-        '+' => if next == '=' || (next == '+' && is_name(after(r, 2), true)) { (.Add, 0, 0) } else { (.Add, 9, 1) }
-        '-' => if next == '=' || (next == '-' && is_name(after(r, 2), true)) { (.Take, 0, 0) } else { (.Take, 9, 1) }
+        '+' => if next == '=' || (next == '+' && names_next(r)) { (.Add, 0, 0) } else { (.Add, 9, 1) }
+        '-' => if next == '=' || (next == '-' && names_next(r)) { (.Take, 0, 0) } else { (.Take, 9, 1) }
         '*' => if next == '*' { (.Power, 11, 2) } else if next == '=' { (.Times, 0, 0) } else { (.Times, 10, 1) }
         '/' => if next == '=' { (.Divide, 0, 0) } else { (.Divide, 10, 1) }
         '%' => if next == '=' { (.Rest, 0, 0) } else { (.Rest, 10, 1) }
@@ -183,7 +190,7 @@ priv fn unary(mut r: Reader, mut names: Map<str, u64>) -> u64 fails { BadMath } 
     let twice = after(r, 1) == c
     r.depth += 1
     if r.depth > LONGEST { fail BadMath { why: "a sum is too deep" } }
-    let x: u64 = if (c == '+' || c == '-') && twice && is_name(after(r, 2), true) {
+    let x: u64 = if (c == '+' || c == '-') && twice && names_next(r) {
         r.at += 2
         let of = primary(mut r, mut names)?
         let sign = sign(mut r)
@@ -372,7 +379,7 @@ priv fn work_text(mut sh: Shell, code: Code, text: str, fds: Fds) -> i64 needs {
     if plain_number(text) is .Some(n) { return n }
     if sh.deep > 50 { wrong(mut sh, fds, "`${text}`: a variable's value leads back to itself")? }
     let g = Gathered { text: std.bytes.Bytes.new(), atoms: [] }
-    for c in std.bytes.of_str(text) { if c != '"' { g.text.push_byte(c) } }
+    g.text.push_str(text)
     if text.contains("$$") || text.contains("`") || text.contains("\u{1}") { wrong(mut sh, fds, "`${text}` is no sum")? }
     let made = try compile_front(g, mut sh.names)
     fit(mut sh)

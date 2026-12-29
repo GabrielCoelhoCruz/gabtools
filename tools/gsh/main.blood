@@ -59,7 +59,7 @@ priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, World } {
     sh.vars[PATH].marks |= WATCHED
     preset(mut sh, OPTIND, "1")
     // The way here through links stays, if it leads here.
-    if read_slot(sh, PWD) is .Some(way) && way.starts_with("/") && way != sh.folder && !way.contains("/.") && same_file(way, sh.folder) { sh.folder = way }
+    if read_slot(sh, PWD) is .Some(way) && way.starts_with("/") && way != sh.folder && same_file(way, sh.folder) { sh.folder = way }
     preset(mut sh, PWD, sh.folder)
     sh.vars[PWD].exported = true
     let level = slot_now(mut sh, "SHLVL")

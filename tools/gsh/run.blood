@@ -899,7 +899,7 @@ priv fn assign_set(mut sh: Shell, code: Code, set: Set, fds: Fds) needs { World 
             return put_number(mut sh, set.slot, n, fds)?
         }
         // In s="$s..." the text grows where it is. What is added is read first, for it may have $s in it as well.
-        if word is .Parts { parts } && sh.vars[set.slot].kind == .Text && grows(parts, set.slot) {
+        if word is .Parts { parts } && sh.vars[set.slot].kind == .Text && sh.vars[set.slot].marks == 0 && grows(parts, set.slot) {
             let more = ""
             for i in 1..parts.len() { match parts[i] {
                 .Text { text, .. } => more.push(text)
@@ -1457,6 +1457,13 @@ priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, mark: u64, fds: 
     }
 }
 
+/// Whether a builtin in front of a | may have to wait for what stands behind it: it opens a file, which could be a named pipe,
+/// or runs other commands first.
+priv fn waits(c: Command) -> bool {
+    let .Simple { sets, words, .. } = c.body else { return true }
+    c.redirects.any({ r => !(r.way == .Same || (r.to is .Text { text, .. } && text == "/dev/null")) }) || words.any({ w => runs_more(w) }) || sets.any({ s => s.value is .One { word } && runs_more(word) })
+}
+
 /// How a stage in front of a | runs.
 enum Stage { Program, Telling, Copy }
 
@@ -1466,7 +1473,7 @@ priv fn stage_of(sh: Shell, c: Command) -> Stage {
     if sh.vars[slot].function > 0 { return .Copy }
     match builtin {
         .None => .Program
-        .Some(b) => if b == .Echo || b == .Printf || b == .Pwd || b == .True || b == .Colon || b == .False || b == .Test || b == .Bracket || b == .Jobs { .Telling } else { .Copy }
+        .Some(b) => if b == .Echo || b == .Printf || b == .Pwd || b == .True || b == .Colon || b == .False || b == .Test || b == .Bracket || b == .Jobs { if waits(c) { .Copy } else { .Telling } } else { .Copy }
     }
 }
 

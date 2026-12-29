@@ -174,7 +174,8 @@ pub fn expand_files(pattern: str, g: Globs) -> Vec<str> needs { std.sys.Fs } {
         for base in found {
             if plain is .Some(name) {
                 let path = "${base}${name}"
-                if (try std.sys.Fs.read_link(path)) is .Ok(_) || (std.sys.Fs.exists(path) ?? false) { next.push(if last { path } else { "${path}/" }) }
+                // With a / behind it only a folder counts.
+                if !last { if about_folder(path) { next.push("${path}/") } } else if (try std.sys.Fs.read_link(path)) is .Ok(_) || (std.sys.Fs.exists(path) ?? false) { next.push(path) }
                 continue
             }
             let entries = std.sys.Fs.list(if base == "" { "." } else { base }) ?? []
@@ -459,13 +460,13 @@ priv fn replace_in(op: Op, text: [u8], pattern: [u8], new: [u8]) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-priv fn change_case(op: Op, text: str, pattern: str) -> str {
+priv fn change_case(op: Op, text: str, pattern: str, groups: bool) -> str {
     let out = ""
     let first = true
     for c in text.chars() {
         let one = ""
         one.push_scalar(c)
-        if (first || op == .UpAll || op == .DownAll) && (pattern == "" || matches(pattern, one)) {
+        if (first || op == .UpAll || op == .DownAll) && (pattern == "" || (if groups { matches_as(pattern, one, true, false) } else { matches(pattern, one) })) {
             let new = if op == .Up || op == .UpAll { std.text.upper(one) } else { std.text.lower(one) }
             // A letter that becomes two stays as it is.
             out.push(if new.char_count() == 1 { new } else { one })
@@ -479,10 +480,10 @@ priv fn change_case(op: Op, text: str, pattern: str) -> str {
 pub fn reshape(op: Op, text: str, pattern: str, new: str) -> str {
     let d: [u8] = text
     match op {
-        .Up => change_case(op, text, pattern)
-        .UpAll => change_case(op, text, pattern)
-        .Down => change_case(op, text, pattern)
-        .DownAll => change_case(op, text, pattern)
+        .Up => change_case(op, text, pattern, false)
+        .UpAll => change_case(op, text, pattern, false)
+        .Down => change_case(op, text, pattern, false)
+        .DownAll => change_case(op, text, pattern, false)
         .Head => if pattern == "" { text.clone() } else { text[head_end(d, pattern, false) ?? 0..text.len()].clone() }
         .HeadLong => if pattern == "" { text.clone() } else { text[head_end(d, pattern, true) ?? 0..text.len()].clone() }
         .Tail => if pattern == "" { text.clone() } else { text[0..tail_start(d, pattern, false) ?? text.len()].clone() }
@@ -674,11 +675,11 @@ priv fn either_case(pattern: [u8]) -> str {
     out
 }
 
-/// What `reshape` does, for patterns with groups.
+/// What `reshape` does, for patterns with groups or without regard to capitals.
 @inline(never)
-priv fn group_reshape(op: Op, text: str, pattern: str, new: str, fold: bool) -> str {
+priv fn group_reshape(op: Op, text: str, pattern: str, new: str, groups: bool, fold: bool) -> str {
     let n = text.len()
-    if op == .Up || op == .UpAll || op == .Down || op == .DownAll { return change_case(op, text, pattern) }
+    if op == .Up || op == .UpAll || op == .Down || op == .DownAll { return change_case(op, text, pattern, groups) }
     let out = std.bytes.Bytes.new()
     let head = op == .Head || op == .HeadLong || op == .ChangeHead
     let tail = op == .Tail || op == .TailLong || op == .ChangeTail
@@ -689,7 +690,7 @@ priv fn group_reshape(op: Op, text: str, pattern: str, new: str, fold: bool) -> 
             let at = if head { size } else { n - size }
             if !starts_char(text, at) { continue }
             let piece = if head { text[0..at].clone() } else { text[at..].clone() }
-            if !matches_as(pattern, piece, true, fold) || (op == .ChangeTail && piece == "" && pattern.starts_with("@(")) { continue }
+            if !matches_as(pattern, piece, groups, fold) || (groups && op == .ChangeTail && piece == "" && pattern.starts_with("@(")) { continue }
             let rest = if head { text[at..].clone() } else { text[0..at].clone() }
             if op != .ChangeHead && op != .ChangeTail { return rest }
             if tail { out.push_str(rest) }
@@ -704,7 +705,7 @@ priv fn group_reshape(op: Op, text: str, pattern: str, new: str, fold: bool) -> 
         let end = n
         let hit = false
         while end > at {
-            if starts_char(text, end) && matches_as(pattern, text[at..end].clone(), true, fold) {
+            if starts_char(text, end) && matches_as(pattern, text[at..end].clone(), groups, fold) {
                 hit = true
                 break
             }
@@ -712,7 +713,7 @@ priv fn group_reshape(op: Op, text: str, pattern: str, new: str, fold: bool) -> 
         }
         if !hit {
             // Nothing can be a match as well.
-            let empty = matches_as(pattern, "", true, fold)
+            let empty = matches_as(pattern, "", groups, fold)
             if empty { put_new(mut out, new, "") }
             if empty && op == .Change { break }
             end = std.num.min(at + char_len(text.byte(at)), n)
@@ -734,10 +735,15 @@ priv fn group_reshape(op: Op, text: str, pattern: str, new: str, fold: bool) -> 
 priv fn step_over(d: [u8], i: u64) -> u64 {
     let c = d[i]
     if c == '\\' { return std.num.min(i + 2, d.len()) }
+    if c == '$' && i + 1 < d.len() && d[i + 1] == '\'' {
+        let k = i + 2
+        while k < d.len() && d[k] != '\'' { k += if d[k] == '\\' { 2 } else { 1 } }
+        return std.num.min(k + 1, d.len())
+    }
     if c == '\'' || c == '"' || c == '`' {
         let k = i + 1
         // A ' means nothing between ", and neither does a " between `.
-        while k < d.len() && d[k] != c { k = if c != '\'' && (d[k] == '\\' || (c == '"' && (d[k] == '$' || d[k] == '`'))) { step_over(d, k) } else { k + 1 } }
+        while k < d.len() && d[k] != c { k = if c != '\'' && (d[k] == '\\' || (c == '"' && ((d[k] == '$' && k + 1 < d.len() && d[k + 1] != '\'') || d[k] == '`'))) { step_over(d, k) } else { k + 1 } }
         return std.num.min(k + 1, d.len())
     }
     if i + 1 < d.len() && ((c == '$' && d[i + 1] == '{') || ((c == '$' || c == '<' || c == '>') && d[i + 1] == '(')) {
