@@ -266,7 +266,6 @@ priv fn groups_in(d: [u8]) -> u64 {
 
 /// The place of a pattern among those the shell keeps, which are the last few.
 priv fn compiled(mut sh: Shell, pattern: str, fds: Fds) -> u64 needs { World } fails { Stop } {
-    for i in 0..sh.compiled.len() { if sh.compiled[i].pattern == pattern && sh.compiled[i].fold == sh.any_case { return i } }
     let c = Compiled { pattern: pattern.clone(), fold: sh.any_case, re: [0; 32], groups: groups_in(pattern) }
     // 1 is for the newer kind of patterns, 2 for no regard to capitals.
     if Os.regcomp(mut c.re, "${pattern}\u{0}", if sh.any_case { 3 } else { 1 }) != 0 {
@@ -278,6 +277,12 @@ priv fn compiled(mut sh: Shell, pattern: str, fds: Fds) -> u64 needs { World } f
     if sh.compiled.len() == MOST_COMPILED { if (try sh.compiled.remove(0)) is .Ok(old) { Os.regfree(mut old.re) } }
     sh.compiled.push(c)
     sh.compiled.len() - 1
+}
+
+/// Where a pattern is that was used already.
+priv fn compiled_before(sh: Shell, pattern: str) -> Option<u64> {
+    for i in 0..sh.compiled.len() { if sh.compiled[i].pattern == pattern && sh.compiled[i].fold == sh.any_case { return .Some(i) } }
+    .None
 }
 
 /// Whether a pattern has something in it that each C library sees in its own way, or not at all: \b and the like, \1, [[.a.]],
@@ -329,9 +334,10 @@ priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { 
         if !sh.vars[REMATCH].fixed { put_list(mut sh, REMATCH, [""], fds)? }
         return true
     }
-    if (beyond_c(pattern) || (sh.bytewise && !std.bytes.is_ascii(text)) || has_foreign(text)) && own_regex(mut sh, text, pattern, fds)? is .Some(hit) { return hit }
+    let known = compiled_before(sh, pattern)
+    if ((known is .None && beyond_c(pattern)) || (sh.bytewise && !std.bytes.is_ascii(text)) || has_foreign(text)) && own_regex(mut sh, text, pattern, fds)? is .Some(hit) { return hit }
     if sh.wide == 0 { ready_regex(mut sh) }
-    let c = compiled(mut sh, pattern, fds)?
+    let c = known ?? compiled(mut sh, pattern, fds)?
     let at: [i32; 128] = [-1; 128]
     let hit = Os.regexec(sh.compiled[c].re, "${text}\u{0}", 32, mut at, 0) == 0
     let found: Vec<str> = []

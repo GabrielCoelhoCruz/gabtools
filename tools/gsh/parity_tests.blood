@@ -1,5 +1,12 @@
 namespace gsh
 
+test "every name that changes by itself is told by its length" {
+    for name in LIVE { assert is_live(name) }
+    for name in HEEDED { assert is_live(name) }
+    for name in ["UID", "EUID", "GROUPS", "BASH_VERSINFO", "DIRSTACK", "TERM", "SHELL", "OPTERR"] { assert is_live(name) }
+    for name in ["PATH", "HOME", "X", "ABC", "OPTIND", "BASH_REMATCH", ""] { assert !is_live(name) }
+}
+
 test "what a script asks for is seen while it is read, wherever it is" {
     for x in ["declare -t x", "echo a > /dev/tcp/h/1", "f() { cat < /dev/udp/$$h/1; }", "echo a 70000> f", "set -k", "set -t", "shopt -s extdebug", "trap a RTMIN", "x=$$(history)", "command -- complete a"] {
         assert why(x).contains("supported") || why(x).contains("set -")

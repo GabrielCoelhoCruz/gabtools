@@ -181,15 +181,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         let _ = try std.sys.Stdio.write_out(HELP)
         return 0
     }
+    let own = own_name()
     let s = start_words(words)
     // What the shell that started this one had turned on, if it exported that.
     let given = std.mem.replace(mut s.set, ["set"])
-    for name in (std.sys.Env.var("SHELLOPTS") ?? "").split(":") { if long_letter(name) is .Some(c) && c > 1 {
+    if std.sys.Env.var("SHELLOPTS") is .Some(names) { for name in names.split(":") { if long_letter(name) is .Some(c) && c > 1 {
         s.set.push("-o")
         s.set.push(name.clone())
-    } }
+    } } }
     for x in given[1..] { s.set.push(x.clone()) }
-    for name in (std.sys.Env.var("BASHOPTS") ?? "").split(":") { if shopt_place(name) is .Some(_) { s.shopts.push((true, name.clone())) } }
+    if std.sys.Env.var("BASHOPTS") is .Some(names) { for name in names.split(":") { if shopt_place(name) is .Some(_) { s.shopts.push((true, name.clone())) } } }
     let rest: Vec<str> = words[s.from..].to_vec()
     let sets = set_words(s.set)
     let wrong: Option<str> = if s.wrong is .Some(w) { .Some("${w}: no such option, see gsh --help") } else if sets.wrong is .Some(w) { .Some(w) } else if sets.unknown is .Some(w) { .Some(w) } else if s.command && rest.is_empty() { .Some("-c needs a text to run") } else { .None }
@@ -206,7 +207,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
         let args: Vec<str> = ["gsh"]
         if s.command {
             script = std.bytes.of_str(rest[0])
-            args = if rest.len() > 1 { rest[1..].to_vec() } else { [own_name()] }
+            args = if rest.len() > 1 { rest[1..].to_vec() } else { [own.clone()] }
         } else {
             let text = std.bytes.Bytes.new()
             let done: Option<bool> = try {
@@ -248,7 +249,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             return 2
         }
         // Under the name sh it is a POSIX shell.
-        let own = own_name()
         if own == "sh" || own.ends_with("/sh") || own == "-sh" { turn(mut sh, 'o', true) }
         sh.inline = s.command
         if s.command { aim_whole(mut sh, TERMINAL) }

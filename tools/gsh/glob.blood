@@ -51,11 +51,9 @@ priv fn one_matches(pattern: [u8], p: u64, name: [u8], n: u64) -> Option<(u64, u
             // A [: without an end is only a :
             if pattern[i] == '[' && i + 1 < pattern.len() && pattern[i + 1] == ':' && class_end(pattern, i) is .None { i += 1 }
             if pattern[i] == '[' && class_end(pattern, i) is .Some(end) {
-                let inner = pattern[i + 2..end]
                 // bash finds nothing with ! and one with =.
                 if not && pattern[i + 1] == '=' { never = true }
-                // [:alpha:], or one letter in [=a=] or [.a.]
-                if if pattern[i + 1] == ':' { if name[n] < 128 { in_class(inner, name[n]) } else { in_class_beyond(std.text.from_utf8_lossy(inner), std.text.from_utf8_lossy(name[n..n + width])) } } else { inner.len() > 0 && inner.len() == char_len(inner[0]) && char_at(inner, 0) == char_at(name, n) } { hit = true }
+                if in_named(pattern[i + 1..end], name[n..n + width]) { hit = true }
                 i = end + 2
                 continue
             }
@@ -75,6 +73,14 @@ priv fn one_matches(pattern: [u8], p: u64, name: [u8], n: u64) -> Option<(u64, u
     }
     let at = if pattern[p] == '\\' && p + 1 < pattern.len() { p + 1 } else { p }
     if pattern[at] == name[n] { .Some((at + 1, n + 1)) } else { .None }
+}
+
+/// Whether a character is what a [ ] has as :alpha: or as one letter in = = or . ., here without the end.
+@inline(never)
+priv fn in_named(named: [u8], c: [u8]) -> bool {
+    let inner = named[1..named.len()]
+    if named[0] != ':' { return inner.len() > 0 && inner.len() == char_len(inner[0]) && char_at(inner, 0) == char_at(c, 0) }
+    if c[0] < 128 { in_class(inner, c[0]) } else { in_class_beyond(std.text.from_utf8_lossy(inner), std.text.from_utf8_lossy(c)) }
 }
 
 /// Where the `:]` for a `[:` at a place is, or the same with = and ., or nothing.
@@ -619,6 +625,7 @@ priv fn matches_as(pattern: str, name: str, groups: bool, fold: bool) -> bool {
 }
 
 /// A pattern in which each letter stands for the small and the capital one.
+@inline(never)
 priv fn either_case(pattern: [u8]) -> str {
     let out = ""
     let i: u64 = 0

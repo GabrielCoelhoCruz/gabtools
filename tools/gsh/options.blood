@@ -281,7 +281,19 @@ priv fn option_on(sh: Shell, name: str) -> bool { if long_letter(name) is .Some(
 const HEEDED: [str; 4] = ["GLOBIGNORE", "LC_ALL", "LC_CTYPE", "LANG"]
 
 /// Whether the shell knows something about a name without being told.
-priv fn is_live(name: str) -> bool { known(LIVE, name) || name == "UID" || name == "EUID" || name == "GROUPS" || known(HEEDED, name) || name == "BASH_VERSINFO" || name == "DIRSTACK" || name == "TERM" || name == "SHELL" || name == "OPTERR" }
+priv fn is_live(name: str) -> bool {
+    // A start asks this for every name in capitals that it got, so few are compared.
+    match name.len() {
+        1 => name == "_"
+        3 => name == "UID"
+        4 => name == "TERM" || name == "LANG" || name == "EUID" || name == "PPID" || name == "BASH"
+        5 => name == "SHELL"
+        6 => name == "RANDOM" || name == "LINENO" || name == "OSTYPE" || name == "GROUPS" || name == "LC_ALL" || name == "OPTERR"
+        7 => name == "SECONDS" || name == "SRANDOM" || name == "BASHPID"
+        8 => name == "BASHOPTS" || name == "HOSTNAME" || name == "HOSTTYPE" || name == "MACHTYPE" || name == "LC_CTYPE" || name == "DIRSTACK"
+        _ => name.len() > 8 && (known(LIVE, name) || name == "GLOBIGNORE" || name == "BASH_VERSINFO")
+    }
+}
 
 // Variables that change by themselves. Their kind is .Live, and `n` says which one it is.
 

@@ -115,7 +115,7 @@ priv fn add_cut(mut sh: Shell, mut f: Fields, text: str) needs { std.sys.Fs } {
 @inline
 priv fn parts_words(sh: Shell, c: u8) -> bool {
     if sh.usual { return c == ' ' || c == '\t' || c == '\n' }
-    let d: [u8] = if sh.stand_ins.is_empty() { sh.ifs } else { sh.cuts }
+    let d: [u8] = sh.cuts
     for x in d { if x == c { return true } }
     false
 }
@@ -203,6 +203,11 @@ priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
         }
         .Parts { parts } => {
             if parts.len() != 1 { return joined(sh, parts, split) }
+            // $1 and the like.
+            if parts[0] is .Param { of: .Place { n }, op: .Plain, quoted, .. } {
+                if n < sh.args.len() && (quoted || !split || (sh.args[n] != "" && !divides(sh, sh.args[n]))) { return .Some(sh.args[n].clone()) }
+                return .None
+            }
             let .Param { of: .Slot { slot }, op, fixed, quoted, .. } = parts[0] else { return .None }
             if fixed.is_empty() || sh.vars[slot].kind != .Text || sh.vars[slot].text == "" { return .None }
             if sh.glob.extended || sh.any_case || !sh.ampersand || (sh.bytewise && !std.bytes.is_ascii(sh.vars[slot].text)) { return .None }
@@ -215,6 +220,10 @@ priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
 priv fn expand(mut sh: Shell, code: Code, words: [Word], fds: Fds) -> Vec<str> needs { World } fails { Stop } {
     let done: Vec<str> = Vec.with_capacity(words.len())
     for w in words {
+        if w is .Text { text, plain: true, .. } {
+            done.push(text.clone())
+            continue
+        }
         if plainly(sh, w, true) is .Some(x) {
             done.push(x)
             continue
@@ -244,17 +253,20 @@ priv fn expand(mut sh: Shell, code: Code, words: [Word], fds: Fds) -> Vec<str> n
 
 /// One word that is never cut, as behind `=` and `>`.
 @inline
-priv fn expand_one(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
+priv fn expand_one(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } { expand_uncut(mut sh, code, w, false, fds)? }
+
+@inline
+priv fn expand_uncut(mut sh: Shell, code: Code, w: Word, asked: bool, fds: Fds) -> str needs { World } fails { Stop } {
     if plainly(sh, w, false) is .Some(x) {
         if sh.whole_word && !(w is .Text { .. }) && !sh.apiece { sh.whole_word = false }
         return x
     }
-    expand_long(mut sh, code, w, false, fds)?
+    expand_long(mut sh, code, w, asked, fds)?
 }
 
 /// The same for what is only looked at: `[[ ]]`, `case` and here-documents. There a blank stands between several words.
 @inline
-priv fn expand_asked(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } { if w is .Parts { .. } { expand_long(mut sh, code, w, true, fds)? } else { expand_one(mut sh, code, w, fds)? } }
+priv fn expand_asked(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } { expand_uncut(mut sh, code, w, w is .Parts { .. }, fds)? }
 
 @inline(never)
 priv fn expand_long(mut sh: Shell, code: Code, w: Word, asked: bool, fds: Fds) -> str needs { World } fails { Stop } {
@@ -277,16 +289,20 @@ priv fn expand_pattern(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str need
 
 /// Whether a text fits a word as a pattern. Without quotes and variables, the word's own text is that pattern.
 priv fn fits(mut sh: Shell, code: Code, w: Word, text: str, groups: bool, fds: Fds) -> bool needs { World } fails { Stop } {
-    if sh.bytewise && !std.bytes.is_ascii(text) {
-        let pattern = single_bytes(expand_pattern(mut sh, code, w, fds)?)
-        return matches_as(pattern, single_bytes(text), groups, sh.any_case)
-    }
+    if sh.bytewise && !std.bytes.is_ascii(text) { return fits_bytes(mut sh, code, w, text, groups, fds)? }
     if w is .Text { text: own, quoted, plain } {
         if plain { return own == text || (sh.any_case && std.text.lower(own) == std.text.lower(text)) }
         if !quoted { return if groups || sh.any_case { matches_as(own, text, groups, sh.any_case) } else { matches(own, text) } }
     }
     let pattern = expand_pattern(mut sh, code, w, fds)?
     if groups || sh.any_case { matches_as(pattern, text, groups, sh.any_case) } else { matches(pattern, text) }
+}
+
+/// The same in a language without longer characters.
+@inline(never)
+priv fn fits_bytes(mut sh: Shell, code: Code, w: Word, text: str, groups: bool, fds: Fds) -> bool needs { World } fails { Stop } {
+    let pattern = single_bytes(expand_pattern(mut sh, code, w, fds)?)
+    matches_as(pattern, single_bytes(text), groups, sh.any_case)
 }
 
 /// A word behind =~, or if `new` one that takes a pattern's place, in which what was quoted stands for itself.

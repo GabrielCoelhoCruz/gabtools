@@ -199,9 +199,10 @@ pub struct Shell {
     /// The numbers of the expansions in the sums that are being worked out.
     atoms: Vec<i64>
     ifs: str
-    /// If IFS has characters of several bytes: those, each with a byte that stands for it, and IFS with these bytes.
+    /// If IFS has characters of several bytes: those, each with a byte that stands for it.
     stand_ins: Vec<(str, str)> = []
-    cuts: str = ""
+    /// The bytes that cut words: IFS, with those that stand for something.
+    cuts: str = " \t\n"
     usual: bool
     jobs: Vec<Job>
     last: i32
@@ -537,8 +538,11 @@ priv fn raw_of(d: [u8]) -> std.bytes.Bytes {
 }
 
 /// A text in which every byte is a character, as with LC_ALL=C.
+@inline
+priv fn single_bytes(text: str) -> str { if std.bytes.is_ascii(text) { text.clone() } else { cut_up(text) } }
+
 @inline(never)
-priv fn single_bytes(text: str) -> str {
+priv fn cut_up(text: str) -> str {
     let out = std.bytes.Bytes.new()
     for c in raw_of(text).view_of() { if c < 128 { out.push_byte(c) } else { let _ = out.push_scalar(0x10ff00 + c.to_u32()) } }
     std.text.from_utf8_lossy(out)
@@ -691,6 +695,7 @@ priv fn changed(mut sh: Shell, slot: u64) {
         sh.ifs = read_slot(sh, IFS) ?? " \t\n"
         sh.usual = sh.ifs == " \t\n"
         if sh.stand_ins.len() > 0 { sh.stand_ins = [] }
+        sh.cuts = sh.ifs.clone()
         if !std.bytes.is_ascii(sh.ifs) {
             // Words are cut at single bytes, so each longer character gets one that no text has.
             sh.cuts = ""
@@ -748,11 +753,17 @@ priv fn open_var(mut sh: Shell, slot: u64, fds: Fds) needs { World } fails { Sto
     touch(mut sh, slot)
 }
 
+/// A text as a variable with marks takes it, with its characters whole.
+@inline(never)
+priv fn settled(mut sh: Shell, slot: u64, text: str, fds: Fds) -> str needs { World } fails { Stop } {
+    let new = if sh.vars[slot].marks != 0 { shaped(mut sh, slot, text, fds)? } else { text.clone() }
+    if sh.torn { together(move new) } else { move new }
+}
+
 priv fn put_text(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { World } fails { Stop } {
     let kind = sh.vars[slot].kind
     if kind != .Text && kind != .Unset && kind != .Number { return put_other(mut sh, slot, text, fds)? }
-    if sh.vars[slot].marks != 0 { text = shaped(mut sh, slot, text, fds)? }
-    if sh.torn { text = together(move text) }
+    if sh.vars[slot].marks != 0 || sh.torn { text = settled(mut sh, slot, text, fds)? }
     open_var(mut sh, slot, fds)?
     sh.vars[slot].text = move text
     sh.vars[slot].kind = .Text

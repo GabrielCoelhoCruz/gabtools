@@ -987,20 +987,23 @@ priv fn parts_at(sh: Shell, d: [u8], plain: Vec<u64>, i: u64) -> bool { parts_wo
 /// The first byte from `at` on that isn't a blank of IFS.
 priv fn skip_space(sh: Shell, d: [u8], plain: Vec<u64>, at: u64) -> u64 {
     let i = at
-    while i < d.len() && is_blank(d[i..i + 1]) && parts_at(sh, d, plain, i) { i += 1 }
+    while i < d.len() && d[i] <= ' ' && is_blank(d[i..i + 1]) && parts_at(sh, d, plain, i) { i += 1 }
     i
 }
 
 /// Where the field at `at` ends and the next one starts: behind blanks with at most one other sign among them.
 priv fn field(sh: Shell, d: [u8], plain: Vec<u64>, at: u64) -> (u64, u64) {
     let end = at
-    while end < d.len() && !parts_at(sh, d, plain, end) { end += 1 }
+    // Most often only a blank ends it.
+    if sh.usual && plain.is_empty() { while end < d.len() && (d[end] > ' ' || (d[end] != ' ' && d[end] != '\t' && d[end] != '\n')) { end += 1 } } else { while end < d.len() && !parts_at(sh, d, plain, end) { end += 1 } }
+    if end == d.len() { return (end, end) }
     let next = skip_space(sh, d, plain, end)
-    if next < d.len() && !is_blank(d[next..next + 1]) && parts_at(sh, d, plain, next) { next = skip_space(sh, d, plain, next + 1) }
+    if !sh.usual && next < d.len() && !is_blank(d[next..next + 1]) && parts_at(sh, d, plain, next) { next = skip_space(sh, d, plain, next + 1) }
     (end, next)
 }
 
 /// Gives each name a field and the last one the rest.
+@inline
 priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {
     if sh.stand_ins.is_empty() || std.bytes.is_ascii(d) { return share_cut(mut sh, code, d, plain, argv, from, fds)? }
     share_cut(mut sh, code, with_stand_ins(sh, text_of(d)), plain, argv, from, fds)?
@@ -1008,6 +1011,7 @@ priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec
 
 priv fn share_cut(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {
     let at = skip_space(sh, d, plain, 0)
+    let whole = sh.stand_ins.is_empty()
     for k in from..argv.len() {
         let (end, next) = field(sh, d, plain, at)
         if k + 1 == argv.len() && next < d.len() {
@@ -1019,9 +1023,11 @@ priv fn share_cut(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec
             complain(mut sh, fds, "read: `${argv[k]}` is no name")
             return false
         }
-        if argv[k].byte(argv[k].len() - 1) == ']' { let _ = put_named(mut sh, code, argv[k], without_stand_ins(sh, text_of(d[at..end])), fds)? } else {
+        let text = text_of(d[at..end])
+        if !whole { text = without_stand_ins(sh, text) }
+        if argv[k].byte(argv[k].len() - 1) == ']' { let _ = put_named(mut sh, code, argv[k], text, fds)? } else {
             let slot = slot_now(mut sh, argv[k])
-            put_text(mut sh, slot, without_stand_ins(sh, text_of(d[at..end])), fds)?
+            put_text(mut sh, slot, move text, fds)?
         }
         at = next
     }

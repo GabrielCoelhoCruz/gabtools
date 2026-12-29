@@ -14,12 +14,10 @@ pub fn run_list(mut sh: Shell, code: Code, list: [Item], fds: Fds, tested: bool)
             run_behind(mut sh, code, list[i].stages, fds, tested)?
             continue
         }
-        // Whether something looks at the status, so that -e leaves it alone.
-        let looked_at = tested || list[i].not || (i + 1 < list.len() && list[i + 1].link != .Always)
-        if sh.stern { sh.heeded = looked_at }
+        if sh.stern { sh.heeded = looks_at(list, i, tested) }
         if list[i].not { sh.inverted = !tested && !(i + 1 < list.len() && list[i + 1].link != .Always) }
         let easy: u8 = if list[i].stages.len() == 1 && !sh.odd { list[i].stages[0].easy } else { 0 }
-        if easy > 1 { only_values(mut sh, code, list[i].stages[0], fds)? } else if easy == 1 && at_once(mut sh, list[i].stages[0]) {} else if list[i].stages.len() == 1 { run_command(mut sh, code, list[i].stages[0], fds, looked_at, false)? } else { run_pipe(mut sh, code, list[i].stages, fds, looked_at)? }
+        if easy > 1 { only_values(mut sh, code, list[i].stages[0], fds)? } else if easy == 1 && at_once(mut sh, list[i].stages[0]) {} else if list[i].stages.len() == 1 { run_command(mut sh, code, list[i].stages[0], fds, looks_at(list, i, tested), false)? } else { run_pipe(mut sh, code, list[i].stages, fds, looks_at(list, i, tested))? }
         if sh.subs.len() > subs { end_subs(mut sh, subs) }
         if (sh.pipes || sh.multi) && list[i].stages.len() == 1 && ends_shell(list[i].stages[0].body) { note_status(mut sh, fds)? }
         if list[i].not {
@@ -32,15 +30,19 @@ pub fn run_list(mut sh: Shell, code: Code, list: [Item], fds: Fds, tested: bool)
             sh.status = if sh.status == 0 { 1 } else { 0 }
         }
         // Inside of { }, loops and the like -e has looked already.
-        if sh.stern && sh.status != 0 && !looked_at && (list[i].stages.len() > 1 || ends_shell(list[i].stages[0].body)) {
-            // A ( ) at the end of a pipe counts twice.
-            if list[i].stages.len() > 1 && !sh.careful && list[i].stages[list[i].stages.len() - 1].body is .Group { apart: true, .. } { run_hook(mut sh, ON_ERR, fds)? }
-            on_failure(mut sh, fds, list[i].stages.len() == 1 && !(list[i].stages[0].body is .Group { .. } || list[i].stages[0].body is .Test { .. } || list[i].stages[0].body is .Sum { .. }))?
-        }
+        if sh.stern && sh.status != 0 && !looks_at(list, i, tested) && (list[i].stages.len() > 1 || ends_shell(list[i].stages[0].body)) { pipe_failed(mut sh, list[i].stages, fds)? }
     }
     if sh.guarded { notice(mut sh, fds)? }
     sh.nest -= 1
 }
+
+/// Whether something looks at the status of a command, so that -e leaves it alone.
+@inline
+priv fn looks_at(list: [Item], i: u64, tested: bool) -> bool { tested || list[i].not || (i + 1 < list.len() && list[i + 1].link != .Always) }
+
+/// Runs what stands behind while and if. Most often it's one [ ], and then nobody has to look at more than that. False if it isn't.
+@inline
+priv fn asked_at_once(mut sh: Shell, list: [Item]) -> bool { list.len() == 1 && list[0].stages.len() == 1 && list[0].stages[0].easy == 1 && !list[0].not && !list[0].behind && !sh.odd && !sh.guarded && !sh.stern && !sh.pipes && !sh.multi && at_once(mut sh, list[0].stages[0]) }
 
 /// Runs a command that only gives a status, as loops have at every turn. False if there is more to it.
 @inline
@@ -119,6 +121,14 @@ priv fn let_go(mut sh: Shell) needs { World } {
         i += 1
     }
     sh.left_open.clear()
+}
+
+@cold
+priv fn pipe_failed(mut sh: Shell, stages: [Command], fds: Fds) needs { World } fails { Stop } {
+    let last: view Command = stages[stages.len() - 1]
+    // A ( ) at the end of a pipe counts twice.
+    if stages.len() > 1 && !sh.careful && last.body is .Group { apart: true, .. } { run_hook(mut sh, ON_ERR, fds)? }
+    on_failure(mut sh, fds, stages.len() == 1 && !(last.body is .Group { .. } || last.body is .Test { .. } || last.body is .Sum { .. }))?
 }
 
 /// A command failed and nothing looks at that: the trap for ERR runs, and `set -e` ends the shell. `simple`: it's a single command,
@@ -520,7 +530,7 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
         }
         .If { arms, other } => {
             for arm in arms {
-                run_list(mut sh, code, arm.0, fds, true)?
+                if !asked_at_once(mut sh, arm.0) { run_list(mut sh, code, arm.0, fds, true)? }
                 if sh.status == 0 { return run_list(mut sh, code, arm.1, fds, tested)? }
             }
             if other.is_empty() { sh.status = 0 }
@@ -532,7 +542,7 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             sh.drain = if !until && drains(sh, cond, body) { fds.read } else { -1 }
             defer { sh.drain = drain }
             loop {
-                if !turn_of(mut sh, code, cond, fds, true)? {
+                if !asked_at_once(mut sh, cond) && !turn_of(mut sh, code, cond, fds, true)? {
                     status = 0
                     break
                 }
@@ -1389,7 +1399,9 @@ priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, mark: u64, fds: 
     sh.frame = mark
     sh.loops = 0
     sh.calls += 1
-    let aims = sh.aims
+    // Whoever changes the others puts them back.
+    let aim_text = sh.aims.text
+    let aim_behind = sh.aims.behind
     sh.aims.text = .None
     sh.aims.behind = .None
     sh.running.push(Running { function: function + 1, file: sh.functions[function].file, from: current_file(sh), line })
@@ -1421,7 +1433,8 @@ priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, mark: u64, fds: 
     }
     end_locals(mut sh, sh.frame)
     sh.calls -= 1
-    sh.aims = aims
+    sh.aims.text = aim_text
+    sh.aims.behind = aim_behind
     let _ = sh.running.try_pop()
     if sh.tells { tell(mut sh) }
     sh.at_line = line

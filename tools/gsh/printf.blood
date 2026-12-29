@@ -278,7 +278,7 @@ priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs 
                     ended = stops
                 }
                 _ => if is_float(s.letter) { if !print_float(mut sh, mut out, s, given, fds) { status = 1 } } else {
-                    let (n, fine) = number_word(if sh.bytewise && given.len() > 1 { single_bytes(given) } else { given }, s.letter == 'd' || s.letter == 'i')
+                    let (n, fine) = number_word(if sh.bytewise && !std.bytes.is_ascii(given) { single_bytes(given) } else { given }, s.letter == 'd' || s.letter == 'i')
                     if !fine { status = not_a_number(mut sh, given, fds) }
                     // How a language groups digits is something its C library knows.
                     if s.groups && s.letter != 'o' && s.letter != 'x' && s.letter != 'X' { if !print_float(mut sh, mut out, s, "${n}", fds) { status = 1 } } else { whole_number(mut out, n, s) }
