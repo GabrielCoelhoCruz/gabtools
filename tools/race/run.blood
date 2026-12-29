@@ -10,7 +10,8 @@ pub struct Command { line: str, words: Vec<str> }
 
 /// Whether a line needs a shell to be understood.
 pub fn needs_shell(line: str) -> bool {
-    for i in 0..line.len() { if "|&;<>()$$`\\\"'*?[]{}#~=%!\n".contains(line[i..i + 1]) { return true } }
+    let special: str = "|&;<>()$$`\\\"'*?[]{}#~=%!\n"
+    for b in std.bytes.of_str(line) { if std.bytes.find_byte(special, 0, special.len(), b) < special.len() { return true } }
     // Words that only a shell knows.
     let first = line.trim().replace("\t", " ").split(" ")
     first[0] is "" | "exit" | "cd" | "." | "source" | "eval" | "exec" | "export" | "ulimit" | "umask" | "set" | "alias" | "command" | "type" | "wait"

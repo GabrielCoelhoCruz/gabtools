@@ -1,0 +1,72 @@
+/// How `-o` and `--replace` show a line.
+namespace look
+
+/// Shows only the matches of a line, or something in their place, or both.
+pub struct Shape { m: regex.Matcher, only: bool, with: Option<str> }
+
+pub fn Shape.new(pattern: str, fixed: bool, ignore_case: bool, only: bool, with: Option<str>) -> Shape fails { regex.Refused } {
+    let parsed = regex.parse_runtime(regex_text(pattern, fixed, ignore_case))?
+    Shape { m: regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })?, only, with: with.clone() }
+}
+
+/// Adds the replacement for one match, as ripgrep reads it. A group that isn't there is nothing.
+priv fn put_replacement(mut out: str, with: str, c: regex.Captures, line: str) {
+    let i: u64 = 0
+    while i < with.len() {
+        let next = std.bytes.find_byte(with, i, with.len(), '$')
+        out.push(with[i..next])
+        if next == with.len() { return }
+        i = next + 1
+        if i < with.len() && with.byte(i) == '$' {
+            out.push("$$")
+            i += 1
+            continue
+        }
+        let braces = i < with.len() && with.byte(i) == '{'
+        let from = if braces { i + 1 } else { i }
+        let to = from
+        while to < with.len() && (if braces { with.byte(to) != '}' } else { std.text.is_ascii_alnum(with.byte(to)) || with.byte(to) == '_' }) { to += 1 }
+        if to == from || (braces && to == with.len()) {
+            out.push("$$")
+            continue
+        }
+        let name = with[from..to]
+        let number = std.num.parse_u64(name) ?? std.u64.MAX
+        let span = if number != std.u64.MAX { c.get(number) } else { c.name(name) }
+        if span is .Some(s) { out.push(line[s.lo..s.hi]) }
+        i = if braces { to + 1 } else { to }
+    }
+}
+
+/// The line as it is to be shown. Matches of `-o` have a line end between them, which no line has in it otherwise.
+pub fn Shape.show(s: Shape, line: [u8], width: u64) -> str {
+    let text = std.text.from_utf8_lossy(line)
+    let out = ""
+    let (at, from): (u64, u64) = (0, 0)
+    let first: Option<u64> = .None
+    let parts: Vec<str> = []
+    while from <= text.len() {
+        let .Some(c) = s.m.captures_at(text, from) else { break }
+        let .Some(span) = c.get(0) else { break }
+        let empty = span.lo == span.hi
+        // As in ripgrep, nothing right behind a match isn't one more.
+        if !(empty && (s.only || (span.lo == at && at > 0))) {
+            let one = ""
+            if s.with is .Some(w) { put_replacement(mut one, w, c, text) } else { one.push(text[span.lo..span.hi]) }
+            if s.only { parts.push(cut(one, 0, width)) } else {
+                out.push(text[at..span.lo])
+                if first is .None { first = .Some(out.len()) }
+                out.push(one)
+            }
+            at = span.hi
+        }
+        from = span.hi
+        if empty {
+            from += 1
+            while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+        }
+    }
+    if s.only { return std.text.join(parts, "\n") }
+    out.push(text[at..text.len()])
+    cut(out, first ?? 0, width)
+}

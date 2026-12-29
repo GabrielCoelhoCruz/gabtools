@@ -297,8 +297,10 @@ priv fn hash(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
             continue
         }
         if name.contains("/") || is_builtin(name) { continue }
+        // It's looked for again, whatever was known of it.
+        sh.used.retain { u => u.name != name }
+        let _ = sh.found.remove("${read_slot(sh, PATH) ?? ""}\n${name}")
         if find_program(mut sh, name, true) is .Some(path) {
-            sh.used.retain { u => u.name != name }
             sh.used.push(Used { name: name.clone(), path, times: 0 })
         } else {
             complain(mut sh, fds, "hash: ${name}: not found")

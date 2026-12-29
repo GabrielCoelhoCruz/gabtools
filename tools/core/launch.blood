@@ -42,16 +42,21 @@ fn which(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sy
 
 /// Takes a text apart into words, piece by piece, as `xargs` does: blanks part them, quotes and `\` keep blanks.
 ///
-/// With `zeros` only a zero byte ends a word. With `rows` only a line end does, and blanks before a line are left out.
-pub struct Splitter { zeros: bool, rows: bool, quote: u8, escaped: bool, any: bool, word: std.bytes.Bytes }
+/// With `zeros` only the byte `end` ends a word, which is usually a zero byte. With `rows` only a line end does, and blanks before a line are left out.
+pub struct Splitter { zeros: bool, stop: u8 = 0, rows: bool, quote: u8, escaped: bool, any: bool, word: std.bytes.Bytes }
 
 pub fn Splitter.new(zeros: bool, rows: bool) -> Splitter { Splitter { zeros, rows, quote: 0, escaped: false, any: false, word: std.bytes.Bytes.new() } }
 
 /// Takes one more byte. Answers whether it ended a word, which is then in `word` until `clear`.
 pub fn Splitter.next(mut s: Splitter, b: u8) -> bool fails { Refused } {
     if s.zeros {
-        if b != 0 { s.word.push_byte(b) }
-        return b == 0 && s.word.len() > 0
+        if b == s.stop {
+            // An empty text between two marks counts, but not between two zero bytes.
+            return s.stop != 0 || s.word.len() > 0
+        }
+        if b == 0 { fail Refused { why: "a zero byte in the input; -0 is for that" } }
+        s.word.push_byte(b)
+        return false
     }
     if b == 0 { fail Refused { why: "a zero byte in the input; -0 is for that" } }
     if s.escaped {
@@ -150,12 +155,26 @@ priv fn start(mut c: Call, mut r: Runs, words: [std.bytes.Bytes]) needs { Sys, s
     r.pids.push(pid)
 }
 
+/// The byte that `-d` names: itself, or as C writes it.
+pub fn one_byte(d: [u8]) -> u8 fails { Refused } {
+    if d.len() == 1 { return d[0] }
+    if d.len() == 2 && d[0] == '\\' { match d[1] {
+        'n' => return '\n'
+        't' => return '\t'
+        'r' => return '\r'
+        '0' => return 0
+        '\\' => return '\\'
+        _ => ()
+    } }
+    fail Refused { why: "-d takes one byte, or \\n, \\t, \\r, \\0 or \\\\, not ${show(d)}" }
+}
+
 /// How many bytes the words of one command may take, with 8 for the place of each. Linux allows more in all, but not in
 /// one word.
 const ROOM: u64 = if std.os.linux() { 131_072 } else { 1_044_480 }
 
 fn xargs(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sys.Env } fails { Refused } {
-    let g = given(words, "0r", "nIP", [("null", '0'), ("no-run-if-empty", 'r'), ("max-args", 'n'), ("max-procs", 'P')])?
+    let g = given(words, "0r", "nIPad", [("arg-file", 'a'), ("delimiter", 'd'), ("null", '0'), ("no-run-if-empty", 'r'), ("max-args", 'n'), ("max-procs", 'P')])?
     if g.rest.is_empty() { g.rest.push(own("echo")) }
     let mark = value(g, 'I') ?? std.bytes.Bytes.new()
     let rows = has(g, 'I')
@@ -179,14 +198,20 @@ fn xargs(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc, std.sy
     let _ = Sys.sys_actions_new(mut r.actions.slice_mut(0, 512))
     let _ = Sys.sys_actions_open(mut r.actions.slice_mut(0, 512), 0, c_text("/dev/null").view_of(), 0, 0)
     let _ = Sys.sys_attr_new(mut r.attr.slice_mut(0, 512))
-    let s = Splitter.new(has(g, '0'), rows)
+    let marked = value(g, 'd')
+    if marked is .Some(_) && has(g, '0') { fail Refused { why: "-0 and -d both say what ends a word" } }
+    let s = Splitter.new(has(g, '0') || marked is .Some(_), rows)
+    if marked is .Some(m) { s.stop = one_byte(m.view_of())? }
+    let source: i32 = 0
+    if value(g, 'a') is .Some(name) { source = open_in(name.view_of()) catch { std.os.Errno { code } => fail Refused { why: "${show(name.view_of())}: ${reason(code)}" } } }
+    defer close(source)
     let line = g.rest.clone()
     let size = fixed
     let input = std.bytes.Bytes.with_capacity(BLOCK)
     try {
         while !r.over {
             input.clear()
-            let got = take(0, mut input, BLOCK) catch { std.os.Errno { code } => fail Refused { why: "cannot read: ${reason(code)}" } }
+            let got = take(source, mut input, BLOCK) catch { std.os.Errno { code } => fail Refused { why: "cannot read: ${reason(code)}" } }
             // One round more after the last byte, for a word that nothing ends.
             for i in 0..std.num.max<u64>(got, 1) {
                 if r.over || !(if got == 0 { s.end()? } else { s.next(input.byte(i))? }) { continue }

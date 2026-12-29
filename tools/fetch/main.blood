@@ -16,10 +16,16 @@ pub struct Args {
     request: Option<str>,
     @cli.Command(short: "H", value_name: "LINE", help: "Send this header, as in 'Accept: text/html'. Can be repeated")
     header: Vec<str>,
-    @cli.Command(short: "d", value_name: "DATA", conflicts: "data_raw", help: "Send this, as a POST without -X. @FILE reads a file, @- the input. Several are joined with &")
+    @cli.Command(short: "d", alias: "data-ascii", value_name: "DATA", help: "Send this, as a POST without -X. @FILE reads a file, @- the input. Several are joined with &")
     data: Vec<str>,
     @cli.Command(value_name: "DATA", help: "As -d, but an @ means nothing special")
     data_raw: Vec<str>,
+    @cli.Command(value_name: "DATA", help: "As -d, but a file is sent with its line breaks")
+    data_binary: Vec<str>,
+    @cli.Command(value_name: "DATA", help: "As -d, but NAME=TEXT, TEXT, NAME@FILE or @FILE with the text written as in a form")
+    data_urlencode: Vec<str>,
+    @cli.Command(short: "G", help: "Put the data in the address, behind a ?, and send none")
+    get: bool,
     @cli.Command(short: "L", help: "Follow redirects, 10 at most. Without -H, -d and -X that happens anyway")
     location: bool,
     @cli.Command(short: "f", help: "Don't print the body of an error, and end with 22")
@@ -30,6 +36,12 @@ pub struct Args {
     show_error: bool,
     @cli.Command(short: "m", value_name: "SECONDS", help: "Give up after this long in all")
     max_time: Option<str>,
+    @cli.Command(short: "A", value_name: "NAME", help: "Call this program NAME, and not fetch")
+    user_agent: Option<str>,
+    @cli.Command(short: "w", value_name: "TEXT", help: "Print this at the end, with values such as %{http_code}, %{time_total}, %{size_download} and %{url_effective}")
+    write_out: Option<str>,
+    @cli.Command(short: "g", help: "Take [ ] and { } in an address as they are. That happens anyway")
+    globoff: bool,
     @cli.Command(short: "k", help: "Don't check the server's certificate. Anybody in between can then read and change everything")
     insecure: bool,
     @cli.Command(help: "Ask for a compressed reply and unpack it")
@@ -43,10 +55,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
         let line = std.os.args()
         // The libraries have security fixes of their own, so their versions belong here.
-        let version = if line.contains("--version") || line.contains("-V") { provide { Curl } { "fetch 0.3.0\n${libraries()}" } } else { "fetch 0.3.0" }
+        let version = if line.contains("--version") || line.contains("-V") { provide { Curl } { "fetch 0.4.0\n${libraries()}" } } else { "fetch 0.4.0" }
         let args = cli.parse_versioned<Args>("fetch", version, line)?
         quiet = args.silent && !args.show_error
-        let request = plan(args)?
+        let request = plan(args, pieces(line))?
         let trusted = roots(request, std.os.linux())?
         provide { Curl, std.os.Libc } { run(request, args.output, trusted)? }
         0

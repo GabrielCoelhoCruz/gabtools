@@ -156,7 +156,7 @@ pub fn render_json(all: Vec<Result>) -> str {
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
     try {
-        let args = cli.parse_versioned<Args>("race", "race 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("race", "race 0.1.1", std.os.args())?
         if args.commands.is_empty() { fail Failed { what: "name some commands, each in quotes. See race --help", status: 2 } }
         if args.rounds is .Some(0) { fail Failed { what: "it needs at least one round", status: 2 } }
         let shell = args.commands.any { c => needs_shell(c) }

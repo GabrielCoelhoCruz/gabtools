@@ -862,7 +862,7 @@ priv fn command(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds, tested: boo
             sh.vars[PATH] = path
             if found is .Some(full) { rest[0] = full }
         }
-        run_words(mut sh, code, [], move rest, b, 0, fds, tested && !(sh.inverted && b is .Some(x) && x == .Eval), false)?
+        run_words(mut sh, code, [], move rest, b, 0, fds, tested && !(sh.inverted && !sh.careful && b is .Some(x) && x == .Eval), false)?
         return sh.status
     }
     let status: u8 = 1

@@ -1072,11 +1072,11 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
     if watched { trace_words(mut sh, argv, outer) }
     if head is .Late && argv.len() > 0 {
         builtin = builtin_named(argv[0])
-        // As in bash, a `!` doesn't count for an `eval` out of a variable.
-        if sh.inverted && builtin is .Some(b) && b == .Eval { tested = false }
+        // As in bash, a `!` only counts for an `eval` out of a variable with `set -e`.
+        if sh.inverted && !sh.careful && builtin is .Some(b) && b == .Eval { tested = false }
         if sh.names.index_of_str_opt(argv[0]) is .Some(slot) { function = sh.vars[slot].function }
     }
-    if redirects.is_empty() && argv.len() > 0 && !shows && !last && !(argv.len() == 1 && function == 0 && builtin is .Some(b) && b == .Exec) {
+    if redirects.is_empty() && argv.len() > 0 && !shows && !last && !(argv.len() < 3 && function == 0 && builtin is .Some(b) && b == .Exec && starts_nothing(argv)) {
         return run_words(mut sh, code, sets, move argv, builtin, function, outer, tested, staged)?
     }
     // bash opens them in the copy of itself that becomes the program, so $((n++)) in there counts for nobody else.
@@ -1103,7 +1103,7 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
         if function == 0 && has_flag(sh, 'o') && builtin is .Some(b) && is_special(b) { fail Stop.Exit { code: 1 } }
         return ()
     }
-    if argv.len() == 1 && function == 0 && builtin is .Some(b) && b == .Exec {
+    if argv.len() < 3 && function == 0 && builtin is .Some(b) && b == .Exec && starts_nothing(argv) {
         let parted = try part(mut sh, outer)
         if parted is .Err(_) { undo(mut sh, o) }
         parted?
@@ -1229,6 +1229,9 @@ priv fn names(sh: Shell, x: Named, slot: u64) -> bool {
         }
     }
 }
+
+/// Whether this `exec` names no program, so that its redirections stay.
+priv fn starts_nothing(argv: [str]) -> bool { argv.len() == 1 || (argv.len() == 2 && argv[1] == "--") }
 
 /// The special builtins of POSIX.
 priv fn is_special(b: Builtin) -> bool { b == .Colon || b == .Break || b == .Continue || b == .Source || b == .Eval || b == .Exec || b == .Exit || b == .Export || b == .Readonly || b == .Return || b == .Set || b == .Shift || b == .Trap || b == .Unset || b == .Times }
@@ -1657,6 +1660,8 @@ priv fn counts_less(c: Command) -> bool { c.body is .Simple { .. } || c.body is 
 priv fn run_stage(mut sh: Shell, code: Code, c: Command, fds: Fds, tested: bool) -> u8 needs { World } {
     let rest = enter_subshell(mut sh)
     let less = counts_less(c)
+    // Its trap for ERR says nothing about the one of the shell around it.
+    let noted = sh.noted
     if less { sh.apart -= 1 }
     sh.outside = c.body is .Simple { .. }
     sh.final = true
@@ -1667,6 +1672,7 @@ priv fn run_stage(mut sh: Shell, code: Code, c: Command, fds: Fds, tested: bool)
     forget_exit(mut sh, c)
     if less { sh.apart += 1 }
     let status = finish(mut sh, code, done, fds)
+    sh.noted = noted
     settle(mut sh)
     leave_subshell(mut sh, mut rest)
     status

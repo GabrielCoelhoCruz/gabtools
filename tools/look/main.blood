@@ -2,6 +2,8 @@
 ///
 /// `look PATTERN [PATH]...` prints a few matching lines of each file and says how many there are in all.
 /// `look -l PATTERN [PATH]...` prints only the names of the files, all of them, one on each line.
+/// `look -c PATTERN [PATH]...` prints how many matching lines each file has, as `name:7`.
+/// `look -o PATTERN [PATH]...` prints only what matches, and `--replace TEXT` puts TEXT in its place. No file is changed.
 /// `look FILE:10-40 FILE:7` prints those lines.
 /// A path that can't be read is named on standard error, and the others are still shown.
 namespace look
@@ -16,6 +18,12 @@ pub struct Args {
     all: bool,
     @cli.Command(short: "l", help: "Only the names of all files with a match")
     files_with_matches: bool,
+    @cli.Command(short: "c", conflicts: "files_with_matches", help: "The names of all files with a match, and how many lines match in each")
+    count: bool,
+    @cli.Command(short: "o", help: "Only the parts of a line that match, one on each line")
+    only_matching: bool,
+    @cli.Command(value_name: "TEXT", help: "Show TEXT in place of what matches. $$1 or $${name} is a group, $$0 all of it and $$$$ a dollar. No file is changed")
+    replace: Option<str>,
     @cli.Command(short: "g", help: "Only files with such a name in folders, as '*.ts', or not such a one, as '!*.min.js'")
     include: Vec<str>,
     @cli.Command(short: "A", help: "Also this many lines after a match", default: "0")
@@ -67,9 +75,9 @@ pub fn without_grep_n(all: Vec<str>) -> Vec<str> {
             while i < all.len() { out.push(all[i].clone()); i += 1 }
             break
         }
-        // The first letter that takes a value ends a group like `-in`.
+        // The first letter that takes a value ends a group like `-in`. By bytes, since any other word may hold any letter.
         let at: u64 = 1
-        while at < a.len() && "Fial".contains(a[at..at + 1]) { at += 1 }
+        while at < a.len() && std.bytes.find_byte("Fialco", 0, 6, a.byte(at)) < 6 { at += 1 }
         let short = a.len() > 1 && a.byte(0) == '-' && a.byte(1) != '-' && at < a.len()
         let value = at + 1 < a.len()
         if short && a.byte(at) == 'n' {
@@ -82,7 +90,7 @@ pub fn without_grep_n(all: Vec<str>) -> Vec<str> {
             }
         }
         out.push(a.clone())
-        let takes = (short && !value && "gABCmnw".contains(a[at..at + 1])) || (["--include", "--after-context", "--before-context", "--context", "--per-file", "--lines", "--width"].any { o => o == a })
+        let takes = (short && !value && std.bytes.find_byte("gABCmnw", 0, 7, a.byte(at)) < 7) || (["--include", "--after-context", "--before-context", "--context", "--per-file", "--lines", "--width", "--replace"].any { o => o == a })
         if takes && i < all.len() { out.push(all[i].clone()); i += 1 }
     }
     out
@@ -126,6 +134,8 @@ pub struct Finder {
     pair: regex.FastLitPair
     /// Anchors to the start or end of the whole file can't be checked one piece at a time.
     whole: bool
+    /// How a line is shown, if not as it is.
+    shape: Option<Shape> = .None
 }
 
 /// Shorter words are in too many lines to be of use.
@@ -198,7 +208,7 @@ pub fn search(text: [u8], f: Finder, keep: u64, width: u64) -> (u64, Vec<Hit>) {
             if hits.len() < keep {
                 line += std.bytes.count_byte(text[counted..start], '\n')
                 counted = start
-                hits.push(Hit { line, near: false, text: cut(text[start..end], place, width) })
+                hits.push(Hit { line, near: false, text: if f.shape is .Some(s) { s.show(text[start..end], width) } else { cut(text[start..end], place, width) } })
             }
         }
         at = end + 1
@@ -362,7 +372,7 @@ pub fn render(found: Vec<Found>, lines: u64) -> str {
                 near += 1
                 continue
             }
-            out.push("  ${h.line}: ${h.text}\n")
+            out.push("  ${h.line}: ${h.text.replace("\n", "\n  ${h.line}: ")}\n")
             here += 1
             shown += 1
         }
@@ -414,7 +424,7 @@ priv fn print_ranges(ranges: Vec<Range>, width: u64) -> bool needs { std.sys.Fs,
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("look", "look 0.3.1", without_grep_n(std.os.args()))?
+        let args = cli.parse_versioned<Args>("look", "look 0.4.0", without_grep_n(std.os.args()))?
         if args.words.is_empty() {
             std.sys.Stdio.eprintln("look: name a pattern, or FILE:FROM-TO. See look --help")
             return 2
@@ -429,13 +439,19 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         if there && ranges.len() == args.words.len() { return if print_ranges(ranges, args.width)? { 0 } else { 2 } }
         let roots = args.words[1..].to_vec()
         if roots.is_empty() { roots.push(".") }
+        if args.only_matching && (args.context > 0 || args.before_context > 0 || args.after_context > 0) {
+            std.sys.Stdio.eprintln("look: -o shows no lines around a match")
+            return 2
+        }
+        let names = args.files_with_matches || args.count
         let show = Show {
-            keep: if args.files_with_matches { 0 } else { args.per_file }
+            keep: if names { 0 } else { args.per_file }
             width: args.width
-            before: if args.files_with_matches { 0 } else { std.num.max(args.before_context, args.context) }
-            after: if args.files_with_matches { 0 } else { std.num.max(args.after_context, args.context) }
+            before: if names { 0 } else { std.num.max(args.before_context, args.context) }
+            after: if names { 0 } else { std.num.max(args.after_context, args.context) }
         }
         let finder = Finder.new(args.words[0], args.fixed, args.ignore_case)?
+        if !names && (args.only_matching || args.replace.is_some()) { finder.shape = .Some(Shape.new(args.words[0], args.fixed, args.ignore_case, args.only_matching, args.replace)?) }
         let missing: u64 = 0
         let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
             let folders: Vec<str> = []
@@ -459,8 +475,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let unread: u64 = 0
         for f in found { if f.unreadable { unread += 1 } }
         // The list itself is for scripts, so this goes elsewhere.
-        if args.files_with_matches && unread > missing { std.sys.Stdio.eprintln("look: ${unread - missing} files unreadable") }
-        let text = if args.files_with_matches { std.text.join(["${f.path}\n" for f in found if f.total > 0], "") } else { render(found, args.lines) }
+        if names && unread > missing { std.sys.Stdio.eprintln("look: ${unread - missing} files unreadable") }
+        let text = if names { std.text.join([if args.count { "${f.path}:${f.total}\n" } else { "${f.path}\n" } for f in found if f.total > 0], "") } else { render(found, args.lines) }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
         if (found.any { f => f.total > 0 }) { 0 } else if missing > 0 { 2 } else { 1 }
     } catch {

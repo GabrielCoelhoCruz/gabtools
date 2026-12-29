@@ -36,7 +36,8 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
                            as Perl's, which macOS has; -c knows each sum by its length
   b3                       BLAKE3 on all cores, as b3sum prints it
   cksum                    the CRC of POSIX and the size, on all cores
-  cmp [-l | -s] FILE FILE  the first byte that differs, or all of them; status 1 if there is one
+  cmp [-l | -s] [-n COUNT] [-i SKIP[:SKIP]] FILE FILE   the first byte that differs, or all of them; status 1 if
+                           there is one. -n: only so many bytes, -i: without the first ones
   od [-A d|o|x|n] [-t x1|x2|x4|o1|o2|o4|c|a] [-j SKIP] [-N COUNT] [-v]   bytes in numbers; also -b -c -o -x
 
   cp [-Rapfnv] FROM... TO  a copy takes its place only when it is complete;
@@ -69,7 +70,8 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
   sleep TIME...            seconds, or with s, m, h or d
   env [-i] [-u NAME] [NAME=VALUE]... [COMMAND], nice [-n N] COMMAND
   timeout [-fp] [-s SIGNAL] [-k TIME] TIME COMMAND    status 124 when time is up
-  xargs [-0r] [-n N | -I TEXT] [-P N] [COMMAND]   words of standard input as arguments. Nothing runs without any;
+  xargs [-0r] [-a FILE] [-d BYTE] [-n N | -I TEXT] [-P N] [COMMAND]   words of standard input, or of FILE, as
+                           arguments. Nothing runs without any; -d: only this byte ends one, as in -d '\\n';
                            -I puts each line in place of TEXT; -P 0 is 256 at once; status 1 if one failed
   true, false
 "#

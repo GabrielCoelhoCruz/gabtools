@@ -2,9 +2,17 @@
 namespace core
 
 fn cmp(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
-    let g = given(words, "ls", "", [("quiet", 's'), ("silent", 's'), ("verbose", 'l')])?
+    let g = given(words, "ls", "ni", [("quiet", 's'), ("silent", 's'), ("verbose", 'l'), ("bytes", 'n'), ("ignore-initial", 'i')])?
     let (quiet, every) = (has(g, 's'), has(g, 'l'))
-    if g.rest.len() != 2 || (quiet && every) { fail Refused { why: "cmp [-l | -s] FILE FILE" } }
+    if g.rest.len() != 2 || (quiet && every) { fail Refused { why: "cmp [-l | -s] [-n COUNT] [-i SKIP[:SKIP]] FILE FILE" } }
+    let left: u64 = if value(g, 'n') is .Some(t) { c_number(t.view_of())? } else { std.u64.MAX }
+    let skips: [u64; 2] = [0, 0]
+    if value(g, 'i') is .Some(t) {
+        let d = t.view_of()
+        let colon = std.bytes.find_byte(d, 0, d.len(), ':')
+        skips[0] = c_number(d[0..colon])?
+        skips[1] = if colon < d.len() { c_number(d[colon + 1..d.len()])? } else { skips[0] }
+    }
     let names = [own(shown_input(g.rest[0].view_of())), own(shown_input(g.rest[1].view_of()))]
     if std.bytes.eq(g.rest[0].view_of(), "-") && std.bytes.eq(g.rest[1].view_of(), "-") { fail Refused { why: "standard input can only be one of the two" } }
     let fds: [i32; 2] = [-1, -1]
@@ -24,7 +32,7 @@ fn cmp(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails {
         }
     }
     let (a, b) = (look_fd(fds[0]), look_fd(fds[1]))
-    if quiet && a.kind == .File && b.kind == .File && fds[0] != 0 && fds[1] != 0 {
+    if quiet && left == std.u64.MAX && skips[0] == skips[1] && a.kind == .File && b.kind == .File && fds[0] != 0 && fds[1] != 0 {
         // Files in /proc say 0, whatever is in them.
         if a.size != b.size && a.size > 0 && b.size > 0 {
             c.status = 1
@@ -33,12 +41,24 @@ fn cmp(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails {
     }
     let (x, y) = (std.bytes.Bytes.with_capacity(PIECE), std.bytes.Bytes.with_capacity(PIECE))
     let (at, line): (u64, u64) = (0, 1)
+    // A pipe can't be read from another place, so what doesn't count is read, too.
+    for k in 0u64..2 { while skips[k] > 0 {
+        x.clear()
+        let got = take(fds[k], mut x, std.num.min(skips[k], PIECE)) catch { std.os.Errno { code } => {
+            complain(mut c, names[k].view_of(), reason(code))
+            c.status = 2
+            return
+        } }
+        if got == 0 { break }
+        skips[k] -= got
+    } }
     loop {
         x.clear()
         y.clear()
+        let piece = std.num.min(PIECE, left)
         for k in 0u64..2 {
             let code: i32 = try {
-                if k == 0 { fill(fds[0], mut x, PIECE)? } else { fill(fds[1], mut y, PIECE)? }
+                if k == 0 { fill(fds[0], mut x, piece)? } else { fill(fds[1], mut y, piece)? }
                 0
             } catch { std.os.Errno { code } => code }
             if code != 0 {
@@ -76,10 +96,26 @@ fn cmp(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails {
             if !quiet { say_error(c, "EOF on ${show(names[if x.len() < y.len() { 0u64 } else { 1u64 }].view_of())}") }
             return
         }
-        if x.len() < PIECE { return }
+        left -= piece
+        if x.len() < piece || left == 0 { return }
         at += both
         line += std.bytes.count_byte(x.view_of(), '\n')
     }
+}
+
+/// A number as C writes them: 010 is 8 and 0x10 is 16.
+pub fn c_number(text: [u8]) -> u64 fails { Refused } {
+    let hex = text.len() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')
+    let base: u64 = if hex { 16 } else if text.len() > 1 && text[0] == '0' { 8 } else { 10 }
+    let digits = if hex { text[2..text.len()] } else { text }
+    if digits.len() == 0 || digits.len() > 15 { fail Refused { why: "${show(text)} is no number" } }
+    let n: u64 = 0
+    for b in digits {
+        let d = (if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 99 }).to_u64()
+        if d >= base { fail Refused { why: "${show(text)} is no number" } }
+        n = n * base + d
+    }
+    n
 }
 
 priv fn shown_input(name: [u8]) -> [u8] { if std.bytes.eq(name, "-") { "stdin" } else { name } }

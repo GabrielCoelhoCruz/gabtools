@@ -230,6 +230,19 @@ for i in range(max(N // 8, 20)):
     else: note('cmp', go([CORE, 'cmp', '-s', *a[-2:]], b'', K).returncode == go(['cmp', '-s', *a[-2:]], b'', K).returncode, a)  # GNU's says "byte" for "char".
 for a in [['0a', 'missing'], ['missing', '0a'], ['-s', '0a', 'missing'], ['0a', '.'], ['0a', '0a'], ['/dev/null', '/dev/null'], *([['-', '-'], ['0a']] if MAC else []), ['-s', '-l', '0a', '0b']]: beside(['cmp', *a], K, err=True)
 
+# cmp -n and -i: Python cuts the files first. The place counts from there, the line too.
+def cmp_as_cut(x, y, n, i, j):
+    x, y = x[i:][:n], y[j:][:n]; k = next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), None)
+    return (1, b'c1 c2 differ: char %d, line %d\n' % (k + 1, x[:k].count(b'\n') + 1)) if k is not None else (int(len(x) != len(y)), b'')
+for _ in range(max(N // 4, 60)):
+    n = r.choice([0, 3, 20, 262_144, 524_290]); x = bytearray(r.choice(b'ab\n') for _ in range(min(n, 999))) * (n // 999 + 1); y = bytearray(x)
+    if y: y[r.randrange(len(y))] = 120
+    y += r.choice([b'', b'end']); (K/'c1').write_bytes(x); (K/'c2').write_bytes(y)
+    most = r.choice([None, 0, 1, 8, 200, 262_144, 262_145]); i = r.choice([0, 1, 10, 262_144]); j = r.choice([i, i, 0, 5]); form = r.choice([str, lambda v: '0%o' % v if v else '0', hex])
+    o = ([] if most is None else ['-n', form(most)]) + ([] if i == j == 0 else ['-i', form(i) if i == j else f'{form(i)}:{form(j)}']); want = cmp_as_cut(x, y, len(y) if most is None else most, i, j)
+    p = go([CORE, 'cmp', *o, 'c1', 'c2'], b'', K); note('cmp', (p.returncode, p.stdout) == want, o, p, want)
+    p = go([CORE, 'cmp', *o, '-', 'c2'], bytes(x), K); note('cmp', (p.returncode, p.stdout.replace(b'stdin', b'c1')) == want, 'a pipe', o, p, want)
+
 # cksum: sizes around the pieces it is cut into.
 for n in [0, 1, 3, 7, 8, 9, 15, 16, 17, 255, 256, 4096, 65_535, 65_537, 262_143, 262_144, 262_145, 1_000_003, 9_000_001]:
     (K/f'sum{n}').write_bytes(r.randbytes(n)); beside(['cksum', f'sum{n}'], K); beside(['cksum'], K, data=(K/f'sum{n}').read_bytes()[:200_000])
@@ -299,11 +312,17 @@ for _ in range(N):
     elif k == 2: beside(['xargs', *r.choice([['-I{}'], ['-I', '%']]), *SHOW, r.choice(['{}', '-{}-', '%', '{}{}', 'no']), '{} %'], X, data=b'\n'.join(r.choice([b'a', b'b c', b'  lead', b'', b'"q r"', b'x\\ y']) for _ in range(r.choice([1, 5]))) + b'\n')
     else: beside(['xargs', *r.choice([[], ['-n1']]), *r.choice([['true'], ['false'], ['sh', '-c', 'exit 3'], ['sh', '-c', 'echo $0; exit 255'], ['sh', '-c', 'echo $0; kill -9 $$'], ['missing-command'], ['/'], ['sh', '-c', 'cat; echo $0'], []])], X, data=b'1 2 3') if MAC else None
 if MAC: beside(['xargs', 'sh', '-c', 'echo $#'], X, data=' '.join(map(str, range(12_345))).encode())
+for d, sep in [(b'a b,"c\n,,\'d', ','), (b'one\ntwo  \n\nthree"\n', '\\n'), (b'x\ty', '\\t'), (b'p\0q\0', '\\0'), (b'', ','), (b'last,', ',')]:
+    (X/'list').write_bytes(d); mark = {'\\n': b'\n', '\\t': b'\t', '\\0': b'\0'}.get(sep, sep.encode()); words = d.split(mark); words = words[:-1] if words[-1] == b'' else words; words = [w for w in words if w or mark != b'\0']
+    want = b'%d:' % len(words) + b''.join(b'<' + w + b'>' for w in words) + b'\n' if words else b''
+    for p in go([CORE, 'xargs', '-d', sep, *SHOW], d, X), go([CORE, 'xargs', '-a', 'list', '-d', sep, *SHOW], b'not this', X): note('xargs', p.stdout == want and p.returncode == 0, '-d', sep, d, p, want)
+    if not MAC and words: beside(['xargs', '-d', sep, *SHOW], X, data=d); beside(['xargs', '-a', 'list', '-n1', '-d', sep, *SHOW], X)
+(X/'list').write_bytes(b'a "b c"\n'); note('xargs', go([CORE, 'xargs', '-a', 'list', *SHOW], b'no', X).stdout == b'2:<a><b c>\n', '-a'); note('xargs', go([CORE, 'xargs', '-a', 'list', 'cat'], b'no', X).returncode != 0, '-a names files')
 beside(['xargs', '-n', '400', 'echo'], X, data=(b'w' * 90 + b' ') * 3000)
 # What the new ones don't know, they refuse.
-for a in [['which'], ['which', '-x', 'ls'], ['cmp', 'a'], ['cmp', '-b', 'a', 'b'], ['cmp', '-n', '1', 'a', 'b'], ['cmp', 'a', 'b', '1'], ['cksum', '-o', '1', 'a'], ['cksum', '-a', 'sha256', 'a'], ['od', '-t', 'f4', 'a'], ['od', '-t', 'x1', '-c', 'a'], ['od', '-t', 'x1z', 'a'], ['od', '-A', 'q', 'a'], ['od', '-N', '0', 'a'], ['od', '-N', '070', 'a'], ['od', '-N', '1k', 'a'], ['od', '-j', '99', 'a'], ['od', '-w8', 'a'],
+for a in [['which'], ['which', '-x', 'ls'], ['cmp', 'a'], ['cmp', '-b', 'a', 'b'], ['cmp', '-n', 'x', 'a', 'b'], ['cmp', '-n', '08', 'a', 'b'], ['cmp', '-i', '1:x', 'a', 'b'], ['cmp', 'a', 'b', '1'], ['cksum', '-o', '1', 'a'], ['cksum', '-a', 'sha256', 'a'], ['od', '-t', 'f4', 'a'], ['od', '-t', 'x1', '-c', 'a'], ['od', '-t', 'x1z', 'a'], ['od', '-A', 'q', 'a'], ['od', '-N', '0', 'a'], ['od', '-N', '070', 'a'], ['od', '-N', '1k', 'a'], ['od', '-j', '99', 'a'], ['od', '-w8', 'a'],
           ['stat'], ['stat', '-s', 'a'], ['stat', '-f', '%Q', 'a'], ['stat', '-f', '%', 'a'], ['stat', '-f', '%Sz', 'a'], ['stat', '-f', '%Sf', 'a'], ['stat', '-c', '%N', 'a'], ['stat', '-c', '%5s', 'a'], ['stat', '-c', '%', 'a'], ['stat', '-c', '%n', '-f', '%N', 'a'], ['stat', '-c', '%n', '-t', '%Y', 'a'], ['stat', '--printf', '%n', 'a'], ['ls', '-C'], ['ls', '-i'], ['ls', '-n'], ['ls', '--color'], ['ls', '-u'],
-          ['xargs', '-L', '1', 'rm'], ['xargs', '-t', 'rm'], ['xargs', '-d', ',', 'rm'], ['xargs', '-n', '0', 'rm'], ['xargs', '-n', 'x', 'rm'], ['xargs', '-I', '', 'rm'], ['xargs', '-I{}', '-n1', 'rm', '{}'], ['xargs', '-I{}', '{}'], ['xargs', '-P', '-1', 'rm'], ['df', '-i'], ['df', '-T', 'apfs'], ['df', '--total'],
+          ['xargs', '-L', '1', 'rm'], ['xargs', '-t', 'rm'], ['xargs', '-d', ',,', 'rm'], ['xargs', '-d', ',', '-0', 'rm'], ['xargs', '-a', 'missing', 'rm'], ['xargs', '-n', '0', 'rm'], ['xargs', '-n', 'x', 'rm'], ['xargs', '-I', '', 'rm'], ['xargs', '-I{}', '-n1', 'rm', '{}'], ['xargs', '-I{}', '{}'], ['xargs', '-P', '-1', 'rm'], ['df', '-i'], ['df', '-T', 'apfs'], ['df', '--total'],
           ['realpath', '-E', 'a'], ['realpath', '--relative-to'], ['realpath', '--relative-to=missing', 'a'], ['realpath', '-e', '--relative-to=a', 'd'], ['realpath', '--relative-base=', 'a'], ['realpath', '--zero=1', 'a'], ['pwd', '-x'], ['pwd', 'x'], ['uname', '-o'], ['uname', '-p'], ['uname', 'x'], ['id', '-n'], ['id', '-u', '-g'], ['id', '-r', '-u'], ['id', '-Z'], ['id', 'root', 'root'], ['id', ''],
           ['nproc', '--ignore=1'], ['nproc', 'x'], ['printenv', '-u', 'A'], ['rmdir'], ['rmdir', '-v', 'none'], ['rmdir', ''], ['rmdir', '.'], ['rmdir', '-p', 'd/sub/deep'], ['rmdir', 'a'], ['rmdir', '--ignore-fail-on-non-empty', 'a'], ['du', '-a'], ['du', '-c'], ['du', '-L', 'd'], ['du', '-x'], ['du', '-s', '-d', '1'], ['du', '-d', '-1'], ['du', '-d', 'x'], ['du', '--apparent-size'],
           ['chown'], ['chown', '0'], ['chown', '', 'a'], ['chown', ':', 'a'], ['chown', 'root:', 'a'], ['chown', 'no-such-user', 'a'], ['chown', ':no-such-group', 'a'], ['chown', '4294967295', 'a'], ['chown', '-v', '0', 'a'], ['chown', '-L', '-R', '0', 'd'], ['chown', '--reference=a', 'b'], ['b2sum', '--quiet', 'a'], ['sha256sum', '--strict', 'a'], ['md5sum', '-b', 'a'], ['b2sum', '-l', '256', 'a'], ['b2sum', '--tag', 'a'],

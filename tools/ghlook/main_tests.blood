@@ -1,12 +1,58 @@
 namespace ghlook
 
-const REPLY: str = r#"{"data":{"repository":{"pullRequest":{"number":7,"title":"Fix it","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":null,"headRefName":"fix","baseRefName":"main","additions":3,"deletions":1,"changedFiles":2,"url":"https://x/7","author":{"login":"ada"},"latestReviews":{"nodes":[{"author":null,"state":"APPROVED"}]},"reviewThreads":{"totalCount":2,"nodes":[{"isResolved":true,"path":"a","line":1,"comments":{"nodes":[]}},{"isResolved":false,"path":"b.ts","line":null,"comments":{"nodes":[{"author":{"login":"bob"},"body":"Why?\nmore"}]}}]},"comments":{"totalCount":0,"nodes":[]},"commits":{"nodes":[{"commit":{"oid":"1","statusCheckRollup":{"state":"FAILURE","contexts":{"totalCount":3,"nodes":[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://t"},{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://l"},{"__typename":"CheckRun","name":"e2e","status":"IN_PROGRESS","conclusion":null,"detailsUrl":"https://e"}]}}}}]}}}}}"#
+const REPLY: str = r#"{"data":{"repository":{"pullRequest":{"number":7,"title":"Fix it","state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","reviewDecision":null,"headRefName":"fix","baseRefName":"main","additions":3,"deletions":1,"changedFiles":2,"url":"https://x/7","author":{"login":"ada"},"latestReviews":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"author":null,"state":"APPROVED"}]},"reviewThreads":{"totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"isResolved":true,"path":"a","line":1,"comments":{"nodes":[]}},{"isResolved":false,"path":"b.ts","line":null,"comments":{"nodes":[{"author":{"login":"bob"},"body":"Why?\nmore"}]}}]},"comments":{"totalCount":0,"nodes":[]},"commits":{"nodes":[{"commit":{"oid":"1","statusCheckRollup":{"state":"FAILURE","contexts":{"totalCount":3,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://t"},{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://l"},{"__typename":"CheckRun","name":"e2e","status":"IN_PROGRESS","conclusion":null,"detailsUrl":"https://e"}]}}}}]}}}}}"#
+
+priv fn pull(replies: Vec<str>) -> Pull fails { std.json.Bad, Partial } {
+    let p = Pull {}
+    for r in replies { p.read(r)? }
+    p
+}
+
+const DONE: str = "\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null}"
+
+priv fn more_after(cursor: str) -> str { "\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":${cursor}}" }
+
+/// The same pull request with 4 checks of which this answer has 3, and where the rest starts.
+priv fn first_of_two(cursor: str) -> str { REPLY.replace("\"totalCount\":3,${DONE}", "\"totalCount\":4,${more_after(cursor)}") }
+
+/// The other page of checks.
+priv fn rest(commit: str, page: str, nodes: str) -> str { "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"nodes\":[{\"commit\":{\"oid\":\"${commit}\",\"statusCheckRollup\":{\"contexts\":{\"totalCount\":4,${page},\"nodes\":[${nodes}]}}}}]}}}}}" }
+
+const LAST: str = "{\"__typename\":\"StatusContext\",\"context\":\"deploy\",\"state\":\"ERROR\",\"targetUrl\":\"https://d\"}"
+
+test "a list goes on until GitHub says that it ends" {
+    let p = pull([first_of_two("\"abc\"")])?
+    assert next_query(p) is .Some(q) && q.contains("contexts(first:100,after:\"abc\")") && !q.contains("latestReviews") && !q.contains("title")
+    p.read(rest("1", DONE, LAST))?
+    assert next_query(p) is .None && render(p, false).contains("checks: 1 FAILURE, 1 SUCCESS, 1 IN_PROGRESS, 1 ERROR\n") && render(p, false).contains("  ERROR deploy  https://d\n")
+}
+
+/// Whether these answers are refused as half of a list.
+priv fn is_partial(replies: Vec<str>) -> bool fails { std.json.Bad } { try { let _ = pull(replies)?; false } catch { Partial { .. } => true, _ => ? } }
+
+test "half of a list is refused" {
+    assert is_partial([first_of_two("null")])?
+    assert is_partial([REPLY.replace("\"totalCount\":3,", "\"totalCount\":4,")])?
+    let one = first_of_two("\"abc\"")
+    assert is_partial([one.clone(), rest("1", more_after("\"abc\""), LAST)])?
+    assert is_partial([one.clone(), rest("2", DONE, LAST)])?
+    assert is_partial([one.clone(), rest("1", DONE, "")])?
+    assert is_partial([one.clone(), rest("1", DONE, LAST).replace("\"statusCheckRollup\":{", "\"statusCheckRollup\":null,\"x\":{")])?
+    assert !is_partial([one.clone(), rest("1", DONE, LAST)])?
+}
+
+test "GitHub has to say whether a list goes on" {
+    let bad = try { let _ = pull([REPLY.replace("\"hasNextPage\":false,", "")])?; false } catch { std.json.Bad { .. } => true, Partial { .. } => false }
+    assert bad
+}
 
 test "what needs attention is shown, what passed is only counted" {
-    let out = render(REPLY, false)?
+    let p = pull([REPLY])?
+    assert next_query(p) is .None
+    let out = render(p, false)
     assert out.starts_with("#7 Fix it\nOPEN by ada, fix -> main, +3 -1 in 2 files\n")
     assert out.contains("checks: 1 FAILURE, 1 SUCCESS, 1 IN_PROGRESS\n  FAILURE test  https://t\n  IN_PROGRESS e2e  https://e\n")
-    assert !out.contains("lint") && render(REPLY, true)?.contains("SUCCESS lint")
+    assert !out.contains("lint") && render(p, true).contains("SUCCESS lint")
     assert out.contains("review: APPROVED by ghost\nopen threads: 1\n  b.ts bob: Why?\n")
 }
 

@@ -5,8 +5,11 @@ priv fn read(line: Vec<str>) -> Args fails { cli.Usage } { cli.parse_versioned<A
 /// The plan for a call, with no files and no input.
 priv fn planned(line: Vec<str>) -> Request fails { cli.Usage, Refused, std.sys.IoError } {
     let args = read(line)?
-    provide { std.sys.MemFs, std.sys.Stdio.Null } { plan(args)? }
+    provide { std.sys.MemFs, std.sys.Stdio.Null } { plan(args, pieces(line))? }
 }
+
+/// The same with the files that are there.
+priv fn planned_here(line: Vec<str>) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { cli.Usage, Refused, std.sys.IoError } { plan(read(line)?, pieces(line))? }
 
 /// The status a call ends with before anything is sent, or 0 if there is something to send.
 priv fn refusal(line: Vec<str>) -> u8 {
@@ -33,7 +36,7 @@ test "a call that makes no sense ends with 2" {
     let calls: Vec<Vec<str>> = [
         [], ["https://a", "https://b"], ["--nope", "https://a"], ["-Z", "https://a"], ["ftp://a"], ["file:///etc/passwd"], ["a.b"], ["https://"], ["http:/"], ["é://aaaaaa"],
         ["-X", "BREW", "https://a"], ["-X", "get", "https://a"], ["-m", "soon", "https://a"], ["-m", "-1", "https://a"], ["-m", "nan", "https://a"], ["-m", "inf", "https://a"],
-        ["-H", "no colon", "https://a"], ["-H", "a: b\r\nc: d", "https://a"], ["-I", "-d", "x", "https://a"], ["-X", "HEAD", "-d", "x", "https://a"], ["-d", "a", "--data-raw", "b", "https://a"],
+        ["-H", "no colon", "https://a"], ["-H", "a: b\r\nc: d", "https://a"], ["-I", "-d", "x", "https://a"], ["-X", "HEAD", "-d", "x", "https://a"], ["-w", "%{nope}", "https://a"], ["-w", "@f", "https://a"], ["-A", "a\nb", "https://a"], ["-G", "-d", "a b", "https://a"],
     ]
     for line in calls { assert refusal(line.clone()) == 2 }
 }
@@ -80,9 +83,9 @@ test "data is sent as it is, and joined with &" {
 test "an @ names a file for -d only" {
     provide { std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.write_text("f", "one\r\ntwo\n")?
-        let .Some(b) = plan(read(["-d", "@f", "-d", "x", "https://a"])?)?.body else { fail std.NotFound {} }
+        let .Some(b) = planned_here(["-d", "@f", "-d", "x", "https://a"])?.body else { fail std.NotFound {} }
         assert b.to_str()? == "onetwo&x"
-        let .Some(raw) = plan(read(["--data-raw", "@f", "https://a"])?)?.body else { fail std.NotFound {} }
+        let .Some(raw) = planned_here(["--data-raw", "@f", "https://a"])?.body else { fail std.NotFound {} }
         assert raw.to_str()? == "@f"
     }
     assert refusal(["-d", "@gone", "https://a"]) == 1
@@ -121,7 +124,7 @@ test "a status from 400 on is no answer" {
 priv fn listed(url: str, more: Vec<str>, move env: std.sys.EnvMap) -> Roots needs { std.sys.Fs } fails { cli.Usage, Refused, std.sys.IoError, std.NotFound } {
     let line = more.clone()
     line.push(url.clone())
-    let r = provide { std.sys.Stdio.Null } { plan(read(line))? }
+    let r = provide { std.sys.Stdio.Null } { planned_here(line)? }
     let .Some(c) = provide { std.sys.Env.Fixed(move env) } { roots(r, true)? } else { fail std.NotFound {} }
     c
 }
@@ -201,4 +204,35 @@ test "a list that is named counts alone" {
 test "names that openssl rehash gives" {
     assert is_hash("4042bcee.0")
     for no in ["4042bcee.1", "4042bcee", "ISRG_X1.pem", "4042BCEE.0", "4042bceeé", "", "ca-cert.0"] { assert !is_hash(no) }
+}
+
+test "data keeps the order in which it was typed, however it is given" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("f", "a b\n")?
+        let calls: Vec<Vec<str>> = [["--data-raw", "@x", "-d", "y", "--data=z", "u"], ["-sSd", "1", "--data-urlencode", "q=a b&c", "-dlast", "u"], ["--data-binary", "@f", "--data-urlencode", "n@f", "u"], ["-H", "-d", "-o", "--data", "u", "--", "-d", "no"]]
+        let want = ["@x&y&z", "1&q=a+b%26c&last", "a b\n&n=a+b%0A", ""]
+        for i in 0..calls.len() { assert joined(pieces(calls[i]))?.to_str()? == want[i] }
+    }
+}
+
+test "--data-urlencode: what stays and what is written anew" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let given = ["a b", "=a=b", "n=é/~", "a@b=c", "x="]
+        let want = ["a+b", "a%3Db", "n=%C3%A9%2F~", "a@b=c", "x="]
+        for i in 0..given.len() { assert joined([Piece { how: .Encoded, text: given[i].clone() }])?.to_str()? == want[i] }
+    }
+}
+
+test "-G puts the data in the address and sends none" {
+    let r = planned(["-G", "-d", "a=1", "--data-urlencode", "q=x y", "https://a/b"])?
+    assert r.url == "https://a/b?a=1&q=x+y" && r.body.is_none() && r.method.is_none() && r.follow
+    assert with_query("http://a?x#top", "y") == "http://a?x&y" && with_query("http://a?", "y") == "http://a?y" && with_query("http://a", "") == "http://a"
+}
+
+test "-w takes texts and values" {
+    let .Ok(says) = read_report("a%%\\n%{http_code} \\q %x%{time_total}") else { fail std.NotFound {} }
+    assert says.len() == 4
+    assert says[0] is .Text { text: x } && x == "a%\n" && says[2] is .Text { text: y } && y == " \\q %x"
+    assert read_report("%{nope}") is .Err(w) && w == "%{nope}"
+    assert as_seconds(1_000_042) == "1.000042" && as_seconds(0) == "0.000000"
 }

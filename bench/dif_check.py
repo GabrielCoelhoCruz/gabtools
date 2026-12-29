@@ -143,6 +143,7 @@ def one(seed):
     if r.random() < .2: more += ['-d']
     if r.random() < .25: more += r.choice([['-p'], ['-F', '^[a-z]'], ['-F', 'n[0-9]*3']]) if kind in 'uc' else []
     if r.random() < .15: more += ['--color=always']
+    if r.random() < .1: more += ['--horizon-lines=0']
     if r.random() < .15: more += ['--suppress-blank-empty']
     if r.random() < .15: more += ['--report-identical-files']
     if r.random() < .3: more += ['--label', 'x y', '--label=new'][:r.choice([2, 3])]
@@ -233,7 +234,9 @@ def by_hand():
     want('the old long name', ['--around', '0', 'a', 'b'], 1, b'--- a\n+++ b\n@@ -2 +2 @@\n-2\n+x\n@@ -3,0 +4 @@\n+4\n'); want('names beyond ASCII', ['-rx', 's', 'f', 'g'], 1, b"Only in f: h\ndiff -rx s f/\xc3\xa9 g/\xc3\xa9\n--- f/\xc3\xa9\n+++ g/\xc3\xa9\n@@ -1 +1 @@\n-1\n+2\n")
     want('a file that is not there', ['a', 'nope'], 2, b'', b'dif: nope: No such file or directory\n'); want('neither is there', ['no', 'nope'], 2, b'', b'dif: no: No such file or directory\ndif: nope: No such file or directory\n'); want('both have to be there', ['-N', 'no', 'nope'], 2, b'', b'dif: no:')
     want('-N', ['-N', 'e', 'nope'], 0, b''); want('-P is for the old side', ['-P', 'nope', 'e'], 0, b''); want('and not for the new', ['-P', 'e', 'nope'], 2, b'', b'nope'); want('binary', ['a', 'bin'], 1, b'Binary files a and bin differ\n'); want('binary by name', ['-q', 'a', 'bin'], 1, b'Files a and bin differ\n')
-    for bad in (['a'], ['a', 'b', 'e'], ['--nope', 'a', 'b'], ['-u', '-c', 'a', 'b'], ['-k', 'a', 'b'], ['-U', 'x', 'a', 'b'], ['-W0', '-y', 'a', 'b'], ['--color=yes', 'a', 'b'], ['-I', '\\(', 'a', 'b'], ['a', 'b', '-U'], ['--brief=1', 'a', 'b'], ['-X', 'nope', 'f', 'g'], ['--label=a', '--label=b', '--label=c', 'a', 'b'], ['-', 'f'], []): want('a mistake', bad, 2, b'', b'dif: ')
+    first, second = (run([DIF, 'a', x], d)[1] for x in 'be'); want('--from-file', ['--from-file=a', 'b', 'e'], 1, first + second); want('--from-file with itself', ['--from-file', 'a', 'a'], 0, b''); want('--from-file goes on', ['--from-file=a', 'nope', 'b'], 2, first, b'nope')
+    first, second = (run([DIF, x, 'a'], d)[1] for x in 'be'); want('--to-file', ['--to-file', 'a', 'b', 'e'], 1, first + second); want('--to-file, folders', ['--to-file=g', '-rq', 'f'], 1, run([DIF, '-rq', 'f', 'g'], d)[1]); want('--horizon-lines', ['--horizon-lines=9', 'a', 'b'], 1, text)
+    for bad in (['--from-file=a'], ['--from-file=a', '--to-file=b', 'e'], ['--horizon-lines=x', 'a', 'b'], ['a'], ['a', 'b', 'e'], ['--nope', 'a', 'b'], ['-u', '-c', 'a', 'b'], ['-k', 'a', 'b'], ['-U', 'x', 'a', 'b'], ['-W0', '-y', 'a', 'b'], ['--color=yes', 'a', 'b'], ['-I', '\\(', 'a', 'b'], ['a', 'b', '-U'], ['--brief=1', 'a', 'b'], ['-X', 'nope', 'f', 'g'], ['--label=a', '--label=b', '--label=c', 'a', 'b'], ['-', 'f'], []): want('a mistake', bad, 2, b'', b'dif: ')
     want('a word after --', ['--', '-a', 'b'], 2, b'', b'dif: -a: No such'); want('help', ['--help'], 0); want('version', ['--version'], 0, None); want('version, short', ['-V'], 0, None); want('no color in a pipe', ['--color', 'a', 'b'], 1, text)
     p = subprocess.run(['bash', '-c', f'"{DIF}" <(printf "1\\n") <(printf "2\\n") | tail -n 3'], cwd=d, capture_output=True); out.append((p.stdout == b'@@ -1 +1 @@\n-1\n+2\n', 'pipes with names', p.stdout, p.stderr))
     p = subprocess.run(['bash', '-c', f'yes | head -n 400000 > big; "{DIF}" -N big nope | head -n 1; echo ${{PIPESTATUS[0]}}'], cwd=d, capture_output=True); out.append((p.stdout in (b'--- big\n1\n', b'--- big\n141\n'), 'a reader that leaves', p.stdout, p.stderr))

@@ -6,10 +6,12 @@ Output goes to a file in memory: through a pipe, the reader would be the slowest
 compared, and that round isn't counted. In every other one, status and size must stay the same. Sides take turns.
 With CONTAINER=1 it adds an authority of its own to the system's list, for the job over https. Only do that in a container that
 is thrown away after it. The job about ports needs `ss`.
+On a machine that others use, --calm CORES --json FILE stops with status 3 at the first job during which other programs took more
+than so many cores. FILE has the jobs before it, and the same call again goes on behind them.
 """
 import argparse, atexit, collections, sqlite3, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
 from pathlib import Path
-a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); A = a.parse_args()
+a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); a.add_argument('--calm', type=float); A = a.parse_args()
 M, S, R = (os.environ.get(k, d) for k, d in (('MINE', '/w/mine'), ('SITE', '/w/site'), ('MARIA', '/w/maria')))
 D = os.environ.get('DATA', '/w/data'); os.makedirs(D, exist_ok=True); os.chdir(D); os.environ.update(LC_ALL='C', GIT_PAGER='cat')
 r = random.Random(1)
@@ -200,10 +202,15 @@ def go(c):
         u = resource.getrusage(resource.RUSAGE_CHILDREN); t = time.perf_counter(); code = subprocess.run(c, stdout=f, stderr=e, stdin=subprocess.DEVNULL).returncode; w = time.perf_counter()-t; v = resource.getrusage(resource.RUSAGE_CHILDREN)
     p = Ran(); p.returncode = code; p.size = os.path.getsize(OUT)
     return w*1e3, (v.ru_utime+v.ru_stime-u.ru_utime-u.ru_stime)*1e3, p
-out = {}; bad = 0; print('load', os.getloadavg(), 'cores', os.cpu_count(), 'runs', A.runs)
+def others():
+    """Seconds of processor time that all programs but this one and what it started have taken."""
+    ticks = [int(x) for x in open('/proc/stat').readline().split()[1:9]]; mine = sum(x.ru_utime+x.ru_stime for x in map(resource.getrusage, (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)))
+    return (sum(ticks)-ticks[3]-ticks[4])/os.sysconf('SC_CLK_TCK')-mine
+out = json.load(open(A.json)) if A.calm and os.path.exists(A.json) else {}; bad = 0; print('load', os.getloadavg(), 'cores', os.cpu_count(), 'runs', A.runs)
 print(f'{"job":31}'+''.join(f'{s:>17}' for s in ('usual', 'site', 'maria', 'mine'))+'   mine against the best other')
 for name, (sides, view) in J.items():
-    if not any(w in name for w in A.only.split(',')): continue
+    if not any(w in name for w in A.only.split(',')) or name in out: continue
+    since, busy = time.time(), others() if A.calm else 0
     sides = {k: v for k, v in sides.items() if not A.sides or k in A.sides.split(',')}
     if name.startswith('search a folder'): view = lambda o: found(o) > 0
     X = {k: [] for k in sides}; answers = {}; firsts = {}; changed = []; order = list(sides)
@@ -217,6 +224,9 @@ for name, (sides, view) in J.items():
                 if (p.returncode, p.size) != firsts[k] and name not in MOVING: changed.append((k, firsts[k], (p.returncode, p.size)))
     m = {k: (st.median(x[0] for x in v), min(x[0] for x in v), max(x[0] for x in v), st.median(x[1] for x in v)) for k, v in X.items()}
     ref = answers.get('usual') or answers.get('bash') or next(iter(answers.values())); wrong = [k for k, x in answers.items() if x[:2] != ref[:2]]; bad += bool(wrong or changed or 'EMPTY' in str(ref[1]) or not ref[0] in (0, True)); out[name] = {k: dict(zip(('median', 'min', 'max', 'cpu'), map(lambda x: round(x, 2), v))) for k, v in m.items()}
+    if A.calm:
+        share = (others()-busy)/(time.time()-since)
+        if share > A.calm: del out[name]; print(f'{name}: others took {share:.1f} cores, so it does not count'); json.dump(out, open(A.json, 'w'), indent=1); sys.exit(3)
     best = min((m[k][0], k) for k in m if k != 'mine') if 'mine' in m and len(m) > 1 else None
     cell = lambda k: f'{m[k][0]:9.1f}/{m[k][3]:<7.1f}' if k in m else ' '*13+'-   '
     print(f'{name:31}'+cell('usual' if 'usual' in m else 'bash')+cell('site' if 'site' in m else 'dash')+cell('maria')+cell('mine')+(f'  {best[0]/m["mine"][0]:5.2f}x {best[1]}' if best else '')+(f'  CHANGED {changed[:3]}' if changed else '')+('' if not wrong else f'  DIFFERENT {wrong}: {[(k, x[0], str(x[1])[:160]) for k, x in answers.items() if k in wrong or x is ref]}')+(f'  hits {[x[3] for x in answers.values()]}' if 'folder' in name and 'search' in name else ''), flush=True)

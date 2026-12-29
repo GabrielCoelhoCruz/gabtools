@@ -220,6 +220,12 @@ fn tell(w: Answer) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     open
 }
 
+priv fn compare_two(o: Asked) -> u8 needs { Links, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let folders: Option<Pair> = .None
+    let status = compare_named(o, mut folders)?
+    if folders is .Some(p) { compare_folders(o, p)? } else { status }
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
         let words = std.os.args_bytes()
@@ -227,6 +233,18 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         if o.show != "" {
             std.sys.Stdio.write_out(o.show)?
             return 0
+        }
+        let one: Option<std.bytes.Bytes> = if o.from is .Some(_) { o.from.clone() } else { o.to.clone() }
+        if one is .Some(fixed) {
+            if o.from is .Some(_) && o.to is .Some(_) { fail Wrong { why: "--from-file and --to-file don't go together" } }
+            if o.paths.is_empty() { fail Wrong { why: "name the files to compare with; see dif --help" } }
+            let others = std.mem.take(mut o.paths)
+            let worst: u8 = 0
+            for other in others {
+                o.paths = if o.from is .Some(_) { [fixed.clone(), other.clone()] } else { [other.clone(), fixed.clone()] }
+                worst = std.num.max<u8>(worst, provide { Links, std.os.Libc, std.tasks.PoolTasks } { compare_two(o)? })
+            }
+            return worst
         }
         if o.paths.len() != 2 { fail Wrong { why: "name two files or two folders; see dif --help" } }
         let folders: Option<Pair> = .None

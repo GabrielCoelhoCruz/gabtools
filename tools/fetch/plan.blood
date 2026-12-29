@@ -23,13 +23,16 @@ pub struct Request {
     fail_early: bool
     insecure: bool
     compressed: bool
+    agent: str
+    /// What `-w` says at the end.
+    says: Vec<Say>
     /// In milliseconds. 0 is no limit.
     limit: i64
 }
 
 priv fn wrong(why: str) -> Refused { Refused { why: why.clone(), status: USAGE } }
 
-pub fn plan(a: Args) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
+pub fn plan(a: Args, data: Vec<Piece>) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
     if a.urls.len() != 1 { fail wrong("name one http:// or https:// address") }
     let url = a.urls[0].clone()
     if !is_web(url) { fail wrong("${url} doesn't start with http:// or https://") }
@@ -37,7 +40,22 @@ pub fn plan(a: Args) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { Refu
     for h in a.header { if !is_header(h) { fail wrong("'${h}' is no header. It looks like 'Name: value'") } }
     // To libcurl, HEAD is a request without a body to wait for. Only naming it would wait for one forever.
     let head = a.head || (a.request ?? "") == "HEAD"
-    let sends = !a.data.is_empty() || !a.data_raw.is_empty()
+    let sends = !data.is_empty() && !a.get
+    if a.get && !data.is_empty() {
+        let query = joined(data)?.to_str() catch { std.Malformed { .. } => { fail wrong("-G needs data that is text") }, _ => ? }
+        for b in std.bytes.of_str(query) { if b <= ' ' || b == 127 { fail wrong("a blank or a line break can't stand in an address. --data-urlencode writes it so that it can") } }
+        url = with_query(url, query)
+    }
+    let agent: str = a.user_agent.clone() ?? "fetch/0.4.0"
+    if !is_header("User-Agent: ${agent}") { fail wrong("-A takes a name without line breaks") }
+    let says: Vec<Say> = []
+    if a.write_out is .Some(w) {
+        if w.starts_with("@") { fail wrong("-w takes the text itself, not a file") }
+        match read_report(w) {
+            .Ok(s) => says = s
+            .Err(name) => { fail wrong("-w doesn't know ${name}") }
+        }
+    }
     if head && sends { fail wrong("HEAD sends no data") }
     let limit = if a.max_time is .Some(t) { milliseconds(t)? } else { 0 }
     let method: Option<str> = if a.request == .Some("HEAD") { .None } else { a.request.clone() }
@@ -47,12 +65,14 @@ pub fn plan(a: Args) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { Refu
         head
         include: a.include || head
         headers: a.header.clone()
-        body: if sends { .Some(body(a)?) } else { .None }
+        body: if sends { .Some(joined(data)?) } else { .None }
         // A redirect can lead to another server. What was given for the first one goes there only if -L says so.
         follow: a.location || (!sends && a.header.is_empty() && a.request.is_none())
         fail_early: a.fail
         insecure: a.insecure
         compressed: a.compressed
+        agent
+        says
         limit
     }
 }
@@ -82,25 +102,4 @@ pub fn milliseconds(text: str) -> i64 fails { Refused } {
     if !(s >= 0.0 && s <= 10_000_000.0) { fail wrong("-m takes seconds, such as 10 or 0.5, not ${text}") }
     let ms = (s * 1000.0).to_i64()
     if ms == 0 && s > 0.0 { 1 } else { ms }
-}
-
-/// What to send. As curl does, `-d @FILE` leaves out line breaks and zero bytes.
-priv fn body(a: Args) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let out = std.bytes.Bytes.new()
-    for i in 0..a.data_raw.len() {
-        if i > 0 { out.push_byte('&') }
-        out.push_str(a.data_raw[i])
-    }
-    for i in 0..a.data.len() {
-        if i > 0 { out.push_byte('&') }
-        let d = a.data[i]
-        if !d.starts_with("@") {
-            out.push_str(d)
-            continue
-        }
-        let file = std.bytes.Bytes.new()
-        if d == "@-" { while std.sys.Stdio.read_in(mut file)? > 0 {} } else { std.sys.Fs.read_into(d[1..d.len()].clone(), mut file)? }
-        for b in file.view_of() { if b != '\r' && b != '\n' && b != 0 { out.push_byte(b) } }
-    }
-    out
 }
