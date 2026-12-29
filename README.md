@@ -63,9 +63,9 @@ Each tool has `--help`.
   <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs. gabtools is fastest at searching a 36 MB file, 5.2 ms beside 17.8 ms for ripgrep, at searching 40 small files, replacing with a pattern, counting by a field, joining two SQLite tables, turning Markdown into HTML, sorting words and counting to 300,000 in a shell. Maria's tools are a little faster at finding files by name and at taking one field of each JSON record.">
 </picture>
 
-Fastest in 79 of 100 jobs, level in 9, behind in 12. All 12 are behind Maria's tools: clearly in `eval` in a loop, finding a program by its words, the uptime and a small file over https, and by less than 10 in 100 or a tenth of a millisecond in the rest. [All numbers](docs/numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
+Fastest in 77 of 100 jobs, level in 9, behind in 14. All 14 are behind Maria's tools: clearly in finding a program by its words, the uptime, a small file over https, and three shell jobs (`eval`, `source` and `$(/bin/true)` in loops), and by less than 10 in 100 or a tenth of a millisecond in the rest. [All numbers](docs/numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
 
-Linux on a virtual server with 12 processors of an AMD EPYC, 28 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. "Maria" is [Maria's tools](https://github.com/maria-rcks), which don't run on macOS. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.
+Linux on a virtual server with 12 processors of an AMD EPYC, 28 and 29 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. "Maria" is [Maria's tools](https://github.com/maria-rcks), which don't run on macOS. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.
 
 ## Known differences
 

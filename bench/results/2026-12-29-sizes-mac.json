@@ -10,12 +10,12 @@
   "name": "fd"
  },
  "gsh": {
-  "mine": 817200,
+  "mine": 2141168,
   "usual": 667584,
   "name": "bash"
  },
  "dif": {
-  "mine": 798832,
+  "mine": 1396608,
   "usual": 122176,
   "name": "diff"
  },
@@ -35,7 +35,7 @@
   "name": "curl"
  },
  "gabjq": {
-  "mine": 1992546,
+  "mine": 2025746,
   "usual": 734352,
   "name": "jq"
  },
@@ -45,7 +45,7 @@
   "name": "sed"
  },
  "gabawk": {
-  "mine": 1563635,
+  "mine": 1580323,
   "usual": 154112,
   "name": "awk"
  },
@@ -55,7 +55,7 @@
   "name": "fzf"
  },
  "gabcat": {
-  "mine": 1133715,
+  "mine": 1133699,
   "usual": 6430352,
   "name": "bat"
  },
