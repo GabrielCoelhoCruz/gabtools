@@ -634,12 +634,13 @@ priv fn key_here(p: Parser) -> Key {
     .None
 }
 
-/// What stands between two commands, 0 for the end of a list. bash 5.2 puts the text of $( ) together again from what it read, and
+/// What stands between two commands: 0 at the end of a list and 1 for a `&`. bash 5.2 puts the text of $( ) together again from what it read, and
 /// forgets the first `;` behind a here-document: `cat <<E; a; b` runs `a b`. A few places where bash gets it right are refused too.
 priv fn join(mut p: Parser, by: u8) fails { Syntax } {
     let lost = if by == ';' { p.seam == .Behind } else { by == '&' && p.chained && p.seam == .Before }
     if lost { fail Syntax { line: p.line, why: "bash 5.2 loses the `${if by == ';' { ";" } else { "&&" }}` behind a here-document in $$( ), so put the commands on lines of their own" } }
     p.chained = by == '&' || by == '|'
+    // A `&` stands for nothing here.
     if p.seam == .Before { p.seam = .Behind } else if by == ';' || by == '\n' { p.seam = .Clear }
 }
 
@@ -692,7 +693,7 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
         skip_blanks(mut p)
         let c = peek(p, 0)
         let next = peek(p, 1)
-        by = if c == ';' { ';' } else { '\n' }
+        by = if c == ';' { ';' } else if c == '&' { 1 } else { '\n' }
         if c == '&' && next == '&' {
             link = .And
             by = '&'

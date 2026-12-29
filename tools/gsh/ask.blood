@@ -325,7 +325,10 @@ priv fn own_regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> Option<bo
 
 @inline(never)
 priv fn regex(mut sh: Shell, text: str, pattern: str, fds: Fds) -> bool needs { World } fails { Stop } {
-    if pattern == "" { return true }
+    if pattern == "" {
+        if !sh.vars[REMATCH].fixed { put_list(mut sh, REMATCH, [""], fds)? }
+        return true
+    }
     if (beyond_c(pattern) || (sh.bytewise && !std.bytes.is_ascii(text)) || has_foreign(text)) && own_regex(mut sh, text, pattern, fds)? is .Some(hit) { return hit }
     if sh.wide == 0 { ready_regex(mut sh) }
     let c = compiled(mut sh, pattern, fds)?

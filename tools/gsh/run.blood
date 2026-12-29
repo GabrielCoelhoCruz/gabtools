@@ -572,6 +572,7 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
         .Select { slot, over, given, body } => {
             let list: Vec<str> = if given { expand(mut sh, code, over, fds)? } else { sh.args[1..].to_vec() }
             if sh.traced {
+                sh.command = head_of_text(sh, "select ${name_of(sh, slot)}")
                 before(mut sh, fds)?
                 trace(mut sh, head_of_text(sh, "select ${name_of(sh, slot)}"), fds)
             }
@@ -967,11 +968,14 @@ priv fn assign_list(mut sh: Shell, code: Code, slot: u64, add: bool, items: Vec<
                 complain(mut sh, fds, "${name_of(sh, slot)}: nothing stands in the [ ]")
                 continue
             }
-            let .Some(spot) = spot_seen(mut sh, code, slot, e.sub[0], fds)? else { continue }
             let apiece = sh.apiece
             sh.apiece = true
             defer { sh.apiece = apiece }
-            let text = expand_one(mut sh, code, e.word, fds)?
+            // A sum without a $ is worked out once the words are done.
+            let first = !table && e.sub[0].key is .Text { .. }
+            let text = if first { expand_one(mut sh, code, e.word, fds)? } else { "" }
+            let .Some(spot) = spot_seen(mut sh, code, slot, e.sub[0], fds)? else { continue }
+            if !first { text = expand_one(mut sh, code, e.word, fds)? }
             // What += adds to is the element from before the list.
             if e.add && !add { text = if sh.vars[slot].marks != 0 { shaped_more(mut sh, slot, read_spot(sh, slot, spot) ?? "", text, fds)? } else { "${read_spot(sh, slot, spot) ?? ""}${text}" } }
             ready.push((.Some(spot), text, e.add && add))

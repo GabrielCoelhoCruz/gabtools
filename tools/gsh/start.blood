@@ -210,13 +210,14 @@ priv fn given_program(sh: Shell, name: str, given: Vec<str>) -> Option<str> need
 @inline(never)
 priv fn become_program(mut sh: Shell, own: str, argv: Vec<str>, clear: bool, outer: Fds) -> u8 needs { World } fails { Stop } {
     // A subshell without a process of its own can't end the shell.
-    if sh.level != sh.base && own == argv[0] && !clear {
+    if sh.level != sh.base && own == argv[0] && !clear && (!own.contains("/") || own.starts_with("/") || sh.jobs.any({ j => j.code < 0 })) {
         if sh.tail == 1 { sh.tail = 0 }
         let pid = start(mut sh, argv, [], outer)
         if pid < 0 { return (0 - pid).to_u8() }
         fail Stop.Exit { code: reap(mut sh, pid) }
     }
-    let program: Option<str> = if own.contains("/") { .Some(own.clone()) } else { find_program(mut sh, own) }
+    // A script sees its whole path in $0, as in bash.
+    let program: Option<str> = if own.starts_with("/") { .Some(own.clone()) } else if own.contains("/") { .Some("${sh.folder}/${if own.starts_with("./") { own[2..] } else { own }}") } else { find_program(mut sh, own) }
     let .Some(path) = program else {
         complain(mut sh, outer, "${own}: no such command")
         return 127
@@ -266,17 +267,9 @@ priv fn reap(mut sh: Shell, pid: i32) -> u8 needs { World } {
     }
 }
 
-/// The signals that are held only because an EXIT trap comes first, except Ctrl+C.
-priv fn ends_by(sh: Shell) -> u64 {
-    let child: i32 = if std.os.linux() { 17 } else { 20 }
-    let these = sh.held & ~bit(2)
-    for t in sh.traps { if t.signal > 0 && t.signal < ON_ERR { these &= ~bit(t.signal) } }
-    if sh.traps.any({ t => t.signal == child }) { 0 } else { these }
-}
-
 /// Waits for a program, or for a signal that ends the shell before that. The program goes on without it, as in bash.
 priv fn reap_unless_called(mut sh: Shell, pid: i32) -> u8 needs { World } {
-    let these = ends_by(sh)
+    let these = sh.fatal
     let s = std.sys.SpawnStatus { value: 0 }
     let none: [i32; 2] = [0; 2]
     let one = std.sys.SigSet { words: [0; 16] }
@@ -308,7 +301,7 @@ priv fn reap_unless_called(mut sh: Shell, pid: i32) -> u8 needs { World } {
 /// The same for a program that runs in front. If Ctrl+C doesn't end it, it ends nothing: it may be an editor that knows what to do.
 priv fn reap_front(mut sh: Shell, pid: i32) -> u8 needs { World } {
     sh.waited = sh.level == 0
-    if sh.guarded && !sh.childless && ends_by(sh) != 0 { return reap_unless_called(mut sh, pid) }
+    if sh.guarded && !sh.childless && sh.fatal != 0 { return reap_unless_called(mut sh, pid) }
     if sh.guarded || sh.level > 0 || sh.ignored & bit(2) != 0 { return reap(mut sh, pid) }
     let one = std.sys.SigSet { words: [0; 16] }
     let old = std.sys.SigSet { words: [0; 16] }
@@ -512,6 +505,12 @@ priv fn guard(mut sh: Shell) needs { World } {
             if sh.level == sh.base { held |= bit(1) | bit(2) | bit(15) | bit(14) | bit(24) | bit(25) | bit(26) | (if std.os.linux() { bit(10) | bit(12) } else { bit(30) | bit(31) }) }
         } else if t.action == "" && !(t.signal == (if std.os.linux() { 17 } else { 20 })) { ignored |= bit(t.signal) } else { held |= bit(t.signal) }
     }
+    if sh.level == sh.base {
+        // Those that are held only because an EXIT trap comes first, except Ctrl+C.
+        sh.fatal = held & ~bit(2)
+        for t in sh.traps { if t.signal > 0 && t.signal < ON_ERR { sh.fatal &= ~bit(t.signal) } }
+        if sh.traps.any({ t => t.signal == child }) { sh.fatal = 0 }
+    }
     // Only the process itself gets signals, so a subshell inside of it leaves the others alone.
     if sh.level != sh.base { held |= sh.held }
     held &= ~(ignored | (if sh.mortal { sh.deaf & ~bit(2) } else { sh.deaf }))
@@ -538,6 +537,7 @@ priv fn unguard(mut sh: Shell) needs { World } {
     let old = std.sys.SigSet { words: [0; 16] }
     set_mask(mut sh.mask, mut old)
     sh.held = 0
+    sh.fatal = 0
     sh.guarded = false
 }
 

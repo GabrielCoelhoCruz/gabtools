@@ -716,7 +716,8 @@ priv fn read_entries(mut sh: Shell, code: Code, items: Vec<Entry>, table: bool, 
             let sub: Vec<Subscript> = []
             for s in e.sub {
                 let key = expand_one(mut sh, code, s.key, fds)?
-                sub.push(Subscript { key: .Text { text: key, quoted: true, plain: true }, sum: s.sum.clone() })
+                // What it says was worked out just now, and only counts once.
+                sub.push(Subscript { key: .Text { text: key.clone(), quoted: true, plain: true }, sum: if table || s.key is .Text { .. } { s.sum.clone() } else { sums_of(mut sh, key) } })
             }
             out.push(Entry { sub, word: .Text { text: expand_one(mut sh, code, e.word, fds)?, quoted: true, plain: true }, add: e.add })
             continue

@@ -55,7 +55,7 @@ priv fn one_matches(pattern: [u8], p: u64, name: [u8], n: u64) -> Option<(u64, u
                 // bash finds nothing with ! and one with =.
                 if not && pattern[i + 1] == '=' { never = true }
                 // [:alpha:], or one letter in [=a=] or [.a.]
-                if if pattern[i + 1] == ':' { in_class(inner, name[n]) } else { inner.len() > 0 && inner.len() == char_len(inner[0]) && char_at(inner, 0) == char_at(name, n) } { hit = true }
+                if if pattern[i + 1] == ':' { if name[n] < 128 { in_class(inner, name[n]) } else { in_class_beyond(std.text.from_utf8_lossy(inner), std.text.from_utf8_lossy(name[n..n + width])) } } else { inner.len() > 0 && inner.len() == char_len(inner[0]) && char_at(inner, 0) == char_at(name, n) } { hit = true }
                 i = end + 2
                 continue
             }
@@ -118,11 +118,10 @@ priv fn in_class(class: [u8], c: u8) -> bool {
     let lower = c >= 'a' && c <= 'z'
     let upper = c >= 'A' && c <= 'Z'
     let blank = c == ' ' || c == '\t'
-    // Letters beyond ASCII count as letters, whichever they are.
     match std.text.from_utf8_lossy(class) {
-        "alpha" => lower || upper || c >= 128
+        "alpha" => lower || upper
         "digit" => is_digit(c)
-        "alnum" => lower || upper || is_digit(c) || c >= 128
+        "alnum" => lower || upper || is_digit(c)
         "lower" => lower
         "upper" => upper
         "blank" => blank
@@ -146,8 +145,8 @@ pub fn expand_files(pattern: str, g: Globs) -> Vec<str> needs { std.sys.Fs } {
         let piece = pieces[i]
         let last = i + 1 == pieces.len()
         if piece == "" {
-            // Two slashes in a row stay two.
-            if i > 0 && !last { for k in 0..found.len() { found[k].push("/") } }
+            // Two slashes in a row stay two, but only in front of the first pattern.
+            if i > 0 && !last && !open { for k in 0..found.len() { found[k].push("/") } }
             continue
         }
         let next: Vec<str> = []

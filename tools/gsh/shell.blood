@@ -382,6 +382,8 @@ pub struct Shell {
     tail: u8 = 0
     /// The signal that ended the last program, or 0.
     struck: i32 = 0
+    /// The signals that end the shell once its EXIT trap ran.
+    fatal: u64 = 0
     /// The status from before the command that runs, for an EXIT trap after a signal that ends the shell.
     prior: u8 = 0
     /// The last line of a here-document that never came in the text read last.

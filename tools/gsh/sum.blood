@@ -358,6 +358,15 @@ priv fn atom_number(sh: Shell, w: Word) -> Option<i64> {
     }
 }
 
+/// The sum in a text that only exists now, or none if it isn't one.
+priv fn sums_of(mut sh: Shell, text: str) -> Vec<Sum> {
+    let g = Gathered { text: std.bytes.Bytes.new(), atoms: [] }
+    g.text.push_str(text)
+    let made = try compile_front(g, mut sh.names)
+    fit(mut sh)
+    if made is .Ok((s, rest)) && rest == "" { [s] } else { [] }
+}
+
 /// Reads and works out a text that only exists now, such as the value of a variable.
 priv fn work_text(mut sh: Shell, code: Code, text: str, fds: Fds) -> i64 needs { World } fails { Stop } {
     if plain_number(text) is .Some(n) { return n }
