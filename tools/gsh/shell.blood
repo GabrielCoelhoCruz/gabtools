@@ -122,7 +122,7 @@ struct Ahead { fd: i32, text: std.bytes.Bytes, at: u64 }
 /// `sub`: it's a `<( )`, which only `wait` without -n knows. `seen`: some `wait` gave its status already.
 /// `kept`: the script read its number in `$!`, so it can still ask for the status.
 @derive(Copy)
-struct Job { pid: i32, code: i32, sub: bool, seen: bool, kept: bool, number: u64 = 0, gone: bool = false }
+struct Job { pid: i32, code: i32, sub: bool, seen: bool, kept: bool, number: u64 = 0, gone: bool = false, past: bool = false }
 
 /// Signal 0 is EXIT, and from 100 on come those of the shell. `home`: how many functions ran inside of each other where it
 /// was set, for only there these three count.
@@ -199,6 +199,9 @@ pub struct Shell {
     /// The numbers of the expansions in the sums that are being worked out.
     atoms: Vec<i64>
     ifs: str
+    /// If IFS has characters of several bytes: those, each with a byte that stands for it, and IFS with these bytes.
+    stand_ins: Vec<(str, str)> = []
+    cuts: str = ""
     usual: bool
     jobs: Vec<Job>
     last: i32
@@ -379,6 +382,12 @@ pub struct Shell {
     tail: u8 = 0
     /// The signal that ended the last program, or 0.
     struck: i32 = 0
+    /// The status from before the command that runs, for an EXIT trap after a signal that ends the shell.
+    prior: u8 = 0
+    /// The last line of a here-document that never came in the text read last.
+    missing: str = ""
+    /// A program that ran in front has just ended.
+    waited: bool = false
     /// Signals that were ignored when the shell started, a bit each, and those it looked at. They stay so.
     deaf: u64 = 0
     /// Ctrl+C is one of them, but `trap - INT` made it end the shell again. Programs still ignore it.
@@ -386,6 +395,8 @@ pub struct Shell {
     asked: u64 = 0
     /// Whether characters are bytes, since the script said LC_ALL=C.
     bytewise: bool = false
+    /// A character was cut into its bytes, so texts that are put together may have to become one again.
+    torn: bool = false
     /// The patterns of GLOBIGNORE.
     skipped: Vec<str>
     /// For the trace: a ! stands in front of the test that is next.
@@ -504,23 +515,36 @@ priv fn has_foreign(d: [u8]) -> bool {
     false
 }
 
-priv fn put(fd: i32, d: [u8]) -> bool needs { Os } {
-    if has_foreign(d) {
-        let out = std.bytes.Bytes.new()
-        let i: u64 = 0
-        while i < d.len() {
-            if is_foreign(d, i) {
-                out.push_byte((128 + (d[i + 2].to_u64() - 0xbe) * 64 + (d[i + 3].to_u64() - 128)).to_u8())
-                i += 4
-            } else {
-                out.push_byte(d[i])
-                i += 1
-            }
+priv fn put(fd: i32, d: [u8]) -> bool needs { Os } { if has_foreign(d) { put_raw(fd, raw_of(d)) } else { put_raw(fd, d) } }
+
+/// A text as the bytes it stands for.
+@inline(never)
+priv fn raw_of(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if is_foreign(d, i) {
+            out.push_byte((128 + (d[i + 2].to_u64() - 0xbe) * 64 + (d[i + 3].to_u64() - 128)).to_u8())
+            i += 4
+        } else {
+            out.push_byte(d[i])
+            i += 1
         }
-        return put_raw(fd, out)
     }
-    put_raw(fd, d)
+    out
 }
+
+/// A text in which every byte is a character, as with LC_ALL=C.
+@inline(never)
+priv fn single_bytes(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in raw_of(text).view_of() { if c < 128 { out.push_byte(c) } else { let _ = out.push_scalar(0x10ff00 + c.to_u32()) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The way back: bytes that are a character again when they stand together become one.
+@inline
+priv fn together(move text: str) -> str { if has_foreign(text) { text_of(raw_of(text)) } else { text } }
 
 priv fn put_raw(fd: i32, d: [u8]) -> bool needs { Os } {
     let at: u64 = 0
@@ -664,6 +688,22 @@ priv fn changed(mut sh: Shell, slot: u64) {
     if slot == IFS {
         sh.ifs = read_slot(sh, IFS) ?? " \t\n"
         sh.usual = sh.ifs == " \t\n"
+        if sh.stand_ins.len() > 0 { sh.stand_ins = [] }
+        if !std.bytes.is_ascii(sh.ifs) {
+            // Words are cut at single bytes, so each longer character gets one that no text has.
+            sh.cuts = ""
+            for c in sh.ifs.chars() {
+                let one = ""
+                one.push_scalar(c)
+                if c >= 128 && sh.stand_ins.len() < 8 {
+                    let short = ""
+                    short.push_scalar(20 + sh.stand_ins.len().to_u32())
+                    sh.stand_ins.push((one, short.clone()))
+                    one = short
+                }
+                if c < 128 || one.len() == 1 { sh.cuts.push(one) }
+            }
+        }
     }
 }
 
@@ -686,9 +726,14 @@ priv fn heed(mut sh: Shell, slot: u64) {
         sh.shopts = if on { sh.shopts | (1u64 << i) } else { sh.shopts & ~(1u64 << i) }
         return note_shopts(mut sh)
     }
+    note_locale(mut sh)
+}
+
+/// Whether each byte is a character: without a language there is only C.
+priv fn note_locale(mut sh: Shell) {
     let value = ""
     for name in ["LC_ALL", "LC_CTYPE", "LANG"] { if value == "" && sh.names.index_of_str_opt(name) is .Some(i) && i < sh.vars.len() { value = read_slot(sh, i) ?? "" } }
-    sh.bytewise = value == "C" || value == "POSIX"
+    sh.bytewise = value == "" || value == "C" || value == "POSIX"
 }
 
 /// Readies a variable for a new value.
@@ -705,6 +750,7 @@ priv fn put_text(mut sh: Shell, slot: u64, move text: str, fds: Fds) needs { Wor
     let kind = sh.vars[slot].kind
     if kind != .Text && kind != .Unset && kind != .Number { return put_other(mut sh, slot, text, fds)? }
     if sh.vars[slot].marks != 0 { text = shaped(mut sh, slot, text, fds)? }
+    if sh.torn { text = together(move text) }
     open_var(mut sh, slot, fds)?
     sh.vars[slot].text = move text
     sh.vars[slot].kind = .Text
@@ -746,6 +792,7 @@ priv fn add_text(mut sh: Shell, slot: u64, more: str, fds: Fds) needs { World } 
     if sh.vars[slot].kind != .Text { return put_text(mut sh, slot, "${read_now(mut sh, slot, fds)? ?? ""}${more}", fds)? }
     open_var(mut sh, slot, fds)?
     sh.vars[slot].text.push(more)
+    if sh.torn { sh.vars[slot].text = together(std.mem.take(mut sh.vars[slot].text)) }
     if slot <= OPTIND || sh.vars[slot].exported || sh.exports || sh.vars[slot].marks != 0 { changed(mut sh, slot) }
 }
 

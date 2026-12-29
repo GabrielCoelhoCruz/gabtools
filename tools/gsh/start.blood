@@ -266,6 +266,65 @@ priv fn reap(mut sh: Shell, pid: i32) -> u8 needs { World } {
     }
 }
 
+/// The signals that are held only because an EXIT trap comes first, except Ctrl+C.
+priv fn ends_by(sh: Shell) -> u64 {
+    let child: i32 = if std.os.linux() { 17 } else { 20 }
+    let these = sh.held & ~bit(2)
+    for t in sh.traps { if t.signal > 0 && t.signal < ON_ERR { these &= ~bit(t.signal) } }
+    if sh.traps.any({ t => t.signal == child }) { 0 } else { these }
+}
+
+/// Waits for a program, or for a signal that ends the shell before that. The program goes on without it, as in bash.
+priv fn reap_unless_called(mut sh: Shell, pid: i32) -> u8 needs { World } {
+    let these = ends_by(sh)
+    let s = std.sys.SpawnStatus { value: 0 }
+    let none: [i32; 2] = [0; 2]
+    let one = std.sys.SigSet { words: [0; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    if std.os.linux() {
+        // Then the end of the program is a signal to wait for as well.
+        one.words[0] = bit(17)
+        let _ = std.sys.ProcSys.sigmask(0, mut one, mut old)
+    }
+    let status: Option<u8> = .None
+    while status is .None {
+        let r: Option<i32> = try std.sys.ProcSys.wait(pid, mut s, 1)
+        if r is .Some(p) && p == pid {
+            sh.struck = s.value & 127
+            status = .Some(status_of(s.value))
+        } else if r is .None { status = .Some(127) } else if among(sh, these) > 0 { status = .Some((128 + among(sh, these)).to_u8()) } else if std.os.linux() {
+            let got = std.sys.SpawnStatus { value: 0 }
+            one.words[0] = these | bit(17)
+            let _ = Os.sigwait(one, mut got)
+            // One that ends the shell is only noted here.
+            if got.value != 17 { let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), got.value) }
+        } else { let _ = Os.poll(mut none, 0, 1) }
+    }
+    if std.os.linux() { set_mask(mut old, mut one) }
+    child_ended(mut sh, false)
+    status ?? 127
+}
+
+/// The same for a program that runs in front. If Ctrl+C doesn't end it, it ends nothing: it may be an editor that knows what to do.
+priv fn reap_front(mut sh: Shell, pid: i32) -> u8 needs { World } {
+    sh.waited = sh.level == 0
+    if sh.guarded && !sh.childless && ends_by(sh) != 0 { return reap_unless_called(mut sh, pid) }
+    if sh.guarded || sh.level > 0 || sh.ignored & bit(2) != 0 { return reap(mut sh, pid) }
+    let one = std.sys.SigSet { words: [0; 16] }
+    let old = std.sys.SigSet { words: [0; 16] }
+    one.words[0] = bit(2)
+    let _ = std.sys.ProcSys.sigmask(if std.os.linux() { 0 } else { 1 }, mut one, mut old)
+    let status = reap(mut sh, pid)
+    if sh.struck != 2 {
+        let set = std.sys.SigSet { words: [0; 16] }
+        let got = std.sys.SpawnStatus { value: 0 }
+        let _ = std.sys.ProcSys.sigpending(mut set)
+        if set.words[0] & bit(2) != 0 { let _ = Os.sigwait(one, mut got) }
+    }
+    set_mask(mut old, mut one)
+    status
+}
+
 priv fn status_of(value: i32) -> u8 {
     let signal = value & 127
     if signal == 0 { ((value >> 8) & 255).to_u8() } else { (128 + signal).to_u8() }
@@ -503,7 +562,11 @@ priv fn notice(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
     if sh.level != sh.base { return () }
     loop {
         let signal = pending(sh)
-        if signal == 0 { return () }
+        if signal == 0 {
+            sh.prior = sh.status
+            sh.waited = false
+            return ()
+        }
         let one = std.sys.SigSet { words: [0; 16] }
         one.words[0] = bit(signal)
         let got = std.sys.SpawnStatus { value: 0 }
@@ -511,11 +574,13 @@ priv fn notice(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
         let action: Option<str> = .None
         for t in sh.traps { if t.signal == signal { action = .Some(t.action.clone()) } }
         let .Some(text) = action else {
+            // Ctrl+C that a program in front has dealt with.
+            if signal == 2 && sh.waited && sh.struck != 2 && sh.level == 0 { continue }
             // The EXIT trap runs where the shell ends, not in the middle of a function.
             if sh.bare & bit(signal) != 0 { sh.traps.retain { t => t.signal != 0 } }
             sh.doomed = signal
-            // The trap still sees the status of the last command.
-            fail Stop.Exit { code: sh.status }
+            // The trap still sees the status of the last command that ended by itself.
+            fail Stop.Exit { code: if signal == 2 && sh.status == 130 { 130 } else { sh.prior } }
         }
         let status = sh.status
         let pipes = kept_pipes(sh)
@@ -567,7 +632,7 @@ priv fn run_exit_trap(mut sh: Shell, outer: Fds) needs { World } {
     sh.named = false
     sh.trapped -= 1
     // Only `exit` and -e in there change it.
-    sh.status = if done is .Err(.Exit { code }) && !sh.broken { code } else { status }
+    sh.status = if done is .Err(.Exit { code }) && !sh.broken { code } else if sh.broken && sh.careful { 1 } else { status }
     sh.broken = false
     sh.leaving = was
     if sh.aim is .Some(_) { let_go(mut sh) }

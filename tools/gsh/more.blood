@@ -952,7 +952,12 @@ priv fn run_select(mut sh: Shell, code: Code, slot: u64, list: Vec<str>, body: V
         let _ = emit(mut sh, fds.errors, shown_prompt(mut sh, prompt, fds)?)
         let line = std.bytes.Bytes.new()
         let how = Reading { fd: fds.read, raw: true, end: '\n', most: std.u64.MAX, exact: false, until: -1 }
-        if next_line(mut sh, how, mut line, mut []) != .Line {
+        let got = next_line(mut sh, how, mut line, mut [])
+        while got == .Called {
+            notice(mut sh, fds)?
+            got = next_line(mut sh, how, mut line, mut [])
+        }
+        if got != .Line {
             // The input is over.
             let _ = emit(mut sh, fds.write, "\n")
             sh.status = 1
@@ -1046,7 +1051,7 @@ priv fn end_coprocs(mut sh: Shell, fds: Fds) needs { World } fails { Stop } {
 struct Reading { fd: i32, raw: bool, end: u8, most: u64, exact: bool, until: i64, zeros: bool = false }
 
 @derive(Copy, Eq)
-enum Got { Line, End, Late, Wrong }
+enum Got { Line, End, Late, Wrong, Called }
 
 /// The words of `read` as they are understood before it runs.
 struct Reads { list: Option<str>, how: Reading, wrong: Option<str>, unknown: bool, from: u64, prompt: str, probe: bool, wait: i64, number: Option<str>, silent: bool }
@@ -1147,6 +1152,10 @@ priv fn read(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { 
     let line = std.bytes.Bytes.new()
     let plain: Vec<u64> = []
     let got: Got = if r.how.most == 0 { .Line } else { next_line(mut sh, r.how, mut line, mut plain) }
+    while got == .Called {
+        notice(mut sh, fds)?
+        got = next_line(mut sh, r.how, mut line, mut plain)
+    }
     if keys { let helper = start(mut sh, ["stty", before], [], Fds { read: r.how.fd, write: fds.write, errors: fds.errors })
         let _ = reap(mut sh, helper) }
     let status: u8 = if got == .Line { 0 } else if got == .Late { 142 } else { 1 }
@@ -1170,9 +1179,10 @@ priv fn read(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs { 
         let out: Vec<str> = []
         let at = if r.how.exact { line.len() } else { skip_space(sh, line, plain, 0) }
         if r.how.exact { out.push(text_of(line)) }
+        if sh.stand_ins.len() > 0 && !std.bytes.is_ascii(line) { line = std.bytes.Bytes.from_vec(std.bytes.of_str(with_stand_ins(sh, text_of(line)))) }
         while at < line.len() {
             let (end, next) = field(sh, line, plain, at)
-            out.push(text_of(line.view_range(at, end)))
+            out.push(without_stand_ins(sh, text_of(line.view_range(at, end))))
             at = next
         }
         put_list(mut sh, slot, out, fds)?
@@ -1191,9 +1201,10 @@ priv fn terminal_state(mut sh: Shell, fd: i32) -> str needs { World } {
 }
 
 /// Reads up to the end of a line, and notes where a \ made the next byte plain.
-priv fn next_line(mut sh: Shell, how: Reading, mut line: std.bytes.Bytes, mut plain: Vec<u64>) -> Got needs { Os, std.sys.ProcSys } {
+priv fn next_line(mut sh: Shell, how: Reading, mut line: std.bytes.Bytes, mut plain: Vec<u64>) -> Got needs { World } {
     let one = std.bytes.Bytes.zeroed(1)
     let bytes = false
+    let again = false
     let escaped = false
     let count: u64 = 0
     // Bytes that still belong to the last character.
@@ -1205,7 +1216,10 @@ priv fn next_line(mut sh: Shell, how: Reading, mut line: std.bytes.Bytes, mut pl
         let left = if fd == HERE { sh.here.at < sh.here.text.len() } else { sh.ahead.fd == fd && sh.ahead.at < sh.ahead.text.len() }
         if !left && !bytes {
             if fd == HERE { return .End }
-            if how.until >= 0 && !waits_for(fd, std.num.max(how.until - now_micros(), 0)) { return .Late }
+            if how.until >= 0 && ((again && now_micros() >= how.until) || !waits_for(fd, std.num.max(how.until - now_micros(), 0))) { return .Late }
+            // A trap runs in the middle of it.
+            if sh.guarded { while !waits_for(fd, 10_000) { if calling(sh) > 0 { return .Called } } }
+            again = true
             let more = read_ahead(mut sh, fd)
             if more == .End { return .End }
             bytes = more == .Bytes
@@ -1242,9 +1256,9 @@ priv fn next_line(mut sh: Shell, how: Reading, mut line: std.bytes.Bytes, mut pl
         line.push_byte(c)
         if how.most == std.u64.MAX { continue }
         // Characters count, not bytes.
-        if more_of > 0 { more_of -= 1 } else {
+        if more_of > 0 && c >= 0x80 && c < 0xc0 { more_of -= 1 } else {
             count += 1
-            more_of = char_len(c) - 1
+            more_of = if sh.bytewise || c >= 0xf8 { 0 } else { char_len(c) - 1 }
         }
         if count >= how.most && more_of == 0 { return .Line }
     }

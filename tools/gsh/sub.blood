@@ -150,11 +150,18 @@ priv fn wait(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } fail
     let found: i32 = 0
     let these: Vec<i32> = []
     if all && !w.next {
+        let ended: Vec<Job> = []
         for i in 0..sh.jobs.len() {
+            // One that ended before its turn came can still be asked for.
+            look_at_all(mut sh)
+            if sh.jobs[i].code >= 0 && !sh.jobs[i].sub && !sh.jobs[i].seen && !sh.jobs[i].gone && !sh.jobs[i].past {
+                sh.jobs[i].past = true
+                ended.push(sh.jobs[i])
+            }
             let got = wait_job(mut sh, i)
             if got > 128 && sh.guarded && calling(sh) > 0 { return got }
         }
-        sh.jobs = []
+        sh.jobs = move ended
         sh.loose = 0
         if sh.coprocs.len() > 0 { end_coprocs(mut sh, fds)? }
         return 0

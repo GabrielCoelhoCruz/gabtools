@@ -45,7 +45,6 @@ priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, World } {
             sh.last_word = v.clone()
             continue
         }
-        if k == "LC_ALL" && (v == "C" || v == "POSIX") { sh.bytewise = true }
         if k == "SHELLOPTS" || k == "BASHOPTS" {
             // `main` turns them on. They are passed on as well.
             sh.vars[slot_now(mut sh, k)].exported = true
@@ -54,6 +53,7 @@ priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, World } {
         preset(mut sh, slot_now(mut sh, k), v)
         sh.vars[sh.names.index_of_str_opt(k) ?? 0].exported = true
     }
+    note_locale(mut sh)
     preset(mut sh, IFS, " \t\n")
     if sh.vars[PATH].kind == .Unset { preset(mut sh, PATH, "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin") }
     sh.vars[PATH].marks |= WATCHED
@@ -94,6 +94,13 @@ priv fn take_functions(mut sh: Shell) needs { std.sys.Env, World } {
     }
 }
 
+/// Half a script may well end in a here-document.
+@cold
+priv fn tell_missing(mut sh: Shell, fds: Fds) needs { World } {
+    complain(mut sh, fds, "warning: a here-document has no line `${sh.missing}`, so it goes on up to the end")
+    sh.missing = ""
+}
+
 /// Runs what stands in `sh.src` from a place on, and gives whether the shell is to end.
 priv fn run_script(mut sh: Shell, from: u64) -> bool needs { World } {
     let functions = sh.functions.len()
@@ -104,6 +111,7 @@ priv fn run_script(mut sh: Shell, from: u64) -> bool needs { World } {
         sh.status = 2
         return false
     }
+    if sh.missing != "" { tell_missing(mut sh, TERMINAL) }
     let done = try run_rest(mut sh, from, 1, functions, TERMINAL, false, true)
     let .Err(.Exit { code }) = done else { return false }
     sh.status = code
@@ -111,15 +119,7 @@ priv fn run_script(mut sh: Shell, from: u64) -> bool needs { World } {
 }
 
 /// The name this program was started under.
-priv fn own_name() -> str needs { World } {
-    if !std.os.linux() { return "gsh" }
-    let fd = std.os.Libc.open("/proc/self/cmdline", std.os.O_CLOEXEC, 0) ?? -1
-    if fd < 0 { return "gsh" }
-    let b = std.bytes.Bytes.zeroed(4096)
-    let n = std.num.max(Os.read(fd, mut b.slice_mut(0, 4096)), 0).to_u64()
-    let _ = Os.close(fd)
-    text_of(b.view_range(0, std.bytes.find_byte(b.view_of(), 0, n, 0)))
-}
+priv fn own_name() -> str needs { std.sys.Env } { if std.os.argv0_bytes() is .Some(b) { text_of(b.view_of()) } else { "gsh" } }
 
 /// The last things a shell does. It leaves at once: nobody needs its memory piece by piece.
 priv fn leave(mut sh: Shell) -> u8 needs { World } {

@@ -16,7 +16,7 @@ pub fn run_list(mut sh: Shell, code: Code, list: [Item], fds: Fds, tested: bool)
         }
         // Whether something looks at the status, so that -e leaves it alone.
         let looked_at = tested || list[i].not || (i + 1 < list.len() && list[i + 1].link != .Always)
-        if sh.inherits { sh.heeded = looked_at }
+        if sh.stern { sh.heeded = looked_at }
         if list[i].not { sh.inverted = !tested && !(i + 1 < list.len() && list[i + 1].link != .Always) }
         let easy: u8 = if list[i].stages.len() == 1 && !sh.odd { list[i].stages[0].easy } else { 0 }
         if easy > 1 { only_values(mut sh, code, list[i].stages[0], fds)? } else if easy == 1 && at_once(mut sh, list[i].stages[0]) {} else if list[i].stages.len() == 1 { run_command(mut sh, code, list[i].stages[0], fds, looked_at, false)? } else { run_pipe(mut sh, code, list[i].stages, fds, looked_at)? }
@@ -126,6 +126,7 @@ priv fn let_go(mut sh: Shell) needs { World } {
 @cold
 priv fn on_failure(mut sh: Shell, fds: Fds, simple: bool) needs { World } fails { Stop } {
     let code = sh.status
+    if sh.guarded { notice(mut sh, fds)? }
     if sh.traps.len() > 0 && !sh.noted { run_hook(mut sh, ON_ERR, fds)? }
     sh.noted = false
     if sh.careful && !sh.shielded {
@@ -333,7 +334,9 @@ priv fn capture(mut sh: Shell, code: Code, list: Vec<Item>, fds: Fds) -> str nee
     sh.alone = list.len() == 1 && list[0].stages.len() == 1 && !list[0].behind && stage_of(sh, list[0].stages[0]) is .Program
     if sh.coprocs.len() > 0 { for h in mut sh.open { h.apart += 1 } }
     sh.captures = true
-    let status = apart(mut sh, code, list, Fds { read: fds.read, write: MEMORY, errors }, sh.inherits && sh.heeded)
+    let heeded = sh.heeded
+    let status = apart(mut sh, code, list, Fds { read: fds.read, write: MEMORY, errors }, sh.stern && heeded)
+    sh.heeded = heeded
     sh.gathers -= 1
     if sh.coprocs.len() > 0 { for h in mut sh.open { h.apart -= 1 } }
     if sh.flags != flags { all_flags(mut sh, flags) }
@@ -377,7 +380,7 @@ priv fn run_command(mut sh: Shell, code: Code, c: Command, outer: Fds, tested: b
     if c.line > 0 { sh.at_line = c.line }
     if sh.odd && sh.spells && (c.body is .For { .. } || c.body is .Case { .. } || c.body is .Select { .. } || c.body is .Count { .. } || ends_shell(c.body)) {
         // One in a process of its own only counts for a trap for ERR.
-        if !(c.body is .Group { .. }) { sh.command = c.text.clone() } else if sh.stern && sh.traps.any({ t => t.signal == ON_ERR && t.action != "" }) { sh.command = if sh.inverted { "! ${c.text}" } else { c.text.clone() } }
+        if !(c.body is .Group { .. }) { sh.command = c.text.clone() } else if sh.stern && heeds(sh) { sh.command = if sh.inverted { "! ${c.text}" } else { c.text.clone() } }
     }
     // What `last` says only counts in a copy of the shell, or if a redirection comes with it.
     if c.last > 0 && (c.last < 3 || sh.tail != 0 || c.redirects.len() > 0 || is_replaced(sh, c)) { return run_last(mut sh, code, c, outer, tested, staged)? }
@@ -387,6 +390,14 @@ priv fn run_command(mut sh: Shell, code: Code, c: Command, outer: Fds, tested: b
         return run_body(mut sh, code, c.body, outer, tested)?
     }
     run_redirected(mut sh, code, c, outer, tested)?
+}
+
+/// Whether an error in a redirection only ends the process that it belongs to: a program or a ( ).
+priv fn fails_apart(mut sh: Shell, e: Stop) -> bool {
+    if !(e is .Line { .. } || (sh.broken && e is .Exit { .. })) { return false }
+    sh.broken = false
+    sh.aim = .None
+    true
 }
 
 /// A ( ), or anything but a simple command with redirections behind it.
@@ -413,13 +424,15 @@ priv fn run_redirected(mut sh: Shell, code: Code, c: Command, outer: Fds, tested
             ended = try run_body(mut sh, code, c.body, o.fds, tested)
             status = sh.status
             undo(mut sh, o)
-        } else if opened is .Err(e) { ended = .Err(e) }
+        } else if opened is .Err(e) && !fails_apart(mut sh, e) { ended = .Err(e) }
         sh.apart += 1
         sh.status = status
         leave_subshell(mut sh, mut rest)
         return ended?
     }
-    let .Some(o) = redirect(mut sh, code, c.redirects, outer, false)? else {
+    let opened = try redirect(mut sh, code, c.redirects, outer, false)
+    if c.body is .Group { apart: true, .. } && opened is .Err(e) && fails_apart(mut sh, e) { opened = .Ok(.None) }
+    let .Some(o) = opened? else {
         sh.status = 1
         // Nobody else looks at it: a command that isn't simple has seen to its own failures.
         if sh.stern && !tested && !ends_shell(c.body) { on_failure(mut sh, outer, true)? }
@@ -539,12 +552,13 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
                 return failed(mut sh)
             }
             let line = sh.at_line
-            let head = if sh.traced { head_of_text(sh, "for ${name_of(sh, slot)}") } else { "" }
+            let head = if sh.traced || sh.spells { head_of_text(sh, "for ${name_of(sh, slot)}") } else { "" }
             for x in move list {
                 if sh.vars[slot].kind == .Ref && !is_target(x) {
                     complain(mut sh, fds, "`${x}` is no name for a reference")
                     return failed(mut sh)
                 }
+                if sh.spells { sh.command = head.clone() }
                 if sh.traced {
                     sh.at_line = line
                     sh.command = head.clone()
@@ -604,6 +618,7 @@ priv fn run_body(mut sh: Shell, code: Code, body: Body, fds: Fds, tested: bool) 
             }
         }
         .Case { of, arms } => {
+            if sh.spells { sh.command = head_of_text(sh, "case") }
             if sh.traced {
                 sh.command = head_of_text(sh, "case")
                 before(mut sh, fds)?
@@ -707,8 +722,11 @@ priv fn end_faulty(mut sh: Shell, b: Builtin, tested: bool) fails { Stop } {
     if sh.fault == 0 { return () }
     let fault = sh.fault
     sh.fault = 0
-    if has_flag(sh, 'o') && is_special(b) && (fault == 2 || !tested) { fail Stop.Exit { code: sh.status } }
+    if has_flag(sh, 'o') && is_special(b) && (fault == 2 || (!tested && !sh.traps.any({ t => t.signal == ON_ERR && t.action != "" }))) { fail Stop.Exit { code: sh.status } }
 }
+
+/// Whether a trap for ERR counts here: in a function only with `set -E`.
+priv fn heeds(sh: Shell) -> bool { sh.traps.any({ t => t.signal == ON_ERR && t.action != "" && t.home == sh.calls }) }
 
 priv fn failed(mut sh: Shell) { sh.status = 1 }
 
@@ -719,9 +737,10 @@ priv fn before(mut sh: Shell, fds: Fds) needs { World } fails { Stop } { if sh.t
 /// The same for one of the three sums of a `for`, with its line of the trace.
 @inline
 priv fn watch_sum(mut sh: Shell, s: Sum, fds: Fds) needs { World } fails { Stop } {
-    if !sh.traced { return () }
+    if !sh.traced && !sh.spells { return () }
     let text = shown_sum(sh, s)
     sh.command = "((${text.trim()}))"
+    if !sh.traced { return () }
     before(mut sh, fds)?
     trace(mut sh, "((${if text.starts_with(" ") { "" } else { " " }}${text.trim()} ))", fds)
 }
@@ -1047,17 +1066,25 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
         return run_words(mut sh, code, sets, move argv, builtin, function, outer, tested, staged)?
     }
     // bash opens them in the copy of itself that becomes the program, so $((n++)) in there counts for nobody else.
-    let alone = (argv.is_empty() || (function == 0 && builtin is .None)) && redirects.any({ r => r.name > 0 || (argv.len() > 0 && !staged && alters(r.to)) })
-    if alone { return run_named(mut sh, code, sets, argv, redirects, outer, tested)? }
+    let program = argv.len() > 0 && function == 0 && (builtin is .None || (builtin is .Some(b) && b == .Command && argv.len() > 1 && !argv[1].starts_with("-") && builtin_named(argv[1]) is .None))
+    let alone = (argv.is_empty() || program) && redirects.any({ r => r.name > 0 || (program && !staged && (alters(r.to) || (r.way == .Here && alters(code.heres[r.here])))) })
+    if alone {
+        if program && builtin is .Some(_) { let _ = try argv.remove(0) }
+        return run_named(mut sh, code, sets, argv, redirects, outer, tested)?
+    }
     if argv.is_empty() {
         for set in sets { assign_set(mut sh, code, set, outer)? }
         if redirect(mut sh, code, redirects, outer, true)? is .Some(o) {
             undo(mut sh, o)
-            if !sh.ran { sh.status = 0 }
+            // As in bash, with a new input the status of a $( ) is lost.
+            if !sh.ran || redirects.any({ r => (r.fd == 0 || r.name > 0) && (r.way == .Read || r.way == .ReadWrite || (r.way == .Same && r.to is .Text { text, .. } && text == "-")) }) { sh.status = 0 }
         } else { sh.status = 1 }
         return ()
     }
-    let .Some(o) = redirect(mut sh, code, redirects, outer, function == 0 && builtin is .Some(b) && (b == .Read || harmless(b)))? else {
+    let opened = try redirect(mut sh, code, redirects, outer, function == 0 && builtin is .Some(b) && (b == .Read || harmless(b)))
+    // Then a variable that isn't set also ends only that process.
+    if program && opened is .Err(e) && fails_apart(mut sh, e) { opened = .Ok(.None) }
+    let .Some(o) = opened? else {
         sh.status = 1
         if function == 0 && has_flag(sh, 'o') && builtin is .Some(b) && is_special(b) { fail Stop.Exit { code: 1 } }
         return ()
@@ -1217,7 +1244,7 @@ priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, b
         if alone && fds.write == MEMORY && sh.spill < 0 { return collect(mut sh, argv, given, fds) }
         let pid = start(mut sh, argv, given, fds)
         if pid < 0 { sh.status = (0 - pid).to_u8() } else if staged { sh.started = pid } else {
-            sh.status = reap(mut sh, pid)
+            sh.status = reap_front(mut sh, pid)
             // Only a program that takes the place of the shell passes on what ended it.
             if sh.struck != 0 && (sh.tail == 0 || sh.tail == 5) { sh.struck = 0 }
             if sh.loose > 0 { sweep(mut sh) }
@@ -1308,7 +1335,7 @@ priv fn collect(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) need
         if n.to_u64() == most && most < 65_536 { most *= 4 }
     }
     let _ = Os.close(ends.read)
-    sh.status = if pid < 0 { (0 - pid).to_u8() } else { reap(mut sh, pid) }
+    sh.status = if pid < 0 { (0 - pid).to_u8() } else { reap_front(mut sh, pid) }
     if sh.struck != 0 && (sh.tail == 0 || sh.tail == 5) { sh.struck = 0 }
 }
 
@@ -1377,9 +1404,9 @@ priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, mark: u64, fds: 
             let hook = try run_hook(mut sh, ON_RETURN, fds)
             if hook is .Err(_) { done = hook }
         }
-        if done is .Err(.Exit { code }) && !sh.broken && sh.doomed == 0 && (!sh.fell || sh.texts == 0) {
-            // After a failure under -e the trap sees no locals any more.
-            if sh.fell {
+        if done is .Err(.Exit { code }) && (!sh.broken || sh.careful) && sh.doomed == 0 && (!sh.fell || sh.texts == 0) {
+            // After a failure under -e the trap sees no locals any more, except in a ( ).
+            if sh.fell && (sh.level == sh.base || sh.gathers > 0) {
                 end_locals(mut sh, sh.floor)
                 sh.frame = sh.locals.len()
             }
@@ -1575,7 +1602,7 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
     }
     let failed: u8 = 0
     for i in 0..pids.len() {
-        if pids[i] > 0 { codes[i] = reap(mut sh, pids[i]) }
+        if pids[i] > 0 { codes[i] = reap_front(mut sh, pids[i]) }
         if codes[i] != 0 { failed = codes[i] }
     }
     sh.status = if strict || broken { failed } else { codes[codes.len() - 1] }
@@ -1588,7 +1615,7 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
 
 /// What traps take for the last command after a pipeline. A ( ) only counts for a trap for ERR.
 priv fn note_stages(mut sh: Shell, stages: Vec<Command>) {
-    let errors = sh.traps.any({ t => t.signal == ON_ERR && t.action != "" })
+    let errors = heeds(sh)
     for i in 0..stages.len() { if stages[i].body is .Simple { .. } || (errors && stages[i].body is .Group { apart: true, .. }) { sh.command = stages[i].text.clone() } }
 }
 

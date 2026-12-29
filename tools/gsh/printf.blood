@@ -98,7 +98,7 @@ priv fn number_word(text: str, signed: bool) -> (i64, bool) {
     let d: [u8] = text
     if d.len() == 0 { return (0, true) }
     if d[0] == '\'' || d[0] == '"' {
-        for c in text[1..].chars() { return (c.to_i64(), true) }
+        for c in text[1..].chars() { return (if c >= 0x10ff80 { (c & 255).to_i64() } else { c.to_i64() }, true) }
         return (0, true)
     }
     let i: u64 = 0
@@ -278,7 +278,7 @@ priv fn printf(mut sh: Shell, code: Code, argv: Vec<str>, fds: Fds) -> u8 needs 
                     ended = stops
                 }
                 _ => if is_float(s.letter) { if !print_float(mut sh, mut out, s, given, fds) { status = 1 } } else {
-                    let (n, fine) = number_word(given, s.letter == 'd' || s.letter == 'i')
+                    let (n, fine) = number_word(if sh.bytewise && given.len() > 1 { single_bytes(given) } else { given }, s.letter == 'd' || s.letter == 'i')
                     if !fine { status = not_a_number(mut sh, given, fds) }
                     // How a language groups digits is something its C library knows.
                     if s.groups && s.letter != 'o' && s.letter != 'x' && s.letter != 'X' { if !print_float(mut sh, mut out, s, "${n}", fds) { status = 1 } } else { whole_number(mut out, n, s) }

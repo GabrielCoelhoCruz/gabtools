@@ -177,6 +177,7 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
         if !e.wrong { fail Stop.Exit { code: 2 } }
         return ()
     }
+    if sh.missing != "" { tell_missing(mut sh, fds) }
     supply(mut sh, from)
     sh.nest += LATE_NEST
     if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
@@ -295,7 +296,10 @@ priv fn source(mut sh: Shell, argv: Vec<str>, fds: Fds, tested: bool) needs { Wo
     if read is .Err(why) {
         complain(mut sh, fds, "${argv[at]}: ${why}")
         if has_flag(sh, 'o') { fail Stop.Exit { code: 1 } }
+        if sh.traps.len() > 0 && why == not_opened(2) { run_hook(mut sh, ON_RETURN, fds)? }
         sh.status = 1
+        // With `set -e` the trap for ERR doesn't run for it.
+        if sh.careful && !tested && why == not_opened(2) { sh.noted = true }
         return ()
     }
     let .Ok(text) = read else { return () }

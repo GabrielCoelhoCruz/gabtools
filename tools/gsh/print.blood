@@ -4,7 +4,8 @@ namespace gsh
 
 /// What stands behind the next line end: the texts of here-documents.
 /// `flat`: a command on its own, whose ( ) stays on one line.
-struct Printer { p: Parser, late: str, flat: bool = false }
+/// `behind`: such a text went out, and as in bash the next line has no `;` in front.
+struct Printer { p: Parser, late: str, flat: bool = false, behind: bool = false }
 
 priv fn blanks(depth: u64) -> str { std.text.repeat("    ", depth) }
 
@@ -38,8 +39,12 @@ priv fn function_body(sh: Shell, at: u64) -> str {
 /// The body of a function always stands in { }.
 priv fn print_body(mut w: Printer, depth: u64) -> str fails { Syntax } {
     let key = key_here(w.p)
-    if key == .Open { return print_command(mut w, key, depth)? }
-    "{ \n${blanks(depth + 1)}${print_command(mut w, key, depth + 1)?}\n${blanks(depth)}}"
+    let flat = w.flat
+    let depth: u64 = if flat { 0 } else { depth }
+    w.flat = false
+    let body = if key == .Open { print_command(mut w, key, depth)? } else { "{ \n${blanks(depth + 1)}${print_command(mut w, key, depth + 1)?}\n${blanks(depth)}}" }
+    w.flat = flat
+    body
 }
 
 /// One command of the script as text, from a place to another.
@@ -61,17 +66,19 @@ priv fn text_between(src: [u8], from: u64, to: u64) -> str {
 priv fn print_list(mut w: Printer, depth: u64, inline: bool) -> str fails { Syntax } {
     let out = ""
     let joint = ""
+    let clears = false
     loop {
         skip_lines(mut w.p)?
         let c = peek(w.p, 0)
         let key = key_here(w.p)
         if at_end(w.p) || c == ')' || (c == ';' && (peek(w.p, 1) == ';' || peek(w.p, 1) == '&')) || key == .Stop { return out }
         out.push(joint)
+        if clears { w.behind = false }
         out.push(print_pipe(mut w, key, depth)?)
         skip_blanks(mut w.p)
         let c = peek(w.p, 0)
         let next = peek(w.p, 1)
-        joint = if inline || w.flat { "; " } else { ";\n${blanks(depth)}" }
+        joint = if inline || w.flat { "; " } else { "${if w.behind { "" } else { ";" }}\n${blanks(depth)}" }
         if (c == '&' && next == '&') || (c == '|' && next == '|') {
             joint = if c == '&' { " && " } else { " || " }
             w.p.at += 2
@@ -80,9 +87,15 @@ priv fn print_list(mut w: Printer, depth: u64, inline: bool) -> str fails { Synt
             joint = " "
             w.p.at += 1
         } else if c == ';' && next != ';' && next != '&' { w.p.at += 1 }
+        let more = c != '\n' && c != ';'
+        clears = !more && w.late == ""
         if w.late != "" {
+            if joint == " && " || joint == " || " {
+                out.push(joint)
+                joint = " "
+            } else { joint = if more && c == '&' { "  " } else { "\n${blanks(depth)}" } }
             out.push(std.mem.replace(mut w.late, ""))
-            joint = "\n${blanks(depth)}"
+            w.behind = !inline && !w.flat
         }
     }
 }
@@ -123,6 +136,7 @@ priv fn print_pipe(mut w: Printer, first: Key, depth: u64) -> str fails { Syntax
         if w.late != "" {
             out.push(std.mem.replace(mut w.late, ""))
             out.push(" ")
+            w.behind = !w.flat
         }
         out.push(" ")
         key = key_here(w.p)
@@ -233,12 +247,13 @@ priv fn print_command(mut w: Printer, key: Key, depth: u64) -> str fails { Synta
         w.p.at += 1
         let body = print_list(mut w, depth + 1, false)?
         expect(mut w.p, "}")?
-        out = "{ \n${blanks(depth + 1)}${body}\n${blanks(depth)}}"
+        // Only a function's body has it on lines of its own.
+        out = if w.flat { "{ ${closed(body)} }" } else { "{ \n${blanks(depth + 1)}${body}\n${blanks(depth)}}" }
     } else if peek(w.p, 1) == '(' && is_sum(w.p, w.p.at + 2) {
         let from = w.p.at + 2
         w.p.at = from
         let _ = gather(mut w.p, '(')?
-        out = "((${piece(w.p, from, w.p.at)}))"
+        out = "((${unjoined(piece(w.p, from, w.p.at))}))"
         close_sum(mut w.p)?
     } else {
         w.p.at += 1
@@ -408,7 +423,29 @@ priv fn print_word(mut w: Printer) -> str fails { Syntax } {
         } else { w.p.at = step_over(w.p.src.view_range(0, w.p.end), w.p.at) }
     }
     out.push(piece(w.p, done, w.p.at))
-    out
+    unjoined(out)
+}
+
+/// Text without a \ at the end of a line that goes on in the next one.
+priv fn unjoined(text: str) -> str {
+    if !text.contains("\\\n") { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let quoted: u8 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' && quoted != '\'' && i + 1 < text.len() {
+            if text.byte(i + 1) != '\n' { out.push_str(text[i..i + 1]) }
+            i += 1
+            if text.byte(i) == '\n' {
+                i += 1
+                continue
+            }
+        } else if (c == '"' || c == '\'') && (quoted == 0 || quoted == c) { quoted = if quoted == 0 { c } else { 0 } }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    text_of(out)
 }
 
 /// One redirection, or nothing if there is none here.
@@ -432,28 +469,37 @@ priv fn print_redirect(mut w: Printer) -> str fails { Syntax } {
         // Its text stands behind the line. A copy is read for it.
         let text = ""
         if w.p.waiting.len() > waiting {
-            let h = w.p.waiting[w.p.waiting.len() - 1].clone()
-            text = here_text(w.p, h)
+            // Those in front of it come first.
+            let at = w.p.at
+            for i in 0..w.p.waiting.len() {
+                let h = w.p.waiting[i].clone()
+                text = here_text(w.p, h, mut at)
+            }
         }
         w.late.push("\n${text}")
         return "${number}${op}${word}"
     }
+    // To a number that only a variable knows.
+    if number == "" && word != "" && (op == ">&" || op == "<&") && !is_digit(word.byte(0)) && word != "-" { return "${op}${word}" }
     if op == "<>" { return "${if number == "" { "0" } else { number }}<> ${word}" }
     if op == ">&" || op == "<&" { return "${if number == "" { if op == ">&" { "1" } else { "0" } } else { number }}${op}${word}" }
     if (number == "1" && op.starts_with(">")) || (number == "0" && op.starts_with("<")) { number = "" }
     "${number}${op} ${word}"
 }
 
-/// The text of a here-document and its last line, read from where the next line starts.
-priv fn here_text(p: Parser, h: Waiting) -> str {
-    let at = std.bytes.find_byte(p.src, p.at, p.end, '\n') + 1
+/// The text of a here-document and its last line, read from where the next line starts. `at` moves to its end.
+priv fn here_text(p: Parser, h: Waiting, mut at: u64) -> str {
+    at = std.bytes.find_byte(p.src, at, p.end, '\n') + 1
     let out = ""
     while at < p.end {
         while h.tabs && at < p.end && p.src[at] == '\t' { at += 1 }
         let end = std.bytes.find_byte(p.src, at, p.end, '\n')
         let line = piece(p, at, end)
         out.push("${line}\n")
-        if line == h.end { break }
+        if line == h.end {
+            at = end
+            break
+        }
         at = end + 1
     }
     out

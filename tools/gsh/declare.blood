@@ -695,6 +695,8 @@ priv fn declare_now(mut sh: Shell, code: Code, how: Builtin, on: str, off: str, 
         sh.vars[slot].exported = true
         sh.env_old = true
     }
+    // No program gets a list.
+    if sh.vars[slot].exported && (on.contains("a") || on.contains("A")) { sh.env_old = true }
     if how == .Readonly || on.contains("r") { sh.vars[slot].fixed = true }
     if slot == PATH || slot <= OPTIND { changed(mut sh, slot) }
     true

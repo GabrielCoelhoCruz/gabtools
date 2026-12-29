@@ -208,7 +208,19 @@ struct Parser {
     turned: bool = false
     /// Where the last `}`, `fi` or the like ended. A word such as `}` or `then` may follow without a `;`.
     shut: u64 = 0
+    /// Where bash loses a `;` in $( ): see `join`.
+    seam: Seam = .Nowhere
+    /// The last line of a here-document that never came.
+    missing: str = ""
+    /// A subshell starts a job. Text that comes later can't get it a process of its own any more.
+    starts: bool = false
+    /// A &&, || or | stands in front of this in the same list.
+    chained: bool = false
 }
+
+/// `Nowhere`: outside of $( ). `Before`: a here-document's text comes with the next line. `Behind`: there was one.
+@derive(Copy, std.Eq)
+enum Seam { Nowhere, Clear, Before, Behind }
 
 /// What a text may do that the shell has to be ready for. `execs`: change its own files. `copies`: change something that only a
 /// process has, in a subshell or in a place that may be in one. `spells`: ask for the text of commands.
@@ -366,8 +378,9 @@ priv fn check_script(mut sh: Shell, from: u64, line: u64, file: u64) fails { Syn
         sh.defined.truncate(defined)
     }
     let _ = got?
+    sh.missing = move p.missing
     if p.asks.execs { sh.execs = true }
-    if p.asks.copies { sh.copies = true }
+    if p.asks.copies || (p.starts && (sh.names.contains("eval") || sh.names.contains("source") || sh.names.contains("."))) { sh.copies = true }
     if p.asks.spells {
         sh.spells = true
         sh.odd = true
@@ -565,6 +578,7 @@ priv fn read_heres(mut p: Parser) fails { Syntax } {
             if at_end(p) {
                 // As in bash, the end of the script ends the text too.
                 text.push_byte('\n')
+                if p.check && !h.skip { p.missing = h.end.clone() }
                 break
             }
             while h.tabs && peek(p, 0) == '\t' { p.at += 1 }
@@ -620,11 +634,21 @@ priv fn key_here(p: Parser) -> Key {
     .None
 }
 
+/// What stands between two commands, 0 for the end of a list. bash 5.2 puts the text of $( ) together again from what it read, and
+/// forgets the first `;` behind a here-document: `cat <<E; a; b` runs `a b`. A few places where bash gets it right are refused too.
+priv fn join(mut p: Parser, by: u8) fails { Syntax } {
+    let lost = if by == ';' { p.seam == .Behind } else { by == '&' && p.chained && p.seam == .Before }
+    if lost { fail Syntax { line: p.line, why: "bash 5.2 loses the `${if by == ';' { ";" } else { "&&" }}` behind a here-document in $$( ), so put the commands on lines of their own" } }
+    p.chained = by == '&' || by == '|'
+    if p.seam == .Before { p.seam = .Behind } else if by == ';' || by == '\n' { p.seam = .Clear }
+}
+
 /// Commands up to the end, a `)`, a `;;` or a word such as `done`.
 priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
     let out: Vec<Item> = []
     let link: Link = .Always
     let first: u64 = 0
+    let by: u8 = 0
     p.depth += 1
     if p.depth > 500 { fail Syntax { line: p.line, why: "more than 500 commands inside of each other aren't supported" } }
     loop {
@@ -644,8 +668,13 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
         if at_end(p) || c == ')' || (c == ';' && (peek(p, 1) == ';' || peek(p, 1) == '&')) || key == .Stop {
             if link != .Always { fail Syntax { wrong: true, line: p.line, why: "a command is missing after && or ||" } }
             p.depth -= 1
+            if p.seam != .Nowhere {
+                if p.seam == .Before && (peek_word(p) == "then" || peek_word(p) == "do") { fail Syntax { line: p.line, why: "bash 5.2 can't read a here-document in a condition inside of $$( )" } }
+                join(mut p, 0)?
+            }
             return out
         }
+        if p.seam != .Nowhere && by > 0 { join(mut p, by)? }
         if link == .Always { first = out.len() }
         if p.check {
             check_pipeline(mut p, key)?
@@ -663,14 +692,18 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
         skip_blanks(mut p)
         let c = peek(p, 0)
         let next = peek(p, 1)
+        by = if c == ';' { ';' } else { '\n' }
         if c == '&' && next == '&' {
             link = .And
+            by = '&'
             p.at += 2
         } else if c == '|' && next == '|' {
             link = .Or
+            by = '&'
             p.at += 2
         } else if c == ';' { if next != ';' && next != '&' { p.at += 1 } } else if c == '&' {
             p.at += 1
+            if p.apart > 0 { p.starts = true }
             if p.check { continue }
             if out.len() == first + 1 && !out[first].not { out[first].behind = true } else {
                 // All that && and || tie together goes behind as one.
@@ -767,6 +800,7 @@ priv fn read_pipe(mut p: Parser) -> u64 fails { Syntax } {
     if peek(p, 0) != '|' || peek(p, 1) == '|' { return 0 }
     let n: u64 = if peek(p, 1) == '&' { 2 } else { 1 }
     p.at += n
+    if p.seam != .Nowhere { join(mut p, '|')? }
     skip_lines(mut p)?
     n
 }
@@ -832,12 +866,26 @@ priv fn read_function(mut p: Parser, name: str) -> Body fails { Syntax } {
     .Function { slot, at }
 }
 
+/// The texts of the here-documents that wait for the next line, from one of them on.
+priv fn texts_ahead(p: Parser, first: u64) -> str {
+    let at = p.at
+    let out = ""
+    for i in 0..p.waiting.len() {
+        let text = here_text(p, p.waiting[i], mut at)
+        if i >= first { out.push(text) }
+    }
+    out
+}
+
 /// `key`: what the first word means.
 priv fn read_command(mut p: Parser, key: Key) -> Command fails { Syntax } {
     if !p.asks.spells || p.check { return read_plain(mut p, key)? }
     let from = p.at
+    let before = p.waiting.len()
     let c = read_plain(mut p, key)?
+    let waiting = p.waiting.len()
     c.text = text_between(p.src, from, p.at)
+    if waiting > before && !(c.body is .Test { .. }) && !(c.body is .Sum { .. }) { c.text.push("\n${texts_ahead(p, before)}") }
     // Behind these the redirections aren't shown.
     let close: str = if c.body is .Test { .. } { "]]" } else { "))" }
     if c.redirects.len() > 0 && (c.body is .Test { .. } || c.body is .Sum { .. }) { while c.text.len() > 2 && !c.text.ends_with(close) { c.text = c.text[0..c.text.floor_char_boundary(c.text.len() - 1)].clone() } }
@@ -877,6 +925,7 @@ priv fn read_plain(mut p: Parser, key: Key) -> Command fails { Syntax } {
         let body = read_do(mut p)?
         .Loop { until: key == .Until, cond, body }
     } else if key == .For || key == .Select { read_for(mut p, key == .Select)? } else if key == .Coproc {
+        if p.within + p.apart > 0 || p.late { p.asks.copies = true }
         p.at += 6
         skip_blanks(mut p)
         let name = coproc_name(p)
@@ -1683,6 +1732,7 @@ priv fn read_redirect(mut p: Parser, mut into: Vec<Redirect>) -> bool fails { Sy
         let (end, quoted) = read_delimiter(mut p)?
         p.code.heres.push(.Parts { parts: [] })
         p.waiting.push(Waiting { end, tabs, quoted, at: p.code.heres.len() - 1, owner: 0, skip: false })
+        if p.seam != .Nowhere { p.seam = .Before }
         into.push(Redirect { fd, way: .Here, to: .Parts { parts: [] }, here: p.code.heres.len() - 1, name, bare, spot })
         return true
     }
@@ -1904,13 +1954,25 @@ priv fn read_sub(mut p: Parser, mut parts: Vec<Part>) fails { Syntax } {
     let line = p.line
     let out = peek(p, 0) == '>'
     p.at += 2
+    let list = read_apart(mut p, .Clear)?
+    if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
+    p.at += 1
+    parts.push(.Sub { list, out })
+}
+
+/// The commands inside of $( ), <( ) or ` `.
+priv fn read_apart(mut p: Parser, start: Seam) -> Vec<Item> fails { Syntax } {
+    let seam = p.seam
+    let chained = p.chained
+    p.seam = start
+    p.chained = false
     p.apart += 1
     let list = read_list(mut p)?
     mark_last(mut list, 2)
     p.apart -= 1
-    if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
-    p.at += 1
-    parts.push(.Sub { list, out })
+    p.seam = seam
+    p.chained = chained
+    list
 }
 
 /// Whether a `(` stands at a place that belongs to a pattern such as @(a|b).
@@ -2015,10 +2077,7 @@ priv fn read_backticks(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails 
     let o = enter_text(mut p, text)
     let was = p.literal
     p.literal = false
-    p.apart += 1
-    let list = read_list(mut p)?
-    mark_last(mut list, 2)
-    p.apart -= 1
+    let list = read_apart(mut p, .Nowhere)?
     if !at_end(p) || p.waiting.len() > 0 { fail Syntax { wrong: true, line, why: "`${next_text(p)}` doesn't belong in ` `" } }
     p.literal = was
     leave_text(mut p, move o)
@@ -2074,10 +2133,7 @@ priv fn read_dollar(mut p: Parser, mut parts: Vec<Part>, quoted: bool) fails { S
         p.at += 2
         let was = p.literal
         p.literal = false
-        p.apart += 1
-        let list = read_list(mut p)?
-        mark_last(mut list, 2)
-        p.apart -= 1
+        let list = read_apart(mut p, .Clear)?
         p.literal = was
         if peek(p, 0) != ')' { fail Syntax { wrong: true, line, why: "`)` is missing" } }
         p.at += 1
@@ -2206,21 +2262,21 @@ priv fn read_param(mut p: Parser, quoted: bool) -> Part fails { Syntax } {
     p.literal = was
     let fixed: Vec<str> = []
     if op == .Change || op == .ChangeAll || op == .ChangeHead || op == .ChangeTail || op == .Head || op == .HeadLong || op == .Tail || op == .TailLong || op == .Up || op == .UpAll || op == .Down || op == .DownAll {
-        for w in words { if fixed_pattern(w) is .Some(x) { fixed.push(x) } }
+        for w in words { if fixed_pattern(w, fixed.len() == 1) is .Some(x) { fixed.push(x) } }
         if fixed.len() < words.len() { fixed = [] } else if fixed.len() == 1 { fixed.push("") }
     }
     .Param { of, op, colon, words, sums, fixed, quoted }
 }
 
 /// The pattern of a word without variables, or nothing.
-priv fn fixed_pattern(w: Word) -> Option<str> {
+priv fn fixed_pattern(w: Word, new: bool) -> Option<str> {
     let out = ""
     match w {
-        .Text { text, quoted, .. } => push_pattern(mut out, text, quoted)
+        .Text { text, quoted, .. } => if new { push_new(mut out, text, quoted) } else { push_pattern(mut out, text, quoted) }
         .Var { .. } => return .None
         .Parts { parts } => for part in parts {
             let .Text { text, quoted } = part else { return .None }
-            push_pattern(mut out, text, quoted)
+            if new { push_new(mut out, text, quoted) } else { push_pattern(mut out, text, quoted) }
         }
     }
     .Some(out)

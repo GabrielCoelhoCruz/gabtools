@@ -500,7 +500,13 @@ priv fn set_trap(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } 
             complain(mut sh, fds, "trap: ${x}: no such signal")
             status = 1
         } }
-        for t in list { if g.from >= argv.len() || these.contains(t.signal) { out.push("trap -- ${single_quoted(t.action)} ${signal_text(t.signal)}\n") } }
+        let short = has_flag(sh, 'o')
+        let rows: Vec<Trap> = []
+        if g.from >= argv.len() { rows = list.clone() } else { for n in these { for t in list { if t.signal == n { rows.push(t.clone()) } } } }
+        for t in rows {
+            let name = signal_text(t.signal)
+            out.push("trap -- ${single_quoted(t.action)} ${if short && name.starts_with("SIG") { name[3..].clone() } else { name }}\n")
+        }
         let _ = emit(mut sh, fds.write, out)
         return status
     }
@@ -618,6 +624,8 @@ priv fn kill(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
             status = 1
         }
     }
+    // A signal to the shell itself comes when this is over.
+    sh.prior = status
     status
 }
 
@@ -711,6 +719,7 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             one_word(mut sh, argv, fds)?
             if sh.calls > 0 || sh.sourced > 0 { fail Stop.Return { code: status_word(mut sh, argv, fds) } }
             complain(mut sh, fds, "return only works in a function or in a file that `source` reads")
+            sh.fault = 1
             status = 2
         }
         .Unset => status = unset(mut sh, code, argv, fds)?
@@ -756,9 +765,9 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             let own = argv[e.from].clone()
             let words = argv[e.from..].to_vec()
             if e.name is .Some(name) { words[0] = name }
-            let code = become_program(mut sh, own, words, e.clear, fds)?
-            // As in bash, only if there is no such program.
-            if code == 127 { sh.traps = traps }
+            let code = become_program(mut sh, own.clone(), words, e.clear, fds)?
+            // As in bash, only if no folder of PATH has such a program.
+            if code == 127 && !own.contains("/") { sh.traps = traps }
             if shopt_on(sh, "execfail") { status = code } else { fail Stop.Exit { code } }
         }
         .Wait => status = wait(mut sh, argv, fds)?
@@ -906,7 +915,7 @@ priv fn alias(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     let out = ""
     if g.from >= argv.len() || g.has("p") {
         sh.aliases.sort_by { a, b => std.bytes.cmp(a.0, b.0) }
-        for (name, text) in sh.aliases { out.push("alias ${name}=${single_quoted(text)}\n") }
+        for (name, text) in sh.aliases { out.push("${if has_flag(sh, 'o') { "" } else { "alias " }}${name}=${single_quoted(text)}\n") }
     }
     for x in argv[g.from..] {
         let at = std.bytes.find_byte(x, 0, x.len(), '=')
@@ -917,7 +926,7 @@ priv fn alias(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
         }
         let some = false
         for (name, text) in sh.aliases { if name == x {
-            out.push("alias ${name}=${single_quoted(text)}\n")
+            out.push("${if has_flag(sh, 'o') { "" } else { "alias " }}${name}=${single_quoted(text)}\n")
             some = true
         } }
         if !some {
@@ -993,6 +1002,11 @@ priv fn field(sh: Shell, d: [u8], plain: Vec<u64>, at: u64) -> (u64, u64) {
 
 /// Gives each name a field and the last one the rest.
 priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {
+    if sh.stand_ins.is_empty() || std.bytes.is_ascii(d) { return share_cut(mut sh, code, d, plain, argv, from, fds)? }
+    share_cut(mut sh, code, with_stand_ins(sh, text_of(d)), plain, argv, from, fds)?
+}
+
+priv fn share_cut(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec<str>, from: u64, fds: Fds) -> bool needs { World } fails { Stop } {
     let at = skip_space(sh, d, plain, 0)
     for k in from..argv.len() {
         let (end, next) = field(sh, d, plain, at)
@@ -1005,9 +1019,9 @@ priv fn share_out(mut sh: Shell, code: Code, d: [u8], plain: Vec<u64>, argv: Vec
             complain(mut sh, fds, "read: `${argv[k]}` is no name")
             return false
         }
-        if argv[k].byte(argv[k].len() - 1) == ']' { let _ = put_named(mut sh, code, argv[k], text_of(d[at..end]), fds)? } else {
+        if argv[k].byte(argv[k].len() - 1) == ']' { let _ = put_named(mut sh, code, argv[k], without_stand_ins(sh, text_of(d[at..end])), fds)? } else {
             let slot = slot_now(mut sh, argv[k])
-            put_text(mut sh, slot, text_of(d[at..end]), fds)?
+            put_text(mut sh, slot, without_stand_ins(sh, text_of(d[at..end])), fds)?
         }
         at = next
     }

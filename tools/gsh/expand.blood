@@ -8,6 +8,7 @@ struct Fields { asked: bool, done: Vec<str>, plain: str, pattern: str, special: 
 
 priv fn close_field(mut sh: Shell, mut f: Fields) needs { std.sys.Fs } {
     if !f.open { return }
+    if sh.torn { f.plain = together(std.mem.take(mut f.plain)) }
     // The command `[` is no pattern: that takes a `]` too. Neither is a \* out of a variable.
     let pattern = f.special && !sh.literal && (((f.pattern.contains("*") || f.pattern.contains("?") || f.pattern.contains("]")) && unpatterned(f.pattern) is .None) || (sh.glob.extended && has_groups(f.pattern)))
     let files: Vec<str> = if pattern { expand_files(f.pattern, sh.glob) } else { [] }
@@ -65,9 +66,18 @@ priv fn push_pattern(mut pattern: str, text: str, quoted: bool) {
     if from == 0 { pattern.push(text) } else { pattern.push(text[from..d.len()]) }
 }
 
+/// Adds to what takes a pattern's place, for `put_new`.
+priv fn push_new(mut new: str, text: str, quoted: bool) { new.push(if quoted && (text.contains("&") || text.contains("\\")) { text.replace("\\", "\\\\").replace("&", "\\&") } else { text }) }
+
 /// A value without quotes is cut at what IFS holds. Blanks only part words, anything else ends one each time.
 priv fn add_value(mut sh: Shell, mut f: Fields, text: str, quoted: bool) needs { std.sys.Fs } {
     if quoted || !f.split { return add(mut f, text, quoted) }
+    if sh.stand_ins.len() > 0 && !std.bytes.is_ascii(text) { return add_cut(mut sh, mut f, with_stand_ins(sh, text)) }
+    add_cut(mut sh, mut f, text)
+}
+
+@inline
+priv fn add_cut(mut sh: Shell, mut f: Fields, text: str) needs { std.sys.Fs } {
     let d: [u8] = text
     let at: u64 = 0
     if sh.usual && !f.open && !f.special && is_literal(d) && !(sh.glob.extended && text.contains("(")) {
@@ -105,13 +115,29 @@ priv fn add_value(mut sh: Shell, mut f: Fields, text: str, quoted: bool) needs {
 @inline
 priv fn parts_words(sh: Shell, c: u8) -> bool {
     if sh.usual { return c == ' ' || c == '\t' || c == '\n' }
-    let d: [u8] = sh.ifs
+    let d: [u8] = if sh.stand_ins.is_empty() { sh.ifs } else { sh.cuts }
     for x in d { if x == c { return true } }
     false
 }
 
+/// A text in which the longer characters of IFS are the single bytes that stand for them, and the way back.
+@inline(never)
+priv fn with_stand_ins(sh: Shell, text: str) -> str {
+    let out = text.clone()
+    for (long, short) in sh.stand_ins { out = out.replace(long, short) }
+    out
+}
+
+@inline(never)
+priv fn without_stand_ins(sh: Shell, text: str) -> str {
+    let out = text.clone()
+    for (long, short) in sh.stand_ins { out = out.replace(short, long) }
+    out
+}
+
 /// Whether a text without quotes may become several words or files. `[` alone doesn't.
 priv fn divides(sh: Shell, d: [u8]) -> bool {
+    if sh.stand_ins.len() > 0 && !std.bytes.is_ascii(d) { return true }
     for c in d { if parts_words(sh, c) || c == '*' || c == '?' || (c == '[' && d.len() > 1) || (c == '(' && sh.glob.extended) { return true } }
     false
 }
@@ -179,7 +205,7 @@ priv fn plainly(sh: Shell, w: Word, split: bool) -> Option<str> {
             if parts.len() != 1 { return joined(sh, parts, split) }
             let .Param { of: .Slot { slot }, op, fixed, quoted, .. } = parts[0] else { return .None }
             if fixed.is_empty() || sh.vars[slot].kind != .Text || sh.vars[slot].text == "" { return .None }
-            if sh.glob.extended || sh.any_case || !sh.ampersand { return .None }
+            if sh.glob.extended || sh.any_case || !sh.ampersand || (sh.bytewise && !std.bytes.is_ascii(sh.vars[slot].text)) { return .None }
             let text = reshape(op, sh.vars[slot].text, fixed[0], fixed[1])
             if quoted || !split || (text != "" && !divides(sh, text)) { .Some(text) } else { .None }
         }
@@ -238,6 +264,7 @@ priv fn expand_long(mut sh: Shell, code: Code, w: Word, asked: bool, fds: Fds) -
     defer { sh.whole_word = was && sh.apiece }
     let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false, asked, loose: 0 }
     expand_into(mut sh, code, w, mut f, fds)?
+    if sh.torn { return together(move f.plain) }
     move f.plain
 }
 
@@ -250,6 +277,10 @@ priv fn expand_pattern(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str need
 
 /// Whether a text fits a word as a pattern. Without quotes and variables, the word's own text is that pattern.
 priv fn fits(mut sh: Shell, code: Code, w: Word, text: str, groups: bool, fds: Fds) -> bool needs { World } fails { Stop } {
+    if sh.bytewise && !std.bytes.is_ascii(text) {
+        let pattern = single_bytes(expand_pattern(mut sh, code, w, fds)?)
+        return matches_as(pattern, single_bytes(text), groups, sh.any_case)
+    }
     if w is .Text { text: own, quoted, plain } {
         if plain { return own == text || (sh.any_case && std.text.lower(own) == std.text.lower(text)) }
         if !quoted { return if groups || sh.any_case { matches_as(own, text, groups, sh.any_case) } else { matches(own, text) } }
@@ -258,12 +289,15 @@ priv fn fits(mut sh: Shell, code: Code, w: Word, text: str, groups: bool, fds: F
     if groups || sh.any_case { matches_as(pattern, text, groups, sh.any_case) } else { matches(pattern, text) }
 }
 
-/// A word behind =~, in which what was quoted stands for itself.
-priv fn expand_regex(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs { World } fails { Stop } {
+/// A word behind =~, or if `new` one that takes a pattern's place, in which what was quoted stands for itself.
+priv fn expand_quoting(mut sh: Shell, code: Code, w: Word, new: bool, fds: Fds) -> str needs { World } fails { Stop } {
     let out = ""
     match w {
-        .Text { text, quoted, .. } => push_regex(mut out, text, quoted)
-        .Var { quoted, .. } => push_regex(mut out, expand_one(mut sh, code, w, fds)?, quoted)
+        .Text { text, quoted, .. } => if new { push_new(mut out, text, quoted) } else { push_regex(mut out, text, quoted) }
+        .Var { quoted, .. } => {
+            let text = expand_one(mut sh, code, w, fds)?
+            if new { push_new(mut out, text, quoted) } else { push_regex(mut out, text, quoted) }
+        }
         .Parts { parts } => for part in parts {
             let quoted = match part {
                 .Text { quoted, .. } => quoted
@@ -272,9 +306,9 @@ priv fn expand_regex(mut sh: Shell, code: Code, w: Word, fds: Fds) -> str needs 
                 .Run { quoted, .. } => quoted
                 _ => false
             }
-            let f = Fields { done: [], plain: "", pattern: "", special: false, open: false, split: false, patterns: false, spaced: false, inner: false, asked: false, loose: 0 }
+            let f = Fields { done: [], plain: "", pattern: "", special: new, open: false, split: false, patterns: false, spaced: false, inner: false, asked: false, loose: 0 }
             expand_part(mut sh, code, part, mut f, fds)?
-            push_regex(mut out, f.plain, quoted)
+            if new { push_new(mut out, f.plain, quoted) } else { push_regex(mut out, f.plain, quoted) }
         }
     }
     out
@@ -474,15 +508,21 @@ priv fn expand_param(mut sh: Shell, code: Code, of: Of, op: Op, colon: bool, wor
         .Remade => remade_all(mut sh, code, of, many, words, there, mut list, fds)?
         _ => {
             let pattern = if fixed.len() > 0 { fixed[0].clone() } else { expand_pattern(mut sh, code, words[0], fds)? }
-            let new = if !sh.ampersand && words.len() > 1 { expand_one(mut sh, code, words[1], fds)?.replace("\\", "\\\\").replace("&", "\\&") } else if fixed.len() > 0 { fixed[1].clone() } else if words.len() > 1 { expand_pattern(mut sh, code, words[1], fds)? } else { "" }
+            let new = if !sh.ampersand && words.len() > 1 { expand_one(mut sh, code, words[1], fds)?.replace("\\", "\\\\").replace("&", "\\&") } else if fixed.len() > 0 { fixed[1].clone() } else if words.len() > 1 { expand_quoting(mut sh, code, words[1], true, fds)? } else { "" }
             let op = op
             if op == .Change && fixed.is_empty() && (pattern.starts_with("#") || pattern.starts_with("%")) {
                 // These two also count out of a variable.
                 op = if pattern.starts_with("#") { .ChangeHead } else { .ChangeTail }
                 pattern = pattern[1..].clone()
             }
+            if sh.bytewise && list.any({ x => !std.bytes.is_ascii(x) }) {
+                sh.torn = true
+                pattern = single_bytes(pattern)
+                for i in 0..list.len() { list[i] = single_bytes(list[i]) }
+            }
             let odd = (sh.glob.extended && has_groups(pattern)) || (sh.any_case && new_kind(op))
             for i in 0..list.len() { list[i] = if list[i] == "" && new_kind(op) { filled(sh, op, pattern, new, set) } else if odd { group_reshape(op, list[i], pattern, new, sh.any_case) } else { reshape(op, list[i], pattern, new) } }
+            if sh.torn { for i in 0..list.len() { list[i] = together(std.mem.take(mut list[i])) } }
         }
     }
     if !many && list.len() == 1 { return add_value(mut sh, mut f, list[0], quoted) }
@@ -731,6 +771,11 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
     let count: Option<i64> = if sums.len() > 1 { .Some(work_out(mut sh, code, sums[1], fds)?) } else { .None }
     if !many {
         let text = std.mem.take(mut list[0])
+        let apart = sh.bytewise && !std.bytes.is_ascii(text)
+        if apart {
+            text = single_bytes(text)
+            sh.torn = true
+        }
         let total = letters(sh, text).to_i64()
         if from < 0 { from += total }
         if from < 0 || from > total {
@@ -743,7 +788,7 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
         let single = total.to_u64() == text.len()
         let a = if single { from.to_u64() } else { byte_at(text, from.to_u64()) }
         let b = if single { to.to_u64() } else { byte_at(text, to.to_u64()) }
-        list[0] = text[a..b].clone()
+        list[0] = if apart { together(text[a..b].clone()) } else { text[a..b].clone() }
         return ()
     }
     let left = count ?? std.i64.MAX
@@ -782,7 +827,7 @@ priv fn cut(mut sh: Shell, code: Code, of: Of, many: bool, sums: Vec<Sum>, mut l
 }
 
 /// How many characters a text has.
-priv fn letters(sh: Shell, text: str) -> u64 { if sh.bytewise || std.bytes.is_ascii(text) { text.len() } else { text.char_count() } }
+priv fn letters(sh: Shell, text: str) -> u64 { if std.bytes.is_ascii(text) { text.len() } else if sh.bytewise { raw_of(text).len() } else { text.char_count() } }
 
 /// Where a character starts.
 priv fn byte_at(text: str, n: u64) -> u64 {
