@@ -233,7 +233,7 @@ priv fn all_vars(sh: Shell) -> str {
         }
         out.push("${name_of(sh, i)}=${if kind == .List || kind == .Table { shown_list(sh, i) } else if read_slot(sh, i) == .Some("") { "" } else { plain_quoted(read_slot(sh, i) ?? "") }}\n")
     }
-    for name in sorted_functions(sh) { out.push(shown_function(sh, name)) }
+    for name in sorted_functions(sh) { out.push(shown_function(sh, name, false)) }
     out
 }
 
@@ -503,7 +503,7 @@ priv fn declare_functions(mut sh: Shell, how: Builtin, on: str, ready: Vec<(Opti
         }
         if (how == .Export || on.contains("x")) && !sh.functions[at].exported { continue }
         if (how == .Readonly || on.contains("r")) && !sh.functions[at].fixed { continue }
-        if on.contains("F") { out.push(if all { "declare -f${if sh.functions[at].fixed { "r" } else { "" }}${if sh.functions[at].exported { "x" } else { "" }} ${name}\n" } else { "${name}\n" }) } else { out.push(shown_function(sh, name)) }
+        if on.contains("F") { out.push(if all { "declare -f${if sh.functions[at].fixed { "r" } else { "" }}${if sh.functions[at].exported { "x" } else { "" }} ${name}\n" } else { "${name}\n" }) } else { out.push(shown_function(sh, name, false)) }
     }
     if !emit(mut sh, fds.write, out) { status = 1 }
     sh.status = status

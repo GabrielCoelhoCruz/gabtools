@@ -1408,7 +1408,7 @@ priv fn call(mut sh: Shell, function: u64, move argv: Vec<str>, mark: u64, fds: 
             let hook = try run_hook(mut sh, ON_RETURN, fds)
             if hook is .Err(_) { done = hook }
         }
-        if done is .Err(.Exit { code }) && (!sh.broken || sh.careful) && sh.doomed == 0 && (!sh.fell || sh.texts == 0) {
+        if done is .Err(.Exit { code }) && (!sh.broken || (sh.careful && !sh.fell)) && sh.doomed == 0 && (!sh.fell || sh.texts == 0) {
             // After a failure under -e the trap sees no locals any more, except in a ( ).
             if sh.fell && (sh.level == sh.base || sh.gathers > 0) {
                 end_locals(mut sh, sh.floor)

@@ -163,8 +163,9 @@ priv fn fresh_env(mut sh: Shell) {
     }
     for f in sh.functions { if f.exported && sh.vars[f.slot].function > 0 {
         let name = name_of(sh, f.slot)
-        let text = shown_function(sh, name)
-        env.push("BASH_FUNC_${name}%%=() ${text[name.len() + 5..text.len() - 1].trim()}")
+        let text = shown_function(sh, name, true)
+        let body = text[name.len() + 5..text.len() - 1].trim()
+        env.push("BASH_FUNC_${name}%%=() ${if body.starts_with("{ \n") { "{ ${body[3..]}" } else { body }}")
     } }
     // Each program is told its own path.
     sh.env_name = env.len()

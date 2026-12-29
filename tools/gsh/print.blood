@@ -5,17 +5,18 @@ namespace gsh
 /// What stands behind the next line end: the texts of here-documents.
 /// `flat`: a command on its own, whose ( ) stays on one line.
 /// `behind`: such a text went out, and as in bash the next line has no `;` in front.
-struct Printer { p: Parser, late: str, flat: bool = false, behind: bool = false }
+struct Printer { p: Parser, late: str, flat: bool = false, behind: bool = false, tight: bool = false }
 
-priv fn blanks(depth: u64) -> str { std.text.repeat("    ", depth) }
+/// `tight`: as programs get functions, with a single blank in front of each line.
+priv fn blanks(w: Printer, depth: u64) -> str { if w.tight { if depth > 0 { " " } else { "" } } else { std.text.repeat("    ", depth) } }
 
 /// A function as `declare -f` writes it.
 @inline(never)
-priv fn shown_function(sh: Shell, name: str) -> str {
+priv fn shown_function(sh: Shell, name: str, tight: bool) -> str {
     let slot = sh.names.index_of_str_opt(name) ?? 0
     let at = sh.vars[slot].function - 1
     let text = function_body(sh, at)
-    let w = Printer { p: new_parser(), late: "" }
+    let w = Printer { p: new_parser(), late: "", tight }
     w.p.src = std.bytes.of_str(text)
     w.p.end = text.len()
     w.p.check = true
@@ -42,7 +43,7 @@ priv fn print_body(mut w: Printer, depth: u64) -> str fails { Syntax } {
     let flat = w.flat
     let depth: u64 = if flat { 0 } else { depth }
     w.flat = false
-    let body = if key == .Open { print_command(mut w, key, depth)? } else { "{ \n${blanks(depth + 1)}${print_command(mut w, key, depth + 1)?}\n${blanks(depth)}}" }
+    let body = if key == .Open { print_command(mut w, key, depth)? } else { "{ \n${blanks(w, depth + 1)}${print_command(mut w, key, depth + 1)?}\n${blanks(w, depth)}}" }
     w.flat = flat
     body
 }
@@ -78,7 +79,7 @@ priv fn print_list(mut w: Printer, depth: u64, inline: bool) -> str fails { Synt
         skip_blanks(mut w.p)
         let c = peek(w.p, 0)
         let next = peek(w.p, 1)
-        joint = if inline || w.flat { "; " } else { "${if w.behind { "" } else { ";" }}\n${blanks(depth)}" }
+        joint = if inline || w.flat { "; " } else { "${if w.behind { "" } else { ";" }}\n${blanks(w, depth)}" }
         if (c == '&' && next == '&') || (c == '|' && next == '|') {
             joint = if c == '&' { " && " } else { " || " }
             w.p.at += 2
@@ -93,7 +94,7 @@ priv fn print_list(mut w: Printer, depth: u64, inline: bool) -> str fails { Synt
             if joint == " && " || joint == " || " {
                 out.push(joint)
                 joint = " "
-            } else { joint = if more && c == '&' { "  " } else { "\n${blanks(depth)}" } }
+            } else { joint = if more && c == '&' { "  " } else { "\n${blanks(w, depth)}" } }
             out.push(std.mem.replace(mut w.late, ""))
             w.behind = !inline && !w.flat
         }
@@ -151,25 +152,25 @@ priv fn print_do(mut w: Printer, depth: u64) -> str fails { Syntax } {
     expect(mut w.p, if braces { "{" } else { "do" })?
     let body = print_list(mut w, depth + 1, false)?
     expect(mut w.p, if braces { "}" } else { "done" })?
-    "do\n${blanks(depth + 1)}${closed(body)}\n${blanks(depth)}done"
+    "do\n${blanks(w, depth + 1)}${closed(body)}\n${blanks(w, depth)}done"
 }
 
 priv fn print_if(mut w: Printer, depth: u64) -> str fails { Syntax } {
     let cond = print_list(mut w, depth, false)?
     expect(mut w.p, "then")?
     let then = print_list(mut w, depth + 1, false)?
-    let out = "if ${closed(cond)} then\n${blanks(depth + 1)}${closed(then)}\n"
+    let out = "if ${closed(cond)} then\n${blanks(w, depth + 1)}${closed(then)}\n"
     let next = peek_word(w.p)
     if next == "elif" {
         w.p.at += 4
-        return "${out}${blanks(depth)}else\n${blanks(depth + 1)}${print_if(mut w, depth + 1)?};\n${blanks(depth)}fi"
+        return "${out}${blanks(w, depth)}else\n${blanks(w, depth + 1)}${print_if(mut w, depth + 1)?};\n${blanks(w, depth)}fi"
     }
     if next == "else" {
         w.p.at += 4
-        out.push("${blanks(depth)}else\n${blanks(depth + 1)}${closed(print_list(mut w, depth + 1, false)?)}\n")
+        out.push("${blanks(w, depth)}else\n${blanks(w, depth + 1)}${closed(print_list(mut w, depth + 1, false)?)}\n")
     }
     expect(mut w.p, "fi")?
-    "${out}${blanks(depth)}fi"
+    "${out}${blanks(w, depth)}fi"
 }
 
 priv fn print_command(mut w: Printer, key: Key, depth: u64) -> str fails { Syntax } {
@@ -190,7 +191,7 @@ priv fn print_command(mut w: Printer, key: Key, depth: u64) -> str fails { Synta
             w.p.at += 1
         }
         skip_lines(mut w.p)?
-        out = "function ${name} () \n${blanks(depth)}${print_body(mut w, depth)?}"
+        out = "function ${name} () \n${blanks(w, depth)}${print_body(mut w, depth)?}"
     } else if key == .If {
         w.p.at += 2
         out = print_if(mut w, depth)?
@@ -211,7 +212,7 @@ priv fn print_command(mut w: Printer, key: Key, depth: u64) -> str fails { Synta
             }
             close_sum(mut w.p)?
             let three = piece(w.p, from + 2, w.p.at - 2).split(";")
-            out = "for ((${std.text.join([x.trim() for x in three], "; ")}))\n${blanks(depth)}${print_do(mut w, depth)?}"
+            out = "for ((${std.text.join([x.trim() for x in three], "; ")}))\n${blanks(w, depth)}${print_do(mut w, depth)?}"
         } else {
             let name = peek_word(w.p)
             w.p.at += name.len()
@@ -225,7 +226,7 @@ priv fn print_command(mut w: Printer, key: Key, depth: u64) -> str fails { Synta
                     words.push(print_word(mut w)?)
                 }
             } else { words.push("\"$$@\"") }
-            out = "${word} ${name} in ${std.text.join(words, " ")};\n${blanks(depth)}${print_do(mut w, depth)?}"
+            out = "${word} ${name} in ${std.text.join(words, " ")};\n${blanks(w, depth)}${print_do(mut w, depth)?}"
         }
     } else if key == .Case { out = print_case(mut w, depth)? } else if key == .Test {
         w.p.at += 2
@@ -248,7 +249,7 @@ priv fn print_command(mut w: Printer, key: Key, depth: u64) -> str fails { Synta
         let body = print_list(mut w, depth + 1, false)?
         expect(mut w.p, "}")?
         // Only a function's body has it on lines of its own.
-        out = if w.flat { "{ ${closed(body)} }" } else { "{ \n${blanks(depth + 1)}${body}\n${blanks(depth)}}" }
+        out = if w.flat { "{ ${closed(body)} }" } else { "{ \n${blanks(w, depth + 1)}${body}\n${blanks(w, depth)}}" }
     } else if peek(w.p, 1) == '(' && is_sum(w.p, w.p.at + 2) {
         let from = w.p.at + 2
         w.p.at = from
@@ -294,11 +295,11 @@ priv fn print_case(mut w: Printer, depth: u64) -> str fails { Syntax } {
             sign = if peek(w.p, 1) == '&' { ";&" } else if peek(w.p, 2) == '&' { ";;&" } else { ";;" }
             w.p.at += sign.len()
         }
-        out.push("${blanks(depth + 1)}${std.text.join(patterns, " | ")})\n${if body == "" { "" } else { "${blanks(depth + 2)}${body}" }}\n${blanks(depth + 1)}${sign}\n")
+        out.push("${blanks(w, depth + 1)}${std.text.join(patterns, " | ")})\n${if body == "" { "" } else { "${blanks(w, depth + 2)}${body}" }}\n${blanks(w, depth + 1)}${sign}\n")
         if !more { break }
     }
     expect(mut w.p, "esac")?
-    "${out}${blanks(depth)}esac"
+    "${out}${blanks(w, depth)}esac"
 }
 
 priv fn print_or(mut w: Printer) -> str fails { Syntax } {

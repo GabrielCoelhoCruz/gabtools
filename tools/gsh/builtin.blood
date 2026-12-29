@@ -767,7 +767,7 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             if e.name is .Some(name) { words[0] = name }
             let code = become_program(mut sh, own.clone(), words, e.clear, fds)?
             // As in bash, only if no folder of PATH has such a program.
-            if code == 127 && !own.contains("/") { sh.traps = traps }
+            if (code == 127 && !own.contains("/")) || shopt_on(sh, "execfail") { sh.traps = traps }
             if shopt_on(sh, "execfail") { status = code } else { fail Stop.Exit { code } }
         }
         .Wait => status = wait(mut sh, argv, fds)?

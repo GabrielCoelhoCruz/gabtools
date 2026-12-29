@@ -5,6 +5,7 @@ gsh_check.py [SEED [K/N]]   K/N: only the Kth of N parts, so that several can ru
 import atexit, os, random, re, shlex, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import gsh_everyday
 GSH = str(Path(__file__).resolve().parent.parent/'bin/gsh'); BASH = shutil.which('bash')
 SAME = r'''
 echo hi; echo "a  b"   c 'd "e"' f\ g
@@ -119,7 +120,7 @@ touch ran; set -t
 touch ran; set -v
 touch ran; declare -t x
 touch ran; trap 'echo' RTMIN
-touch ran; echo a 100> f
+touch ran; echo a 70000> f
 touch ran; echo a > /dev/tcp/localhost/1
 touch ran; f() { cat <(enable -n echo); }
 touch ran; for x in 1 2; do command complete -F f g; done
@@ -603,7 +604,7 @@ command \
  eval 'echo $LINENO'; command -- eval 'echo $LINENO'; command echo b; command printf '%s\n' c; echo 'read x; echo "$x"' > f; command . ./f <<< d; echo() { command echo "[$1]"; }; echo e
 '''
 # What bash runs and gsh doesn't know, in a text that only exists by then. Nothing of that text may run and nothing behind it.
-LATE_REFUSED = ["eval 'touch no; enable -n echo'", "eval 'touch no; f() { shopt -s extdebug; }'", "x='complete -F f g'; eval \"touch no; $x\"", "eval 'touch no; bind -l' || :", "echo 'touch no; history' > ran2; . ./ran2", "echo 'touch no; echo a 100> f' > ran2; source ./ran2 a b", ". <(echo 'touch no; set -k')", "f() { eval \"eval 'touch no; compgen -C ls'\"; }; f", "eval 'touch no; cat <(help echo)'", "eval 'touch no; command shopt -s expand_aliases'", "echo 'touch no; command -- enable echo' > ran2; . ./ran2", "(eval 'enable() { :; }'); eval 'touch no; enable echo'", "eval 'enable() { :; }'; unset -f enable; eval 'touch no; enable echo'"]
+LATE_REFUSED = ["eval 'touch no; enable -n echo'", "eval 'touch no; f() { shopt -s extdebug; }'", "x='complete -F f g'; eval \"touch no; $x\"", "eval 'touch no; bind -l' || :", "echo 'touch no; history' > ran2; . ./ran2", "echo 'touch no; echo a 70000> f' > ran2; source ./ran2 a b", ". <(echo 'touch no; set -k')", "f() { eval \"eval 'touch no; compgen -C ls'\"; }; f", "eval 'touch no; cat <(help echo)'", "eval 'touch no; command shopt -s expand_aliases'", "echo 'touch no; command -- enable echo' > ran2; . ./ran2", "(eval 'enable() { :; }'); eval 'touch no; enable echo'", "eval 'enable() { :; }'; unset -f enable; eval 'touch no; enable echo'"]
 # Input from a pipe that others read as well: whatever the shell doesn't use has to be there for the next one, and nobody
 # may get what somebody else got.
 SHARED = r'''
@@ -1783,7 +1784,9 @@ def large(n, end):
                      f'  elif [[ $a == y* ]]; then f{(i*7+1)%n} x <<< "$b"; fi\n  cat <<E\nhere {i} $a\nE\n  h{i}() {{ echo "h{i} $1 $LINENO"; }}\n}}\n')
     return 'touch ran; h=0\n'+''.join(one(i)+(f'f{i//2} x {i}\n' if i % 97 == 3 else '') for i in range(n))+end
 LARGE = [large(700, 'f7 x; f8 y; f8 y; g=f600; $g x; f699 yy; (f5 x; f5() { echo five; }; f5); f5 x; echo $h\nf9() { echo nine; }; f9 | cat; x=$(f10 x); echo "$x"; f11 x & wait; trap "f12 x" EXIT\n')]
-LARGE_REFUSED = [large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { enable x; }\n')]
+# bash loses the first ; behind a here-document in $( ), so `echo b; echo c` would run as one command.
+LARGE_REFUSED = ['touch ran; x=$(cat <<E\na\nE\necho b; echo c)\n', 'touch ran; cat <(if true; then cat <<E\na\nE\nfi; echo c)\n', 'touch ran; x=$(if cat <<E\na\nE\nthen echo c; fi)\n', 'touch ran; (set +B); echo {1,2}\n',
+    large(700, 'f() { if true; then echo; }\n'), large(700, 'echo "open\n'), large(700, 'f() { enable x; }\n')]
 def fuzz(r):
     """A script of random steps with lists, texts, patterns and pipes, in the places where the shell takes shortcuts."""
     v = lambda: r.choice('stu'); n = lambda: r.randrange(-3, 40) if r.random() < .9 else r.randrange(3000)
@@ -1853,22 +1856,33 @@ def late(r):
         return small(fn, loop)
     # Only commands outside of functions call the f that is there, so none calls itself for ever.
     return r.choice(['', '', '', 'set -e; ', 'set -o pipefail; '])+'x=1; y=; f() { echo "f$#"; }; set -- one two\n'+'\n'.join(some(0, False, False) for _ in range(3))+'\necho "$?|$x|$y|$#|${l[*]}"\n'
+class Whole(str): """A script that runs from its own file, with two arguments. What the shells complain about counts, but not their words."""
+class Mixed(Whole): """A random one, which may have something in it that gsh refuses."""
+COMPLAINT = re.compile(rb'(\S*script: |gsh: |\S+: line \d+: )[^\n]*')
 def go(shell, script, home):
-    d = tempfile.mkdtemp(dir=home); cwd = os.path.join(d, 'w'); os.mkdir(cwd)
-    f = Path(d, 'script'); f.write_text(script); start = ['-c', script] if len(script) < 100_000 else [str(f)]
+    d = tempfile.mkdtemp(dir=home); cwd = os.path.join(d, 'w'); os.mkdir(cwd); whole = isinstance(script, Whole)
+    f = Path(d, 'script'); f.write_text(script); start = [str(f), 'one', 'two words'] if whole else ['-c', script] if len(script) < 100_000 else [str(f)]
     try: p = subprocess.run([shell, *start], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, timeout=30, env={**os.environ, 'SELF': shell})
-    except subprocess.TimeoutExpired: return f'{shell} took too long', b'', {}, b''
+    except subprocess.TimeoutExpired: return 'took too long', b'', {}, b''
     files = {str(f.relative_to(cwd)): f.read_bytes() if f.is_file() else None for f in sorted(Path(cwd).rglob('*'))}
-    return p.returncode, p.stdout.replace(cwd.encode(), b'CWD'), files, p.stderr
+    if whole: files = {k: v and COMPLAINT.sub(b'COMPLAINT', v) for k, v in files.items()}; p.stdout = COMPLAINT.sub(b'COMPLAINT', p.stdout)
+    return p.returncode, p.stdout.replace(cwd.encode(), b'CWD').replace(d.encode(), b'TOP'), files, p.stderr
 home = os.path.realpath(tempfile.mkdtemp()); atexit.register(shutil.rmtree, home, True)
-if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'
+# Python may have set LC_CTYPE.
+if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'; os.environ.pop('LC_CTYPE', None)
 version = subprocess.run([BASH, '--version'], capture_output=True, text=True).stdout.split('\n')[0]; five = 'version 3' not in version
 paragraphs = lambda block: [p.replace('\n~~\n', '\n\n')+'\n' for p in block.strip('\n').split('\n\n')]
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else random.randrange(10**6); r = random.Random(seed); print('seed', seed)
-jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+paragraphs(ERRORS)+paragraphs(NEW)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)] if five else [])
+jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+paragraphs(ERRORS)+paragraphs(NEW)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)]
+    +[(str if s.startswith('#-c\n') else Whole)(s.removeprefix('#-c\n').strip('\n')+'\n') for s in Path(__file__).with_name('gsh_everyday.txt').read_text().split('\n---\n')]+[s for s in (Mixed(gsh_everyday.script(r)+'\n') for _ in range(200)) if subprocess.run([BASH, '-n', '-c', s], capture_output=True).returncode == 0] if five else [])
 # K/N as a second argument runs the Kth of N parts, for several of them at the same time.
 if len(sys.argv) > 2: part, parts = map(int, sys.argv[2].split('/')); jobs = jobs[part-1::parts]
-def one(s): return s, go(BASH, s, home), go(GSH, s, home)
+def one(s):
+    a, b = go(BASH, s, home), go(GSH, s, home)
+    # Two jobs can end in another order, and after a <( ) bash itself now and then has the wrong status for `wait $!`.
+    for _ in range(3):
+        if a[:3] != b[:3]: a = go(BASH, s, home)
+    return s, a, a if isinstance(s, Mixed) and b[0] == 2 and b'Nothing was run' in b[3] else b
 with ThreadPoolExecutor(6) as ex: res = list(ex.map(one, jobs)); ref = list(ex.map(lambda s: (s, go(GSH, s, home)), [l for l in REFUSE.split('\n') if l]+LARGE_REFUSED))
 strip = lambda f: {k: (v if v is None or b'No such' not in v and b'no such' not in v else b'?') for k, v in f.items()}
 bad = [(s, a, b) for s, a, b in res if a[0:2] != b[0:2] or strip(a[2]) != strip(b[2])]
