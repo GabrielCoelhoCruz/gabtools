@@ -75,7 +75,7 @@ const ERROR_SIZE: u64 = 256
 const IGNORE: u64 = 1
 
 /// Sends the request and puts the reply where it belongs.
-pub fn run(r: Request, output: str, roots: Option<Roots>) needs { Curl, std.sys.Fs, std.os.Libc } fails { Refused, Quiet, std.sys.IoError } {
+pub fn run(r: Request, output: str, roots: Option<Roots>) needs { Curl, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Refused, Quiet, std.sys.IoError } {
     // A reader that leaves early is then an error to end with, as in curl, whoever writes at that moment.
     let _ = Curl.on_signal(std.os.SIGPIPE, IGNORE)
     if output == "-" { return checked(transfer(r, 1, false, roots)?, "")? }
@@ -102,7 +102,7 @@ pub fn run(r: Request, output: str, roots: Option<Roots>) needs { Curl, std.sys.
 }
 
 /// Writes the reply to the new file that is to take the place of the old one, if there is one.
-priv fn fill(r: Request, fd: i32, old: Option<std.sys.Stat>, output: str, roots: Option<Roots>) needs { Curl, std.os.Libc } fails { Refused, Quiet } {
+priv fn fill(r: Request, fd: i32, old: Option<std.sys.Stat>, output: str, roots: Option<Roots>) needs { Curl, std.sys.Stdio, std.os.Libc } fails { Refused, Quiet, std.sys.IoError } {
     if old is .Some(s) { std.os.fchmod(fd, s.mode.to_u32() & 0o777) catch { std.os.Errno { .. } => { fail Refused { why: "cannot give the new ${output} the permissions of the old", status: 1 } } } }
     checked(transfer(r, fd, true, roots)?, if old is .Some(_) { ". ${output} is as it was" } else { ". ${output} wasn't written" })?
 }
@@ -111,7 +111,7 @@ priv fn fill(r: Request, fd: i32, old: Option<std.sys.Stat>, output: str, roots:
 pub fn checked(status: i64, but: str) fails { Refused } { if status >= 400 { fail Refused { why: "the server answered ${status}${but}", status: 1 } } }
 
 /// Writes the reply to an open file as it comes. Returns the status of the last answer.
-priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64 needs { Curl } fails { Refused, Quiet } {
+priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64 needs { Curl, std.sys.Stdio } fails { Refused, Quiet, std.sys.IoError } {
     let t = Curl.start()
     let out = Curl.stream(fd, "w\0")
     let error = Curl.allocate(ERROR_SIZE, 1)
@@ -140,7 +140,7 @@ priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64
     // libcurl checks both by itself. 2 is the strict way to compare the server's name.
     good = good && Curl.set(t, VERIFY_PEER, if r.insecure { 0 } else { 1 }) == 0
     good = good && Curl.set(t, VERIFY_HOST, if r.insecure { 0 } else { 2 }) == 0
-    good = good && Curl.set_text(t, USER_AGENT, "fetch/0.3.0\0") == 0
+    good = good && Curl.set_text(t, USER_AGENT, "${r.agent}\0") == 0
     // Out of time means out of time, even while a DNS server still owes an answer. A libcurl from before 2023 waits for it.
     let _ = Curl.set(t, QUICK_EXIT, 1)
     good = good && Curl.set(t, SSL_VERSION, TLS_1_2) == 0
@@ -169,6 +169,8 @@ priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64
         if c.spare != "" && unknown_issuer(t) && time_left(t, r.limit) && from_here(t) && trust(t, "", c.spare) { code = Curl.perform(t) }
     }
     let flushed = Curl.flush(out) == 0
+    // Also if it failed, as in curl: then the code is 000.
+    if !r.says.is_empty() { let _ = std.sys.Stdio.write_out_or_broken_pipe(filled(t, r.says))? }
     if code == WRITE_ERROR || (code == 0 && !flushed) {
         if reader_left(fd) { fail Quiet { status: WRITE_ERROR.to_u8() } }
         fail Refused { why: "cannot write all of the reply", status: WRITE_ERROR.to_u8() }
@@ -210,13 +212,17 @@ priv fn time_left(t: u64, limit: i64) -> bool needs { Curl } {
     left > 0 && Curl.set(t, TIMEOUT_MS, left) == 0
 }
 
+/// A text in C's memory.
+fn c_text(address: u64) -> str needs { Curl } {
+    let n = Curl.length(address)
+    let text = std.bytes.Bytes.zeroed(n)
+    let _ = Curl.copy(mut text.slice_mut(0, n), address, n)
+    std.text.from_utf8_lossy(text.view_of())
+}
+
 /// The versions of libcurl and of the libraries in it, as `libcurl/8.24.0 AWS-LC/5.19.0 zlib/1.4`.
 pub fn libraries() -> str needs { Curl } {
-    let n = Curl.length(Curl.version())
-    let text: std.bytes.Bytes = std.bytes.Bytes.new()
-    for _ in 0..n { text.push_byte(0) }
-    let _ = Curl.copy(mut text.slice_mut(0, n), Curl.version(), n)
-    std.text.from_utf8_lossy(text.view_of())
+    c_text(Curl.version())
 }
 
 /// What libcurl wrote about the error.

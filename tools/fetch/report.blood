@@ -1,0 +1,88 @@
+/// `-w`: what is said about a transfer once it is over.
+namespace fetch
+
+/// A value that `-w` can name, and how libcurl is asked for it.
+@derive(Copy, Eq)
+priv enum Asks { Code, Number, Large, Time, Text }
+
+// The kind of a number in curl/curl.h is in its upper half: 0x10_0000 a text, 0x20_0000 a number, 0x60_0000 one of 64 bits.
+priv const VALUES: [(str, i32, Asks); 22] = [
+    ("http_code", 0x20_0002, .Code), ("response_code", 0x20_0002, .Code), ("num_redirects", 0x20_0014, .Number), ("num_connects", 0x20_001A, .Number),
+    ("size_header", 0x20_000B, .Number), ("ssl_verify_result", 0x20_000D, .Number), ("remote_port", 0x20_0028, .Number),
+    ("size_download", 0x60_0008, .Large), ("size_upload", 0x60_0007, .Large), ("speed_download", 0x60_0009, .Large), ("speed_upload", 0x60_000A, .Large),
+    ("time_total", 0x60_0032, .Time), ("time_namelookup", 0x60_0033, .Time), ("time_connect", 0x60_0034, .Time), ("time_pretransfer", 0x60_0035, .Time),
+    ("time_starttransfer", 0x60_0036, .Time), ("time_redirect", 0x60_0037, .Time), ("time_appconnect", 0x60_0038, .Time),
+    ("url_effective", 0x10_0001, .Text), ("content_type", 0x10_0012, .Text), ("redirect_url", 0x10_001F, .Text), ("remote_ip", 0x10_0020, .Text),
+]
+
+/// A piece of what `-w` says: a text, or the place of a value in the list above.
+pub enum Say { Text { text: str }, Value { at: u64 } }
+
+/// Reads the text behind `-w`. The error is the name of what isn't known.
+pub fn read_report(format: str) -> Result<Vec<Say>, str> {
+    let out: Vec<Say> = []
+    let text = ""
+    let i: u64 = 0
+    while i < format.len() {
+        let end = i
+        while end < format.len() && format.byte(end) != '%' && format.byte(end) != '\\' { end += 1 }
+        text.push(format[i..end])
+        i = end
+        if i == format.len() { break }
+        let next: u8 = if i + 1 < format.len() { format.byte(i + 1) } else { 0 }
+        if format.byte(i) == '\\' {
+            let made: str = if next == 'n' { "\n" } else if next == 't' { "\t" } else if next == 'r' { "\r" } else { "" }
+            text.push(if made == "" { "\\" } else { made })
+            i += if made == "" { 1 } else { 2 }
+            continue
+        }
+        if next == '%' {
+            text.push("%")
+            i += 2
+            continue
+        }
+        let close = std.bytes.find_byte(format, i, format.len(), '}')
+        if next != '{' || close == format.len() {
+            if format[i..format.len()].starts_with("%header{") || format[i..format.len()].starts_with("%output{") { return .Err(format[i..format.len()].clone()) }
+            text.push("%")
+            i += 1
+            continue
+        }
+        let name = format[i + 2..close]
+        let place: Option<u64> = .None
+        for k in 0..VALUES.len() { if VALUES[k].0 == name { place = .Some(k) } }
+        let .Some(at) = place else { return .Err("%{${name}}") }
+        if text != "" { out.push(.Text { text: std.mem.take(mut text) }) }
+        out.push(.Value { at })
+        i = close + 1
+    }
+    if text != "" { out.push(.Text { text }) }
+    .Ok(out)
+}
+
+/// Microseconds as seconds with six digits.
+pub fn as_seconds(us: i64) -> str {
+    let n = std.num.max(us, 0).to_u64()
+    let rest = "${n % 1_000_000}"
+    "${n / 1_000_000}.${std.text.repeat("0", 6 - rest.len())}${rest}"
+}
+
+/// Puts what the transfer knows into the text.
+pub fn filled(t: u64, says: Vec<Say>) -> str needs { Curl } {
+    let out = ""
+    for s in says { match s {
+        .Text { text } => out.push(text)
+        .Value { at } => {
+            let (_, what, how) = VALUES[at]
+            let n: i64 = 0
+            if Curl.ask(t, what, mut n) != 0 { n = 0 }
+            out.push(match how {
+                .Code => if n < 10 { "00${n}" } else { "${n}" }
+                .Time => as_seconds(n)
+                .Text => if n == 0 { "" } else { c_text(n.to_u64()) }
+                _ => "${n}"
+            })
+        }
+    } }
+    out
+}

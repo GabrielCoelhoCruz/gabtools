@@ -20,6 +20,9 @@ const MANY: u64 = 128
 
 const CLOEXEC: i32 = 0x8_0000
 
+/// The most that is read of a command line.
+const LONGEST_LINE: u64 = 262_144
+
 /// Reads the start of a file, in one go. Files in `/proc` are made when they are read, so half of one is no use.
 priv fn start_of(path: str, mut into: [u8]) -> u64 needs { Files } {
     let fd: i32 = try { Files.open(std.os.AT_FDCWD, "${path}\0", CLOEXEC)? } catch { std.os.Errno { .. } => return 0 }
@@ -116,17 +119,14 @@ priv fn read_process(pid: u64) -> Option<Process> needs { Files } {
 
 /// The words of each of these processes, or none for a thread of the kernel.
 fn linux_commands(pids: Vec<u64>) -> Vec<Vec<str>> needs { Files } {
-    let room: u64 = 262_144
-    let buf = std.bytes.Bytes.zeroed(room)
+    let buf = std.bytes.Bytes.zeroed(USUAL)
     let out: Vec<Vec<str>> = []
     for pid in pids { out.push(words_of(pid, mut buf)) }
     out
 }
 
 priv fn words_of(pid: u64, mut buf: std.bytes.Bytes) -> Vec<str> needs { Files } {
-    let n = start_of("/proc/${pid}/cmdline", mut buf.slice_mut(0, buf.len()))
-    // A program that gave itself a title leaves zeros behind it.
-    while n > 0 && buf.view_of()[n - 1] == 0 { n -= 1 }
+    let n = line_of(pid, mut buf)
     let words: Vec<str> = []
     let at: u64 = 0
     while at < n {
@@ -156,6 +156,15 @@ priv fn shares(n: u64) -> Vec<(u64, u64)> {
     [(i * size, std.num.min<u64>((i + 1) * size, n)) for i in 0..(n + size - 1) / size]
 }
 
+/// The same in a few pieces. More workers mostly wait for each other in the kernel, and starting them takes longer than
+/// their part of the work.
+priv fn few_shares(n: u64) -> Vec<(u64, u64)> {
+    let size = if n < MANY { std.num.max<u64>(n, 1) } else { std.num.max<u64>(32, (n + LANES - 1) / LANES) }
+    [(i * size, std.num.min<u64>((i + 1) * size, n)) for i in 0..(n + size - 1) / size]
+}
+
+const LANES: u64 = 4
+
 fn linux_processes() -> Vec<Process> needs { Files, std.os.Libc, std.tasks.Tasks } {
     let pids = numbers_in("/proc")
     let parts = std.tasks.par_map_dynamic(shares(pids.len()), 1) { s =>
@@ -169,23 +178,29 @@ fn linux_processes() -> Vec<Process> needs { Files, std.os.Libc, std.tasks.Tasks
     out
 }
 
+/// What the first read of a command line takes. Few are longer.
+const USUAL: u64 = 4_096
+
 /// The processes that `pick` would take, with their words. What the others use is never asked: the system works that out
 /// anew for each question, and it takes longer than reading the names.
 fn linux_find(m: regex.Matcher, whole: bool) -> (Vec<Process>, Vec<Vec<str>>) needs { Files, std.os.Libc, std.tasks.Tasks } {
     let pids = numbers_in("/proc")
-    let parts = std.tasks.par_map_dynamic(shares(pids.len()), 1) { s =>
+    let parts = std.tasks.par_map_dynamic(few_shares(pids.len()), 1) { s =>
         let some: Vec<(Process, Vec<str>)> = []
-        let buf = std.bytes.Bytes.zeroed(262_144)
+        let buf = std.bytes.Bytes.zeroed(USUAL)
         let short: [u8; 256] = [0; 256]
         for i in s.0..s.1 {
             let pid = pids[i]
-            let n = start_of("/proc/${pid}/comm", mut short)
-            if n == 0 { continue }
-            let name = std.text.from_utf8_lossy(short[0..if short[n - 1] == '\n' { n - 1 } else { n }])
-            let bare = named(Process { pid, parent: 0, comm: name.clone(), path: name.clone(), name: move name, memory: 0, cpu_ns: 0 })
-            let words: Vec<Vec<str>> = [words_of(pid, mut buf)]
-            if pick([move bare], words, [], m, whole).is_empty() { continue }
-            if read_process(pid) is .Some(p) { some.push((p.clone(), words[0].clone())) }
+            if !has_words(pid, mut buf, m, whole) {
+                let n = start_of("/proc/${pid}/comm", mut short)
+                if n == 0 { continue }
+                let name = std.text.from_utf8_lossy(short[0..if short[n - 1] == '\n' { n - 1 } else { n }])
+                if !fits(m, name, whole) {
+                    let full = named(Process { pid, parent: 0, comm: "", path: name.clone(), name: name.clone(), memory: 0, cpu_ns: 0 })
+                    if full.name == name || !fits(m, full.name, whole) { continue }
+                }
+            }
+            if read_process(pid) is .Some(p) { some.push((p.clone(), words_of(pid, mut buf))) }
         }
         some
     }
@@ -195,6 +210,29 @@ fn linux_find(m: regex.Matcher, whole: bool) -> (Vec<Process>, Vec<Vec<str>>) ne
         commands.push(words.clone())
     } }
     (found, commands)
+}
+
+/// Whether the pattern is in the command line of a process.
+priv fn has_words(pid: u64, mut buf: std.bytes.Bytes, m: regex.Matcher, whole: bool) -> bool needs { Files } {
+    let n = line_of(pid, mut buf)
+    if n == 0 { return false }
+    let bytes = buf.slice_mut(0, n)
+    for i in 0..n { if bytes[i] == 0 { bytes[i] = ' ' } }
+    let d = buf.view_range(0, n)
+    if std.bytes.is_valid_utf8(d) { !(regex.find_bytes(m, d) is .None) && (!whole || fits(m, std.text.from_utf8_lossy(d), true)) } else { fits(m, std.text.from_utf8_lossy(d), whole) }
+}
+
+/// Reads the words of a process with a zero byte between them, and tells how long they are. `buf` grows if it has to.
+priv fn line_of(pid: u64, mut buf: std.bytes.Bytes) -> u64 needs { Files } {
+    let path = "/proc/${pid}/cmdline"
+    let n = start_of(path, mut buf.slice_mut(0, buf.len()))
+    if n == buf.len() && n < LONGEST_LINE {
+        buf.resize(LONGEST_LINE, 0)
+        n = start_of(path, mut buf.slice_mut(0, LONGEST_LINE))
+    }
+    // A program that gave itself a title leaves zeros behind it.
+    while n > 0 && buf.view_of()[n - 1] == 0 { n -= 1 }
+    n
 }
 
 /// A listening socket: its number in the system, its port, and whether other machines reach it.
@@ -346,7 +384,7 @@ fn linux_listeners(port: u64) -> Vec<Listener> needs { Files, std.os.Libc, std.t
     for i in 0..found.len() { places.insert(found[i].inode, i) }
     let pids = numbers_in("/proc")
     // Which process has which of the sockets open.
-    let parts = std.tasks.par_map_dynamic(shares(pids.len()), 1) { s =>
+    let parts = std.tasks.par_map_dynamic(few_shares(pids.len()), 1) { s =>
         let some: Vec<(u64, u64)> = []
         let link: [u8; 64] = [0; 64]
         let buf = std.bytes.Bytes.new()

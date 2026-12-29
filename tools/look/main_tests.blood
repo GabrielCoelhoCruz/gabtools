@@ -53,7 +53,7 @@ test "ranges" {
 }
 
 test "grep's -n takes no number" {
-    let same: Vec<Vec<str>> = [["-n", "5", "x"], ["-n5", "x"], ["-n=5", "x"], ["-in", "5", "x"], ["-g", "-n", "x"], ["-C", "2", "x"], ["--", "-n", "x"], ["--lines", "9", "x"], ["-m1", "x"], ["-", "x"]]
+    let same: Vec<Vec<str>> = [["-n", "5", "x"], ["-n5", "x"], ["-n=5", "x"], ["-in", "5", "x"], ["-g", "-n", "x"], ["-C", "2", "x"], ["--", "-n", "x"], ["--lines", "9", "x"], ["-m1", "x"], ["-", "x"], ["não"], ["é"], ["-é"], ["-ié", "x"], ["-", "ação", "-g", "é*"]]
     for a in same { assert without_grep_n(a) == a }
     assert without_grep_n(["-n", "x", "src"]) == ["x", "src"]
     assert without_grep_n(["-n", "-i", "x"]) == ["-i", "x"]

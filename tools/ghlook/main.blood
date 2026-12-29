@@ -1,5 +1,6 @@
 /// `ghlook`: a pull request in one short answer: state, failed and running checks, reviews and open threads.
-/// It asks GitHub once, through `gh`, which keeps the login. It changes nothing.
+/// It asks GitHub through `gh`, which keeps the login: once, or again for each 100 checks, reviews or threads more. A list
+/// that GitHub cuts short is an error. It changes nothing.
 namespace ghlook
 
 @derive(cli.Command)
@@ -12,7 +13,58 @@ pub struct Args {
     words: Vec<str>,
 }
 
-const QUERY: str = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){number title state isDraft mergeable reviewDecision headRefName baseRefName additions deletions changedFiles url author{login} latestReviews(first:20){nodes{author{login} state}} reviewThreads(first:100){totalCount nodes{isResolved path line comments(first:1){nodes{author{login} body}}}} comments(last:3){totalCount nodes{author{login} body}} commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){totalCount nodes{__typename ...on CheckRun{name status conclusion detailsUrl} ...on StatusContext{context state targetUrl}}}}}}}}}}"
+const CHECKS: str = "commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100AFTER){totalCount pageInfo{hasNextPage endCursor} nodes{__typename ...on CheckRun{name status conclusion detailsUrl} ...on StatusContext{context state targetUrl}}}}}}}"
+const REVIEWS: str = "latestReviews(first:100AFTER){totalCount pageInfo{hasNextPage endCursor} nodes{author{login} state}}"
+const THREADS: str = "reviewThreads(first:100AFTER){totalCount pageInfo{hasNextPage endCursor} nodes{isResolved path line comments(first:1){nodes{author{login} body}}}}"
+
+/// A list that GitHub gives out in pages of 100, and where the next page starts. `next` is "" before the first one.
+pub struct Pages { ask: str, next: str = "", more: bool = true, total: u64 = 0, got: u64 = 0, seen: Set<str> = Set.new() }
+
+pub struct Check { name: str, state: str, link: str }
+
+pub struct Thread { place: str, by: str, said: str }
+
+/// What GitHub said so far.
+pub struct Pull {
+    head: str = ""
+    comments: str = ""
+    url: str = ""
+    /// The commit that the checks belong to.
+    commit: str = ""
+    checks: Vec<Check> = []
+    reviews: Vec<str> = []
+    /// Only the open ones.
+    threads: Vec<Thread> = []
+    of_checks: Pages = Pages { ask: CHECKS }
+    of_reviews: Pages = Pages { ask: REVIEWS }
+    of_threads: Pages = Pages { ask: THREADS }
+}
+
+/// A list that can't be read to its end. Half of it could hide the check that failed.
+pub struct Partial { why: str }
+
+/// The question for the next page, or "" if there is none.
+priv fn Pages.asked(l: Pages) -> str { if l.more { " ${l.ask.replace("AFTER", if l.next == "" { "" } else { ",after:${std.json.encode(l.next)}" })}" } else { "" } }
+
+/// What to ask next, or nothing once every list is complete.
+pub fn next_query(p: Pull) -> Option<str> {
+    let parts = "${p.of_checks.asked()}${p.of_reviews.asked()}${p.of_threads.asked()}"
+    if parts == "" { return .None }
+    let first = if p.head == "" { "number title state isDraft mergeable reviewDecision headRefName baseRefName additions deletions changedFiles url author{login} comments(last:3){totalCount nodes{author{login} body}}" } else { "" }
+    .Some("query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){${first}${parts}}}}")
+}
+
+/// Notes how far a list goes. GitHub has to say whether there is more, and never the same place twice.
+priv fn Pages.turn(mut l: Pages, list: std.json.Cursor, got: u64, what: str) fails { std.json.Bad, Partial } {
+    l.total = list.field("totalCount")?.as_u64()?
+    l.got += got
+    let info = list.field("pageInfo")?
+    l.more = info.field("hasNextPage")?.as_bool()?
+    if l.more {
+        l.next = text_of(info, "endCursor")?
+        if l.next == "" || !l.seen.insert(l.next.clone()) { fail Partial { why: "GitHub doesn't say where the ${what} go on" } }
+    } else if l.got < l.total { fail Partial { why: "GitHub gave ${l.got} of ${l.total} ${what}" } }
+}
 
 pub struct Target {
     owner: str
@@ -62,86 +114,130 @@ priv fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
     if f.kind()? is .Str { f.as_str()? } else { "" }
 }
 
-pub fn render(reply: str, all: bool) -> str fails { std.json.Bad } {
+/// Adds an answer to what is known.
+pub fn Pull.read(mut p: Pull, reply: str) fails { std.json.Bad, Partial } {
     let pr = std.json.Cursor.new(reply).field("data")?.field("repository")?.field("pullRequest")?
+    if p.head == "" { p.read_first(pr)? }
+    if p.of_checks.more { p.read_checks(pr)? }
+    if p.of_reviews.more {
+        let list = pr.field("latestReviews")?
+        let nodes = list.field("nodes")?
+        let got: u64 = 0
+        while nodes.next_elem()? is .Some(r) {
+            got += 1
+            p.reviews.push("${text_of(r, "state")?} by ${login(r)?}")
+        }
+        p.of_reviews.turn(list, got, "reviews")?
+    }
+    if p.of_threads.more {
+        let list = pr.field("reviewThreads")?
+        let nodes = list.field("nodes")?
+        let got: u64 = 0
+        while nodes.next_elem()? is .Some(t) {
+            got += 1
+            if t.field("isResolved")?.as_bool()? { continue }
+            let line = t.field("line")?
+            let place = if line.kind()? is .Number { ":${line.as_u64()?}" } else { "" }
+            let said = t.field("comments")?.field("nodes")?
+            let one = Thread { place: "${text_of(t, "path")?}${place}", by: "", said: "" }
+            if said.next_elem()? is .Some(c) {
+                one.by = login(c)?
+                one.said = first_line(text_of(c, "body")?, 160)
+            }
+            p.threads.push(one)
+        }
+        p.of_threads.turn(list, got, "threads")?
+    }
+}
+
+priv fn Pull.read_first(mut p: Pull, pr: std.json.Cursor) fails { std.json.Bad } {
     let draft = if pr.field("isDraft")?.as_bool()? { " draft" } else { "" }
     let out = "#${pr.field("number")?.as_u64()?} ${text_of(pr, "title")?}\n"
     out.push("${text_of(pr, "state")?}${draft} by ${login(pr)?}, ${text_of(pr, "headRefName")?} -> ${text_of(pr, "baseRefName")?}, ")
     out.push("+${pr.field("additions")?.as_u64()?} -${pr.field("deletions")?.as_u64()?} in ${pr.field("changedFiles")?.as_u64()?} files\n")
     let decision = text_of(pr, "reviewDecision")?
     out.push("merge: ${text_of(pr, "mergeable")?}, review: ${if decision == "" { "none asked for" } else { decision }}\n")
+    p.head = out
+    p.url = text_of(pr, "url")?
+    let comments = pr.field("comments")?
+    let total = comments.field("totalCount")?.as_u64()?
+    if total > 0 { p.comments.push("comments: ${total}, the last ones:\n") }
+    let last = comments.field("nodes")?
+    while last.next_elem()? is .Some(c) { p.comments.push("  ${login(c)?}: ${first_line(text_of(c, "body")?, 160)}\n") }
+}
 
+priv fn Pull.read_checks(mut p: Pull, pr: std.json.Cursor) fails { std.json.Bad, Partial } {
     let commits = pr.field("commits")?.field("nodes")?
+    let first = p.of_checks.next == ""
+    let commit: Option<std.json.Cursor> = if commits.next_elem()? is .Some(n) { .Some(n.field("commit")?) } else { .None }
+    let oid = if commit is .Some(c) { text_of(c, "oid")? } else { "" }
+    if !first && oid != p.commit { fail Partial { why: "a new commit came in between, so ask again" } }
+    p.commit = oid
+    let roll: Option<std.json.Cursor> = if commit is .Some(c) { c.opt_field("statusCheckRollup")? } else { .None }
+    let none = if roll is .Some(r) { r.kind()? is .Null } else { true }
+    if none {
+        if !first { fail Partial { why: "GitHub doesn't give the other checks" } }
+        p.of_checks.more = false
+        return ()
+    }
+    let .Some(r) = roll else { return () }
+    let list = r.field("contexts")?
+    let nodes = list.field("nodes")?
+    let got: u64 = 0
+    while nodes.next_elem()? is .Some(c) {
+        got += 1
+        let run = text_of(c, "__typename")? == "CheckRun"
+        let ended = text_of(c, if run { "conclusion" } else { "state" })?
+        p.checks.push(Check { name: text_of(c, if run { "name" } else { "context" })?, state: if ended != "" { ended } else { text_of(c, "status")? }, link: text_of(c, if run { "detailsUrl" } else { "targetUrl" })? })
+    }
+    p.of_checks.turn(list, got, "checks")?
+}
+
+pub fn render(p: Pull, all: bool) -> str {
+    let out = p.head.clone()
     let checks = ""
     let counts: Map<str, u64> = Map.new()
-    let missing: u64 = 0
-    while commits.next_elem()? is .Some(n) {
-        let .Some(roll) = n.field("commit")?.opt_field("statusCheckRollup")? else { continue }
-        if roll.kind()? is .Null { continue }
-        let contexts = roll.field("contexts")?
-        missing = contexts.field("totalCount")?.as_u64()?
-        let list = contexts.field("nodes")?
-        while list.next_elem()? is .Some(c) {
-            if missing > 0 { missing -= 1 }
-            let run = text_of(c, "__typename")? == "CheckRun"
-            let name = text_of(c, if run { "name" } else { "context" })?
-            let ended = text_of(c, if run { "conclusion" } else { "state" })?
-            let state: str = if ended != "" { ended } else { text_of(c, "status")? }
-            let i = counts.ensure_str(state, 0)
-            counts.with_value_mut(i) { mut x => x += 1 }
-            let fine = state == "SUCCESS" || state == "SKIPPED" || state == "NEUTRAL"
-            if all || !fine { checks.push("  ${state} ${name}  ${text_of(c, if run { "detailsUrl" } else { "targetUrl" })?}\n") }
-        }
+    for c in p.checks {
+        let i = counts.ensure_str(c.state, 0)
+        counts.with_value_mut(i) { mut x => x += 1 }
+        let fine = c.state == "SUCCESS" || c.state == "SKIPPED" || c.state == "NEUTRAL"
+        if all || !fine { checks.push("  ${c.state} ${c.name}  ${c.link}\n") }
     }
     let words: Vec<str> = []
     counts.for_each { state, n => words.push("${n} ${state}") }
     out.push("checks: ${if words.is_empty() { "none" } else { std.text.join(words, ", ") }}\n${checks}")
-    if missing > 0 { out.push("  (${missing} more checks not read)\n") }
-
-    let reviews = pr.field("latestReviews")?.field("nodes")?
-    while reviews.next_elem()? is .Some(r) { out.push("review: ${text_of(r, "state")?} by ${login(r)?}\n") }
-
-    let unseen = pr.field("reviewThreads")?.field("totalCount")?.as_u64()?
-    let threads = pr.field("reviewThreads")?.field("nodes")?
-    let open: u64 = 0
-    let lines = ""
-    while threads.next_elem()? is .Some(t) {
-        if unseen > 0 { unseen -= 1 }
-        if t.field("isResolved")?.as_bool()? { continue }
-        open += 1
-        let line = t.field("line")?
-        let place = if line.kind()? is .Number { ":${line.as_u64()?}" } else { "" }
-        let said = t.field("comments")?.field("nodes")?
-        if said.next_elem()? is .Some(c) { lines.push("  ${text_of(t, "path")?}${place} ${login(c)?}: ${first_line(text_of(c, "body")?, 160)}\n") }
-    }
-    out.push("open threads: ${open}\n${lines}")
-    if unseen > 0 { out.push("  (${unseen} more threads not read)\n") }
-
-    let comments = pr.field("comments")?
-    let total = comments.field("totalCount")?.as_u64()?
-    if total > 0 { out.push("comments: ${total}, the last ones:\n") }
-    let last = comments.field("nodes")?
-    while last.next_elem()? is .Some(c) { out.push("  ${login(c)?}: ${first_line(text_of(c, "body")?, 160)}\n") }
-    out.push("${text_of(pr, "url")?}\n")
+    for r in p.reviews { out.push("review: ${r}\n") }
+    out.push("open threads: ${p.threads.len()}\n")
+    for t in p.threads { out.push("  ${t.place} ${t.by}: ${t.said}\n") }
+    out.push("${p.comments}${p.url}\n")
     out
+}
+
+/// Asks GitHub through `gh`. Nothing if that failed, and then `gh` has said why.
+priv fn ask(t: Target, query: str) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("gh")
+    // -F fills in {owner} and {repo}, but it would also make a number of a name like 2048.
+    let how = if t.owner == "{owner}" { "-F" } else { "-f" }
+    for w in ["api", "graphql", how.clone(), "owner=${t.owner}", how, "name=${t.name}", "-F", "number=${t.number}", "-f", "query=${query}"] { std.sys.arg(mut cmd, w) }
+    cmd.stderr = .Inherit
+    let r = std.sys.Process.run_status(cmd)?
+    if r.status is .Code(0) { .Some(r.stdout) } else { .None }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
     try {
-        let args = cli.parse_versioned<Args>("ghlook", "ghlook 0.1.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("ghlook", "ghlook 0.2.0", std.os.args())?
         let found: Option<Target> = if args.words.len() == 1 { read_target(args.words[0], args.repo) } else { .None }
         let .Some(t) = found else {
             std.sys.Stdio.eprintln("ghlook: name one pull request, by number or link. See ghlook --help")
             return 2
         }
-        let cmd = std.sys.command("gh")
-        // -F fills in {owner} and {repo}, but it would also make a number of a name like 2048.
-        let how = if t.owner == "{owner}" { "-F" } else { "-f" }
-        for w in ["api", "graphql", how.clone(), "owner=${t.owner}", how, "name=${t.name}", "-F", "number=${t.number}", "-f", "query=${QUERY}"] { std.sys.arg(mut cmd, w) }
-        cmd.stderr = .Inherit
-        let r = std.sys.Process.run_status(cmd)?
-        if !(r.status is .Code(0)) { return 1 }
-        std.sys.Stdio.write_out(render(r.stdout, args.all)?)?
+        let p = Pull {}
+        while next_query(p) is .Some(query) {
+            let .Some(reply) = ask(t, query)? else { return 1 }
+            p.read(reply)?
+        }
+        std.sys.Stdio.write_out(render(p, args.all))?
         0
     } catch {
         std.sys.IoError { .. } => {
@@ -150,6 +246,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
         }
         std.json.Bad { .. } => {
             std.sys.Stdio.eprintln("ghlook: GitHub's answer isn't what I expected. Use gh pr view")
+            1
+        }
+        Partial { why } => {
+            std.sys.Stdio.eprintln("ghlook: ${why}")
             1
         }
         u => cli.report(u),

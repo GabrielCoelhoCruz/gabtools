@@ -33,11 +33,13 @@ Folders
   -x GLOB, --exclude=GLOB      leave out files and folders with such a name; can be repeated
   -X FILE, --exclude-from=FILE     the same for each line of a file
   -S NAME, --starting-file=NAME    start at this name
+  --from-file=OLD, --to-file=NEW   compare this one with each file or folder named, one after the other
   --no-dereference             compare where links lead to as text, instead of going there
 
 And
   -a, --text                   treat all files as text
   -d, --minimal                look longer for a smaller set of changes
+  --horizon-lines=N            taken for the sake of diff; what is found here doesn't depend on it
   -p, --show-c-function        name the function that each change is in
   -F RE, --show-function-line=RE   name the last line before that matches
   --label NAME                 call the old file this; a second one is for the new file
@@ -92,6 +94,9 @@ pub struct Asked {
     typed: std.bytes.Bytes = std.bytes.Bytes.new()
     paths: Vec<std.bytes.Bytes> = []
     show: str = ""
+    /// The old file for all of `paths`, or the new one.
+    from: Option<std.bytes.Bytes> = .None
+    to: Option<std.bytes.Bytes> = .None
 }
 
 /// Whether two lines can be equal without having the same bytes.
@@ -104,7 +109,7 @@ pub fn Asked.skips(o: Asked) -> bool { o.blank || !o.ignored.is_empty() }
 priv enum Takes { Nothing, Value, Perhaps }
 
 /// The long names, the letter each stands for, or a digit if it has none, and what follows it.
-priv const LONG: [(str, u8, Takes); 43] = [
+priv const LONG: [(str, u8, Takes); 46] = [
     ("unified", 'u', .Perhaps), ("context", 'c', .Perhaps), ("around", 'U', .Value), ("normal", '2', .Nothing), ("ed", 'e', .Nothing), ("rcs", 'n', .Nothing),
     ("side-by-side", 'y', .Nothing), ("width", 'W', .Value), ("left-column", '3', .Nothing), ("suppress-common-lines", '4', .Nothing),
     ("brief", 'q', .Nothing), ("short", 's', .Nothing), ("report-identical-files", '5', .Nothing),
@@ -113,7 +118,7 @@ priv const LONG: [(str, u8, Takes); 43] = [
     ("recursive", 'r', .Nothing), ("new-file", 'N', .Nothing), ("unidirectional-new-file", 'P', .Nothing), ("exclude", 'x', .Value), ("exclude-from", 'X', .Value),
     ("starting-file", 'S', .Value), ("no-dereference", '6', .Nothing), ("text", 'a', .Nothing), ("minimal", 'd', .Nothing), ("show-c-function", 'p', .Nothing),
     ("show-function-line", 'F', .Value), ("label", 'L', .Value), ("color", '8', .Perhaps), ("suppress-blank-empty", '1', .Nothing),
-    ("help", 'h', .Nothing), ("version", 'v', .Nothing),
+    ("from-file", 'f', .Value), ("to-file", 't', .Value), ("horizon-lines", 'H', .Value), ("help", 'h', .Nothing), ("version", 'v', .Nothing),
     // Other spellings that people know from diff and git.
     ("colour", '8', .Perhaps), ("no-color", '9', .Nothing), ("ignore-space-at-eol", 'Z', .Nothing), ("unidirectional-new-files", 'P', .Nothing), ("new-files", 'N', .Nothing), ("no-colour", '9', .Nothing),
 ]
@@ -272,8 +277,11 @@ priv fn Asked.set(mut o: Asked, letter: u8, value: [u8], given: bool, is_tty: bo
         }
         '9' => o.color = false
         '1' => o.bare = true
+        'f' => o.from = .Some(own(value))
+        't' => o.to = .Some(own(value))
+        'H' => { let _ = number(value, "--horizon-lines")? }
         'h' => o.show = HELP
-        _ => o.show = "dif 0.3.0\n"
+        _ => o.show = "dif 0.4.0\n"
     }
 }
 

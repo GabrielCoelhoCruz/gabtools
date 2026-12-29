@@ -348,7 +348,7 @@ priv fn finish(done: (str, bool), quiet: bool) -> u8 needs { std.sys.Stdio } fai
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     try {
-        let args = cli.parse_versioned<Args>("procs", "procs 0.4.1", std.os.args())?
+        let args = cli.parse_versioned<Args>("procs", "procs 0.4.2", std.os.args())?
         if args.uptime || args.mem {
             let text = ""
             if std.os.target() is .Linux { provide { Files, std.os.Libc } {

@@ -193,6 +193,8 @@ priv fn find_program(mut sh: Shell, name: str, keep: bool) -> Option<str> needs 
             return .Some(full)
         }
     }
+    // What `hash` lists is where it was once.
+    if keep && sh.used.len() > 0 { sh.used.retain { u => u.name != name } }
     .None
 }
 

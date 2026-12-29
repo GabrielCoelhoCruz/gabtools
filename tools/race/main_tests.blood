@@ -38,6 +38,7 @@ test "times have three digits that count" {
 
 test "only a line with signs or a shell's own words needs a shell" {
     assert !needs_shell("rg -n foo src/a.txt")
+    assert !needs_shell("rg não é") && needs_shell("é|é")
     assert needs_shell("rg foo | wc -l")
     assert needs_shell("rg 'a b'")
     assert needs_shell("exit 7")

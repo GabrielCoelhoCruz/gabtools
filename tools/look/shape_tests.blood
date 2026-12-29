@@ -1,0 +1,25 @@
+namespace look
+
+/// The lines as `-o` and `--replace` show them.
+priv fn shaped(text: str, pattern: str, only: bool, with: Option<str>) -> Vec<str> fails { regex.Refused } {
+    let f = Finder.new(pattern, false, false)?
+    f.shape = .Some(Shape.new(pattern, false, false, only, with)?)
+    let (_, hits) = search(text, f, 100, 80)
+    [h.text.clone() for h in hits]
+}
+
+test "only what matches, each on a line of its own" {
+    assert shaped("ab12 c3\nx\n45\n", "[0-9]+", true, .None)? == ["12\n3", "45"]
+    assert shaped("ab\n", "x*", true, .None)? == [""]
+    let f = Found { path: "f", total: 1, hits: [Hit { line: 4, near: false, text: "12\n3" }], unreadable: false }
+    assert render([f], 60) == "f\n  4: 12\n  4: 3\n1 matching lines in 1 files\n"
+}
+
+test "the first choice of a pattern counts, as in ripgrep" { assert shaped("abc\n", "a|ab", true, .None)? == ["a"] }
+
+test "a replacement has groups, names and dollars" {
+    assert shaped("a=1 b=2\n", "([a-z])=([0-9])", false, .Some("$$2$$$$$${1}x$$9"))? == ["1$$ax 2$$bx"]
+    assert shaped("a=1 b=2\n", "(?P<k>[a-z])=", true, .Some("<$$k>"))? == ["<a>\n<b>"]
+    assert shaped("a=1\n", "=", false, .Some("$$ $${"))? == ["a$$ $${1"]
+    assert shaped("éa\n", "x*", false, .Some("-"))? == ["-é-a-"]
+}

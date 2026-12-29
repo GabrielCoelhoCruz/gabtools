@@ -1,0 +1,104 @@
+/// What is sent: the texts of `-d` and its like, in the order in which they were typed.
+namespace fetch
+
+/// How the text of one option is to be read.
+@derive(Copy, Eq)
+pub enum How { Lines, Raw, Binary, Encoded }
+
+pub struct Piece { how: How, text: str }
+
+/// The long options with a value behind them, and what each says about data.
+priv const VALUED: [(str, Option<How>); 13] = [
+    ("--data", .Some(.Lines)), ("--data-ascii", .Some(.Lines)), ("--data-raw", .Some(.Raw)), ("--data-binary", .Some(.Binary)), ("--data-urlencode", .Some(.Encoded)),
+    ("--output", .None), ("--out", .None), ("--request", .None), ("--header", .None), ("--max-time", .None), ("--user-agent", .None), ("--write-out", .None), ("--url", .None),
+]
+
+/// The options about data on a command line that is known to be right.
+pub fn pieces(line: Vec<str>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let w = line[i].clone()
+        i += 1
+        if w == "--" { break }
+        let how: Option<How> = .None
+        let value: Option<str> = .None
+        let takes = false
+        if w.starts_with("--") {
+            let equals = std.bytes.find_byte(w, 0, w.len(), '=')
+            for (name, h) in VALUED { if w[0..equals] == name {
+                takes = true
+                how = h
+            } }
+            if equals < w.len() { value = .Some(w[equals + 1..w.len()].clone()) }
+        } else if w.len() > 1 && w.byte(0) == '-' {
+            // The first letter that takes a value ends a group such as -sd.
+            let at: u64 = 1
+            while at < w.len() && std.bytes.find_byte("oXHdmAw", 0, 7, w.byte(at)) == 7 { at += 1 }
+            if at < w.len() {
+                takes = true
+                if w.byte(at) == 'd' { how = .Some(.Lines) }
+                if at + 1 < w.len() { value = .Some(w[at + 1..w.len()].clone()) }
+            }
+        }
+        if !takes { continue }
+        if value is .None && i < line.len() {
+            value = .Some(line[i].clone())
+            i += 1
+        }
+        if how is .Some(h) { out.push(Piece { how: h, text: value ?? "" }) }
+    }
+    out
+}
+
+priv fn file_or_input(name: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = std.bytes.Bytes.new()
+    if name == "-" { while std.sys.Stdio.read_in(mut file)? > 0 {} } else { std.sys.Fs.read_into(name.clone(), mut file)? }
+    file
+}
+
+/// Letters, digits and -._~ stay, a blank is a + and all else is %XX, as `curl` writes a form.
+priv fn put_encoded(mut out: std.bytes.Bytes, d: [u8]) {
+    let text = ""
+    std.enc.push_percent_bytes(mut text, d, .Component)
+    out.push_str(text.replace("%20", "+"))
+}
+
+/// All of it, joined with &. As in curl, `-d @FILE` leaves out line breaks and zero bytes, and `--data-urlencode` takes
+/// TEXT, =TEXT, NAME=TEXT, @FILE or NAME@FILE, of which only the name stays as it is.
+pub fn joined(all: Vec<Piece>) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..all.len() {
+        if i > 0 { out.push_byte('&') }
+        let t: view str = all[i].text
+        let named = t.starts_with("@")
+        match all[i].how {
+            .Raw => out.push_str(t)
+            .Lines => if !named { out.push_str(t) } else { for b in file_or_input(t[1..t.len()])?.view_of() { if b != '\r' && b != '\n' && b != 0 { out.push_byte(b) } } }
+            .Binary => if !named { out.push_str(t) } else { out.push_bytes(file_or_input(t[1..t.len()])?.view_of()) }
+            .Encoded => {
+                let equals = std.bytes.find_byte(t, 0, t.len(), '=')
+                let at = if equals < t.len() { equals } else { std.bytes.find_byte(t, 0, t.len(), '@') }
+                if at == t.len() {
+                    put_encoded(mut out, t)
+                    continue
+                }
+                if at > 0 {
+                    out.push_str(t[0..at])
+                    out.push_byte('=')
+                }
+                if t.byte(at) == '=' { put_encoded(mut out, t[at + 1..t.len()]) } else { put_encoded(mut out, file_or_input(t[at + 1..t.len()])?.view_of()) }
+            }
+        }
+    }
+    out
+}
+
+/// The address with this as its query, or behind the one it has.
+pub fn with_query(url: str, query: str) -> str {
+    if query == "" { return url.clone() }
+    let end = std.bytes.find_byte(url, 0, url.len(), '#')
+    let mark = std.bytes.find_byte(url, 0, end, '?')
+    let sign = if mark == end { "?" } else if mark + 1 == end { "" } else { "&" }
+    "${url[0..end]}${sign}${query}"
+}

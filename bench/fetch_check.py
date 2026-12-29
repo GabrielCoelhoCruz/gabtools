@@ -6,7 +6,7 @@
 
 Both make the same call, and have to print the same, end with the same status and send the server the same request.
 Where fetch differs on purpose, the check says how. A certificate that nobody vouches for has to be refused."""
-import contextlib, gzip, http.server, json, os, random, select, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time
+import contextlib, gzip, http.server, json, os, random, re, select, shutil, socket, ssl, statistics, struct, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -98,7 +98,9 @@ def run(tool, args, cwd=None, text=b'', env={}): return subprocess.run([tool, *a
 def both(*args, text=b'', status=None, curl=(), env={}):
     """The same call to both. `status` is what fetch ends with where it isn't curl's own, `curl` what only curl needs to be told."""
     a, b = run(CURL, ['-sS', *curl, *args], text=text, env=env), run(FETCH, args, text=text, env=env)
-    check(a.stdout == b.stdout, 'output', args, a.stdout[:200], b.stdout[:200], b.stderr)
+    # Older ones of curl write %c3 where newer ones write %C3 behind -G.
+    same = lambda o: re.sub(rb'%[0-9a-fA-F]{2}', lambda m: m[0].upper(), o)
+    check(same(a.stdout) == same(b.stdout), 'output', args, a.stdout[:200], b.stdout[:200], b.stderr)
     check(b.returncode == (a.returncode if status is None else status), 'status', args, a.returncode, b.returncode, b.stderr)
     check((b.returncode == 0) == (b.stderr == b''), 'says why, and only then', args, b.returncode, b.stderr)
     return b
@@ -112,7 +114,7 @@ def main():
         port = serve(); H = f'http://127.0.0.1:{port}'; S = f'https://localhost:{serve(context)}'
         with socket.socket() as s: s.bind(('127.0.0.1', 0)); closed = f'http://127.0.0.1:{s.getsockname()[1]}'
         with ThreadPoolExecutor(8) as pool:
-            jobs = {f.__name__: pool.submit(f, H, S, closed, root) for f in (plain, sending, redirects, errors, files, stopping, trust, usage, certificates, versions, proxies, names) + (() if os.environ.get('OFFLINE') else (public,))}
+            jobs = {f.__name__: pool.submit(f, H, S, closed, root) for f in (plain, sending, report, redirects, errors, files, stopping, trust, usage, certificates, versions, proxies, names) + (() if os.environ.get('OFFLINE') else (public,))}
         if os.environ.get('CONTAINER'): jobs['container'] = ThreadPoolExecutor(1).submit(container, H, S, closed, root)
         for name, job in jobs.items(): check(not job.exception(), 'broke off', name, repr(job.exception()))
         if os.environ.get('BENCH'): bench(H)
@@ -126,7 +128,8 @@ def plain(H, S, closed, root):
     both('--compressed', H + '/gzip'); check(run(FETCH, ['--compressed', H + '/gzip']).stdout == TEXT, 'unpacks')
     for path in '/text', '/empty', '/big', '/gzip':
         for flag in '-I', '--head', '-i', '--include': both(flag, H + path)
-    b = both(H + '/big'); check(b.stdout == BIG, 'all of a large reply')
+    both('-g', H + '/echo?[1-3]{a,b}'); both('-A', 'me/1', H + '/agent'); both('--user-agent', '', H + '/agent')
+    both(H + '/big'); b = run(FETCH, [H + '/big']); check(b.stdout == BIG, 'all of a large reply')
     check(run(FETCH, [H + '/agent']).stdout.startswith(b'fetch/'), 'its own name')
 
 
@@ -138,7 +141,21 @@ def sending(H, S, closed, root):
         both(*a, echo)
     both('-d', '@-', echo, text=b'from\nthe input')
     check(b'"@literal"' in run(FETCH, ['--data-raw', '@literal', echo]).stdout, '@ as it is')
+    (root/'plain').write_bytes(b'a b\n&=\xc3\xa9'); file = f'{root}/plain'
+    for a in (['--data-urlencode', 'q=a b&c=d/~é+%'], ['--data-urlencode', 'a b'], ['--data-urlencode', '=a=b'], ['--data-urlencode', 'n@' + file], ['--data-urlencode', '@' + file], ['--data-urlencode', 'x='],
+              ['--data-binary', '@' + file], ['--data-binary', 'a\nb'], ['--data-ascii', 'a'], ['-d', 'a=1', '--data-urlencode', 'b=2 3', '--data-raw', '@c', '--data-binary', 'd', '-d', 'e'], ['--data-raw', 'z', '-d', at]):
+        both(*a, echo); both('-G', *a, echo) if b' ' not in (root/'form').read_bytes() and 'a\nb' not in a and a[0] != '--data-binary' and a[-1] != at else None
+    for u in echo, echo + '?x=1', echo + '?', echo + '#top', H: both('-G', '-d', 'a=1', '--data-urlencode', 'b=c d', u, status=1 if u == H else None)
+    both('-G', echo); both('-G', '-I', '-d', 'a=1', H + '/text'); both('-G', '-X', 'DELETE', '-d', 'a', echo)
     both('-X', 'HEAD', H + '/text', curl=['-I'])
+
+
+def report(H, S, closed, root):
+    known = ' '.join('%{' + k + '}' for k in ('http_code', 'response_code', 'num_redirects', 'num_connects', 'size_header', 'ssl_verify_result', 'size_download', 'size_upload', 'url_effective', 'content_type', 'redirect_url', 'remote_ip', 'remote_port'))
+    for a in ['/text'], ['-d', 'a=b', '/echo'], ['/empty'], ['-I', '/text'], ['-X', 'GET', f'/to?302,/text'], ['-L', f'/to?302,/text']: both('-w', known + '\\n%%\\t%x\\q', *a[:-1], H + a[-1], curl=['-A', 'fetch/0.4.0'])
+    both('-w', '%{http_code}', H + '/status?404', status=1); both('-w', '%{http_code}', '-f', H + '/status?404'); both('-w', '[%{http_code}]', closed); both('-s', '-o', '/dev/null', '-w', '%{http_code} %{size_download}\\n', H + '/big')
+    out = run(FETCH, ['-w', '%{time_total} %{time_connect} %{speed_download}', H + '/empty']).stdout.split(); check(len(out) == 3 and 0 < float(out[1]) < float(out[0]) < 5 and len(out[0].split(b'.')[1]) == 6, 'times', out)
+    b = run(FETCH, ['-w', '%{nope}', H + '/once?w,/text']); check(b.returncode == 2 and b.stdout == b'' and 'w' not in ONCE, 'an unknown value sends nothing', b)
 
 
 def redirects(H, S, closed, root):
