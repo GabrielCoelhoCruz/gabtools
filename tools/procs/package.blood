@@ -1,6 +1,6 @@
 Package {
     name: "procs"
-    version: "0.4.1"
+    version: "0.5.0"
     entry: "procs.main"
     ffi: Ffi { symbols: ["close", "host_statistics64", "kill", "mach_host_self", "openat", "proc_listallpids", "proc_pidfdinfo", "proc_pidinfo", "proc_pidpath", "read", "readlinkat", "recv", "send", "socket", "sysctl"] }
     deps: [Dep { name: "regex", source: .Blood, caps: [] }]

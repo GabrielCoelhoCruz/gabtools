@@ -99,8 +99,8 @@ test "a pattern is found in names and command lines" {
 
 test "the column of parents is there only if asked for" {
     let p = Process { pid: 9, parent: 263, name: "x", path: "/bin/x", memory: 5_000_000, cpu_ns: 0 }
-    assert "${row_head("PATH", false)}${row(p, "/bin/x", false)}" == "    PID     MEMORY   CPU TIME  PATH\n      9       5 MB         0s  /bin/x\n"
-    assert "${row_head("PATH", true)}${row(p, "/bin/x", true)}" == "    PID     PPID     MEMORY   CPU TIME  PATH\n      9      263       5 MB         0s  /bin/x\n"
+    assert "${row_head("PATH", false)}${row(p, "/bin/x", false, 360_000)}" == "    PID     MEMORY   CPU TIME    RUNNING  PATH\n      9       5 MB         0s       1h0m  /bin/x\n"
+    assert "${row_head("PATH", true)}${row(p, "/bin/x", true, 360_000)}" == "    PID     PPID     MEMORY   CPU TIME    RUNNING  PATH\n      9      263       5 MB         0s       1h0m  /bin/x\n"
 }
 
 test "signals by name and number" {
@@ -196,4 +196,8 @@ test "options that don't go together" {
         assert refused
     }
     assert given("--free")?.mem && given("-k 5 6")?.words.len() == 2
+}
+
+test "how long something has been running" {
+    for (t, text) in [(0u64, "0s"), (5_999, "59s"), (6_000, "1m0s"), (8_639_999, "23h59m"), (8_640_000, "1d0h"), (100_000_000, "11d13h")] { assert age_text(t) == text }
 }

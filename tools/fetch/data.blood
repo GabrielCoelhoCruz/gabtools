@@ -8,9 +8,10 @@ pub enum How { Lines, Raw, Binary, Encoded }
 pub struct Piece { how: How, text: str }
 
 /// The long options with a value behind them, and what each says about data.
-priv const VALUED: [(str, Option<How>); 13] = [
+priv const VALUED: [(str, Option<How>); 19] = [
     ("--data", .Some(.Lines)), ("--data-ascii", .Some(.Lines)), ("--data-raw", .Some(.Raw)), ("--data-binary", .Some(.Binary)), ("--data-urlencode", .Some(.Encoded)),
     ("--output", .None), ("--out", .None), ("--request", .None), ("--header", .None), ("--max-time", .None), ("--user-agent", .None), ("--write-out", .None), ("--url", .None),
+    ("--cookie", .None), ("--cookie-jar", .None), ("--dump-header", .None), ("--referer", .None), ("--retry", .None), ("--retry-delay", .None),
 ]
 
 /// The options about data on a command line that is known to be right.
@@ -34,7 +35,7 @@ pub fn pieces(line: Vec<str>) -> Vec<Piece> {
         } else if w.len() > 1 && w.byte(0) == '-' {
             // The first letter that takes a value ends a group such as -sd.
             let at: u64 = 1
-            while at < w.len() && std.bytes.find_byte("oXHdmAw", 0, 7, w.byte(at)) == 7 { at += 1 }
+            while at < w.len() && std.bytes.find_byte("oXHdmAwbcDe", 0, 11, w.byte(at)) == 11 { at += 1 }
             if at < w.len() {
                 takes = true
                 if w.byte(at) == 'd' { how = .Some(.Lines) }

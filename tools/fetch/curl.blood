@@ -20,6 +20,8 @@ pub extern service Curl {
     fn stream(fd: i32, @ptr mode: [u8]) -> u64 = "fdopen";
     fn buffer(stream: u64, room: u64, mode: i32, size: u64) -> i32 = "setvbuf";
     fn flush(stream: u64) -> i32 = "fflush";
+    fn seek(stream: u64, to: i64, from: i32) -> i32 = "fseek";
+    fn cut(fd: i32, size: i64) -> i32 = "ftruncate";
     fn allocate(count: u64, size: u64) -> u64 = "calloc";
     fn free(address: u64) = "free";
     fn copy(@ptr mut into: [u8], from: u64, n: u64) -> u64 = "memmove";
@@ -35,6 +37,14 @@ const USER_AGENT: i32 = 10_018
 const HTTP_HEADER: i32 = 10_023
 const CUSTOM_REQUEST: i32 = 10_036
 const SSL_VERSION: i32 = 32
+const VERBOSE: i32 = 41
+const AUTO_REFERER: i32 = 58
+const IP_RESOLVE: i32 = 113
+const REFERER: i32 = 10_016
+const COOKIE: i32 = 10_022
+const HEADER_DATA: i32 = 10_029
+const COOKIE_FILE: i32 = 10_031
+const COOKIE_JAR: i32 = 10_082
 const HEADER: i32 = 42
 const NO_BODY: i32 = 44
 const FAIL_ON_ERROR: i32 = 45
@@ -56,6 +66,8 @@ const RESPONSE_CODE: i32 = 0x20_0002
 const VERIFY_RESULT: i32 = 0x20_000D
 const TOTAL_TIME: i32 = 0x60_0032
 const REDIRECT_COUNT: i32 = 0x20_0014
+const SYSTEM_ERROR: i32 = 0x20_0019
+const RETRY_AFTER: i32 = 0x60_0039
 /// A text in the transfer's own memory.
 const EFFECTIVE_URL: i32 = 0x10_0001
 
@@ -68,50 +80,72 @@ const PIECE: i64 = 262_144
 const STORE: u64 = 262_144
 
 const UNSUPPORTED_PROTOCOL: i32 = 1
+const NO_PROXY_FOUND: i32 = 5
+const NO_HOST_FOUND: i32 = 6
+const NO_CONNECTION: i32 = 7
+const HTTP_ERROR: i32 = 22
 const WRITE_ERROR: i32 = 23
+const TIMED_OUT: i32 = 28
 const BAD_CERTIFICATE: i32 = 60
 const ERROR_SIZE: u64 = 256
 
 const IGNORE: u64 = 1
 
 /// Sends the request and puts the reply where it belongs.
-pub fn run(r: Request, output: str, roots: Option<Roots>) needs { Curl, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Refused, Quiet, std.sys.IoError } {
+pub fn run(r: Request, roots: Option<Roots>) needs { Curl, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Refused } {
     // A reader that leaves early is then an error to end with, as in curl, whoever writes at that moment.
     let _ = Curl.on_signal(std.os.SIGPIPE, IGNORE)
-    if output == "-" { return checked(transfer(r, 1, false, roots)?, "")? }
-    // A link stays a link, and what it leads to is replaced.
-    let path = std.sys.Fs.resolve(output)?
-    let old: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { kind, path: p } => if kind is .NotFound { .None } else { fail std.sys.IoError { kind, path: p.clone() } } }
-    if old is .Some(s) {
-        if s.kind is .Dir { fail Refused { why: "${output} is a folder", status: 1 } }
-        // A device such as /dev/null is written to. Replacing it would remove it.
-        if !(s.kind is .File) {
-            let fd = std.sys.Fs.open(path, .WriteOnly)?
-            defer std.sys.Fs.close_quiet(move fd)
-            return checked(transfer(r, fd.borrow().raw_fd(), false, roots)?, "")?
-        }
-    }
-    let file = std.sys.AtomicFile.create(path, 0o666)?
-    try { fill(r, file.borrow_fd().raw_fd(), old, output, roots)? } catch {
-        e => {
-            file.abort()
-            fail e
-        }
-    }
-    file.commit()?
+    let _ = placed(r.output, .Some(r.fail_early)) { fd, whole =>
+        // The headers of an error are all there too, so their file doesn't wait for a good status.
+        if r.dump is .Some(d) { try placed(d, .None) { to, new => try transfer(r, fd, whole, .Some((to, new)), roots) } } else { try transfer(r, fd, whole, .None, roots) }
+    }?
 }
 
-/// Writes the reply to the new file that is to take the place of the old one, if there is one.
-priv fn fill(r: Request, fd: i32, old: Option<std.sys.Stat>, output: str, roots: Option<Roots>) needs { Curl, std.sys.Stdio, std.os.Libc } fails { Refused, Quiet, std.sys.IoError } {
-    if old is .Some(s) { std.os.fchmod(fd, s.mode.to_u32() & 0o777) catch { std.os.Errno { .. } => { fail Refused { why: "cannot give the new ${output} the permissions of the old", status: 1 } } } }
-    checked(transfer(r, fd, true, roots)?, if old is .Some(_) { ". ${output} is as it was" } else { ". ${output} wasn't written" })?
+/// Lets `work` write to a file, which takes the place of the old one only once that went well, or to the output for `-`. `work`
+/// is told whether it's such a new file, and returns the server's status. With `good` one from 400 on is an error, and that
+/// of `-f` if it's true.
+priv fn placed(name: str, good: Option<bool>, work: (i32, bool) -> Result<i64, Refused>) -> i64 needs { std.sys.Fs, std.os.Libc } fails { Refused } {
+    if name == "-" { return checked(work(1, false)?, good, "")? }
+    try {
+        // A link stays a link, and what it leads to is replaced.
+        let path = std.sys.Fs.resolve(name)?
+        let old: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { kind, path: p } => if kind is .NotFound { .None } else { fail std.sys.IoError { kind, path: p.clone() } } }
+        if old is .Some(s) {
+            if s.kind is .Dir { fail Refused { why: "${name} is a folder", status: 1 } }
+            // A device such as /dev/null is written to. Replacing it would remove it.
+            if !(s.kind is .File) {
+                let fd = std.sys.Fs.open(path, .WriteOnly)?
+                defer std.sys.Fs.close_quiet(move fd)
+                return checked(work(fd.borrow().raw_fd(), false)?, good, "")?
+            }
+        }
+        let file = std.sys.AtomicFile.create(path, 0o666)?
+        let done = try {
+            let fd = file.borrow_fd().raw_fd()
+            if old is .Some(s) { std.os.fchmod(fd, s.mode.to_u32() & 0o777) catch { std.os.Errno { .. } => { fail Refused { why: "cannot give the new ${name} the permissions of the old", status: 1 } } } }
+            checked(work(fd, true)?, good, if old is .Some(_) { ". ${name} is as it was" } else { ". ${name} wasn't written" })?
+        } catch {
+            e => {
+                file.abort()
+                fail e
+            }
+        }
+        file.commit()?
+        done
+    } catch {
+        std.sys.IoError { path, .. } => { fail Refused { why: "cannot read or write ${path}", status: 1 } }
+        _ => ?
+    }
 }
 
 /// Fails for a status that means there is no answer to what was asked.
-pub fn checked(status: i64, but: str) fails { Refused } { if status >= 400 { fail Refused { why: "the server answered ${status}${but}", status: 1 } } }
+pub fn checked(status: i64, good: Option<bool>, but: str) -> i64 fails { Refused } {
+    if good is .Some(early) { if status >= 400 { fail Refused { why: "the server answered ${status}${but}", status: if early { HTTP_ERROR.to_u8() } else { 1 } } } }
+    status
+}
 
-/// Writes the reply to an open file as it comes. Returns the status of the last answer.
-priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64 needs { Curl, std.sys.Stdio } fails { Refused, Quiet, std.sys.IoError } {
+/// Writes the reply to an open file as it comes, and its headers to another. Returns the status of the last answer.
+priv fn transfer(r: Request, fd: i32, gather: bool, dump: Option<(i32, bool)>, roots: Option<Roots>) -> i64 needs { Curl, std.sys.Stdio } fails { Refused } {
     let t = Curl.start()
     let out = Curl.stream(fd, "w\0")
     let error = Curl.allocate(ERROR_SIZE, 1)
@@ -120,12 +154,17 @@ priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64
     if gather {
         let room = Curl.allocate(STORE, 1)
         if room != 0 { let _ = Curl.buffer(out, room, 0, STORE) }
-    }
+    } else if r.at_once { let _ = Curl.buffer(out, 0, 2, 0) }
+    // Both on the same output keep their order only in one stream.
+    let heads = if dump is .Some((to, _)) { if to == fd { out } else { Curl.stream(to, "w\0") } } else { 0 }
+    if dump is .Some(_) && heads == 0 { fail Refused { why: "libcurl doesn't start", status: 1 } }
     let headers: u64 = 0
     defer {
         Curl.finish(t)
         Curl.free_list(headers)
         Curl.free(error)
+        // The cookies for `-c -` are still in C's own stream.
+        if r.jar is .Some(_) { let _ = Curl.flush(0) }
     }
     let good = Curl.set_address(t, ERROR_BUFFER, error) == 0
     good = good && Curl.set_address(t, WRITE_DATA, out) == 0
@@ -152,9 +191,22 @@ priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64
         good = good && Curl.set(t, POST_FIELD_SIZE, b.len().to_i64()) == 0
         good = good && Curl.set_text(t, COPY_POST_FIELDS, if b.is_empty() { "\0" } else { b.view_of() }) == 0
     }
+    if heads != 0 { good = good && Curl.set_address(t, HEADER_DATA, heads) == 0 }
+    // As a header, libcurl keeps cookies from another server that a redirect leads to. As its own option for them, only newer
+    // ones do, and macOS has an older one. But with a header it doesn't add those from a file.
+    let alone = r.cookie_files.is_empty() && r.jar.is_none() && !(r.headers.any { h => std.text.lower(h).starts_with("cookie") })
+    if r.cookies != "" && !alone { good = good && Curl.set_text(t, COOKIE, "${r.cookies}\0") == 0 }
+    for f in r.cookie_files { good = good && Curl.set_text(t, COOKIE_FILE, "${f}\0") == 0 }
+    if r.jar is .Some(j) { good = good && Curl.set_text(t, COOKIE_JAR, "${j}\0") == 0 }
+    if r.referer is .Some(e) { good = good && Curl.set_text(t, REFERER, "${e}\0") == 0 }
+    if r.auto_referer { good = good && Curl.set(t, AUTO_REFERER, 1) == 0 }
+    if r.ip != 0 { good = good && Curl.set(t, IP_RESOLVE, if r.ip == 4 { 1 } else { 2 }) == 0 }
+    if r.verbose { good = good && Curl.set(t, VERBOSE, 1) == 0 }
     if r.head { good = good && Curl.set(t, NO_BODY, 1) == 0 }
     if r.method is .Some(m) { good = good && Curl.set_text(t, CUSTOM_REQUEST, "${m}\0") == 0 }
-    for h in r.headers {
+    let lines = r.headers.clone()
+    if r.cookies != "" && alone { lines.push("Cookie: ${r.cookies}") }
+    for h in lines {
         let longer = Curl.append(headers, "${h}\0")
         good = good && longer != 0
         if longer != 0 { headers = longer }
@@ -163,23 +215,62 @@ priv fn transfer(r: Request, fd: i32, gather: bool, roots: Option<Roots>) -> i64
     // An option that isn't taken could be the one that checks certificates.
     if !good { fail Refused { why: "this libcurl doesn't know an option that fetch needs", status: 1 } }
 
-    let code = Curl.perform(t)
-    if code == BAD_CERTIFICATE && roots is .Some(c) {
-        // Nothing was sent to that server. A certificate that is wrong in another way stays refused.
-        if c.spare != "" && unknown_issuer(t) && time_left(t, r.limit) && from_here(t) && trust(t, "", c.spare) { code = Curl.perform(t) }
+    let code = performed(t, r, roots)
+    let nobody: [i32; 2] = [0, 0]
+    let wait = if r.retry.wait > 0 { r.retry.wait } else { 1_000 }
+    for _i in 0..r.retry.times {
+        if !passing(t, code, r.retry.refused) { break }
+        let asked: i64 = 0
+        // The server's own wish counts more, as in curl.
+        if Curl.ask(t, RETRY_AFTER, mut asked) != 0 || asked <= 0 { asked = 0 }
+        let pause = if asked > 0 { std.num.min<i64>(asked, 86_400) * 1_000 } else { wait }
+        if !r.quiet { std.sys.Stdio.eprintln("fetch: ${if code == 0 || code == HTTP_ERROR { "the server answered ${answered(t)}" } else { told(error) }}. Trying again in ${as_seconds(pause * 1_000)} s") }
+        // What was printed stays. A file starts anew.
+        for (stream, (to, new)) in [(out, (fd, gather)), (heads, dump ?? (fd, false))] {
+            if stream != 0 { let _ = Curl.flush(stream) }
+            if stream != 0 && new { let _ = (Curl.cut(to, 0), Curl.seek(stream, 0, 0)) }
+        }
+        let _ = Curl.poll(mut nobody, 0, pause.to_i32())
+        if r.retry.wait == 0 { wait = std.num.min<i64>(wait * 2, 600_000) }
+        // The try before may have gone on at another address with what was left of the time.
+        if Curl.set_text(t, URL, "${r.url}\0") != 0 || Curl.set(t, TIMEOUT_MS, r.limit) != 0 || Curl.set(t, MAX_REDIRECTS, 10) != 0 { break }
+        code = performed(t, r, roots)
     }
-    let flushed = Curl.flush(out) == 0
+    let flushed = Curl.flush(out) == 0 && (heads == 0 || Curl.flush(heads) == 0)
     // Also if it failed, as in curl: then the code is 000.
-    if !r.says.is_empty() { let _ = std.sys.Stdio.write_out_or_broken_pipe(filled(t, r.says))? }
+    if !r.says.is_empty() { let _ = std.sys.Stdio.write_out_or_broken_pipe(filled(t, r.says)) catch { std.sys.IoError { .. } => { fail Refused { why: "cannot write what -w says", status: 1 } } } }
     if code == WRITE_ERROR || (code == 0 && !flushed) {
-        if reader_left(fd) { fail Quiet { status: WRITE_ERROR.to_u8() } }
+        if reader_left(fd) { fail Refused { why: "", status: WRITE_ERROR.to_u8() } }
         fail Refused { why: "cannot write all of the reply", status: WRITE_ERROR.to_u8() }
     }
     if code == UNSUPPORTED_PROTOCOL { fail Refused { why: "a redirect leads away from ${if is_https(r.url) { "https" } else { "the web" }}, and isn't followed", status: 1 } }
-    if code != 0 { fail Refused { why: "${told(error)} (curl's error ${code})", status: code.to_u8() } }
+    if code != 0 && code != HTTP_ERROR { fail Refused { why: "${told(error)} (curl's error ${code})", status: code.to_u8() } }
+    answered(t)
+}
+
+priv fn answered(t: u64) -> i64 needs { Curl } {
     let status: i64 = 0
     let _ = Curl.ask(t, RESPONSE_CODE, mut status)
     status
+}
+
+/// Asks the server, and once more with the spare list if only that may know the authority.
+priv fn performed(t: u64, r: Request, roots: Option<Roots>) -> i32 needs { Curl } {
+    let code = Curl.perform(t)
+    let .Some(c) = roots else { return code }
+    // Nothing was sent to that server. A certificate that is wrong in another way stays refused.
+    if code == BAD_CERTIFICATE && c.spare != "" && unknown_issuer(t) && time_left(t, r.limit) && from_here(t) && trust(t, "", c.spare) { Curl.perform(t) } else { code }
+}
+
+/// Whether it may work a little later. These are the errors for which curl tries again.
+priv fn passing(t: u64, code: i32, refused: bool) -> bool needs { Curl } {
+    if code == TIMED_OUT || code == NO_HOST_FOUND || code == NO_PROXY_FOUND { return true }
+    if code == NO_CONNECTION {
+        let why: i64 = 0
+        return refused && Curl.ask(t, SYSTEM_ERROR, mut why) == 0 && why == std.os.ECONNREFUSED.to_i64()
+    }
+    let status = answered(t)
+    (code == 0 || code == HTTP_ERROR) && (status == 408 || status == 429 || status == 500 || (status >= 502 && status <= 504))
 }
 
 /// Sets the list of authorities to check against, and no other.

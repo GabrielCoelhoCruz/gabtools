@@ -4,12 +4,8 @@ namespace fetch
 /// The status for a call that makes no sense.
 pub const USAGE: u8 = 2
 
-/// Why it didn't work, and the status to end with.
+/// Why it didn't work, and the status to end with. Without a reason nobody reads any more.
 pub struct Refused { why: str, status: u8 }
-
-/// An end with nothing to say, because nobody reads any more.
-@derive(Copy)
-pub struct Quiet { status: u8 }
 
 pub struct Request {
     url: str
@@ -28,14 +24,49 @@ pub struct Request {
     says: Vec<Say>
     /// In milliseconds. 0 is no limit.
     limit: i64
+    /// The file for the reply, or `-`.
+    output: str
+    /// The file for the status and headers, or `-`.
+    dump: Option<str>
+    cookies: str
+    cookie_files: Vec<str>
+    jar: Option<str>
+    referer: Option<str>
+    /// Whether a redirect names the page that it came from.
+    auto_referer: bool
+    retry: Retry
+    /// 4 or 6 for only that version, or 0.
+    ip: i64
+    at_once: bool
+    /// Whether to say nothing about problems.
+    quiet: bool
+    verbose: bool
 }
+
+/// How often to try again, and how long to wait before it in milliseconds: 0 is 1 s and twice as long each time.
+@derive(Copy)
+pub struct Retry { times: u64, wait: i64, refused: bool }
 
 priv fn wrong(why: str) -> Refused { Refused { why: why.clone(), status: USAGE } }
 
 pub fn plan(a: Args, data: Vec<Piece>) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { Refused, std.sys.IoError } {
     if a.urls.len() != 1 { fail wrong("name one http:// or https:// address") }
-    let url = a.urls[0].clone()
-    if !is_web(url) { fail wrong("${url} doesn't start with http:// or https://") }
+    let url = with_scheme(a.urls[0])
+    if !is_web(url) { fail wrong("${a.urls[0]} doesn't start with http:// or https://") }
+    if a.remote_name && a.output != "-" { fail wrong("-o or -O, not both") }
+    let output = if a.remote_name { last_part(url)? } else { a.output.clone() }
+    if a.dump_header is .Some(d) { if d == output && d != "-" { fail wrong("-D and the reply can't go to the same file") } }
+    let (cookies, cookie_files): (str, Vec<str>) = ("", [])
+    for c in a.cookie {
+        if c.starts_with("@") { cookie_files.push(c[1..c.len()].clone()) } else if !c.contains("=") { cookie_files.push(c.clone()) } else { cookies.push(if cookies == "" { c } else { ";${c}" }) }
+    }
+    if !is_header("Cookie: ${cookies}") { fail wrong("-b takes cookies without line breaks") }
+    let (referer, auto) = (a.referer.clone(), false)
+    if referer is .Some(e) {
+        if !is_header("Referer: ${e}") { fail wrong("-e takes an address without line breaks") }
+        auto = e.ends_with(";auto")
+        if auto { referer = if e.len() == 5 { .None } else { .Some(e[0..e.len() - 5].clone()) } }
+    }
     if a.request is .Some(m) { if !is_method(m) { fail wrong("-X takes GET, HEAD, POST, PUT, DELETE or PATCH, not ${m}") } }
     for h in a.header { if !is_header(h) { fail wrong("'${h}' is no header. It looks like 'Name: value'") } }
     // To libcurl, HEAD is a request without a body to wait for. Only naming it would wait for one forever.
@@ -57,7 +88,7 @@ pub fn plan(a: Args, data: Vec<Piece>) -> Request needs { std.sys.Fs, std.sys.St
         }
     }
     if head && sends { fail wrong("HEAD sends no data") }
-    let limit = if a.max_time is .Some(t) { milliseconds(t)? } else { 0 }
+    let limit = if a.max_time is .Some(t) { milliseconds("-m", t)? } else { 0 }
     let method: Option<str> = if a.request == .Some("HEAD") { .None } else { a.request.clone() }
     Request {
         url
@@ -67,17 +98,47 @@ pub fn plan(a: Args, data: Vec<Piece>) -> Request needs { std.sys.Fs, std.sys.St
         headers: a.header.clone()
         body: if sends { .Some(joined(data)?) } else { .None }
         // A redirect can lead to another server. What was given for the first one goes there only if -L says so.
-        follow: a.location || (!sends && a.header.is_empty() && a.request.is_none())
+        follow: a.location || (!sends && a.header.is_empty() && a.request.is_none() && a.cookie.is_empty() && a.cookie_jar.is_none() && a.referer.is_none())
         fail_early: a.fail
         insecure: a.insecure
         compressed: a.compressed
         agent
         says
         limit
+        output
+        dump: a.dump_header.clone()
+        cookies
+        cookie_files
+        jar: a.cookie_jar.clone()
+        referer
+        auto_referer: auto
+        retry: Retry { times: a.retry, wait: if a.retry_delay is .Some(t) { milliseconds("--retry-delay", t)? } else { 0 }, refused: a.retry_connrefused }
+        ip: if a.ipv4 { 4 } else if a.ipv6 { 6 } else { 0 }
+        at_once: a.no_buffer
+        quiet: a.silent && !a.show_error
+        verbose: a.verbose
     }
 }
 
 priv fn is_method(m: str) -> bool { m == "GET" || m == "HEAD" || m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" }
+
+/// An address without a scheme is one for http, as in curl. A name such as `ftp.example.com` would mean another one there.
+pub fn with_scheme(url: str) -> str {
+    let low = std.text.lower(url)
+    if url == "" || url.contains("://") { return url.clone() }
+    for other in ["http:", "https:", "file:", "ftp:", "ftp.", "dict.", "ldap.", "imap.", "smtp.", "pop3."] { if low.starts_with(other) { return url.clone() } }
+    "http://${url}"
+}
+
+/// What `-O` calls the file: the last part of the address's path, as it is written there.
+pub fn last_part(url: str) -> str fails { Refused } {
+    let from = url.find("://") ?? 0
+    let end = std.num.min(std.bytes.find_byte(url, 0, url.len(), '?'), std.bytes.find_byte(url, 0, url.len(), '#'))
+    let path = url[std.num.min(from + 3, end)..end]
+    let name = if std.bytes.rfind_byte(path, '/') is .Some(i) { path[i + 1..path.len()].clone() } else { "" }
+    if name == "" || name == "." || name == ".." { fail wrong("${url} ends without a name for the file. Name one with -o") }
+    name
+}
 
 pub fn is_https(url: str) -> bool { url.len() > 8 && std.text.lower(url[0..url.floor_char_boundary(8)]) == "https://" }
 
@@ -97,9 +158,9 @@ pub fn is_header(line: str) -> bool {
 priv fn is_name(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || std.bytes.find_byte("!#$%&'*+-.^_`|~", 0, 15, b) < 15 }
 
 /// Seconds, with a fraction if need be. Anything above 0 is at least a millisecond, since 0 means no limit.
-pub fn milliseconds(text: str) -> i64 fails { Refused } {
+pub fn milliseconds(option: str, text: str) -> i64 fails { Refused } {
     let s = std.num.parse_f64(text) catch { std.Malformed { .. } => -1.0 }
-    if !(s >= 0.0 && s <= 10_000_000.0) { fail wrong("-m takes seconds, such as 10 or 0.5, not ${text}") }
+    if !(s >= 0.0 && s <= 10_000_000.0) { fail wrong("${option} takes seconds, such as 10 or 0.5, not ${text}") }
     let ms = (s * 1000.0).to_i64()
     if ms == 0 && s > 0.0 { 1 } else { ms }
 }

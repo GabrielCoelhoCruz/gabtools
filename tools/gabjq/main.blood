@@ -115,7 +115,9 @@ pub fn run_all(job: Job, text: [u8], most: u64, mut at: u64) -> Done needs { Mat
     let failed: Option<bool> = .None
     let halted: Option<u8> = .None
     let left = most
-    if (try std.bytes.validate_utf8(text)) is .Err(e) { return done_of(mut r, .None, .None, .Some(Bad { what: "the input isn't UTF-8", at: e.at })) }
+    // The first value of a large text goes ahead of the rest, which the workers check in their pieces.
+    let ahead = most == 1 && text.len() >= SPLIT
+    if !ahead { if (try std.bytes.validate_utf8(text)) is .Err(e) { return done_of(mut r, .None, .None, .Some(Bad { what: "the input isn't UTF-8", at: e.at })) } }
     while left > 0 {
         at = skip_blank(text, at)
         if at >= text.len() { break }
@@ -126,6 +128,10 @@ pub fn run_all(job: Job, text: [u8], most: u64, mut at: u64) -> Done needs { Mat
             at = from
             return done_of(mut r, .None, .None, .Some(e))
         }
+        if ahead { if (try std.bytes.validate_utf8(text[from..at])) is .Err(e) {
+            at = from
+            return done_of(mut r, .None, .None, .Some(Bad { what: "the input isn't UTF-8", at: from + e.at }))
+        } }
         if !step(mut r, job, doc, at_node(doc, 0), mut failed, mut halted) { break }
         r.reset(mark)
         left -= 1
