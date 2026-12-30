@@ -47,3 +47,6 @@ procs --uptime
 procs :1
 tally LICENSE
 weigh linux
+pylook def main
+pylook check
+spot MIT
