@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Races gabtools (mine), the tools from the Blood repository (site), Maria's tools (maria) and the usual ones.
+"""Races gabtools (mine), the tools from the Blood repository (site) and the usual ones.
 
-Runs on Linux, where all of them build: three.py [--runs N] [--only WORD,WORD] [--json FILE]. Binaries: $MINE, $SITE, $MARIA.
+Runs on Linux, where all of them build: three.py [--runs N] [--only WORD,WORD] [--json FILE]. Binaries: $MINE, $SITE.
 Output goes to a file in memory: through a pipe, the reader would be the slowest part. The answers of the first round are
 compared, and that round isn't counted. In every other one, status and size must stay the same. Sides take turns.
 With CONTAINER=1 it adds an authority of its own to the system's list, for the job over https. Only do that in a container that
@@ -12,7 +12,7 @@ than so many cores. FILE has the jobs before it, and the same call again goes on
 import argparse, atexit, collections, sqlite3, gzip, hashlib, math, shutil, struct, zlib, json, os, random, re, resource, statistics as st, subprocess, sys, time
 from pathlib import Path
 a = argparse.ArgumentParser(); a.add_argument('--runs', type=int, default=9); a.add_argument('--only', default=''); a.add_argument('--json'); a.add_argument('--sides', default=''); a.add_argument('--calm', type=float); A = a.parse_args()
-M, S, R = (os.environ.get(k, d) for k, d in (('MINE', '/w/mine'), ('SITE', '/w/site'), ('MARIA', '/w/maria')))
+M, S = (os.environ.get(k, d) for k, d in (('MINE', '/w/mine'), ('SITE', '/w/site')))
 D = os.environ.get('DATA', '/w/data'); os.makedirs(D, exist_ok=True); os.chdir(D); os.environ.update(LC_ALL='C', GIT_PAGER='cat')
 r = random.Random(1)
 if not os.path.exists('done'):
@@ -43,7 +43,7 @@ if not os.path.exists('small'):
     Path('functions.sh').write_text(''.join(f'f{i}() {{\n  local a=$1\n  if [ "$a" = x ]; then\n    echo "f{i} $a"\n  fi\n}}\n' for i in range(3300))+'f7 x\n')
     Path('commands.sh').write_text(''.join(f'a{i%50}=v{i}\n: $a{i%50} word\n' for i in range(10000))+'echo $a7\n'); os.rename('small.new', 'small')
 Path('sourced.sh').write_text('i=$((i+1))\n')
-# git tools that take care don't trust a repository of somebody else, and hand the call over.
+# git doesn't trust a repository of somebody else.
 if os.getuid() == 0: subprocess.run(['chown', '-R', '0:0', 'gitrepo'], check=True)
 if not os.path.exists('t.toml'):
     q = random.Random(3)
@@ -71,45 +71,44 @@ def stats(o):
 def shape(o):
     if o[:1] == b'{': return dict(collections.Counter(json.loads(o)))
     return {m[1].decode().replace('[]', '.[]').lstrip('.').replace('..', '.'): int(m[2]) for m in re.finditer(rb'^(\S+)  \S+ x(\d+)', o, re.M) if m[1] != b'.'}
-core = lambda *w: {'usual': [w[0], *w[1:]], 'maria': [R+'/bin/bcore', *w], 'mine': [M+'/core', *w]}
+core = lambda *w: {'usual': [w[0], *w[1:]], 'mine': [M+'/core', *w]}
 AWK = '{s+=$2; if(NR==1||$2<m)m=$2; if($2>x)x=$2} END{printf "count %d\\nsum %.4f\\nmin %s\\nmax %s\\nmean %.6f\\n", NR, s, m, x, s/NR}'
 JQ = 'reduce (inputs|paths|map(if type=="number" then "[]" else . end)|join(".")) as $p ({}; .[$p]+=1)'
 pipe = lambda s, u, p: ['sh', '-c', f'{s} {p} | {u} -c | {s} -rn']
-G = R+'/brep/dist/linux-x86_64/'
 def sql(q): return {'usual': ['sqlite3', '-readonly', 't.db', q], 'site': [S+'/bsqlite', 't.db', q], 'mine': [M+'/gabsql', 't.db', q]}
 table = lambda o: o.replace(b'\t', b'|')
 def color(f): c = ['--color=always', '--style=plain', '--paging=never']; return {'usual': ['batcat', *c, f], 'site': [S+'/bbat', *c, f], 'mine': [M+'/gabcat', '--color=always', f]}
 plain = lambda o: hashlib.md5(re.sub(rb'\x1b\[[0-9;]*m', b'', o)).hexdigest()
 # Without p: bmd shows a raw HTML comment as a paragraph of text, the others leave it out.
 tags = lambda o: collections.Counter(re.findall(rb'<(h[1-6]|li|pre|table|tr|em|strong|del|blockquote)\b', o))
-sh = lambda s: {'bash': ['bash', '-c', s], 'dash': ['dash', '-c', s], 'maria': [R+'/bsh.bin', '-c', s], 'mine': [M+'/gsh', '-c', s]}
+sh = lambda s: {'bash': ['bash', '-c', s], 'dash': ['dash', '-c', s], 'mine': [M+'/gsh', '-c', s]}
 more = lambda s: {k: v for k, v in sh(s).items() if k != 'dash'}  # what only bash and its like know
 file = lambda f: {k: [v[0], f] for k, v in sh('').items()}
 def awk(p): return {'usual': ['mawk', p, 'log'], 'site': [S+'/bawk2', p, 'log'], 'mine': [M+'/gabawk', p, 'log']}
-def search(p, *o, where='repo'): return {'usual': ['rg', '-n', *o, p, where], 'site': [S+'/bgrep', '-n', *o, p, where], 'maria': [G+'grep', '-n' if os.path.isfile(where) else '-rn', '-E', p, where], 'mine': [M+'/look', p, where]}
+def search(p, *o, where='repo'): return {'usual': ['rg', '-n', *o, p, where], 'site': [S+'/bgrep', '-n', *o, p, where], 'mine': [M+'/look', p, where]}
 J = {
  'search a folder, many hits': (search('import'), None), 'search a folder, few hits': (search('sha256_blocks_raw'), None), 'search a folder, pattern': (search('fn [a-z]+_quiet'), None),
  'search a 36 MB file': (search('status=500 ms=8', where='log'), found),
  'search one small file': (search('value=5', where='small/f7.txt'), found), 'search 40 small files': (search('value=96', where='small'), found),
  'search a log for either of two words': (search('ms=8123|ms=17', where='log'), found),
- 'find by name': ({'usual': ['fdfind', '-t', 'f', '-g', '*.blood', 'repo'], 'site': [S+'/bfd', '-t', 'f', '-g', '*.blood', 'repo'], 'maria': [G+'find', 'repo', '-type', 'f', '-name', '*.blood'], 'mine': [M+'/files', '-n', '0', '*.blood', 'repo']}, bag),
- 'count equal lines, 300 kinds': ({'usual': pipe('sort', 'uniq', 'few'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' few | "+S+'/bsort -rn'], 'maria': pipe(R+'/bin/bcore sort', R+'/bin/bcore uniq', 'few'), 'mine': [M+'/tally', 'few']}, bag),
- 'count equal lines, all differ': ({'usual': pipe('sort', 'uniq', 'words'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' words | "+S+'/bsort -rn'], 'maria': pipe(R+'/bin/bcore sort', R+'/bin/bcore uniq', 'words'), 'mine': [M+'/tally', 'words']}, bag),
+ 'find by name': ({'usual': ['fdfind', '-t', 'f', '-g', '*.blood', 'repo'], 'site': [S+'/bfd', '-t', 'f', '-g', '*.blood', 'repo'], 'mine': [M+'/files', '-n', '0', '*.blood', 'repo']}, bag),
+ 'count equal lines, 300 kinds': ({'usual': pipe('sort', 'uniq', 'few'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' few | "+S+'/bsort -rn'], 'mine': [M+'/tally', 'few']}, bag),
+ 'count equal lines, all differ': ({'usual': pipe('sort', 'uniq', 'words'), 'site': ['sh', '-c', S+"/bawk2 '{n[$0]++} END{for(k in n) print n[k], k}' words | "+S+'/bsort -rn'], 'mine': [M+'/tally', 'words']}, bag),
  'statistics of a column': ({'usual': ['mawk', AWK, 'nums'], 'site': [S+'/bawk2', AWK, 'nums'], 'mine': [M+'/nums', '-c', '2', 'nums']}, stats),
  'shape of 200,000 records': ({'usual': ['jq', '-nc', JQ, 'x.jsonl'], 'site': [S+'/bjq', '-nc', JQ, 'x.jsonl'], 'mine': [M+'/jslook', 'x.jsonl']}, shape),
- 'diff, 200,000 lines': ({'usual': ['diff', '-u', 'a', 'b'], 'site': [S+'/bdiff', '-u', 'a', 'b'], 'maria': [R+'/bdiff/out/diff', '-u', 'a', 'b'], 'mine': [M+'/dif', 'a', 'b']}, patch_size),
+ 'diff, 200,000 lines': ({'usual': ['diff', '-u', 'a', 'b'], 'site': [S+'/bdiff', '-u', 'a', 'b'], 'mine': [M+'/dif', 'a', 'b']}, patch_size),
  'sort words': ({**core('sort', 'words'), 'site': [S+'/bsort', 'words']}, None), 'sort a log': ({**core('sort', 'log'), 'site': [S+'/bsort', 'log']}, None),
  'sort by number': ({**core('sort', '-n', 'nums'), 'site': [S+'/bsort', '-n', 'nums']}, None),
  'count words': ({**core('wc', 'log'), 'site': [S+'/bwc', 'log']}, squash), 'count lines': ({**core('wc', '-l', 'log'), 'site': [S+'/bwc', '-l', 'log']}, squash),
  'uniq -c': (core('uniq', '-c', 'few'), squash), 'cut a field': (core('cut', '-d', ' ', '-f', '3', 'log'), None), 'cat': (core('cat', 'log'), None), 'last 1,000 lines': (core('tail', '-n', '1000', 'log'), None), 'first 10 lines': (core('head', '-n', '10', 'log'), None),
- 'sha256': ({'usual': ['sha256sum', 'log'], 'site': [S+'/bhash', '-a', 'sha256', 'log'], 'maria': [R+'/bin/bcore', 'sha256sum', 'log'], 'mine': [M+'/core', 'sha256', 'log']}, lambda o: re.search(rb'[0-9a-f]{64}', o)[0]),
- 'git summary': ({'usual': ['sh', '-c', 'cd gitrepo; git status --short; git diff --stat HEAD; git log -5'], 'maria': ['sh', '-c', f'cd gitrepo; {R}/bit/dist/git status --short; {R}/bit/dist/git diff --stat HEAD; {R}/bit/dist/git log -5'], 'mine': [M+'/gitlook', 'gitrepo']}, lambda o: None),
+ 'sha256': ({'usual': ['sha256sum', 'log'], 'site': [S+'/bhash', '-a', 'sha256', 'log'], 'mine': [M+'/core', 'sha256', 'log']}, lambda o: re.search(rb'[0-9a-f]{64}', o)[0]),
+ 'git summary': ({'usual': ['sh', '-c', 'cd gitrepo; git status --short; git diff --stat HEAD; git log -5'], 'mine': [M+'/gitlook', 'gitrepo']}, lambda o: None),
  'folder sizes': ({'usual': ['sh', '-c', 'du -ab repo | sort -rn | head -40'], 'site': [S+'/bdu', '--json', 'repo'], 'mine': [M+'/weigh', 'repo']}, lambda o: None),
- 'replace a word': ({'usual': ['sed', 's/status=404/missing/', 'log'], 'site': [S+'/bsed', 's/status=404/missing/', 'log'], 'maria': [R+'/bed/out/sed', 's/status=404/missing/', 'log'], 'mine': [M+'/gabsed', 's/status=404/missing/', 'log']}, None),
- 'replace with a pattern': ({'usual': ['sed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log'], 'site': [S+'/bsed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log'], 'maria': [R+'/bed/out/sed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log'], 'mine': [M+'/gabsed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log']}, None),
+ 'replace a word': ({'usual': ['sed', 's/status=404/missing/', 'log'], 'site': [S+'/bsed', 's/status=404/missing/', 'log'], 'mine': [M+'/gabsed', 's/status=404/missing/', 'log']}, None),
+ 'replace with a pattern': ({'usual': ['sed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log'], 'site': [S+'/bsed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log'], 'mine': [M+'/gabsed', '-E', 's/item\\/([0-9]+)/id \\1/', 'log']}, None),
  'awk: a field where another fits': (awk('$4 == "status=500" {print $3}'), None), 'awk: count by a field': (awk('{n[$2 " " $4]++} END {for (k in n) print n[k], k}'), bag),
- 'one field of each record': ({'usual': ['jq', '-r', '.user.name', 'x.jsonl'], 'site': [S+'/bjq', '-r', '.user.name', 'x.jsonl'], 'maria': [R+'/bq/out/jq', '-r', '.user.name', 'x.jsonl'], 'mine': [M+'/gabjq', '-r', '.user.name', 'x.jsonl']}, None),
- 'records where it holds': ({'usual': ['jq', '-c', 'select(.n > 0.5)', 'x.jsonl'], 'site': [S+'/bjq', '-c', 'select(.n > 0.5)', 'x.jsonl'], 'maria': [R+'/bq/out/jq', '-c', 'select(.n > 0.5)', 'x.jsonl'], 'mine': [M+'/gabjq', '-c', 'select(.n > 0.5)', 'x.jsonl']}, lambda o: [json.loads(l) for l in o.splitlines()]),
+ 'one field of each record': ({'usual': ['jq', '-r', '.user.name', 'x.jsonl'], 'site': [S+'/bjq', '-r', '.user.name', 'x.jsonl'], 'mine': [M+'/gabjq', '-r', '.user.name', 'x.jsonl']}, None),
+ 'records where it holds': ({'usual': ['jq', '-c', 'select(.n > 0.5)', 'x.jsonl'], 'site': [S+'/bjq', '-c', 'select(.n > 0.5)', 'x.jsonl'], 'mine': [M+'/gabjq', '-c', 'select(.n > 0.5)', 'x.jsonl']}, lambda o: [json.loads(l) for l in o.splitlines()]),
  'CSV: two columns': ({'usual': ['cut', '-d', ',', '-f', '1,3', 't.csv'], 'site': [S+'/bcsv', 'select', 'id,amount', 't.csv'], 'mine': [M+'/gabcsv', 'select', 'id,amount', 't.csv']}, None),
  'CSV: rows where it holds': ({'usual': ['mawk', '-F,', 'NR == 1 || $3 > 500000', 't.csv'], 'site': [S+'/bcsv', 'filter', 'amount', '>', '500000', 't.csv'], 'mine': [M+'/gabcsv', 'filter', 'amount', '>', '500000', 't.csv']}, None),
  'lines of code by language': ({'site': [S+'/blood-loc', 'repo'], 'mine': [M+'/loc', 'repo']}, lambda o: None),
@@ -171,8 +170,8 @@ if len(sys.argv) > 2: c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_c
 print(s.server_address[1], flush=True); s.serve_forever()"""
 def serve(*a): p = subprocess.Popen([sys.executable, '-c', SERVER, 'race-server', *a], stdout=subprocess.PIPE, text=True); KIDS.append(p); return p.stdout.readline().strip()
 PORT = serve(); KIDS += [subprocess.Popen(['sleep', '99999']) for _ in range(300)]
-def web(u, *o): return {k: [t, '-s', *o, u] for k, t in (('usual', 'curl'), ('maria', R+'/burl/out/curl'), ('mine', M+'/fetch'))}
-def system(usual, words): return {'usual': usual, 'maria': [R+'/bin/bproc', *usual], 'mine': [M+'/procs', *words]}
+def web(u, *o): return {k: [t, '-s', *o, u] for k, t in (('usual', 'curl'), ('mine', M+'/fetch'))}
+def system(usual, words): return {'usual': usual, 'mine': [M+'/procs', *words]}
 def fed(n, *w): return {k: ['sh', '-c', f'"$0" "$@" < {n}', *v] for k, v in core(*w).items()}
 # The bytes without the places in front, and the names without the headings: each writes those in its own way.
 dumped = lambda o: b' '.join(b' '.join(l.split()[1:]) for l in o.splitlines()).split()
@@ -207,7 +206,7 @@ def others():
     ticks = [int(x) for x in open('/proc/stat').readline().split()[1:9]]; mine = sum(x.ru_utime+x.ru_stime for x in map(resource.getrusage, (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)))
     return (sum(ticks)-ticks[3]-ticks[4])/os.sysconf('SC_CLK_TCK')-mine
 out = json.load(open(A.json)) if A.calm and os.path.exists(A.json) else {}; bad = 0; print('load', os.getloadavg(), 'cores', os.cpu_count(), 'runs', A.runs)
-print(f'{"job":31}'+''.join(f'{s:>17}' for s in ('usual', 'site', 'maria', 'mine'))+'   mine against the best other')
+print(f'{"job":31}'+''.join(f'{s:>17}' for s in ('usual', 'site', 'mine'))+'   mine against the best other')
 for name, (sides, view) in J.items():
     if not any(w in name for w in A.only.split(',')) or name in out: continue
     since, busy = time.time(), others() if A.calm else 0
@@ -229,6 +228,6 @@ for name, (sides, view) in J.items():
         if share > A.calm: del out[name]; print(f'{name}: others took {share:.1f} cores, so it does not count'); json.dump(out, open(A.json, 'w'), indent=1); sys.exit(3)
     best = min((m[k][0], k) for k in m if k != 'mine') if 'mine' in m and len(m) > 1 else None
     cell = lambda k: f'{m[k][0]:9.1f}/{m[k][3]:<7.1f}' if k in m else ' '*13+'-   '
-    print(f'{name:31}'+cell('usual' if 'usual' in m else 'bash')+cell('site' if 'site' in m else 'dash')+cell('maria')+cell('mine')+(f'  {best[0]/m["mine"][0]:5.2f}x {best[1]}' if best else '')+(f'  CHANGED {changed[:3]}' if changed else '')+('' if not wrong else f'  DIFFERENT {wrong}: {[(k, x[0], str(x[1])[:160]) for k, x in answers.items() if k in wrong or x is ref]}')+(f'  hits {[x[3] for x in answers.values()]}' if 'folder' in name and 'search' in name else ''), flush=True)
+    print(f'{name:31}'+cell('usual' if 'usual' in m else 'bash')+cell('site' if 'site' in m else 'dash')+cell('mine')+(f'  {best[0]/m["mine"][0]:5.2f}x {best[1]}' if best else '')+(f'  CHANGED {changed[:3]}' if changed else '')+('' if not wrong else f'  DIFFERENT {wrong}: {[(k, x[0], str(x[1])[:160]) for k, x in answers.items() if k in wrong or x is ref]}')+(f'  hits {[x[3] for x in answers.values()]}' if 'folder' in name and 'search' in name else ''), flush=True)
 print(f'{len(out)} jobs, {bad} with different answers. Wall/processor time in ms, medians. In shell jobs the second column is dash.')
 if A.json: json.dump(out, open(A.json, 'w'), indent=1)

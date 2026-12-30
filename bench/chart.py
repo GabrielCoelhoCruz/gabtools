@@ -28,7 +28,7 @@ GROUPS = {
 }
 FRONT = ['search a 36 MB file', 'find by name', 'replace with a pattern', 'awk: count by a field', 'one field of each record', 'SQLite: join', 'Markdown to HTML', 'sort words', 'search 40 small files', 'shell: count to 300,000']
 assert sorted(j for g in GROUPS.values() for j in g) == sorted(RACE), 'GROUPS and the race have different jobs'
-NAMES = {'site': 'Blood repo', 'maria': 'Maria', 'bash': 'bash', 'dash': 'dash'}
+NAMES = {'site': 'Blood repo', 'bash': 'bash', 'dash': 'dash'}
 
 def ms(x): return f'{x/1000:.1f} s' if x >= 1000 else f'{x:.0f} ms' if x >= 100 else f'{x:.1f} ms' if x >= 1 else f'{x:.2f} ms'
 def mb(x): return f'{x/1e6:.1f} MB' if x >= 1e6 else f'{x/1e3:.0f} KB'
@@ -57,14 +57,14 @@ def svg(ink, soft, mine, other):
 
 def markdown():
     o = ['# All numbers', '', '<!-- bench/chart.py writes this file. -->', '',
-     '28 and 29 December 2026, a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container. gabtools by `linux.sh` and the tools of Blood\'s repository are built with Blood 0.0.25, Maria\'s by their own scripts with Blood 0.0.22. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form. The web server is a small one on the same machine. The jobs of `core`, `procs` and `fetch` are from a second race an hour later, after the last corrections to them. Those of the shells are from 29 December, after `gsh` learned what real bash scripts use, and the server had other work beside them. Jobs of less than a millisecond change places from race to race.', '',
-     '- **Blood repo**: the tools in [Blood\'s own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.', '- **Maria**: [Maria\'s tools](https://github.com/maria-rcks), in their versions of the same day. What they don\'t know themselves they pass on to the usual tool. In the git summary that was `status`; `diff` and `log` were their own.', '- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips, bat, sqlite3, cmark-gfm, Python\'s tomllib and GNU\'s tools, curl, ss and procps.', '',
+     '28 and 29 December 2026, a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container. gabtools by `linux.sh` and the tools of Blood\'s repository are built with Blood 0.0.25. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form. The web server is a small one on the same machine. The jobs of `core`, `procs` and `fetch` are from a second race an hour later, after the last corrections to them. Those of the shells are from 29 December, after `gsh` learned what real bash scripts use, and the server had other work beside them. Jobs of less than a millisecond change places from race to race.', '',
+     '- **Blood repo**: the tools in [Blood\'s own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.', '- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips, bat, sqlite3, cmark-gfm, Python\'s tomllib and GNU\'s tools, curl, ss and procps.', '',
      'The last column compares with the fastest of the others. Within 3 in 100 counts as level.', '', f'**{SCORE}**', '',
      'Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.', '', 'To repeat it: `bench/three.py --runs 11 --json FILE`, then `bench/chart.py FILE`. With `CONTAINER=1`, and only in a container that is thrown away, it also adds a certificate authority to the system for the https job.', '']
     num = lambda r, s: '-' if s not in r else f"{r[s]['median']:,.{1 if r[s]['median'] >= 1 else 2}f}"
     for g, jobs in GROUPS.items():
-        sides = ['mine', 'bash', 'dash', 'maria'] if g == 'Shell' else ['mine', 'usual', 'site', 'maria']
-        o += [f'## {g}', '', '| Job | gabtools | '+' | '.join({'usual': 'Usual', **NAMES}[s] for s in sides[1:])+' | Against the best other |', '|---|--:|--:|--:|--:|---|']
+        sides = ['mine', 'bash', 'dash'] if g == 'Shell' else ['mine', 'usual', 'site']
+        o += [f'## {g}', '', '| Job | gabtools | '+' | '.join({'usual': 'Usual', **NAMES}[s] for s in sides[1:])+' | Against the best other |', '|---|--:|--:|--:|---|']
         o += [f"| {title(j)}, `{t[0]}` | "+' | '.join(num(RACE[j], s) for s in sides)+f' | {verdict(ALL[j])} |' for j, t in jobs.items()]+['']
     o += ['## Size', '', 'The program file on an Apple M5 Pro, only the part for its processor. Shared libraries don\'t count, and most of the usual programs do more.', '', '| Tool | Size | Beside | Its size |', '|---|--:|---|--:|']
     return '\n'.join(o+[f"| `{m}` | {mb(x['mine'])} | `{x['name']}` | {mb(x['usual'])} |" for m, x in SIZES.items()])+'\n'
