@@ -16,7 +16,7 @@ pub struct Args {
     root: str,
     @cli.Command(short: "n", help: "Lines shown (0 = all)", default: "40")
     lines: u64,
-    @cli.Command(short: "a", help: "Also hidden and git-ignored files")
+    @cli.Command(short: "a", help: "Also git-ignored files")
     all: bool,
     @cli.Command(short: "p", help: "uses: also show the places where it may be used")
     perhaps: bool,
@@ -79,6 +79,34 @@ priv fn around(line: str, at: u64) -> str {
     "${if lo > from { "..." } else { "" }}${std.text.from_utf8_lossy(d[lo..hi])}${if hi < to { "..." } else { "" }}"
 }
 
+/// What stands before the dot of a member, as `run.process` in `run.process.wait()`.
+priv fn Project.before(p: Project, file: u32, at: u32) -> str {
+    let d = p.files[file.to_u64()].text.view_of()
+    let to = at.to_u64()
+    if to == 0 || d[to - 1] != '.' { return "without a dot" }
+    let from = to - 1
+    while from > 0 && (is_word(d[from - 1]) || d[from - 1] == '.') { from -= 1 }
+    if from == to - 1 { "(...)" } else { std.text.from_utf8_lossy(d[from..to - 1]) }
+}
+
+/// The places by file and by what stands before the dot, which often tells what they are.
+priv fn Project.by_owner(p: Project, all: Vec<(u32, u32)>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < all.len() {
+        let file = all[i].0
+        let groups: Vec<(str, Vec<u64>)> = []
+        while i < all.len() && all[i].0 == file {
+            let name = p.before(file, all[i].1)
+            let (line, _) = p.files[file.to_u64()].place(all[i].1)
+            i += 1
+            if groups.find_index({ g => g.0 == name }) is .Some(k) { groups[k].1.push(line) } else { groups.push((name, [line])) }
+        }
+        out.push("  ${p.files[file.to_u64()].path}: ${std.text.join(["${g.0} ${std.text.join([std.text.show(n) for n in g.1], " ")}" for g in groups], ", ")}\n")
+    }
+    out
+}
+
 /// The places by file, only with their lines, and those with the most first.
 priv fn Project.numbered(p: Project, all: Vec<(u32, u32)>) -> str {
     let by_file: Vec<(u32, Vec<u64>)> = []
@@ -136,11 +164,11 @@ pub fn Project.answer(p: Project, verb: str, word: str, lines: u64, perhaps: boo
     if verb == "def" { return (out, true) }
     let found = p.uses(sites)
     out.push("used: ${found.sure.len()}\n${some(found.sure, p, lines)}")
-    if !found.likely.is_empty() { out.push("likely: ${found.likely.len()} more, as nothing else has all that is asked of it there\n${some(found.likely, p, lines)}") }
+    if !found.likely.is_empty() { out.push("used, told by what else is asked of the same value, which only this class has: ${found.likely.len()}\n${some(found.likely, p, lines)}") }
     if !found.perhaps.is_empty() {
         out.push("perhaps: ${found.perhaps.len()} more with this name, of something unknown")
         // Three are shorter than their count.
-        if perhaps || found.perhaps.len() <= 3 { out.push("\n${some(found.perhaps, p, lines)}") } else { out.push(", in these lines (-p shows them)\n${p.numbered(found.perhaps)}") }
+        if perhaps || found.perhaps.len() <= 3 { out.push("\n${some(found.perhaps, p, lines)}") } else { out.push(", by what stands before it (-p shows the lines)\n${p.by_owner(found.perhaps)}") }
     }
     (out, true)
 }

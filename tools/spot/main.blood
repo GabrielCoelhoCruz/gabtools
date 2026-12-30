@@ -19,7 +19,7 @@ pub struct Args {
     defined: bool,
     @cli.Command(short: "f", conflicts: "defined", help: "Only files with such a name")
     files: bool,
-    @cli.Command(short: "a", help: "Also hidden and git-ignored files")
+    @cli.Command(short: "a", help: "Also git-ignored files")
     all: bool,
     @cli.Command(short: "t", value_name: "ENDINGS", help: "Only files that end so, as py or ts,tsx")
     types: Option<str>,
@@ -137,7 +137,7 @@ priv fn in_code(text: [u8], lo: u64, hi: u64) -> bool {
 
 /// Reads the folders and files once for all names.
 pub fn find(roots: Vec<str>, lone: Vec<str>, names: Vec<Name>, only: Only, args: Args) -> Found needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
-    let w = tree.Walk.new(roots, tree.Options { all: args.all, sizes: true, batch: 32 })
+    let w = tree.Walk.new(roots, tree.Options { all: args.all, hidden: true, skip: if args.all { [] } else { [".venv"] }, sizes: true, batch: 32 })
     // One bit for each name that was found. Until all are, the texts are kept, since a slip may have to be looked for.
     let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     let room: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)

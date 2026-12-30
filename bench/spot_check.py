@@ -8,7 +8,7 @@ from pathlib import Path
 here = Path(__file__).resolve().parent.parent
 spot = os.environ.get("SPOT", str(here/"bin/spot")); root = Path(sys.argv[1] if len(sys.argv) > 1 else here).resolve()
 count = int(sys.argv[2]) if len(sys.argv) > 2 else 300; r = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 1)
-files = [root/f for f in subprocess.run(["rg", "--files", "-0"], cwd=root, capture_output=True, text=True).stdout.split("\0") if f]
+files = [root/f for f in subprocess.run(["rg", "--files", "-0", "--hidden", "-g", "!.git", "-g", "!.venv"], cwd=root, capture_output=True, text=True).stdout.split("\0") if f]
 texts = {}
 for f in files:
     if f.is_file() and not f.is_symlink() and b"\0" not in (d := f.read_bytes())[:8192]: texts[f] = d

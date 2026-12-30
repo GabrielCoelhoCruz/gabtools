@@ -168,7 +168,7 @@ test "super leads to the base" {
 
 test "many places that aren't sure are only counted" {
     let got = answer([("a.py", "class A:\n    def go(self): pass\ndef f(x):\n    x.go()\n    x.go()\n    x.go()\n    x.go()\n")], "uses", "A.go")
-    assert got.ends_with("perhaps: 4 more with this name, of something unknown, in these lines (-p shows them)\n  a.py: 4 5 6 7\n")
+    assert got.ends_with("perhaps: 4 more with this name, of something unknown, by what stands before it (-p shows the lines)\n  a.py: x 4 5 6 7\n")
 }
 
 test "every line of the library is found and its names are in order" {
@@ -194,7 +194,7 @@ test "a parameter is what its callers give" {
 test "what is asked of something tells what it likely is" {
     let text = "class A:\n    def go(self): pass\n    def up(self): pass\n    def on(self): pass\nclass B:\n    def go(self): pass\n    def up(self): pass\ndef f(x): x.go(); x.up(); x.on()\ndef g(x): x.go(); x.up()\ndef h(x): x.go(); x.up(); x.on(); x.off()\n"
     let got = answer([("a.py", text)], "uses", "A.go")
-    assert got.contains("likely: 1 more") && got.contains("  a.py:8:13: ") && got.contains("perhaps: 2 more")
+    assert got.contains("which only this class has: 1\n") && got.contains("  a.py:8:13: ") && got.contains("perhaps: 2 more")
 }
 
 test "a method that gives back self keeps the class it was called on" {

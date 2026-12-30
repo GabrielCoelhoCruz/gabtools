@@ -50,7 +50,7 @@ pub enum Place { File(u32), Folder(u32), Outside, Missing }
 priv const DEEP: u64 = 14
 
 pub fn load(root: str, all: bool) -> Project needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
-    let w = tree.Walk.new([root.clone()], tree.Options { batch: 4, all })
+    let w = tree.Walk.new([root.clone()], tree.Options { batch: 4, all, hidden: true, skip: if all { [] } else { [".venv", ".tox", ".nox", ".git"] } })
     let parts = w.run() { _i =>
         let me = w.worker()
         let mine: Vec<File> = []

@@ -9,6 +9,7 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 
 ## spot
 
+- `spot` and `pylook` read hidden files and folders such as `.github`, unlike `rg`, but not `.git`, `.venv` and what git ignores.
 - `spot` looks for names, not for patterns. It tells a definition from the line alone, by words such as `def`, `fn` and `class` or by its looks, in any language, so it can take one for a use or the other way round. `look` and `gabgrep` are for patterns and phrases.
 - It shows a few lines of each kind and always says how many there are. A name of only small letters is also a word of sentences: lines where it may be just that are counted, not shown.
 - For a name that isn't there it offers close ones: another case, a slip or two, or longer names with it in them. It says so in the first line. The status is 1 if nothing stands in for it.
@@ -16,7 +17,7 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 
 ## pylook
 
-- `pylook` follows names, imports, `self`, annotations, `with`, `super()`, what functions give back and the types of Python's own library. It doesn't know what a loop takes out of a list or what packages give back. Then `check` says nothing, and `uses` puts the place under `likely`, if only one class has all that is asked of the value there, or under `perhaps`, as line numbers. `uses` also goes by what callers pass, `check` doesn't. `check` leaves a file's undefined names alone if the file makes names while it runs, as with `globals()[name] = ...`, and doesn't look into a module that is found only through `sys.path`. A type checker such as basedpyright finds more mistakes with members and arguments, in seconds.
+- `pylook` follows names, imports, `self`, annotations, `with`, `super()`, what functions give back and the types of Python's own library. It doesn't know what a loop takes out of a list or what packages give back. Then `check` says nothing, and `uses` names the class if no other has all that is asked of the value there, or puts the place under `perhaps`, by line number and what stands before the dot. `uses` also goes by what callers pass, `check` doesn't. `check` leaves a file's undefined names alone if the file makes names while it runs, as with `globals()[name] = ...`, and doesn't look into a module that is found only through `sys.path`. A type checker such as basedpyright finds more mistakes with members and arguments, in seconds.
 - It reports only what can't be otherwise, so no problems doesn't mean that all is right. Lines with `# noqa` or `# type: ignore` are left out.
 - A missing package is only reported if there is a `.venv` or `venv`, or if the package is part of the project.
 - What it knows of Python's library is that of 3.13 and typeshed, of all systems together.

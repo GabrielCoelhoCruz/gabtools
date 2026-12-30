@@ -22,6 +22,8 @@ pub struct Folder { off: u32, len: u32, number: u64 }
 pub struct Options {
     /// Also hidden and ignored files.
     all: bool = false
+    /// Also hidden files that aren't ignored.
+    hidden: bool = false
     /// Ask for the size of every file, and when it was changed.
     sizes: bool = false
     /// Give at most so many files at a time, so that a folder with very many is shared. 0 is no limit.
@@ -422,7 +424,7 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
                 scratch.reset()
                 r.all.entry_verdict(walk.DirIgnore.root(r.all.in_repo), rel, name, if folder { walk.EntryKind.Dir } else { walk.EntryKind.File }, mut scratch)
             } else { .None }
-            if verdict is .Some(true) || ((x.hidden || name[0] == '.') && !(verdict is .Some(false))) { continue }
+            if verdict is .Some(true) || (!w.options.hidden && (x.hidden || name[0] == '.') && !(verdict is .Some(false))) { continue }
         }
         if folder { me.folders.push(Folder { off: x.item.off, len: x.item.len, number: 0 }) } else { me.files.push(x.item) }
     }
