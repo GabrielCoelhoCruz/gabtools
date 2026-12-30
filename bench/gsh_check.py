@@ -648,7 +648,7 @@ printf '%s\n' 'while read -r a || [ -n "$a" ]; do s="$s$a"; done; echo "$s"' > w
 ERRORS = r'''
 f() { export x; }; x=o; x=t f; echo $x; env | grep ^x=
 
-g() { export x; }; w() { x=2 g; echo $x; }; x=1; x=t w; echo $x
+outer() { kind=inner setter; }; setter() { export kind; }; kind=script; kind=outer outer; echo "now $kind"; sh -c 'echo "child sees ${kind-none}"'
 
 f() { local x; echo "[${x-U}]"; g; }; g() { local x; echo "[${x-U}]"; }; x=v f; x=w; f
 
@@ -684,11 +684,11 @@ x=abc; y=ab]; p="[^]]"; echo ${y//$p/z} ${x//[^]]/z} ${y//[^]a]/z} ${y//[!]]*/z}
 
 declare -A a; a=([j]=1 2 3); echo $? ${#a[@]} ${a[j]}; a=(x 1 y 2); echo ${a[x]}${a[y]}; a=(k v l); echo ${#a[@]} "[${a[l]}]"; a+=(m 5); echo ${#a[@]}
 
-set -e; for i in 1 2; do break 0; done; echo on
+set -e; while :; do echo turn; break 0; echo behind; done; echo unreachable
 
-f() { echo $((1/0)); echo in; }
-f; echo same
-if true; then echo a; echo $((1/0)); echo b; fi; echo c
+half() { echo start; echo $((8 / zero)); echo rest of half; }; half; echo rest of line
+echo "next line has $?"; if echo cond; then echo before; : $((5 % 0)); echo after; fi; echo tail
+echo "and here $?"
 echo d; for i in 1 2; do echo $i; x=$((1/0)); done
 echo e $?
 false || echo $((1/0)) || echo f
@@ -1510,7 +1510,8 @@ f() { sh -c 'echo $SHLVL'; }; f; (f); (:; f); (f; :); f | cat; f & wait; x=$(f);
 
 f() { trap 'echo e' EXIT; /bin/echo k; }; (f); x=$(f); echo $x; f | cat; cat <(f); f & wait; (:; f); x=$(:; f); echo $x
 
-a=(1 2 3); a[]=42; echo $?; echo ${a[@]}
+row=(p q); row[]=z; echo same line
+echo "status $? ${row[*]}"
 
 a=(1 2 3); echo ${a[]}; echo $?
 
@@ -1548,11 +1549,12 @@ declare u; unset -v 'u[1]'; echo $?; s=x; unset 's[1]'; echo $?; unset 's[0]'; e
 
 v=1; declare -n nn=v; declare | grep ^nn; declare -p nn; set | grep ^nn; declare -n | grep nn; declare -n mm; declare | grep ^mm; set | grep ^mm
 
-a=(1 2 3); declare -n r='a[1]'; r+=z; declare -p a; r=5; ((r+=2)); declare -p a; r=(1 2); echo $?
+nums=(10 20 30); declare -n mid=nums[1]; mid+=5; echo "${nums[*]}"; mid=7; ((mid += 4)); echo "$mid of ${nums[*]}"; mid=(8 9); echo same line
+echo "status $? ${nums[*]}"
 
 declare -n r='a[1]'; r[0]=1; echo $?
 
-declare -A A=([K]=v); declare -n r='A["K"]'; echo $r; r=w; echo ${A[K]}; key=K; declare -n q='A[$key]'; echo $q; q=z; echo ${A[@]}; a=(0 1 2 3); declare -n e='a[$((1+1))]'; echo $e
+declare -A ages=([ann lee]=30 [bo]=41); who='ann lee'; declare -n one='ages["ann lee"]' two='ages[$who]'; echo "$one $two"; two=31; echo "$one"; who=bo; echo "$two"; list=(a b c d); at=1; declare -n el='list[at + 2]'; echo "$el"; el=z; echo "${list[*]}"
 
 ref=1; declare -n ref; echo $? $ref; ref=foo; declare -n ref; echo $? $ref; foo=3; echo $ref
 
@@ -1576,11 +1578,11 @@ y=2; x=(a "b c"); f() { local y=1 x=("${x[@]}" $y); declare -p x; }; f; g() { lo
 
 f() { local x=(1) x=2; declare -p x; }; f; f() { local x=2 x=(1); declare -p x; }; f; declare q=1 q=(2 3) q=4; declare -p q
 
-v=a#b%a; p='#'; echo "${v/$p/_}" "${v/"$p"/_}" "${v//$p/_}" "${v/\#/_}" "${v/'#'/_}"; p='%'; echo "${v/$p/_}" "${v/"$p"/_}" "${v//$p/_}" "${v/\%/_}"
+word='5%#5%#'; for mark in '#' '%'; do echo "${word/$mark/<>} ${word/"$mark"/<>} ${word//$mark/<>} ${word//"$mark"/<>}"; done; echo "${word/\#/<>} ${word/\%/<>}"
 
-v=foo#foo; p='#foo'; echo "${v/$p/_}" "${v/"$p"/_}" "${v//$p/_}" "${v/$p}"; v=foo%foo; p='%foo'; echo "${v/$p/_}" "${v//$p/_}"; a=(x#y '#z'); p='#'; echo "${a[@]/$p/_}" "${a[@]/$p}"; v=ab; p='#a'; q=; echo "${v/$q$p/_}" "${v/#$p/_}" "${v/$(echo '#a')/_}" "${v/${p}/<&>}"
+path=lib/lib; head='#lib' foot='%lib'; echo "${path/$head/X} ${path/$foot/X} ${path/"$head"/X} ${path//$foot/X}"; odd='a#lib%lib'; echo "${odd/"$head"/X} ${odd//$head/X} ${odd//$foot/X}"; dirs=(libc mylib lib); echo "${dirs[@]/$head/X}" "${dirs[@]/$foot/X}"; void=; sign='#'; echo "${path/$void${sign}lib/X} ${path/$(echo '%lib')/X}"
 
-: one; (: two); echo "[$_]"; : one | : two; echo "[$_]"; f() { : in; }; f arg; echo "[$_]"; { : three; }; echo "[$_]"; for i in a b; do :; done; echo "[$_]"; if true x; then :; fi; echo "[$_]"; [[ a == a ]]; echo "[$_]"; ((1)); echo "[$_]"; case x in x) ;; esac; echo "[$_]"; echo z >/dev/null; echo "[$_]"
+say() { : inside; }; say first last; echo "1 $_"; { : in braces; }; echo "2 $_"; : kept; (: lost); echo "3 $_"; : kept; : lost | : gone; echo "4 $_"; : base; for n in 7 8; do :; done; echo "5 $_"; : base; for n in 7 8; do : "n$n"; done; echo "6 $_"; : base; [[ x == x ]]; echo "7 $_"; : base; ((3 > 2)); echo "8 $_"; : base; case k in k) ;; esac; echo "9 $_"; : base; case k in k) : chosen ;; esac; echo "10 $_"; : base; if true yes; then :; fi; echo "11 $_"
 
 : a; x=1; echo "[$_]"; : b; x=$(: c); echo "[$_]"; : d; f() { :; }; f; echo "[$_]"; /bin/echo q w; echo "[$_]"; f() { echo "$_"; }; : p; f z; eval ': y'; echo $_; : r & echo $_; declare l=1; echo $_; export l; echo $_; [ a = a ]; echo $_
 
@@ -1598,9 +1600,9 @@ IFS=; set -- a b; v1=1 v2=2; p() { printf '<%s>' "$@"; echo; }; p ${!v*}; p ${!v
 
 w=keep; for c in '"${w[@]:9}"' '"${w[@]:4}"' '"${w[@]:0:0}"' '"${e[@]:1}"' '"${w[@]:1}"' '"${w[@]: -2}"' '"${w[*]:9}"' '${w[@]:9}'; do eval "set -- $c"; echo "$c $# <$1>"; done
 
-set -- "" ""; IFS=; echo "1${*-m}"; echo "2${*+p}"; echo "3${*:-m}"; echo "4${*:+p}"; echo 5${*:-m}; echo 6${*:+p}; echo "7${@:-m}"; echo "8${@:+p}"; set -- ""; echo "9${*:-m}"; echo "a${*:+p}"; echo "b${@:-m}"
+try() { echo "$# star <${*-unset}> <${*+set}> <${*:-empty}> <${*:+full}>"; echo "at <${@:-empty}> <${@:+full}>"; echo bare ${*:-empty} ${*:+full}; }; IFS=; try '' ''; try ''
 
-unset IFS; set -- "" ""; echo "c${*:-m}"; echo "d${@:+p}"; set -- ""; echo "e${*:-m}"; a=(""); echo "f${a[*]:-m}" "g${a[@]:-m}"; a=("" ""); echo "h${a[*]:-m}" "i${a[@]:-m}"; IFS=; echo "j${a[*]:-m}" "k${a[@]:-m}"
+try() { echo "$# star <${*:-empty}> <${*:+full}> at <${@:-empty}> <${@:+full}>"; }; try '' ''; try ''; pair=('' ''); single=(''); show() { echo "<${pair[*]:-empty}> <${pair[@]:-empty}> <${pair[*]:+full}> <${single[*]:-empty}> <${single[@]:-empty}> <${single[@]:+full}>"; }; show; IFS=; show
 
 x=; echo "${x/#/pre}" "${x/%/post}" "${x/*/none}"; e=; for q in "${u/#/pre}" "${u/%/post}" "${u/*/none}" "${u//*/all}" "${e/*/none}" "${e//*/all}" "${e/a/b}" "${e/#*/x}" "${e/#a/y}"; do echo "[$q]"; done; a=("" b); echo "${a[@]/*/z}"; set -- ""; echo "${@/*/z}" "${1/*/z}" "${2/*/z}"; echo [${u/*/z}] [${e/*/z}]
 
@@ -1614,7 +1616,7 @@ c=1; echo $((++c--)); echo on; echo $((--c ++)); a=(1 2); echo $((++a[1]--))
 
 printf -v x 'a%cb' ''; echo "[$x]"; printf 'a%cb' '' | od -c
 
-(trap 'echo ${x?gone}' EXIT; exit 3); echo $?; (trap 'set -u; echo $x; echo b' EXIT; exit 3); echo $?; (trap 'false; echo b' EXIT; set -e; exit 3); echo $?; (trap 'exit 5' EXIT; exit 3); echo $?
+(trap 'echo t1; : ${gone?}; echo no' EXIT; exit 3); echo "a $?"; (set -u; trap 'echo t2; echo $gone; echo no' EXIT; exit 3); echo "b $?"; (set -e; trap 'echo t3; false; echo no' EXIT; exit 3); echo "c $?"; (trap 'echo t4; exit 5; echo no' EXIT; exit 3); echo "d $?"
 
 trap 'echo a; echo ${y?gone}; echo b' EXIT; exit 4
 
@@ -1622,8 +1624,8 @@ cd /; cd ""; echo "$OLDPWD $PWD"; cd /tmp; cd ""; echo "$OLDPWD $PWD"
 
 echo $BASH_SUBSHELL | cat; f() { echo $BASH_SUBSHELL $1; }; f $BASH_SUBSHELL | cat; true | f $BASH_SUBSHELL; echo $BASH_SUBSHELL & wait; f $BASH_SUBSHELL & wait; cat <<< $BASH_SUBSHELL | cat; { echo $BASH_SUBSHELL; } | cat; (echo $BASH_SUBSHELL) | cat; eval 'echo $BASH_SUBSHELL' | cat
 
-(exit 4); echo $((1/0))
-echo "${PIPESTATUS[@]} $?"
+sh -c 'exit 6' | (exit 4); : $((2 / 0)); echo same line
+echo "status $? pipe ${PIPESTATUS[*]}"
 
 trap '' TERM; trap 'echo e' ERR; trap 'echo r' RETURN; (trap -p); trap -p | cat; x=$(trap -p); echo "$x"; (trap - ERR; trap -p)
 
@@ -1675,17 +1677,17 @@ f() { trap 'echo ret' RETURN; trap 'echo "d $BASH_COMMAND"' DEBUG; echo f; }; f;
 
 mkdir -p B/C z/y; touch B/f a; ln -s . B/m; ln -s B k; shopt -s globstar; for p in '**/.' '**/' '**/C' '**/m' '**/m/' 'B/**/.' 'B/**/' 'B/**/C' '?/**/' '?/**' './**/' 'k/**' 'k/**/' '*/**' '**' './**' 'B/**' '**/*' '*/**/*' '**/**' 'B/**/m/**' '[B]/**' 'B/./**' '**/f' '*/' '**/k/**'; do echo "$p:" $p; done
 
-x=$(sh -c 'kill -INT $$'); echo $? $x
+got=$(python3 -c 'import os, signal; signal.signal(2, signal.SIG_DFL); os.kill(os.getpid(), 2)'); echo "never $got"
 
-x=$(sh -c 'kill -INT $$'; echo in); echo $? $x
+got=$(sh -c 'kill -s INT $$; echo no'; echo went on); echo "$? $got"
 
-x=$(kill -INT $BASHPID; echo in); echo $? $x
+got=$(echo early; kill -s INT "$BASHPID"; echo late); echo "never $got"
 
-x=$( (sh -c 'kill -INT $$') ); echo $? $x
+got=$( (sh -c 'kill -s INT $$; echo no') ); echo "status $? <$got>"
 
 x=$(:; sh -c 'kill -INT $$'); echo $? $x
 
-x=$(sh -c 'kill -INT $$' | cat); echo $? $x
+got=$(sh -c 'echo out; kill -s INT $$' | tr a-z A-Z); echo "status $? <$got>"
 
 echo $(sh -c 'kill -INT $$'); echo $?
 
@@ -1693,11 +1695,11 @@ echo $(kill -INT $BASHPID); echo $?
 
 sh -c 'kill -INT $$'; echo $?
 
-(sh -c 'kill -INT $$'); echo $?
+(sh -c 'echo ready; kill -s INT $$; echo no'); echo "status $?"
 
-(kill -INT $BASHPID); echo $?
+(echo ready; kill -s INT "$BASHPID"; echo no); echo "status $?"
 
-(sh -c 'kill -INT $$'; echo in); echo $?
+(sh -c 'kill -s INT $$; echo no'; echo second); echo "status $?"
 
 f() { x=$(sh -c 'kill -INT $$'); echo $?; }; f; echo $?
 
@@ -1738,7 +1740,7 @@ declare -n r=t; t=1; r=5 sh -c 'echo "$r $t"'; r=5 eval 'echo $r $t'; echo $r $t
 
 set -a; declare y; declare -p y; declare -a a; declare -p a; a=(1); declare -p a; a[1]=2; declare -p a; a=5; declare -p a; declare -A m; declare -p m; m[k]=v; declare -p m; m+=foo; declare -p m; b[1]=2; declare -p b; read c <<< 1; declare -p c; mapfile l < /dev/null; declare -p l; read -a k <<< '1 2'; declare -p k; for i in 1; do :; done; declare -p i; printf -v v 1; declare -p v; ((n=1)); declare -p n
 
-trap 'echo "$BASH_SOURCE|${BASH_SOURCE[*]}|${FUNCNAME[*]}|$(caller)"' EXIT; echo 'g() { echo ${nope?gone}; }' > lib; . ./lib; f() { g; }; f
+printf '%s\n' 'broken() {' '  : "${missing:?not there}"' '}' > part.sh; . ./part.sh; middle() { broken; echo no; }; trap 'echo "src=${BASH_SOURCE[*]} fn=${FUNCNAME[*]} by=$(caller)"' EXIT; middle; echo no
 
 trap 'echo "${FUNCNAME[*]}|${v-u}|$# $1"' EXIT; echo 'g() { local v=2; echo ${nope?gone}; }; v=5; g q' > lib; f() { local v=1; . ./lib; }; set -- a b; f x y z
 
@@ -1758,7 +1760,7 @@ trap 'echo "${FUNCNAME[*]}|${v-u}|$# $1"' EXIT; set -e; f() { local v=1; eval 'e
 
 x=1; f() { unset x; echo "[${x-u}]"; }; x=a x=b f; echo $x; f() { local -r x=in; }; x=1; x=b f; echo "$x"
 
-f() { local x; echo "f [${x-U}]"; g; }; g() { local x; echo "g [${x-U}]"; h; }; h() { local x; echo "h [${x-U}]"; }; x=v f
+top() { local w; echo "top ${w-none}"; mid; }; mid() { local w; echo "mid ${w-none}"; low; }; low() { local w; echo "low ${w-none}"; }; w=given top; echo "end ${w-none}"
 
 f() { g; }; g() { local x; echo "g [${x-U}]"; h; }; h() { local x; echo "h [${x-U}]"; }; x=v f
 
