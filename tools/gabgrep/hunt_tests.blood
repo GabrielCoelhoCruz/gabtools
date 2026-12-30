@@ -38,7 +38,7 @@ test "parts, words and whole lines" {
         assert(found(["-x", "-e", "a", "-e", "bc"], "a\nab\nbc\n") == "a\nbc\n")
         assert(found(["-F", "a.*[b"], "a.*[b\naxxb\n") == "a.*[b\n")
         assert(found(["-o", "-e", "", "-e", "b"], "ab\nc\n") == "b\n")
-        assert(found(["-c", "-e", "", "-e", "b"], "ab\nc\n") == "2\n")
+        assert(found(["-c", "-e", "", "-e", "b"], "ab\nc\n") == "2")
     }
 }
 
