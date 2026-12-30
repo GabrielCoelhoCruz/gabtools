@@ -23,6 +23,8 @@ pub struct Project {
     builtins: Set<str>
     /// Where the module of each import is, by file and binding. Empty until `prepare`.
     places: Vec<Vec<Place>>
+    /// The calls of each name, by file and number. Empty until `index_calls`.
+    callers: Map<str, Vec<(u32, u32)>>
 }
 
 /// What the whole project says about members. `set`: names that are set from outside, as in `window.root = ...`. `parents`:
@@ -91,7 +93,7 @@ pub fn File.new(move path: str, move text: std.bytes.Bytes) -> File {
 
 pub fn Project.new(root: str, move files: Vec<File>, move installed: Map<str, bool>) -> Project {
     files.sort_by { a, b => a.path.cmp(b.path) }
-    let p = Project { root: root.clone(), full: "", files, by_path: Map.new(), folders: Map.new(), by_stem: Map.new(), installed, library: Library.read(LIBRARY_TYPES), strict: false, builtins: words(BUILTIN), places: [], facts: Facts { set: Map.new(), parents: Map.new(), members: Map.new() } }
+    let p = Project { root: root.clone(), full: "", files, by_path: Map.new(), folders: Map.new(), by_stem: Map.new(), installed, library: Library.read(LIBRARY_TYPES), strict: false, builtins: words(BUILTIN), places: [], callers: Map.new(), facts: Facts { set: Map.new(), parents: Map.new(), members: Map.new() } }
     for i in 0..p.files.len() {
         let path = p.files[i].path.clone()
         p.by_path.insert(path.clone(), i.to_u32())
@@ -473,9 +475,9 @@ priv fn Project.thing(p: Project, s: Site, deep: u64) -> Thing {
             let method = f.owner.to_u64() < a.bindings.len() && a.bindings[f.owner.to_u64()].inner == b.scope
             if method && a.scopes[f.parent.to_u64()].room is .Class && !f.parameters.is_empty() && f.parameters[0].name == p.files[s.file.to_u64()].name_of(s.binding.to_u64()) {
                 let mark = a.bindings[f.owner.to_u64()].mark
-                return if mark is .Static { .Unknown } else if mark is .Class { .Class(s.file, f.parent) } else { .Instance(s.file, f.parent) }
+                if !(mark is .Static) { return if mark is .Class { .Class(s.file, f.parent) } else { .Instance(s.file, f.parent) } }
             }
-            .Unknown
+            if p.strict { .Unknown } else { p.given_by_callers(s.file, b.scope, p.files[s.file.to_u64()].name_of(s.binding.to_u64()), deep) }
         }
         .Value => {
             if b.note.use != NOTHING.use { return p.noted(s.file, b.note, deep + 1) }
@@ -485,6 +487,54 @@ priv fn Project.thing(p: Project, s: Site, deep: u64) -> Thing {
         }
         .Other => .Unknown
     }
+}
+
+/// Lists who calls what, so that a parameter without an annotation can be told by what it is given.
+pub fn Project.index_calls(mut p: Project) {
+    let out: Map<str, Vec<(u32, u32)>> = Map.new()
+    for i in 0..p.files.len() {
+        let f = p.files[i]
+        for c in 0..f.about.calls.len() { if !f.about.calls[c].values.is_empty() || !f.about.calls[c].names.is_empty() { out.push_entry(f.used(f.about.calls[c].use.to_u64()), (i.to_u32(), c.to_u32())) } }
+    }
+    p.callers = move out
+}
+
+/// So many calls are asked what they give, and only for a parameter that isn't itself asked for deep in another question.
+priv const ASKED: u64 = 12
+priv const NEAR: u64 = 7
+
+/// What the callers of a function give for a parameter: the first that is known.
+priv fn Project.given_by_callers(p: Project, file: u32, scope: u32, parameter: str, deep: u64) -> Thing {
+    if p.callers.is_empty() || deep > NEAR { return .Unknown }
+    let a = p.files[file.to_u64()].about
+    let f = a.scopes[scope.to_u64()]
+    let owner = f.owner.to_u64()
+    if owner >= a.bindings.len() || a.bindings[owner].inner != scope { return .Unknown }
+    let class = a.scopes[f.parent.to_u64()].room is .Class
+    let own = p.files[file.to_u64()].name_of(owner)
+    // Making an instance calls `__init__`.
+    let target: Site = if class && own == "__init__" { Site { file, binding: a.scopes[f.parent.to_u64()].owner.to_i64() } } else { Site { file, binding: owner.to_i64() } }
+    let name = p.files[file.to_u64()].name_of(target.binding.to_u64())
+    let place: u64 = 0
+    while place < f.parameters.len() && f.parameters[place].name != parameter { place += 1 }
+    if place == f.parameters.len() || f.parameters[place].pass is .Rest | .Names { return .Unknown }
+    if class && !(a.bindings[owner].mark is .Static) { if place == 0 { return .Unknown }; place -= 1 }
+    let .Some(all) = p.callers.get_view_str(name) else { return .Unknown }
+    let asked: u64 = 0
+    for (g, c) in all {
+        let call = p.files[g.to_u64()].about.calls[c.to_u64()]
+        let value = if place < call.values.len() { call.values[place] } else { NOTHING }
+        for k in call.names { if k.name == parameter { value = k.value } }
+        if value.use == NOTHING.use || value.use == NONE { continue }
+        asked += 1
+        if asked > ASKED { break }
+        let one = p.value(g, value, deep + 3)
+        if one is .Unknown | .None | .Outside { continue }
+        // Now that it would help, is it this function that is called?
+        let .Some(sites) = p.meant(g, call.use.to_u64(), deep + 3) else { continue }
+        if sites.any({ s => p.follow(s, 0).contains(target) }) { return one }
+    }
+    .Unknown
 }
 
 /// Where what is used here is defined, with imports followed.
@@ -532,11 +582,55 @@ priv fn Project.parameter(p: Project, of: Vec<Site>, name: str) -> Option<Site> 
     .None
 }
 
-pub struct Uses { sure: Vec<(u32, u32)>, perhaps: Vec<(u32, u32)> }
+pub struct Uses { sure: Vec<(u32, u32)>, likely: Vec<(u32, u32)>, perhaps: Vec<(u32, u32)> }
 
-/// Every place where the bindings are used. `perhaps`: a member with this name of something that isn't known.
+/// What stands before a dot: the binding of a plain name, or a member by its name.
+priv fn Project.receiver(p: Project, file: u32, use: u64) -> str {
+    let f = p.files[file.to_u64()]
+    let u = f.about.uses[use]
+    if u.base < 0 || u.called { return "" }
+    let r = f.about.uses[u.base.to_u64()]
+    let name = f.used(u.base.to_u64())
+    if r.base != NAME { return ".${name}" }
+    let sites = p.lookup(file, r.scope, name)
+    if sites.is_empty() || sites[0].file != file { "" } else { "${sites[0].binding}" }
+}
+
+/// What is asked of each receiver in a file.
+priv fn Project.asked_of(p: Project, file: u32) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let f = p.files[file.to_u64()]
+    for i in 0..f.about.uses.len() {
+        let key = p.receiver(file, i)
+        if key == "" { continue }
+        let name = f.used(i)
+        if out.get_view_str(key) is .Some(v) { if v.contains(name) { continue } }
+        out.push_entry(key, name)
+    }
+    out
+}
+
+/// Whether a class is the only one, also of Python's own, that has all of these members. One or two could be of many.
+priv fn Project.only_one(p: Project, file: u32, class: u32, names: Vec<str>) -> bool {
+    if names.len() < 3 { return false }
+    for n in names { if p.member(file, class, n, 0).0.is_empty() { return false } }
+    for i in 0..p.files.len() { for s in 0..p.files[i].about.scopes.len() {
+        if !(p.files[i].about.scopes[s].room is .Class) || (i.to_u32() == file && s.to_u32() == class) { continue }
+        let all = true
+        for n in names { if p.member(i.to_u32(), s.to_u32(), n, 0).0.is_empty() { all = false; break } }
+        if all { return false }
+    } }
+    for k in 0..p.library.lines.len() {
+        let all = true
+        for n in names { if !p.library.has(k.to_u32(), n) { all = false; break } }
+        if all { return false }
+    }
+    true
+}
+
+/// Every place where the bindings are used. `likely`: all that is asked of what stands there only this class has. `perhaps`: a member with this name of something that isn't known.
 pub fn Project.uses(p: Project, of: Vec<Site>) -> Uses {
-    let out = Uses { sure: [], perhaps: [] }
+    let out = Uses { sure: [], likely: [], perhaps: [] }
     if of.is_empty() || of[0].binding < 0 { return out }
     let home = p.files[of[0].file.to_u64()]
     let first = home.about.bindings[of[0].binding.to_u64()]
@@ -551,6 +645,7 @@ pub fn Project.uses(p: Project, of: Vec<Site>) -> Uses {
                 if p.defined(file, call.use.to_u64()) is .Some(found) { if p.parameter(found, name) is .Some(s) { if of.contains(s) { out.sure.push((file, k.at)) } } }
             } } }
         }
+        let open: Vec<(u64, u32)> = []
         let names: Vec<str> = [name.clone()]
         for j in 0..f.about.bindings.len() {
             let b = f.about.bindings[j]
@@ -564,11 +659,25 @@ pub fn Project.uses(p: Project, of: Vec<Site>) -> Uses {
             let at = f.about.uses[u.to_u64()].from
             match p.defined(file, u.to_u64()) {
                 .Some(sites) => if sites.any({ t => of.contains(t) }) { out.sure.push((file, at)) }
-                .None => if member { out.perhaps.push((file, at)) }
+                .None => if member { open.push((u.to_u64(), at)) }
             }
         } } }
+        if open.is_empty() { continue }
+        let asked = p.asked_of(file)
+        // The same receiver comes again and again.
+        let told: Map<str, bool> = Map.new()
+        for (u, at) in open {
+            let key = p.receiver(file, u)
+            let good = false
+            if told.get_cloned(key) is .Some(x) { good = x } else {
+                if asked.get_view_str(key) is .Some(list) { good = p.only_one(of[0].file, first.scope, list) }
+                told.insert(key, good)
+            }
+            if good { out.likely.push((file, at)) } else { out.perhaps.push((file, at)) }
+        }
     }
     out.sure.sort()
+    out.likely.sort()
     out.perhaps.sort()
     out
 }

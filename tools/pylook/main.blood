@@ -79,16 +79,19 @@ priv fn around(line: str, at: u64) -> str {
     "${if lo > from { "..." } else { "" }}${std.text.from_utf8_lossy(d[lo..hi])}${if hi < to { "..." } else { "" }}"
 }
 
-/// How many places there are in each file, those with the most first.
-priv fn Project.counted(p: Project, all: Vec<(u32, u32)>) -> str {
-    let count: Map<str, u64> = Map.new()
-    for (file, _) in all { let i = count.ensure_str(p.files[file.to_u64()].path, 0); count.with_value_mut(i) { mut n => n += 1 } }
-    let list = move count.into_entries()
-    list.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
-    let few = std.num.min<u64>(list.len(), 6)
-    let out: Vec<str> = []
-    for (path, n) in list[0..few] { out.push("${path} ${n}") }
-    "${std.text.join(out, ", ")}${if few < list.len() { " and ${list.len() - few} more files" } else { "" }}"
+/// The places by file, only with their lines, and those with the most first.
+priv fn Project.numbered(p: Project, all: Vec<(u32, u32)>) -> str {
+    let by_file: Vec<(u32, Vec<u64>)> = []
+    for (file, at) in all {
+        let (line, _) = p.files[file.to_u64()].place(at)
+        let last = by_file.len()
+        // The places come in the order of the files.
+        if last > 0 && by_file[last - 1].0 == file { by_file[last - 1].1.push(line) } else { by_file.push((file, [line])) }
+    }
+    by_file.sort_by { a, b => b.1.len().cmp(a.1.len()) }
+    let out = ""
+    for (file, lines) in by_file { out.push("  ${p.files[file.to_u64()].path}: ${std.text.join([std.text.show(n) for n in lines], " ")}\n") }
+    out
 }
 
 /// A path as the project knows it. An absolute one is cut at the project's folder.
@@ -108,7 +111,7 @@ priv fn some(all: Vec<(u32, u32)>, p: Project, lines: u64) -> str {
     let n = if lines == 0 { all.len() } else { std.num.min<u64>(lines, all.len()) }
     let out = ""
     for (file, at) in all[0..n] { out.push("  ${p.show(file, at)}") }
-    if n < all.len() { out.push("  (${all.len() - n} more; -n 0 shows all)\n") }
+    if n < all.len() { out.push("  and in these lines (-n 0 shows them):\n${p.numbered(all[n..all.len()].to_vec())}") }
     out
 }
 
@@ -133,10 +136,11 @@ pub fn Project.answer(p: Project, verb: str, word: str, lines: u64, perhaps: boo
     if verb == "def" { return (out, true) }
     let found = p.uses(sites)
     out.push("used: ${found.sure.len()}\n${some(found.sure, p, lines)}")
+    if !found.likely.is_empty() { out.push("likely: ${found.likely.len()} more, as nothing else has all that is asked of it there\n${some(found.likely, p, lines)}") }
     if !found.perhaps.is_empty() {
         out.push("perhaps: ${found.perhaps.len()} more with this name, of something unknown")
         // Three are shorter than their count.
-        if perhaps || found.perhaps.len() <= 3 { out.push("\n${some(found.perhaps, p, lines)}") } else { out.push(" (-p shows them): ${p.counted(found.perhaps)}\n") }
+        if perhaps || found.perhaps.len() <= 3 { out.push("\n${some(found.perhaps, p, lines)}") } else { out.push(", in these lines (-p shows them)\n${p.numbered(found.perhaps)}") }
     }
     (out, true)
 }
@@ -180,6 +184,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 out.push("${count} problems in ${numbers.len()} files${if shown < count { ", ${shown} shown" } else { "" }}\n")
                 good = count == 0
             } else {
+                p.index_calls()
                 for w in args.words[1..] {
                     let (text, found) = p.answer(verb, w, args.lines, args.perhaps)
                     if args.words.len() > 2 { out.push("== ${w}\n") }

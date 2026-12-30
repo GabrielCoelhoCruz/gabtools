@@ -18,7 +18,11 @@ priv fn problems(files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
     for x in p.check(0) { out.push("${x.line} ${x.rule}: ${x.text}\n") }
     out
 }
-priv fn answer(files: Vec<(str, str)>, verb: str, word: str) -> str { project(files).answer(verb, word, 0, false).0 }
+priv fn answer(files: Vec<(str, str)>, verb: str, word: str) -> str {
+    let p = project(files)
+    p.index_calls()
+    p.answer(verb, word, 0, false).0
+}
 
 test "syntax of every kind is read without a fault" {
     let text = """
@@ -151,7 +155,7 @@ test "super leads to the base" {
 
 test "many places that aren't sure are only counted" {
     let got = answer([("a.py", "class A:\n    def go(self): pass\ndef f(x):\n    x.go()\n    x.go()\n    x.go()\n    x.go()\n")], "uses", "A.go")
-    assert got.ends_with("perhaps: 4 more with this name, of something unknown (-p shows them): a.py 4\n")
+    assert got.ends_with("perhaps: 4 more with this name, of something unknown, in these lines (-p shows them)\n  a.py: 4 5 6 7\n")
 }
 
 test "every line of the library is found and its names are in order" {
@@ -167,4 +171,15 @@ test "every line of the library is found and its names are in order" {
             if end > 0 { assert l.has(i.to_u32(), w[0..end]) }
         }
     }
+}
+
+test "a parameter is what its callers give" {
+    let text = "class A:\n    def __init__(self, n): self.n = n\n    def go(self): pass\ndef f(x, y=None): x.go(); y.go()\nf(A(1), y=A(2))\nclass B:\n    def __init__(self, a): self.a = a\n    def h(self): self.a.go()\nB(A(3))\n"
+    assert answer([("a.py", text)], "uses", "A.go") == "defined\n  a.py:3:9: def go(self): pass\nused: 3\n  a.py:4:21: def f(x, y=None): x.go(); y.go()\n  a.py:4:29: def f(x, y=None): x.go(); y.go()\n  a.py:8:25: def h(self): self.a.go()\n"
+}
+
+test "what is asked of something tells what it likely is" {
+    let text = "class A:\n    def go(self): pass\n    def up(self): pass\n    def on(self): pass\nclass B:\n    def go(self): pass\n    def up(self): pass\ndef f(x): x.go(); x.up(); x.on()\ndef g(x): x.go(); x.up()\ndef h(x): x.go(); x.up(); x.on(); x.off()\n"
+    let got = answer([("a.py", text)], "uses", "A.go")
+    assert got.contains("likely: 1 more") && got.contains("  a.py:8:13: ") && got.contains("perhaps: 2 more")
 }

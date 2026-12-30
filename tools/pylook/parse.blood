@@ -95,8 +95,9 @@ pub struct Scope {
 pub enum Pass { Place, Both, Name, Rest, Names }
 pub struct Parameter { name: str, pass: Pass, optional: bool }
 
-pub struct Call { use: u32, count: u64, names: Vec<Keyword>, open: bool }
-pub struct Keyword { name: str, at: u32 }
+/// `values`: what is given by place, up to one with a star.
+pub struct Call { use: u32, count: u64, names: Vec<Keyword>, open: bool, values: Vec<Shape> }
+pub struct Keyword { name: str, at: u32, value: Shape }
 pub struct Fault { at: u32, text: str }
 
 pub struct Parsed {
@@ -418,20 +419,22 @@ priv fn Parser.arguments(mut p: Parser, d: [u8], use: i64) {
     p.next()
     let old = p.scope
     if comp { let _ = p.open(.Inside, 0) }
-    let call = Call { use: std.num.max<i64>(use, 0).to_u32(), count: 0, names: [], open: false }
+    let call = Call { use: std.num.max<i64>(use, 0).to_u32(), count: 0, names: [], open: false, values: [] }
     let note = std.mem.replace(mut p.note, false)
     while !p.bad && !p.is(")") {
         if p.take("*") || p.take("**") {
             call.open = true
             let _ = p.expr(d)
         } else if p.kind() is .Name && p.key_at(1) == key("=") {
-            call.names.push(Keyword { name: p.text(d), at: p.t[p.i].from })
+            let k = Keyword { name: p.text(d), at: p.t[p.i].from, value: NOTHING }
             p.next(); p.next()
-            let _ = p.expr(d)
+            k.value = p.expr(d)
+            call.names.push(move k)
         } else {
-            let _ = p.expr(d)
+            let one = p.expr(d)
             call.count += 1
-            if p.is("for") || p.is("async") { p.comprehension(d) }
+            if p.is("for") || p.is("async") { p.comprehension(d); one = NOTHING }
+            if !call.open { call.values.push(one) }
         }
         if !p.take(",") { break }
     }
