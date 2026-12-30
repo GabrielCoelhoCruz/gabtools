@@ -79,6 +79,7 @@ pub fn Hunt.new(a: Ask, wide: bool) -> Hunt fails { posix.Bad } {
     let wraps = a.whole_line || a.word || parts.len() > 1
     if !wraps && parts[0].is_empty() { return Hunt { any: true, regex: .None, all: .None, pair: none.pair } }
     let whole = std.bytes.Bytes.new()
+    let any = false
     if !wraps { whole.push_bytes(parts[0].view_of()) } else {
         let empty = false
         for i in 0..parts.len() {
@@ -86,7 +87,14 @@ pub fn Hunt.new(a: Ask, wide: bool) -> Hunt fails { posix.Bad } {
             if !parts[i].is_empty() { let _ = posix.compile(parts[i].view_of(), how, options)? } else { empty = true }
             if !a.fixed && refers_back(parts[i].view_of()) { fail posix.wrong("\\1 and its like go neither with several patterns nor with -w or -x") }
         }
-        if empty && !a.whole_line && !a.word { return Hunt { any: true, regex: .None, all: .None, pair: none.pair } }
+        if empty && !a.whole_line && !a.word {
+            // Every line fits then, and the other patterns only say which parts of it are printed.
+            any = true
+            let kept: Vec<std.bytes.Bytes> = []
+            for i in 0..parts.len() { if !parts[i].is_empty() { kept.push(parts[i].clone()) } }
+            parts = kept
+            if a.report != .Parts || parts.is_empty() { return Hunt { any, regex: .None, all: .None, pair: none.pair } }
+        }
         let edge = if how is .Basic { "\\(^\\|[^[:alnum:]_]\\)" } else { "(^|[^[:alnum:]_])" }
         let behind = if how is .Basic { "\\([^[:alnum:]_]\\|$$\\)" } else { "([^[:alnum:]_]|$$)" }
         whole.push_str(if a.whole_line { "^" } else if a.word { edge } else { "" })
@@ -101,7 +109,7 @@ pub fn Hunt.new(a: Ask, wide: bool) -> Hunt fails { posix.Bad } {
     let r = posix.compile(whole.view_of(), how, options)?
     let pair = regex.fast_lit_pair_new(r.literal.view_of())
     let all: Option<regex.Matcher> = if r.literal.is_empty() { r.in_lines() } else { .None }
-    Hunt { regex: .Some(r), all, pair, any: false }
+    Hunt { regex: .Some(r), all, pair, any }
 }
 
 /// The next line from `at` on that fits, `at` being the start of one. Without its line end.
