@@ -237,25 +237,73 @@ priv fn tell_type(mut sh: Shell, by: str, name: str, g: Given, fds: Fds) -> bool
 /// The programs a script started by name, which `hash` lists.
 struct Used { name: str, path: str, times: u64 }
 
-priv fn was_used(sh: Shell, name: str) -> bool { sh.used.any({ u => u.name == name }) }
+priv fn was_used(sh: Shell, name: str) -> bool { has_flag(sh, 'h') && sh.used.any({ u => u.name == name }) }
 
-/// Notes that a program was started by its name.
+/// The table for the levels around the one that changed it.
+struct UsedPast { level: u64, used: Vec<Used>, hashed: bool }
+
+/// What a subshell changes in the table ends with it.
+@inline
+priv fn open_used(mut sh: Shell) {
+    if sh.used_level == sh.level { return }
+    sh.used_past.push(UsedPast { level: sh.used_level, used: sh.used.clone(), hashed: sh.hashed })
+    sh.used_level = sh.level
+}
+
+priv fn note_used(mut sh: Shell, name: str, path: str, times: u64) {
+    open_used(mut sh)
+    sh.used.push(Used { name: name.clone(), path: path.clone(), times })
+    sh.hashed = true
+}
+
+priv fn drop_used(mut sh: Shell, name: str) {
+    open_used(mut sh)
+    sh.used.retain { u => u.name != name }
+}
+
+/// PATH has a new value, or a command had one of its own in front.
 @inline(never)
-priv fn note_used(mut sh: Shell, name: str, path: str) {
-    for u in mut sh.used { if u.name == name {
-        u.times += 1
-        return
+priv fn forget_used(mut sh: Shell) {
+    if sh.used.is_empty() { return }
+    open_used(mut sh)
+    sh.used = []
+}
+
+/// Where the table says a program is, which counts as a use. One in a folder without a / in front is looked for from here.
+priv fn used_path(mut sh: Shell, name: str) -> Option<str> needs { World } {
+    let at = sh.used.len()
+    for i in 0..sh.used.len() { if sh.used[i].name == name {
+        at = i
+        break
     } }
-    sh.used.push(Used { name: name.clone(), path: path.clone(), times: 1 })
+    if at == sh.used.len() || !has_flag(sh, 'h') { return .None }
+    let path = sh.used[at].path.clone()
+    if (sh.rechecks || has_flag(sh, 'o')) && !(std.sys.Fs.exists(path) ?? false) {
+        drop_used(mut sh, name)
+        return .None
+    }
+    if !path.starts_with("/") {
+        let near = if path.starts_with("./") { path.clone() } else { "./${path}" }
+        if about(sh, "-x", near) { path = near } else if path.starts_with(".") {
+            drop_used(mut sh, name)
+            return .None
+        }
+    }
+    open_used(mut sh)
+    sh.used[at].times += 1
+    .Some(path)
 }
 
 @inline(never)
 priv fn hash(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     let g = given_options(argv, "drlt", "p")
     if g.wrong != "" { return misused_option(mut sh, argv, g, fds) }
+    if !has_flag(sh, 'h') {
+        complain(mut sh, fds, "hash: `set +h` turned this off")
+        return 1
+    }
     if g.has("r") {
-        sh.used = []
-        sh.found = Map.new()
+        forget_used(mut sh)
     }
     let names = argv[g.from..]
     if names.len() == 0 {
@@ -271,38 +319,34 @@ priv fn hash(mut sh: Shell, argv: Vec<str>, fds: Fds) -> u8 needs { World } {
     }
     let status: u8 = 0
     for name in names {
-        if g.has("d") {
-            if !was_used(sh, name) {
+        if g.has("t") {
+            if used_path(mut sh, name) is .Some(path) {
+                let _ = emit(mut sh, fds.write, if g.has("l") { "builtin hash -p ${path} ${name}\n" } else if names.len() > 1 { "${name}\t${path}\n" } else { "${path}\n" })
+            } else {
                 complain(mut sh, fds, "hash: ${name}: not found")
                 status = 1
             }
-            sh.used.retain { u => u.name != name }
-            let _ = sh.found.remove("${read_slot(sh, PATH) ?? ""}\n${name}")
+            continue
+        }
+        if name.contains("/") { continue }
+        if g.has("d") {
+            // Before anything ever stood in the table, bash finds nothing wrong with this.
+            if sh.hashed && !was_used(sh, name) {
+                complain(mut sh, fds, "hash: ${name}: not found")
+                status = 1
+            }
+            if was_used(sh, name) { drop_used(mut sh, name) }
             continue
         }
         if g.value("p") is .Some(path) {
-            sh.used.retain { u => u.name != name }
-            sh.used.push(Used { name: name.clone(), path: path.clone(), times: 0 })
-            sh.found.insert("${read_slot(sh, PATH) ?? ""}\n${name}", path)
-            sh.pinned = true
+            drop_used(mut sh, name)
+            note_used(mut sh, name, path, 0)
             continue
         }
-        if g.has("t") {
-            let path = ""
-            for u in sh.used { if u.name == name { path = u.path.clone() } }
-            if path == "" {
-                complain(mut sh, fds, "hash: ${name}: not found")
-                status = 1
-            } else { let _ = emit(mut sh, fds.write, if names.len() > 1 { "${name}\t${path}\n" } else { "${path}\n" }) }
-            continue
-        }
-        if name.contains("/") || is_builtin(name) { continue }
+        if is_builtin(name) { continue }
         // It's looked for again, whatever was known of it.
-        sh.used.retain { u => u.name != name }
-        let _ = sh.found.remove("${read_slot(sh, PATH) ?? ""}\n${name}")
-        if find_program(mut sh, name, true) is .Some(path) {
-            sh.used.push(Used { name: name.clone(), path, times: 0 })
-        } else {
+        drop_used(mut sh, name)
+        if search_program(sh, name) is .Some(path) { note_used(mut sh, name, path, 0) } else {
             complain(mut sh, fds, "hash: ${name}: not found")
             status = 1
         }
