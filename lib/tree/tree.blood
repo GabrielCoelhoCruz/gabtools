@@ -28,6 +28,8 @@ pub struct Options {
     batch: u64 = 0
     /// Say for each folder whether the system makes its files up, as in /proc. Their reads can end early.
     made_up: bool = false
+    /// Leave out folders with such names, as in `node_modules` or `.*`.
+    skip: Vec<str> = []
 }
 
 /// Something to do: a folder to read, or files of one that is too large for one worker.
@@ -410,6 +412,7 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
     for x in me.raw {
         let folder = x.folder
         let name = me.name(x.item)
+        if folder && w.options.skip.any({ g => walk.glob_at_bytes(g, name, .Sensitive) }) { continue }
         if !all {
             if folder && std.bytes.eq(name, ".git") { continue }
             let verdict: Option<bool> = if me.rules[own] is .Some(r) {
