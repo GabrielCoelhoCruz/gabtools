@@ -2,13 +2,33 @@
 /// There is no tree of the program. An expression only leaves its uses behind, and a `Shape` that says what its value is.
 namespace pylook
 
-/// What a value is: that of a use, or what comes back from calling it. `use` is -1 if that isn't known.
+/// What a value is: that of a use, or what comes back from calling it. `use` is -1 if that isn't known, and one of those
+/// below for a value that is written out. `guess`: it may also be something else, as in `a if b else c`.
 @derive(Copy)
-pub struct Shape { use: i64, called: bool }
+pub struct Shape { use: i64, called: bool, guess: bool = false }
 pub const NOTHING: Shape = Shape { use: -1, called: false }
+/// An annotation that is there but doesn't lead to one class.
+pub const UNTOLD: i64 = -3
+pub const LITERAL: i64 = -10
+pub const STR: i64 = -10
+pub const BYTES: i64 = -11
+pub const LIST: i64 = -12
+pub const DICT: i64 = -13
+pub const SET: i64 = -14
+pub const TUPLE: i64 = -15
+pub const NONE: i64 = -16
+priv fn literal(use: i64) -> Shape { Shape { use, called: false } }
+/// A value that is one of two.
+priv fn either(a: Shape, b: Shape) -> Shape {
+    if a.use == NONE || (a.use == b.use && a.called == b.called) { return b }
+    if b.use == NONE { return a }
+    let one = if a.use == NOTHING.use { b } else { a }
+    Shape { use: one.use, called: one.called, guess: true }
+}
 
 @derive(Copy, Eq)
-pub enum Access { Load, Store, Delete }
+/// `Own`: set by a method on its own `self`.
+pub enum Access { Load, Store, Own, Delete }
 
 /// A name in the text. `base`: the use before the dot, NAME if there is no dot, UNKNOWN if what stands there has no name.
 @derive(Copy)
@@ -19,8 +39,8 @@ pub const UNKNOWN: i64 = -2
 @derive(Copy, Eq)
 pub enum Sort { Import, From, Function, Class, Parameter, Value, Other }
 
-/// Something that gives a name its meaning. `value` is what it is set to, `note` its annotation. Of a function they say
-/// what it gives back: `value` is that of its first `return` with one that is known.
+/// Something that gives a name its meaning. `value` is what it is set to, `note` its annotation, or that of what a
+/// function gives back.
 pub struct Binding {
     from: u32
     to: u32
@@ -38,13 +58,19 @@ pub struct Binding {
     at: u32 = 0
     /// Where the module stands in `from module import name`.
     module_at: u32 = 0
+    /// Of a function: what each `return` and the first `yield` gives.
+    returns: Vec<Shape> = []
+    yields: Shape = NOTHING
+    makes: bool = false
+    /// Set by `with ... as`, so it is what `__enter__` gives.
+    entered: bool = false
     /// `static`, `class`, `property`, or another decorator that may change all.
     mark: Mark = .None
     /// In a `try`, where an import may fail.
     tried: bool = false
 }
 @derive(Copy, Eq)
-pub enum Mark { None, Static, Class, Property, Other }
+pub enum Mark { None, Static, Class, Property, Manager, Same, Other }
 
 @derive(Copy, Eq)
 pub enum Room { Module, Function, Class, Inside }
@@ -181,8 +207,12 @@ priv fn Parser.expr(mut p: Parser, d: [u8]) -> Shape {
         return NOTHING
     }
     if p.take("yield") {
-        if p.take("from") { return p.drop(d) }
-        if p.starts() { let _ = p.list(d) }
+        let from = p.take("from")
+        let s = if p.starts() { p.list(d) } else { NOTHING }
+        if p.maker() is .Some(f) {
+            if !p.out.bindings[f].makes && !from { p.out.bindings[f].yields = s }
+            p.out.bindings[f].makes = true
+        }
         return NOTHING
     }
     let a = p.binary(d)
@@ -190,7 +220,14 @@ priv fn Parser.expr(mut p: Parser, d: [u8]) -> Shape {
     let _ = p.binary(d)
     p.want("else")
     let b = p.expr(d)
-    if a.use < 0 { b } else { a }
+    either(a, b)
+}
+/// The function that is being read.
+priv fn Parser.maker(p: Parser) -> Option<u64> {
+    let me = p.out.scopes[p.scope.to_u64()]
+    if !(me.room is .Function) { return .None }
+    let f = me.owner.to_u64()
+    if f < p.out.bindings.len() && p.out.bindings[f].inner == p.scope { .Some(f) } else { .None }
 }
 priv fn Parser.drop(mut p: Parser, d: [u8]) -> Shape { let _ = p.expr(d); NOTHING }
 
@@ -209,6 +246,8 @@ priv fn Parser.binary(mut p: Parser, d: [u8]) -> Shape {
     let first = p.unary(d)
     while !p.bad {
         let k = p.t[p.i]
+        // Most operands end here.
+        if k.key == ',' || k.key == ')' || k.key == ':' || k.key == '=' || k.key == ']' || k.key == '}' || !(k.kind is .Op | .Name) { break }
         let union = p.is("|")
         let go = match k.kind {
             .Op => ["|", "+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=", "//", "**", "&", "^", "<<", ">>", "@"].any({ w => p.is(w) })
@@ -221,7 +260,7 @@ priv fn Parser.binary(mut p: Parser, d: [u8]) -> Shape {
         if k.key == key("is") { let _ = p.take("not") }
         let b = p.unary(d)
         // `Name | None` is that name, but `a + b` is neither.
-        first = if union && p.note { if first.use < 0 { b } else if b.use < 0 { first } else { NOTHING } } else { NOTHING }
+        first = if union && p.note { if first.use == NONE { b } else if b.use == NONE { first } else { NOTHING } } else { NOTHING }
     }
     first
 }
@@ -239,12 +278,21 @@ priv fn Parser.primary(mut p: Parser, d: [u8]) -> Shape {
     let s = NOTHING
     match p.kind() {
         .Name => {
-            if p.is("None") || p.is("True") || p.is("False") { p.next() } else if !p.named() { p.fault("a name or value is missing"); return NOTHING } else { s = Shape { use: p.use(NAME, false), called: false } }
+            if p.take("None") { s = literal(NONE) } else if p.is("True") || p.is("False") { p.next() } else if !p.named() { p.fault("a name or value is missing"); return NOTHING } else { s = Shape { use: p.use(NAME, false), called: false } }
         }
         .Number => p.next()
-        .Text => s = p.texts(d)
+        .Text => {
+            let q = d[p.t[p.i].from.to_u64()..p.t[p.i].to.to_u64()]
+            let bytes = (q.len() > 1 && (q[0] | 32) == 'b') || (q.len() > 2 && (q[1] | 32) == 'b' && q[0] != '"' && q[0] != '\'')
+            s = p.texts(d)
+            if !p.note { s = literal(if bytes { BYTES } else { STR }) }
+        }
         .Op => {
-            if p.take("...") {} else if p.is("(") || p.is("[") || p.is("{") { s = p.bracket(d) } else { p.fault("a name or value is missing"); return NOTHING }
+            if p.take("...") {} else if p.is("(") || p.is("[") || p.is("{") {
+                let list = p.is("[")
+                s = p.bracket(d)
+                if list && !p.note { s = literal(LIST) }
+            } else { p.fault("a name or value is missing"); return NOTHING }
         }
         _ => { p.fault("a name or value is missing"); return NOTHING }
     }
@@ -255,7 +303,7 @@ priv fn Parser.behind(mut p: Parser, d: [u8], move s: Shape) -> Shape {
     while !p.bad {
         if p.take(".") {
             if !(p.kind() is .Name) { p.fault("a name is missing behind the dot"); break }
-            let base = if s.use < 0 { UNKNOWN } else { s.use }
+            let base = if s.use < 0 && s.use > LITERAL { UNKNOWN } else { s.use }
             s = Shape { use: p.use(base, s.called), called: false }
         } else if p.is("(") {
             let known = s.use >= 0 && !s.called
@@ -265,7 +313,8 @@ priv fn Parser.behind(mut p: Parser, d: [u8], move s: Shape) -> Shape {
             let part = p.bracket(d)
             // `Optional["Name"]` in an annotation is that name.
             let inner = p.note && s.use >= 0 && (["Optional", "Annotated", "Final", "ClassVar"].any({ w => text_at(d, p.out.uses[s.use.to_u64()].from, p.out.uses[s.use.to_u64()].to) == w }))
-            s = if inner { part } else { NOTHING }
+            let kept = p.note && s.use >= 0 && (["list", "dict", "set", "tuple", "frozenset"].any({ w => text_at(d, p.out.uses[s.use.to_u64()].from, p.out.uses[s.use.to_u64()].to) == w }))
+            s = if inner { part } else if kept { s } else { NOTHING }
         } else { break }
     }
     s
@@ -317,7 +366,7 @@ priv fn Parser.annotation(mut p: Parser, d: [u8]) -> Shape {
     let old = std.mem.replace(mut p.note, true)
     let s = if p.take("*") { p.drop(d) } else { p.expr(d) }
     p.note = old
-    s
+    if s.use == NOTHING.use || s.guess { Shape { use: UNTOLD, called: false } } else { s }
 }
 
 /// `( ... )`, `[ ... ]` or `{ ... }`. One thing in brackets keeps its shape.
@@ -329,7 +378,9 @@ priv fn Parser.bracket(mut p: Parser, d: [u8]) -> Shape {
     if comp { let _ = p.open(.Inside, 0) }
     let s = NOTHING
     let n: u64 = 0
+    let pairs = p.is("}")
     while !p.bad && !p.is(close) {
+        if p.is("**") { pairs = true }
         if p.is(":") {} else if p.take("*") || p.take("**") { let _ = p.binary(d) } else {
             let one = p.expr(d)
             s = if n == 0 { one } else { NOTHING }
@@ -338,15 +389,17 @@ priv fn Parser.bracket(mut p: Parser, d: [u8]) -> Shape {
         // The value behind a key, or the parts of a slice.
         while p.take(":") {
             s = NOTHING
+            pairs = true
             if p.starts() { let _ = p.expr(d) }
         }
         if p.is("for") || p.is("async") { p.comprehension(d); s = NOTHING }
         if !p.take(",") { break }
-        if close == ")" { s = NOTHING; n += 1 }
+        if close == ")" { s = literal(TUPLE); n += 1 }
     }
+    if close == ")" && n == 0 { s = literal(TUPLE) }
     p.want(close)
     p.scope = old
-    if close == "}" { NOTHING } else { s }
+    if close == "}" { literal(if pairs { DICT } else { SET }) } else if comp { NOTHING } else if close == ")" && n > 1 { literal(TUPLE) } else { s }
 }
 
 priv fn Parser.comprehension(mut p: Parser, d: [u8]) {
@@ -395,10 +448,10 @@ priv fn Parser.list(mut p: Parser, d: [u8]) -> Shape {
     while !p.bad && p.starts() {
         let star = p.take("*")
         let one = p.expr(d)
-        s = if n == 0 && !star { one } else { NOTHING }
+        s = if n == 0 && !star { one } else { literal(TUPLE) }
         n += 1
         if !p.take(",") { break }
-        s = NOTHING
+        s = literal(TUPLE)
         n += 1
     }
     if n == 0 { p.fault("a value is missing") }
@@ -474,6 +527,7 @@ priv fn Parser.target(mut p: Parser, d: [u8], value: Shape, note: Shape) {
     let class = p.out.scopes[f.to_u64()].parent
     let list = p.out.scopes[f.to_u64()].parameters
     if list.is_empty() || list[0].name != text_at(d, owner.from, owner.to) { return }
+    p.out.uses[s.use.to_u64()].access = .Own
     let n = p.out.bindings.len().to_u32()
     p.out.bindings.push(Binding { from: u.from, to: u.to, scope: class, sort: .Value, value, note })
     p.out.scopes[class.to_u64()].members.push_entry(text_at(d, u.from, u.to), n)
@@ -621,7 +675,11 @@ priv fn Parser.compound(mut p: Parser, d: [u8]) -> bool {
         if wrapped { p.next() }
         while !p.bad {
             let s = p.expr(d)
-            if p.take("as") { p.target(d, s, NOTHING) }
+            if p.take("as") {
+                let first = p.out.bindings.len()
+                p.target(d, s, NOTHING)
+                for i in first..p.out.bindings.len() { p.out.bindings[i].entered = true }
+            }
             if !p.take(",") || p.is(")") { break }
         }
         if wrapped { p.want(")") }
@@ -708,8 +766,9 @@ priv fn Parser.definition(mut p: Parser, d: [u8]) {
     while !p.bad && p.take("@") {
         let s = p.expr(d)
         let name = if s.use >= 0 { text_at(d, p.out.uses[s.use.to_u64()].from, p.out.uses[s.use.to_u64()].to) } else { "" }
-        let one: Mark = if name == "staticmethod" { .Static } else if name == "classmethod" { .Class } else if name == "property" || name == "cached_property" { .Property } else { .Other }
-        mark = if mark is .None || mark is .Other { one } else { mark }
+        let one: Mark = if name == "staticmethod" { .Static } else if name == "classmethod" { .Class } else if name == "property" || name == "cached_property" { .Property } else if name == "contextmanager" { .Manager } else if ["dataclass", "total_ordering", "final", "skip", "skipIf", "skipUnless", "runtime_checkable"].any({ w => w == name }) { .Same } else { .Other }
+        // With several, one that says how it is called counts, else one that may change all.
+        mark = if mark is .None { one } else if one is .Same { mark } else if mark is .Same | .Other { one } else { mark }
         if !p.bad { if p.kind() is .Line { p.next() } else { p.fault("this doesn't belong here") } }
     }
     if p.bad { return }
@@ -791,11 +850,7 @@ priv fn Parser.simple(mut p: Parser, d: [u8]) {
     if p.take("return") {
         if !p.starts() { return }
         let s = p.list(d)
-        let me = p.out.scopes[p.scope.to_u64()]
-        if s.use >= 0 && me.room is .Function {
-            let f = me.owner.to_u64()
-            if p.out.bindings[f].sort is .Function && p.out.bindings[f].value.use < 0 { p.out.bindings[f].value = s }
-        }
+        if p.maker() is .Some(f) { p.out.bindings[f].returns.push(s) }
         return
     }
     if p.take("raise") {

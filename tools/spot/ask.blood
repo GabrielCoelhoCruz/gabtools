@@ -1,0 +1,69 @@
+/// What is asked for: names, and where to look for them.
+namespace spot
+
+/// A name to look for. `whole`: it is a name in code, so it doesn't count inside of a longer one.
+/// `common`: small letters only, so it is also a word of sentences and comments.
+pub struct Name { text: str, owner: str, whole: bool, common: bool, small: Vec<u8>, pair: regex.FastLitPair }
+
+/// Words before a name that only say what it is, as someone looks for `def main`.
+const KINDS: Vec<str> = ["def", "class", "fn", "func", "function", "struct", "enum", "interface", "trait", "protocol", "type"]
+
+pub fn Name.new(asked: str) -> Name {
+    let text = asked.replace("\\b", "").replace("\\(", "").trim().clone()
+    while text.ends_with("(") || text.ends_with(")") { text = text[0..text.len() - 1].clone() }
+    if std.bytes.find_byte_opt(text, ' ') is .Some(i) { if KINDS.any({ k => k == text[0..i] }) { text = text[i + 1..text.len()].trim().clone() } }
+    let owner = ""
+    let plain = is_name(text)
+    // `Box.wait` and `Box::wait`. A file such as `main.py` is no such name.
+    let dot = std.bytes.rfind_byte(text, '.')
+    let cut = if dot is .Some(_) { dot } else { std.bytes.rfind_byte(text, ':') }
+    if !plain { if cut is .Some(i) {
+        let before = text[0..if i > 0 && text.byte(i - 1) == ':' { i - 1 } else { i }]
+        let from = if std.bytes.rfind_byte(before, '.') is .Some(k) { k + 1 } else { 0 }
+        if is_name(before[from..before.len()]) && is_name(text[i + 1..text.len()]) {
+            owner = before[from..before.len()].clone()
+            text = text[i + 1..text.len()].clone()
+            plain = true
+        }
+    } }
+    let small = lowered(text)
+    let common = plain && (small.all { b => b >= 'a' && b <= 'z' }) && std.bytes.eq(small, text)
+    let pair = regex.fast_lit_pair_new(text)
+    Name { text, owner, whole: plain, common, small, pair }
+}
+
+priv fn is_name(s: str) -> bool {
+    let d: [u8] = s
+    for b in d { if !is_word(b) { return false } }
+    !d.is_empty()
+}
+
+/// Which files to look in: `globs` by name or by path, of which one with `!` leaves out, and `ends` such as `py`.
+pub struct Only { globs: Vec<str>, ends: Vec<str> }
+
+/// Files that hold no text, so they needn't be opened.
+const DEAD: Vec<str> = ["png", "jpg", "jpeg", "gif", "webp", "ico", "icns", "pdf", "zip", "gz", "tgz", "xz", "zst", "mp3", "mp4", "mov", "wav", "m4a", "webm", "ttf", "otf", "woff", "woff2", "o", "a", "so", "dylib", "wasm", "pyc", "class", "jar", "sqlite", "db", "bin", "exe", "dll", "psd", "avif", "heic"]
+
+pub fn ending(name: [u8]) -> [u8] from { name } { if std.bytes.rfind_byte(name, '.') is .Some(i) { name[i + 1..name.len()] } else { name[name.len()..name.len()] } }
+
+pub fn is_dead(name: [u8]) -> bool {
+    let e = ending(name)
+    e.len() > 0 && DEAD.any({ d => std.bytes.eq(d, e) })
+}
+
+pub fn Only.takes(o: Only, name: [u8], path: str) -> bool {
+    if !o.ends.is_empty() && !(o.ends.any({ e => std.bytes.eq(e, ending(name)) })) { return false }
+    let (some, fits): (bool, bool) = (false, false)
+    for g in o.globs {
+        let out = g.starts_with("!")
+        let glob = if out { g[1..g.len()].clone() } else { g.clone() }
+        // A folder means all that is in it.
+        if glob.ends_with("/") { glob.push("**") }
+        let hit = if glob.contains("/") { walk.glob_at(glob, 0, path, 0, .Sensitive) } else { walk.glob_at_bytes(glob, name, .Sensitive) }
+        if out { if hit { return false } } else {
+            some = true
+            fits = fits || hit
+        }
+    }
+    fits || !some
+}

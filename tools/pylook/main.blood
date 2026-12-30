@@ -14,10 +14,12 @@ The status of check is 1 if there is a problem."
 pub struct Args {
     @cli.Command(short: "C", help: "The folder of the project", default: ".")
     root: str,
-    @cli.Command(short: "n", help: "Lines shown (0 = all)", default: "80")
+    @cli.Command(short: "n", help: "Lines shown (0 = all)", default: "40")
     lines: u64,
     @cli.Command(short: "a", help: "Also hidden and git-ignored files")
     all: bool,
+    @cli.Command(short: "p", help: "uses: also show the places where it may be used")
+    perhaps: bool,
     @cli.Command(short: "u", help: "check: leave out unused imports")
     no_unused: bool,
     @cli.Command(positional: true, help: "def, uses or check, and what to look at")
@@ -28,7 +30,7 @@ pub struct Args {
 pub fn Project.position(p: Project, word: str) -> Option<(u32, u32)> {
     let parts = word.split(":")
     if parts.len() != 3 { return .None }
-    let path = std.path.normalize(parts[0])
+    let path = p.path_in(parts[0])
     let .Some(file) = p.by_path.get_cloned(path) else { return .None }
     let f = p.files[file.to_u64()]
     let line = std.num.parse_u64(parts[1]) ?? 0
@@ -64,12 +66,41 @@ pub fn Project.named(p: Project, word: str) -> Vec<Site> {
     out
 }
 
+const WIDTH: u64 = 120
+
+/// A line, and of a long one what stands around byte `at`.
+priv fn around(line: str, at: u64) -> str {
+    let d: [u8] = line
+    let (from, to): (u64, u64) = (0, d.len())
+    while from < to && (d[from] == ' ' || d[from] == '\t') { from += 1 }
+    if to - from <= WIDTH { return line[from..to].trim().clone() }
+    let lo = if at > from + WIDTH / 2 { std.num.min<u64>(at - WIDTH / 2, to - WIDTH) } else { from }
+    let hi = std.num.min<u64>(lo + WIDTH, to)
+    "${if lo > from { "..." } else { "" }}${std.text.from_utf8_lossy(d[lo..hi])}${if hi < to { "..." } else { "" }}"
+}
+
+/// How many places there are in each file, those with the most first.
+priv fn Project.counted(p: Project, all: Vec<(u32, u32)>) -> str {
+    let count: Map<str, u64> = Map.new()
+    for (file, _) in all { let i = count.ensure_str(p.files[file.to_u64()].path, 0); count.with_value_mut(i) { mut n => n += 1 } }
+    let list = move count.into_entries()
+    list.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    let few = std.num.min<u64>(list.len(), 6)
+    let out: Vec<str> = []
+    for (path, n) in list[0..few] { out.push("${path} ${n}") }
+    "${std.text.join(out, ", ")}${if few < list.len() { " and ${list.len() - few} more files" } else { "" }}"
+}
+
+/// A path as the project knows it. An absolute one is cut at the project's folder.
+priv fn Project.path_in(p: Project, word: str) -> str {
+    let path = std.path.normalize(word)
+    if p.full != "" && path.starts_with("${p.full}/") { path[p.full.len() + 1..path.len()].clone() } else { path }
+}
+
 priv fn Project.show(p: Project, file: u32, at: u32) -> str {
     let f = p.files[file.to_u64()]
     let (line, column) = f.place(at)
-    let text = f.line(line).trim().clone()
-    if text.len() > 160 { text = "${text[0..text.floor_char_boundary(160)]}..." }
-    "${f.path}:${line}:${column}: ${text}\n"
+    "${f.path}:${line}:${column}: ${around(f.line(line), column - 1)}\n"
 }
 priv fn Project.show_site(p: Project, s: Site) -> str { if s.binding < 0 { "${p.files[s.file.to_u64()].path}:1:1: (the module)\n" } else { p.show(s.file, p.files[s.file.to_u64()].about.bindings[s.binding.to_u64()].from) } }
 
@@ -82,7 +113,7 @@ priv fn some(all: Vec<(u32, u32)>, p: Project, lines: u64) -> str {
 }
 
 /// The answer to `def` and `uses`, and whether there is one.
-pub fn Project.answer(p: Project, verb: str, word: str, lines: u64) -> (str, bool) {
+pub fn Project.answer(p: Project, verb: str, word: str, lines: u64, perhaps: bool) -> (str, bool) {
     let sites: Vec<Site> = []
     if word.contains(":") {
         let .Some((file, at)) = p.position(word) else { return ("${word}: there is no such place\n", false) }
@@ -102,13 +133,17 @@ pub fn Project.answer(p: Project, verb: str, word: str, lines: u64) -> (str, boo
     if verb == "def" { return (out, true) }
     let found = p.uses(sites)
     out.push("used: ${found.sure.len()}\n${some(found.sure, p, lines)}")
-    if !found.perhaps.is_empty() { out.push("perhaps: ${found.perhaps.len()} with this name, of something unknown\n${some(found.perhaps, p, lines)}") }
+    if !found.perhaps.is_empty() {
+        out.push("perhaps: ${found.perhaps.len()} more with this name, of something unknown")
+        // Three are shorter than their count.
+        if perhaps || found.perhaps.len() <= 3 { out.push("\n${some(found.perhaps, p, lines)}") } else { out.push(" (-p shows them): ${p.counted(found.perhaps)}\n") }
+    }
     (out, true)
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("pylook"), "pylook 0.1.0"), WORDS)
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("pylook"), "pylook 0.2.0"), WORDS)
         let args = cli.Command.decode<Args>(cli.matches(move spec, std.os.args())?, cli.ROOT_CMD)?
         let verb: str = if args.words.is_empty() { "" } else { args.words[0].clone() }
         if !(["def", "uses", "check"].any({ w => w == verb })) || (verb != "check" && args.words.len() < 2) {
@@ -118,16 +153,22 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let _ = std.sys.Fs.stat(args.root)?
         provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
             let p = load(args.root, args.all)
+            p.full = std.path.resolve(args.root) ?? ""
             let out = ""
             let good = true
             if verb == "check" {
                 let numbers: Vec<u32> = []
+                let wanted: Vec<str> = [p.path_in(w) for w in args.words[1..]]
+                for w in wanted { if w != "." && !p.by_path.contains(w) && !p.folders.contains(w) {
+                    std.sys.Stdio.eprintln("pylook: ${w} is no Python file or folder with some, below ${args.root}")
+                    return 2
+                } }
                 for i in 0..p.files.len() {
                     let path = p.files[i].path
-                    if args.words.len() == 1 || (args.words[1..].to_vec().any { w => path == std.path.normalize(w) || path.starts_with("${std.path.normalize(w)}/") }) { numbers.push(i.to_u32()) }
+                    if wanted.is_empty() || wanted.any({ w => w == "." || path == w || path.starts_with("${w}/") }) { numbers.push(i.to_u32()) }
                 }
-                let facts = p.facts()
-                let found = std.tasks.par_map_dynamic(numbers, 1) { i => p.check(i, facts) }
+                p.prepare()
+                let found = std.tasks.par_map_dynamic(numbers, 1) { i => p.check(i) }
                 let (count, shown): (u64, u64) = (0, 0)
                 for list in found { for x in list {
                     if args.no_unused && x.rule == "unused-import" { continue }
@@ -140,7 +181,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 good = count == 0
             } else {
                 for w in args.words[1..] {
-                    let (text, found) = p.answer(verb, w, args.lines)
+                    let (text, found) = p.answer(verb, w, args.lines, args.perhaps)
                     if args.words.len() > 2 { out.push("== ${w}\n") }
                     out.push(text)
                     good = good && found

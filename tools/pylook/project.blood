@@ -5,6 +5,8 @@ pub struct File { path: str, text: std.bytes.Bytes, about: Parsed, lines: Vec<u3
 
 pub struct Project {
     root: str
+    /// The whole path of the root, or nothing.
+    full: str
     files: Vec<File>
     /// By the path below the root.
     by_path: Map<str, u32>
@@ -14,15 +16,29 @@ pub struct Project {
     by_stem: Map<str, Vec<u32>>
     /// Packages in a virtual environment.
     installed: Map<str, bool>
+    library: Library
+    /// Only say what a value is if it can't be anything else. A check needs that, a search is glad about a guess.
+    strict: bool
+    facts: Facts
+    builtins: Set<str>
+    /// Where the module of each import is, by file and binding. Empty until `prepare`.
+    places: Vec<Vec<Place>>
 }
+
+/// What the whole project says about members. `set`: names that are set from outside, as in `window.root = ...`. `parents`:
+/// classes that others build on, whose `self` may have more than they say, and whether all that such a one has is known.
+/// `members`: in how many classes a name stands.
+pub struct Facts { set: Map<str, bool>, parents: Map<(u32, u32), bool>, members: Map<str, u64> }
 
 /// A binding of a file. `binding` is -1 for the file itself.
 @derive(Copy, Eq)
 pub struct Site { file: u32, binding: i64 }
 
 /// What a value is. `Outside`: something this project doesn't define. `Unknown`: it can't be told from here.
-@derive(Copy)
-pub enum Thing { Unknown, Outside, Module(u32), Folder(u32), Class(u32, u32), Instance(u32, u32), Function(u32, u32) }
+/// `Kit...` are those of Python itself, by the number of their line in the library. `Managed`: what a function with
+/// `@contextmanager` gives, before `with` enters it.
+@derive(Copy, Eq)
+pub enum Thing { Unknown, None, Outside, Module(u32), Folder(u32), Class(u32, u32), Instance(u32, u32), Function(u32, u32), Managed(u32, u32), KitModule(u32), KitClass(u32), KitInstance(u32), KitMaker(u32) }
 
 /// Where a module is.
 @derive(Copy)
@@ -75,7 +91,7 @@ pub fn File.new(move path: str, move text: std.bytes.Bytes) -> File {
 
 pub fn Project.new(root: str, move files: Vec<File>, move installed: Map<str, bool>) -> Project {
     files.sort_by { a, b => a.path.cmp(b.path) }
-    let p = Project { root: root.clone(), files, by_path: Map.new(), folders: Map.new(), by_stem: Map.new(), installed }
+    let p = Project { root: root.clone(), full: "", files, by_path: Map.new(), folders: Map.new(), by_stem: Map.new(), installed, library: Library.read(LIBRARY_TYPES), strict: false, builtins: words(BUILTIN), places: [], facts: Facts { set: Map.new(), parents: Map.new(), members: Map.new() } }
     for i in 0..p.files.len() {
         let path = p.files[i].path.clone()
         p.by_path.insert(path.clone(), i.to_u32())
@@ -125,7 +141,14 @@ pub fn Project.module(p: Project, file: u32, name: str, level: u64) -> Place {
         return p.at(dir, inner)
     }
     let folder: Place = .Missing
+    // In a package a module doesn't hide one of Python's own, as it would beside a script.
+    let own = LIBRARY.contains(" ${name.split(".")[0]} ")
     loop {
+        if own && !(p.at(dir, "") is .Missing | .Folder(_)) {
+            let .Some(up) = above(dir) else { break }
+            dir = move up
+            continue
+        }
         for d in [dir.clone(), if dir == "" { "src" } else { "${dir}/src" }] {
             let found = p.at(d, inner)
             if found is .File(_) { return found }
@@ -140,6 +163,20 @@ pub fn Project.module(p: Project, file: u32, name: str, level: u64) -> Place {
     // Scripts add folders to `sys.path`. One file with this name is it.
     if p.by_stem.get_view_str(name) is .Some(all) { if all.len() == 1 { return .File(all[0]) } }
     .Missing
+}
+
+/// The module of an import, which `prepare` may have looked up before.
+priv fn Project.place_of(p: Project, s: Site, whole: str, level: u64) -> Place {
+    if p.places.is_empty() { p.module(s.file, whole, level) } else { p.places[s.file.to_u64()][s.binding.to_u64()] }
+}
+
+/// The part of an import that is looked for: `import a.b` gives the name `a`.
+pub fn Binding.whole(b: Binding) -> str { if b.sort is .Import && b.member != "as" { b.module.split(".")[0].clone() } else { b.module.clone() } }
+
+priv fn words(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for w in text.split(" ") { if w != "" { let _ = out.insert(w.clone()) } }
+    out
 }
 
 /// The bindings of a name in one scope of a file, also those that `import *` brings.
@@ -171,10 +208,10 @@ pub fn Project.follow(p: Project, s: Site, deep: u64) -> Vec<Site> {
     let b = p.files[s.file.to_u64()].about.bindings[s.binding.to_u64()]
     if b.sort is .Import {
         let whole = if b.member == "as" { b.module.clone() } else { b.module.split(".")[0].clone() }
-        return match p.module(s.file, whole, 0) { .File(f) => [Site { file: f, binding: -1 }], _ => [s] }
+        return match p.place_of(s, whole, 0) { .File(f) => [Site { file: f, binding: -1 }], _ => [s] }
     }
     if b.sort is .From {
-        match p.module(s.file, b.module, b.level) {
+        match p.place_of(s, b.module, b.level) {
             .File(f) => {
                 let out: Vec<Site> = []
                 for t in p.of_module(f, b.member, deep + 1) { if t != s { out.append_move(p.follow(t, deep + 1)) } }
@@ -211,7 +248,7 @@ pub fn Project.member(p: Project, file: u32, class: u32, name: str, deep: u64) -
     if s.names.get_view_str(name) is .Some(all) { for b in all { out.push(Site { file, binding: b.to_i64() }) } }
     if s.members.get_view_str(name) is .Some(all) { for b in all { out.push(Site { file, binding: b.to_i64() }) } }
     if !out.is_empty() { return (out, true) }
-    let known = !s.odd
+    let known = !s.odd && !(p.files[file.to_u64()].about.bindings[s.owner.to_u64()].mark is .Other)
     for b in s.bases {
         match p.value(file, b, deep + 1) {
             .Class(f, c) => {
@@ -219,12 +256,16 @@ pub fn Project.member(p: Project, file: u32, class: u32, name: str, deep: u64) -
                 if !found.is_empty() { return (found, true) }
                 known = known && all
             }
-            _ => {
-                let base = "${p.files[file.to_u64()].used(b.use.to_u64())}: "
-                known = known && CLASSES.any({ c => c.starts_with(base) && !c.contains(" ${name} ") })
-            }
+            // The library leaves out names that start with a line.
+            .KitClass(k) => if name.starts_with("_") || p.library.has(k, name) || p.library.has(k, "*") { known = false }
+            _ => known = false
         }
     }
+    // `run = Other.run` makes a method of another class one of this, and that one's `self` too.
+    if known && p.strict { for all in s.names.values_view() { for b in all {
+        let x = p.files[file.to_u64()].about.bindings[b.to_u64()]
+        if x.sort is .Value && x.value.use >= 0 && !x.value.called && p.value(file, x.value, deep + 1) is .Function(_, _) { known = false }
+    } } }
     ([], known)
 }
 
@@ -236,52 +277,168 @@ pub fn Project.meant(p: Project, file: u32, use: u64, deep: u64) -> Option<Vec<S
     if u.base == UNKNOWN { return .None }
     let name = f.used(use)
     if u.base == NAME { return .Some(p.lookup(file, u.scope, name)) }
-    match p.value(file, Shape { use: u.base, called: u.called }, deep + 1) {
+    let base = p.value(file, Shape { use: u.base, called: u.called }, deep + 1)
+    match base {
         .Module(m) => .Some(p.of_module(m, name, deep + 1))
         .Folder(k) => .Some(match p.at(p.folders.keys_view()[k.to_u64()], name) { .File(m) => [Site { file: m, binding: -1 }], _ => [] })
         .Class(m, c) | .Instance(m, c) => {
             let (found, known) = p.member(m, c, name, deep + 1)
             if found.is_empty() && !known { .None } else { .Some(found) }
         }
-        .Outside => .Some([])
+        .Outside | .KitModule(_) | .KitClass(_) | .KitInstance(_) | .KitMaker(_) => .Some([])
         _ => .None
     }
 }
 
 /// What a value is.
 pub fn Project.value(p: Project, file: u32, s: Shape, deep: u64) -> Thing {
-    if s.use < 0 || deep > DEEP { return .Unknown }
+    if deep > DEEP || (s.guess && p.strict) { return .Unknown }
+    if s.use <= LITERAL {
+        return match s.use {
+            STR => p.library.instance("str"), BYTES => p.library.instance("bytes"), LIST => p.library.instance("list")
+            DICT => p.library.instance("dict"), SET => p.library.instance("set"), TUPLE => p.library.instance("tuple")
+            _ => .None
+        }
+    }
+    if s.use < 0 { return .Unknown }
     let f = p.files[file.to_u64()]
     let u = f.about.uses[s.use.to_u64()]
+    let name = f.used(s.use.to_u64())
     let out: Thing = .Unknown
-    // A folder isn't a site, so it is asked for by itself.
-    if u.base >= 0 { if p.value(file, Shape { use: u.base, called: u.called }, deep + 1) is .Folder(k) {
-        match p.at(p.folders.keys_view()[k.to_u64()], f.used(s.use.to_u64())) { .Folder(j) => return .Folder(j), .File(m) => return .Module(m), _ => {} }
-    } }
-    let .Some(sites) = p.meant(file, s.use.to_u64(), deep + 1) else { return .Unknown }
-    if sites.is_empty() { return if u.base == NAME && !BUILTIN.contains(" ${f.used(s.use.to_u64())} ") { .Unknown } else { .Outside } }
-    // Set in several places: the first that is known, as in `self.x = None` and later `self.x = Name()`.
-    for t in sites {
-        let one = p.thing(t, deep + 1)
-        if one is .Unknown { continue }
-        out = one
-        if !(one is .Outside) { break }
+    if u.base != NAME {
+        if u.base == UNKNOWN { return .Unknown }
+        let base = p.value(file, Shape { use: u.base, called: u.called }, deep + 1)
+        match base {
+            // A folder isn't a site, so it is asked for by itself.
+            .Folder(k) => match p.at(p.folders.keys_view()[k.to_u64()], name) { .Folder(j) => return .Folder(j), .File(m) => return .Module(m), _ => {} }
+            .KitModule(k) | .KitClass(k) | .KitInstance(k) => return p.given(p.library.member(k, name), s.called)
+            _ => {}
+        }
+        // Another class may set the same name to something else, and so may who has an instance.
+        if p.strict {
+            if p.facts.set.contains(name) { return .Unknown }
+            match base {
+                .Class(a, b) | .Instance(a, b) => if p.facts.parents.contains((a, b)) && (p.facts.members.get_cloned(name) ?? 0) > 1 { return .Unknown }
+                _ => {}
+            }
+        }
     }
+    let .Some(sites) = p.meant(file, s.use.to_u64(), deep + 1) else { return .Unknown }
+    if sites.is_empty() {
+        if u.base != NAME { return .Outside }
+        if name == "super" && s.called { return p.above_of(file, u.scope, deep) }
+        // `x = property(...)` isn't one when it is read.
+        if name == "property" { return .Unknown }
+        return if p.builtins.contains_str(name) { p.given(p.library.member(p.library.builtins, name), s.called) } else { .Unknown }
+    }
+    out = p.agreed(sites, deep)
     if !s.called { return out }
     match out {
         .Class(a, b) => .Instance(a, b)
         .Function(a, b) => {
             let f = p.files[a.to_u64()].about.bindings[b.to_u64()]
-            if f.note.use >= 0 { p.noted(a, f.note, deep + 1) } else { p.value(a, f.value, deep + 1) }
+            if f.mark is .Manager { return .Managed(a, b) }
+            if f.note.use != NOTHING.use { p.noted(a, f.note, deep + 1) } else if f.makes { .Unknown } else { p.one_of(a, f.returns, deep) }
         }
+        .KitClass(k) => .KitInstance(k)
+        .KitMaker(k) => .KitInstance(k)
         .Outside => .Outside
         _ => .Unknown
     }
 }
 
+/// What `super()` gives in a method: the class that its own is built on. With several it depends on the instance.
+priv fn Project.above_of(p: Project, file: u32, scope: u32, deep: u64) -> Thing {
+    let a = p.files[file.to_u64()].about
+    let s = scope
+    while s != 0 && !(a.scopes[s.to_u64()].room is .Class) { s = a.scopes[s.to_u64()].parent }
+    let bases = a.scopes[s.to_u64()].bases
+    if bases.is_empty() || (p.strict && bases.len() > 1) { return .Unknown }
+    match p.value(file, bases[0], deep + 1) { .Class(f, c) => .Instance(f, c), .KitClass(k) => .KitInstance(k), .Outside => .Outside, _ => .Unknown }
+}
+
+/// What is set in several places: the first that is known, as in `self.x = None` and later `self.x = Name()`. A strict
+/// project wants all of them to be the same.
+priv fn Project.agreed(p: Project, sites: Vec<Site>, deep: u64) -> Thing {
+    let out: Thing = .Unknown
+    for t in sites {
+        let one = p.thing(t, deep + 1)
+        if one is .None { continue }
+        if p.strict {
+            if one is .Unknown || (!(out is .Unknown) && one != out) { return .Unknown }
+            out = one
+            continue
+        }
+        if one is .Unknown { continue }
+        out = one
+        if !(one is .Outside) { break }
+    }
+    out
+}
+
+/// The same for what the `return`s of a function give.
+priv fn Project.one_of(p: Project, file: u32, all: Vec<Shape>, deep: u64) -> Thing {
+    let out: Thing = .Unknown
+    for s in all {
+        let one = p.value(file, s, deep + 1)
+        if one is .None { continue }
+        if p.strict {
+            if one is .Unknown || (!(out is .Unknown) && one != out) { return .Unknown }
+            out = one
+            continue
+        }
+        if one is .Unknown { continue }
+        out = one
+        if !(one is .Outside) { break }
+    }
+    out
+}
+
+/// What a member of Python's own is, from what the library says about it, and after a call.
+priv fn Project.given(p: Project, about: str, called: bool) -> Thing {
+    if about.len() < 2 { return .Outside }
+    let of = p.library.find(about[if about.byte(0) == '(' { 2 } else { 1 }..about.len()])
+    let .Some(k) = of else { return .Outside }
+    match about.byte(0) {
+        '~' => .KitModule(k)
+        '^' => if called { .KitInstance(k) } else { .KitClass(k) }
+        '=' => if called { .Unknown } else { .KitInstance(k) }
+        _ => if called { .KitInstance(k) } else { .KitMaker(k) }
+    }
+}
+
 /// What has an annotation is an instance of the class it names.
 priv fn Project.noted(p: Project, file: u32, note: Shape, deep: u64) -> Thing {
-    match p.value(file, note, deep) { .Class(a, b) => .Instance(a, b), .Outside => .Outside, _ => .Unknown }
+    match p.value(file, note, deep) { .Class(a, b) => .Instance(a, b), .KitClass(k) => .KitInstance(k), .Outside => .Outside, _ => .Unknown }
+}
+
+/// What `with` gives for something.
+priv fn Project.entered(p: Project, t: Thing, deep: u64) -> Thing {
+    match t {
+        .Managed(a, b) => p.value(a, p.files[a.to_u64()].about.bindings[b.to_u64()].yields, deep + 1)
+        .KitInstance(k) => p.given(p.library.member(k, "__enter__"), true)
+        .Instance(a, b) => {
+            let (found, _) = p.member(a, b, "__enter__", deep + 1)
+            if found.len() != 1 || found[0].binding < 0 { return .Unknown }
+            let e = p.files[found[0].file.to_u64()].about.bindings[found[0].binding.to_u64()]
+            let out = if e.note.use != NOTHING.use { p.noted(found[0].file, e.note, deep + 1) } else { p.one_of(found[0].file, e.returns, deep) }
+            // `return self` in a base gives the class that was made.
+            if out is .Instance(_, _) && e.returns.len() == 1 && e.returns[0].use >= 0 && p.files[found[0].file.to_u64()].used(e.returns[0].use.to_u64()) == "self" { t } else { out }
+        }
+        _ => .Unknown
+    }
+}
+
+/// Whether a class makes something else of what is set in it, as an enumeration does.
+priv fn Project.changes(p: Project, file: u32, class: u32, deep: u64) -> bool {
+    let s = p.files[file.to_u64()].about.scopes[class.to_u64()]
+    if s.odd { return true }
+    for b in s.bases { match p.value(file, b, deep + 1) {
+        .Class(f, c) => if deep > DEEP || p.changes(f, c, deep + 2) { return true }
+        .KitClass(k) => if p.library.name(k).starts_with("enum.") { return true }
+        _ => return true
+    } }
+    false
 }
 
 /// What the name of a binding stands for.
@@ -293,26 +450,39 @@ priv fn Project.thing(p: Project, s: Site, deep: u64) -> Thing {
     match b.sort {
         .Import | .From => {
             let to = p.follow(s, deep + 1)
-            if to[0] != s { return p.thing(to[0], deep + 1) }
+            if to[0] != s { return p.agreed(to, deep + 1) }
             let whole = if b.sort is .Import && b.member != "as" { b.module.split(".")[0].clone() } else { b.module.clone() }
-            match p.module(s.file, whole, b.level) {
+            match p.place_of(s, whole, b.level) {
                 .Folder(k) => if b.sort is .Import { .Folder(k) } else { match p.at(p.folders.keys_view()[k.to_u64()], b.member) { .Folder(j) => .Folder(j), _ => .Unknown } }
                 .File(_) => .Unknown
+                .Outside => {
+                    let .Some(k) = p.library.find_module(whole) else { return .Outside }
+                    if b.sort is .Import { return .KitModule(k) }
+                    let about = p.library.member(k, b.member)
+                    let inner = p.library.find_module("${whole}.${b.member}")
+                    if about.len() < 2 && inner is .Some(m) { .KitModule(m) } else { p.given(about, false) }
+                }
                 _ => .Outside
             }
         }
         .Class => .Class(s.file, b.inner)
-        .Function => if b.mark is .Property { p.noted(s.file, b.note, deep + 1) } else if b.mark is .Other { .Unknown } else { .Function(s.file, s.binding.to_u32()) }
+        .Function => if b.mark is .Property { if b.note.use != NOTHING.use { p.noted(s.file, b.note, deep + 1) } else { p.one_of(s.file, b.returns, deep) } } else if b.mark is .Other { .Unknown } else { .Function(s.file, s.binding.to_u32()) }
         .Parameter => {
             let f = a.scopes[b.scope.to_u64()]
-            if b.note.use >= 0 { return p.noted(s.file, b.note, deep + 1) }
-            if a.scopes[f.parent.to_u64()].room is .Class && !f.parameters.is_empty() && f.parameters[0].name == p.files[s.file.to_u64()].name_of(s.binding.to_u64()) {
+            if b.note.use != NOTHING.use { return p.noted(s.file, b.note, deep + 1) }
+            let method = f.owner.to_u64() < a.bindings.len() && a.bindings[f.owner.to_u64()].inner == b.scope
+            if method && a.scopes[f.parent.to_u64()].room is .Class && !f.parameters.is_empty() && f.parameters[0].name == p.files[s.file.to_u64()].name_of(s.binding.to_u64()) {
                 let mark = a.bindings[f.owner.to_u64()].mark
                 return if mark is .Static { .Unknown } else if mark is .Class { .Class(s.file, f.parent) } else { .Instance(s.file, f.parent) }
             }
             .Unknown
         }
-        .Value => if b.note.use >= 0 { p.noted(s.file, b.note, deep + 1) } else { p.value(s.file, b.value, deep + 1) }
+        .Value => {
+            if b.note.use != NOTHING.use { return p.noted(s.file, b.note, deep + 1) }
+            if p.strict && a.scopes[b.scope.to_u64()].room is .Class && p.changes(s.file, b.scope, deep + 1) { return .Unknown }
+            let v = p.value(s.file, b.value, deep + 1)
+            if b.entered { p.entered(v, deep + 1) } else if v is .Managed(_, _) { .Unknown } else { v }
+        }
         .Other => .Unknown
     }
 }
@@ -360,20 +530,6 @@ priv fn Project.parameter(p: Project, of: Vec<Site>, name: str) -> Option<Site> 
     let a = p.files[s.file.to_u64()].about.scopes[b.inner.to_u64()]
     if a.names.get_view_str(name) is .Some(all) { if a.parameters.any({ x => x.name == name }) { return .Some(Site { file: s.file, binding: all[0].to_i64() }) } }
     .None
-}
-
-/// Whether a value is this class wherever the name before the dot is set. A name that holds one thing and later another
-/// can't be judged.
-pub fn Project.certain(p: Project, file: u32, use: u64) -> bool {
-    let f = p.files[file.to_u64()]
-    let .Some(sites) = p.meant(file, use, 0) else { return false }
-    let first: Option<(u32, u32)> = .None
-    for s in sites {
-        let here: (u32, u32) = match p.thing(s, 0) { .Class(a, b) | .Instance(a, b) | .Function(a, b) => (a, b), .Module(a) => (a, 0), _ => return false }
-        if first is .Some(x) { if x != here { return false } }
-        first = .Some(here)
-    }
-    f.about.uses[use].base < 0 || !sites.is_empty()
 }
 
 pub struct Uses { sure: Vec<(u32, u32)>, perhaps: Vec<(u32, u32)> }

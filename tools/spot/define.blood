@@ -8,7 +8,7 @@ const HOLDERS: Vec<str> = ["const", "let", "var", "val", "static", "lateinit"]
 /// What can't stand before `name(...) {` if that is to define a method.
 const BUSY: Vec<str> = ["return", "if", "while", "for", "switch", "await", "new", "else", "throw", "case", "yield", "do", "in", "of", "not", "and", "or"]
 
-/// 0: no. 1: a value or a method by its looks. 2: by a word such as `def`.
+/// 0: no. 1: a field, or a name that only a function knows. 2: a value or a method by its looks. 3: by a word such as `def`.
 ///
 /// `lo` and `hi` are where the name is in the line.
 pub fn defines(line: [u8], lo: u64, hi: u64) -> u64 {
@@ -28,23 +28,81 @@ pub fn defines(line: [u8], lo: u64, hi: u64) -> u64 {
     if next == '.' { return 0 }
     for d in DEFINERS { if std.bytes.eq(word, d) {
         // `type` and `object` are also plain words: `the type name`, `import type Name`.
-        return if space > 0 && std.bytes.starts_with(before, "import") { 0 } else { 2 }
+        return if space > 0 && std.bytes.starts_with(before, "import") { 0 } else { 3 }
     } }
     // Go: `func (r *Reader) Name(`.
-    if std.bytes.starts_with(before, "func (") && std.bytes.ends_with(before, ")") { return 2 }
-    if to < lo { return 0 }
-    for h in HOLDERS { if std.bytes.eq(word, h) { return if start == 0 { 2 } else { 0 } } }
+    if std.bytes.starts_with(before, "func (") && std.bytes.ends_with(before, ")") { return 3 }
+    if to < lo {
+        // `self.name = value` in a method.
+        let set = hi + 2 < line.len() && std.bytes.starts_with(std.bytes.trim_ascii_start(line[hi..line.len()]), "=") && !std.bytes.starts_with(std.bytes.trim_ascii_start(line[hi..line.len()]), "==")
+        return if to == start && set && (std.bytes.eq(line[to..lo], "self.") || std.bytes.eq(line[to..lo], "this.")) { 1 } else { 0 }
+    }
+    for h in HOLDERS { if std.bytes.eq(word, h) { return if start == 0 { 3 } else { 1 } } }
     let rest = std.bytes.trim_ascii_start(line[hi..line.len()])
     if start == 0 && before.is_empty() {
-        if rest.len() > 1 && rest[0] == '=' && rest[1] != '=' { return 1 }
+        if rest.len() > 1 && rest[0] == '=' && rest[1] != '=' { return 2 }
         // Shell: `name() {`.
-        if std.bytes.starts_with(rest, "()") { return 2 }
+        if std.bytes.starts_with(rest, "()") { return 3 }
     }
     // JavaScript and the like: `  async name(args) {`.
     if start > 0 && next == '(' && std.bytes.ends_with(std.bytes.trim_ascii_end(line), "{") {
         for b in before { if !is_word(b) && b != ' ' { return 0 } }
         for b in BUSY { if std.bytes.eq(word, b) || std.bytes.eq(line[lo..hi], b) { return 0 } }
+        return 2
+    }
+    // `  pub name: Type`, `  name = value` and `self.name = value`. What ends in a comma is given to a call more often.
+    if start > 0 && !rest.is_empty() && (rest[0] == ':' || (rest[0] == '=' && rest.len() > 1 && rest[1] != '=')) && line[line.len() - 1] != ',' {
+        for b in before { if !is_word(b) && b != ' ' { return 0 } }
+        for b in BUSY { if std.bytes.eq(word, b) { return 0 } }
         return 1
     }
     0
+}
+
+priv fn indent(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && (text[at] == ' ' || text[at] == '\t') { at += 1 }
+    at - from
+}
+
+/// Where the body ends of what is defined in the line from `start` to `end`: all that is set in deeper, and what closes it.
+pub fn body_end(text: [u8], start: u64, end: u64) -> u64 {
+    let deep = indent(text, start)
+    let to = end
+    let at = end + 1
+    while at < text.len() {
+        let stop = std.bytes.find_byte(text, at, text.len(), '\n')
+        let first = at + indent(text, at)
+        if first < stop {
+            if first - at < deep { break }
+            if first - at == deep {
+                let b = text[first]
+                if b == '}' || std.bytes.eq(text[first..stop], "end") { return stop }
+                // A list of parameters over several lines closes where it began.
+                if b != ')' && b != ']' && b != '{' { break }
+            }
+            to = stop
+        }
+        at = stop + 1
+    }
+    to
+}
+
+/// Whether what a line defines belongs to `owner`: that stands before its name, or in the line that this one is set in under.
+pub fn belongs(text: [u8], start: u64, lo: u64, owner: str) -> bool {
+    if lo > owner.len() + start && std.bytes.eq(text[lo - owner.len() - 1..lo - 1], owner) && (text[lo - 1] == '.' || text[lo - 1] == ':') { return true }
+    let deep = indent(text, start)
+    let at = start
+    while deep > 0 && at > 0 {
+        let from = if std.bytes.rfind_byte(text[0..at - 1], '\n') is .Some(i) { i + 1 } else { 0 }
+        let here = indent(text, from)
+        if from + here < at - 1 && here < deep {
+            deep = here
+            let line = text[from..at - 1]
+            let i = std.bytes.find(line, 0, line.len(), owner)
+            if i < line.len() && (i == 0 || !is_word(line[i - 1])) && (i + owner.len() == line.len() || !is_word(line[i + owner.len()])) { return true }
+        }
+        at = from
+    }
+    false
 }
