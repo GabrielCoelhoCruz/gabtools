@@ -37,6 +37,7 @@ priv const PIECE: u64 = 1_048_576
 
 /// What comes out of all files. `parted` says that lines with others around them were printed, so that a `--` has to come
 /// before the next.
+@derive(Copy)
 struct Tally { found: bool, failed: bool, closed: bool, parted: bool }
 
 priv fn print(d: [u8], mut t: Tally) needs { std.sys.Stdio } fails { std.sys.IoError } { if !d.is_empty() && !t.closed { t.closed = !std.sys.Stdio.write_out_or_broken_pipe(d)? } }
@@ -218,6 +219,14 @@ priv fn search_all(a: Ask, h: Hunt) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
             if name == "-" {
                 let fd = std.os.from_raw(0)
                 defer { let _ = std.os.into_raw(move fd) }
+                // A large file is read by all processors, unless what comes behind the last line may matter to somebody.
+                let about = std.sys.Fs.stat_fd(fd)?
+                if about.kind is .File && about.len >= lines.LARGE && a.most is .None && a.report != .Nothing {
+                    let text = lines.input()?
+                    defer lines.close(move text)
+                    search_text(text.view_of(), h, a, "(standard input)", titled, mut t)?
+                    continue
+                }
                 search_stream(fd, h, a, "(standard input)", titled, mut t)?
                 continue
             }

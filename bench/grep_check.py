@@ -45,6 +45,7 @@ def call():
     if env is C and any(b in p for p in pats for b in ('\\<', '\\>', '\\b')): env = U
     if 'v' in ''.join(o) and '' in pats: return call()
     if MAC and 'w' in ''.join(o): env = C
+    if MAC and '-I' in a and 'c' in ''.join(o): return call()  # GNU's names a left out file with a 0, macOS's doesn't
     if last and last[0].startswith('-'): last = ['-e', last[0]]
     data = b''; where = r.random()
     if where < .3: data = text().encode(); files = pick([], [], ['-'], ['f1', '-'])
@@ -57,7 +58,7 @@ def go(p, a, data, env): return subprocess.run([p, *a], input=data, capture_outp
 def plain(a, o):
     # GNU's says it on standard error, in other words.
     if not MAC: o = re.sub(rb'(?m)^Binary file .* matches\n', b'', o)
-    if '-r' in a: o = b'\n'.join(sorted(o.replace(b'--\n', b'').split(b'\n')))
+    if '-r' in a: o = b'\n'.join(sorted(re.sub(rb'(?m)^--\n', b'', o).split(b'\n')))
     return o
 def job(j):
     a, data, env = j

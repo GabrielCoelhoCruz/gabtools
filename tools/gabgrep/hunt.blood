@@ -134,6 +134,7 @@ priv fn Hunt.next(h: Hunt, d: [u8], at: u64, mut w: posix.Work) -> Option<(u64, 
 }
 
 /// Goes through the lines that are asked for: those that fit, or with `-v` the others.
+@derive(Copy)
 priv struct Picker { at: u64, hit: Option<(u64, u64)>, asked: bool }
 
 /// The next one, or with `runs` as many as lie side by side.
@@ -180,9 +181,10 @@ priv fn put_front(mut out: std.bytes.Bytes, name: str, line: Option<u64>, mark: 
 /// Searches whole lines. `above` is how many lines came before them, `up_to` how many may still be found.
 pub fn hunt(d: [u8], h: Hunt, a: Ask, name: str, above: u64, up_to: u64, mut w: posix.Work) -> Yield {
     let most = up_to
-    let y = Yield { count: 0, out: std.bytes.Bytes.new() }
-    let p = Picker { at: 0, hit: .None, asked: false }
     let shown = a.report == .Lines || a.report == .Parts
+    // With `-v`, most of a text is printed as a rule, and room for it at once is cheaper than room bit by bit.
+    let y = Yield { count: 0, out: if a.invert && shown { std.bytes.Bytes.with_capacity(d.len() + 1) } else { std.bytes.Bytes.new() } }
+    let p = Picker { at: 0, hit: .None, asked: false }
     let near = a.report == .Lines && (a.before > 0 || a.after > 0)
     let runs = most == std.u64.MAX && !near && (!shown || (name == "" && !a.numbers && a.report == .Lines))
     if !shown && a.report != .Count { most = std.num.min<u64>(most, 1) }

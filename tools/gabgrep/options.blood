@@ -1,6 +1,7 @@
 /// The command line of `gabgrep`.
 namespace gabgrep
 
+@derive(Copy)
 pub enum Names { Auto, Always, Never }
 
 /// What is printed of a file.

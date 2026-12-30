@@ -27,7 +27,7 @@ This builds the tools and links them into `~/.local/bin`, so keep the folder. On
 
 | For | Tools |
 |---|---|
-| Finding text and files | `look` `files` `pick` `loc` `weigh` |
+| Finding text and files | `look` `gabgrep` `files` `pick` `loc` `weigh` |
 | Git and pull requests | `gitlook` `ghlook` `dif` `gabpatch` |
 | Programs and waiting | `procs` `waitfor` `race` `onbox` |
 | JSON, CSV, TOML and SQLite | `jslook` `gabjq` `gabcsv` `gabtoml` `gabsql` |
