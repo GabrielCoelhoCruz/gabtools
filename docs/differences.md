@@ -104,7 +104,7 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 - `$LINENO` behind a `$( )` of several lines.
 - `=~` uses the C library's patterns, and those of `gabsed` for what C libraries see differently, such as `\b`, `\1` and `{,2}`. What POSIX leaves open, such as `\d` or `[[=ab=]]`, can be an error or not.
 - And what no script should depend on, one by one: a `$( )` in the `[ ]` of a part of a sum that is passed over, as in `$((0 && a[$(cmd)]))`, which doesn't run, `cat &` in a `{ }` with its own input, numbers beyond 32 bits, `break` out of a `$( )`, `pushd` with too many folders, dates of more than 128 letters and the like.
-- A builtin in the last part of a pipeline, or in a `( )`, that writes to a pipe nobody reads any more ends all of the shell with SIGPIPE, where bash only ends that part.
+- `hash` lists programs in the order they were first used. An `echo` that fails because of `trap '' PIPE` gives status 1 without a message.
 - A signal that ends the shell while it waits to open a named pipe only counts once the pipe is open.
 - Files that `exec` opens with a number from 3 on lie at 100 and up as long as only the shell has them, which `ls /proc/$$/fd` shows. Programs find them under their own number. With `ulimit -n 256`, as on macOS, about 120 of them fit, and in bash 245.
 - It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces. Other loops go byte by byte there, which takes longer.
