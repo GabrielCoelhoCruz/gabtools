@@ -5,8 +5,7 @@ namespace agentstat
 
 /// The programs, and for some their subcommands, that have a row of their own. All others share one.
 pub const NAMES: Vec<str> = [
-    "7z", "adb", "agent-browser", "agentstat", "apt", "apt-get", "awk", "aws", "az", "base64", "basename", "bash", "bat", "bc", "bh", "bh api",
-    "bh issue", "bh pr", "bh run", "blood", "blood bench", "blood build", "blood check", "blood guide", "blood lint", "blood map", "blood new",
+    "7z", "adb", "agent-browser", "agentstat", "apt", "apt-get", "awk", "aws", "az", "base64", "basename", "bash", "bat", "bc", "blood", "blood bench", "blood build", "blood check", "blood guide", "blood lint", "blood map", "blood new",
     "blood pkg", "blood profile", "blood run", "blood show", "blood test", "blood toolchain", "brew", "bun", "bun add", "bun build", "bun install",
     "bun pm", "bun run", "bun test", "bun x", "bundle", "bunx", "bzip2", "caddy", "cargo", "cargo bench", "cargo build", "cargo check",
     "cargo clippy", "cargo doc", "cargo fmt", "cargo install", "cargo metadata", "cargo run", "cargo test", "cargo tree", "cargo-nextest", "cat",
