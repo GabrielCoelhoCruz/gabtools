@@ -1,0 +1,41 @@
+namespace core
+
+priv fn marked(pieces: [str], numbers: bool, filled: bool, squeeze: bool, shown: bool) -> str fails { std.Malformed } {
+    let m = Marks { all: numbers, filled, squeeze, ends: shown, tabs: shown, hidden: shown, number: first_number(), blanks: 0, starts: true }
+    let out = std.bytes.Bytes.new()
+    for p in pieces { mark_block(p, mut m, mut out) }
+    out.to_str()?
+}
+
+test "cat -n numbers a line once, also when it comes in two pieces" {
+    assert(marked(["a\nb", "c\n", "\nd"], true, false, false, false)? == "     1\ta\n     2\tbc\n     3\t\n     4\td")
+    assert(marked(["a\n\n", "\n\nb\n"], false, true, true, false)? == "     1\ta\n\n     2\tb\n")
+}
+
+test "cat -A shows what can't be seen" { assert(marked(["\ta\u{1}\u{7f}é\n"], false, false, false, true)? == "^Ia^A^?M-CM-)$\n") }
+
+test "a size can end with a letter" {
+    assert(read_size("10")? == 10)
+    assert(read_size("2k")? == 2_048)
+    assert(read_size("1M")? == 1_048_576)
+    for bad in ["", "k", "1x", "-1", "99999999999999999999", "99999999999g"] { assert((try read_size(bad)).is_err()) }
+}
+
+test "characters are counted, not bytes" {
+    assert(letters_in("não é") == 5)
+    assert(letters_in("ééééééééééééééééééééééééééééééééééééééééa") == 41)
+}
+
+test "a time format is cut at the nanoseconds" {
+    assert(parted("%T.%N %z") == ["%T.", " %z"])
+    assert(parted("%%N") == ["%%N"])
+}
+
+test "line numbers count up past six digits" {
+    let n = first_number()
+    for _i in 1..100 { count_up(mut n) }
+    assert(n.to_str()? == "   100\t")
+    n = own("999999\t")
+    count_up(mut n)
+    assert(n.to_str()? == "1000000\t")
+}

@@ -12,12 +12,21 @@ namespace core
 const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard input)
 
   cat                      the files, one after the other
-  head [-n N | -N]         the first lines (10)
-  tail [-n N | -N | -n +N] the last lines (10), or everything from line N
-  wc [-l] [-w] [-c]        counts lines, words and bytes
+  cat [-nbsvetAET]         -n numbers lines, -b those that aren't empty, -s leaves one of several empty ones, -v shows
+                           what can't be seen, -e also line ends, -t also tabs, -A all of that
+  head [-q] [-n N | -N | -c SIZE]   the first lines (10) or bytes; SIZE can end with k, m or g
+  tail [-q] [-n N | -N | -n +N | -c SIZE | -c +N]   the last lines (10) or bytes, or everything from line or byte N
+  wc [-l] [-w] [-c | -m]   counts lines, words and bytes, or characters of UTF-8
   sort [-r] [-n] [-u]      sorts lines by their bytes, or by the number they start with
+  sort [-t C] [-k FIELD[.BYTE][,FIELD[.BYTE]]]... [-bfhnrsuVz]   by fields, each with its own letters if need be, as in
+                           -k2,2nr -k1,1; -h: sizes such as 1.5K; -V: versions; -f: a like A; -s: equal ones stay
   uniq [-c] [-d] [-u]      joins equal lines that follow each other
   cut -f LIST [-d C]       these fields; cut -c LIST: these bytes
+  paste [-s] [-d MARKS] FILE...   lines side by side; paste - - joins two at a time, -s all lines of a file
+  comm [-123] FILE FILE    lines of sorted files: only in the first, only in the second, in both; -12 leaves out two columns
+  column -t [-s MARKS]     a table with even columns
+  fold [-bs] [-w N]        breaks long lines after N characters (80); -s at blanks, -b counts bytes
+  strings [-n N]           texts of 4 letters or more in any file
   tac, rev                 the lines, or the bytes of each line, from the end
   seq [FROM [STEP]] TO     whole numbers
   sha256                   checksums, as shasum -a 256 prints them
@@ -53,11 +62,12 @@ const HELP: str = r#"core TOOL [OPTIONS] [FILE]...   (no file, or -, is standard
                            -s leaves links as they are, -L follows them after .. is gone; -m takes names that don't
                            exist, -e doesn't, which is also the default; --relative-base: only paths in it are relative
 
-  ls [-1aAdFhlrRtS]        one name per line, also on a terminal; blocks of 512 bytes
+  ls [-1aAdFhlLprRtST] [--time-style=full-iso|long-iso|+FORMAT]   one name per line, also on a terminal; blocks of 512
+                           bytes; -T: times to the second, -L: what links lead to
   stat [-Lnx] [-f FORMAT [-t TIMEFORMAT] | -c FORMAT] FILE...   -f as on macOS, -c as GNU's
-  df [-hkP] [FILE]...      space on the disks, in blocks of 512 bytes
-  du [-0hkPs] [-d N | --max-depth=N] [FILE]...   space that folders take, in blocks of 512 bytes; a file with
-                           two names counts once
+  df [-ghkmP] [FILE]...    space on the disks, in blocks of 512 bytes
+  du [-0cghkmPsx] [-d N | --max-depth=N] [FILE]...   space that folders take, in blocks of 512 bytes; a file with
+                           two names counts once; -x stays on one disk, -c adds a total
   which [-as] NAME...      where in PATH a command is
 
   pwd [-L | -P]            the current folder, as the shell says or without links
@@ -427,32 +437,10 @@ priv fn count_file(path: str, words_too: bool, lines_too: bool) -> (u64, u64, u6
     sums
 }
 
-/// Reads a file from its end.
-priv fn tail_file(path: str, n: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.stat_fd(fd)?.len
-    if size == 0 {
-        // Empty, or something like a pipe or a file in /proc that doesn't say how much it holds.
-        let text = std.bytes.Bytes.new()
-        while std.sys.Fs.read_some(fd, mut text)? > 0 {}
-        return say(text.view_range(tail_start(text.view_of(), n), text.len()))?
-    }
-    let piece: u64 = 65_536
-    loop {
-        let from = if size > piece { size - piece } else { 0 }
-        let text = std.bytes.Bytes.new()
-        while text.len() < size - from { if std.sys.Fs.read_at(fd, from + text.len(), size - from - text.len(), mut text)? == 0 { break } }
-        let start = tail_start(text.view_of(), n)
-        if start > 0 || from == 0 { return say(text.view_range(start, text.len()))? }
-        piece *= 8
-    }
-}
-
 priv fn run(tool: str, words: [str]) needs { Sys, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Refused, std.sys.IoError } {
     match tool {
         "cat" => {
-            let o = read_options(words, "", "")?
+            let o = read_options(words, "u", "")?
             let text = std.bytes.Bytes.with_capacity(PIECE)
             // Only into a file: a pipe would show changes that are made to the input later.
             let to_file = look_fd(1).kind == .File
@@ -474,22 +462,12 @@ priv fn run(tool: str, words: [str]) needs { Sys, std.sys.Fs, std.sys.Stdio, std
                 }
             }
         }
-        "tail" => {
-            let o = read_options(words, "", "n")?
-            let count = o.count ?? "10"
-            if o.files.len() > 1 { fail Refused { why: "tail takes one file" } }
-            if count.starts_with("+") {
-                let text = load_all(o.files, false)?
-                let n = number(count[1..count.len()])?
-                say(text.view_range(head_end(text.view_of(), if n > 0 { n - 1 } else { 0 }), text.len()))?
-            } else if o.files.is_empty() || o.files[0] == "-" {
-                let text = load_all(o.files, false)?
-                say(text.view_range(tail_start(text.view_of(), number(count)?), text.len()))?
-            } else { tail_file(o.files[0], number(count)?)? }
-        }
         "wc" => {
-            let o = read_options(words, "lwc", "")?
+            let o = read_options(words, "lwcm", "")?
             let some = o.flags != ""
+            // Characters stand where the bytes do otherwise.
+            let letters = o.flags.contains("m")
+            if letters && o.flags.contains("c") { fail Refused { why: "-c and -m exclude each other" } }
             let totals: (u64, u64, u64) = (0, 0, 0)
             let out = ""
             let all = or_input(o.files)
@@ -505,13 +483,18 @@ priv fn run(tool: str, words: [str]) needs { Sys, std.sys.Fs, std.sys.Stdio, std
                         while std.sys.Stdio.read_in(mut text)? > 0 {
                             let (n, open): (u64, bool) = if words_too { count_words(text.view_of(), inside) } else { (0, false) }
                             inside = open
-                            sums = (sums.0 + std.bytes.count_byte(text.view_of(), '\n'), sums.1 + n, sums.2 + text.len())
+                            sums = (sums.0 + std.bytes.count_byte(text.view_of(), '\n'), sums.1 + n, sums.2 + (if letters { letters_in(text.view_of()) } else { text.len() }))
                             text.clear()
                         }
+                    } else if letters {
+                        let text = lines.open(all[i])?
+                        defer lines.close(move text)
+                        let d = text.view_of()
+                        sums = (std.bytes.count_byte(d, '\n'), if words_too { count_words(d, false).0 } else { 0 }, letters_in(d))
                     } else { sums = count_file(all[i], words_too, !some || o.flags.contains("l"))? }
                     totals = (totals.0 + sums.0, totals.1 + sums.1, totals.2 + sums.2)
                 }
-                for (letter, n) in [("l", sums.0), ("w", sums.1), ("c", sums.2)] {
+                for (letter, n) in [("l", sums.0), ("w", sums.1), (if letters { "m" } else { "c" }, sums.2)] {
                     if some && !o.flags.contains(letter) { continue }
                     out.push(" ")
                     for _k in std.num.min(std.text.decimal_len(n), 7)..7 { out.push(" ") }

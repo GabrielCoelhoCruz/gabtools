@@ -1,9 +1,9 @@
 /// `ls`.
 namespace core
 
-/// How `ls` lists. `order` is `t` for time, `S` for size, or 0 for names.
-@derive(Copy)
-struct Listing { hidden: bool, dots: bool, long: bool, marks: bool, deep: bool, itself: bool, people: bool, turned: bool, order: u8, screen: bool }
+/// How `ls` lists. `order` is `t` for time, `S` for size, or 0 for names. `through` shows what links lead to. `stamp` is
+/// how `date` would write the times, empty for the usual way.
+struct Listing { through: bool, slashes: bool, stamp: str, hidden: bool, dots: bool, long: bool, marks: bool, deep: bool, itself: bool, people: bool, turned: bool, order: u8, screen: bool }
 
 /// A name in a list. `kind` is what the folder says of it, 0 if it says nothing. `st` is empty where nobody needs it.
 struct Name { text: std.bytes.Bytes, kind: u8, st: std.sys.CStat }
@@ -11,8 +11,15 @@ struct Name { text: std.bytes.Bytes, kind: u8, st: std.sys.CStat }
 const FOLDER: u8 = 4
 
 fn ls(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
-    let g = given(words, "1aAdFhlrRtS", "", [("all", 'a'), ("almost-all", 'A'), ("directory", 'd'), ("classify", 'F'), ("human-readable", 'h'), ("reverse", 'r'), ("recursive", 'R')])?
+    let g = given(words, "1aAdFhlLprRtST", "+", [("time-style", '+'), ("dereference", 'L'), ("all", 'a'), ("almost-all", 'A'), ("directory", 'd'), ("classify", 'F'), ("human-readable", 'h'), ("reverse", 'r'), ("recursive", 'R')])?
+    let stamp = ""
+    for (letter, v) in g.given {
+        if letter == 'T' { stamp = "%b %e %H:%M:%S %Y" }
+        if letter == '+' { stamp = match show(v.view_of()) { "full-iso" => "%Y-%m-%d %H:%M:%S.%N %z", "long-iso" => "%Y-%m-%d %H:%M", x if x.starts_with("+") => x[1..x.len()].clone(), _ => fail Refused { why: "--time-style takes full-iso, long-iso or +FORMAT" } } }
+    }
+    if has(g, 'L') && has(g, 'R') { fail Refused { why: "-L and -R exclude each other, because links can lead round in circles" } }
     let how = Listing {
+        through: has(g, 'L'), slashes: has(g, 'p'), stamp: move stamp,
         hidden: has(g, 'a') || has(g, 'A'), dots: has(g, 'a'), long: last_of(g, "1l") == 'l', marks: has(g, 'F'), deep: has(g, 'R') && !has(g, 'd'), itself: has(g, 'd'),
         people: has(g, 'h'), turned: has(g, 'r'), order: last_of(g, "tS"), screen: Sys.sys_isatty(1) == 1,
     }
@@ -21,7 +28,7 @@ fn ls(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { 
     let (files, folders): (Vec<Name>, Vec<Name>) = ([], [])
     for name in g.rest {
         // As on macOS, a link to a folder stands for the folder only where the list says nothing about the link itself.
-        let through = !how.long && !how.itself && !how.marks
+        let through = how.through || (!how.long && !how.itself && !how.marks)
         let (st, code) = ask_through(name.view_of(), through)
         if code != 0 {
             complain(mut c, name.view_of(), reason(code))
@@ -96,12 +103,18 @@ priv fn list_folder(mut c: Call, path: [u8], how: Listing, called: bool, mut abo
 
 /// Fills in what the list needs to know of each name, and drops those that are gone.
 priv fn ask_each(mut c: Call, dir: i32, path: [u8], mut names: Vec<Name>, how: Listing) needs { Sys, std.os.Libc } {
-    let asks = how.long || how.order != 0
+    let asks = how.long || how.order != 0 || how.through
     let gone: Vec<std.bytes.Bytes> = []
     for n in mut names {
         // The folder alone doesn't say which files are programs.
         if !asks && n.kind != 0 && !(how.marks && n.kind == 8) { continue }
-        let (st, code) = ask(dir, n.text.view_of(), NO_FOLLOW)
+        let (st, code) = ask(dir, n.text.view_of(), if how.through { 0 } else { NO_FOLLOW })
+        // A link that leads nowhere stands for itself.
+        if code != 0 && how.through {
+            let itself = ask(dir, n.text.view_of(), NO_FOLLOW)
+            st = itself.0
+            code = itself.1
+        }
         if code != 0 {
             complain(mut c, within(path, n.text.view_of()).view_of(), reason(code))
             gone.push(n.text.clone())
@@ -124,6 +137,7 @@ priv fn put_names(mut c: Call, folder: [u8], names: Vec<Name>, how: Listing, ins
     if !how.long {
         for k in order {
             put_name(mut c.out, names[k].text.view_of(), how.screen)
+            if how.slashes && !how.marks && names[k].kind == FOLDER { c.out.push_byte('/') }
             if how.marks { c.out.push_str(mark_of(if names[k].kind == 8 || inside == false { std.sys.stat_mode(names[k].st).to_u32() } else { names[k].kind.to_u32() << 12 })) }
             c.out.push_byte('\n')
         }
@@ -146,7 +160,8 @@ priv fn put_names(mut c: Call, folder: [u8], names: Vec<Name>, how: Listing, ins
     if inside { c.out.push_str("total ${sum}\n") }
     let today = now().sec
     // Files that were unpacked together have the same time, and working out a date takes longer than all else here.
-    let (last, stamp) = (0i64, std.bytes.Bytes.new())
+    let (last, stamp) = (std.os.Timespec { sec: 0, nsec: 0 }, std.bytes.Bytes.new())
+    let fraction = parted(how.stamp)
     for i in 0..order.len() {
         let n = names[order[i]]
         let path = if inside { within(folder, n.text.view_of()) } else { n.text.clone() }
@@ -159,13 +174,21 @@ priv fn put_names(mut c: Call, folder: [u8], names: Vec<Name>, how: Listing, ins
         put_wide(mut c.out, rows[i][2], widths[2] + 2, false)
         put_wide(mut c.out, rows[i][3], widths[3], true)
         // The time of day for the last half year, and the year for what is older, or not yet.
-        let t = std.sys.stat_mtime(n.st).sec
-        if i == 0 || t != last {
+        let whole_t = std.sys.stat_mtime(n.st)
+        let t = whole_t.sec
+        if how.stamp != "" {
+            if i == 0 || t != last.sec || (fraction.len() > 1 && whole_t.nsec != last.nsec) {
+                let digits = "${1_000_000_000 + whole_t.nsec}"
+                stamp = time_text(t, " ${std.text.join(fraction, digits[1..10])} ")?
+                last = whole_t
+            }
+        } else if i == 0 || t != last.sec {
             stamp = time_text(t, if t + 182 * 86_400 > today && t <= today { " %b %e %H:%M " } else { " %b %e  %Y " })?
-            last = t
+            last = whole_t
         }
         c.out.push_bytes(stamp.view_of())
         put_name(mut c.out, n.text.view_of(), how.screen)
+        if how.slashes && !how.marks && n.kind == FOLDER { c.out.push_byte('/') }
         if how.marks { c.out.push_str(mark_of(std.sys.stat_mode(n.st).to_u32())) }
         if n.kind == 10 {
             c.out.push_str(" -> ")
@@ -174,6 +197,25 @@ priv fn put_names(mut c: Call, folder: [u8], names: Vec<Name>, how: Listing, ins
         c.out.push_byte('\n')
     }
     order
+}
+
+/// A format for times, cut at each `%N`, which stands for the nanoseconds and is unknown to C.
+pub fn parted(format: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (from, at): (u64, u64) = (0, 0)
+    while at + 1 < format.len() {
+        if format.byte(at) != '%' {
+            at += 1
+            continue
+        }
+        if format.byte(at + 1) == 'N' {
+            out.push(format[from..at].clone())
+            from = at + 2
+        }
+        at += 2
+    }
+    out.push(format[from..format.len()].clone())
+    out
 }
 
 priv fn hex(n: u64) -> std.bytes.Bytes {

@@ -169,10 +169,11 @@ pub fn percent_used(used: u64, free: u64) -> u64 {
 }
 
 fn df(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
-    let g = given(words, "hkP", "", [("human-readable", 'h'), ("portability", 'P')])?
+    let g = given(words, "ghkmP", "", [("human-readable", 'h'), ("portability", 'P')])?
     // The last one of them says how sizes look. `-P` means whole blocks, and leaves the files out.
-    let people = last_of(g, "hkP") == 'h'
-    let size: u64 = if has(g, 'k') { 1_024 } else { 512 }
+    let unit = last_of(g, "ghkmP")
+    let people = unit == 'h'
+    let size: u64 = if unit == 'g' { 1 << 30 } else if unit == 'm' { 1 << 20 } else if has(g, 'k') { 1_024 } else { 512 }
     let short = has(g, 'P')
     let disks: Vec<Disk> = []
     if g.rest.is_empty() { disks = all_disks() catch { std.os.Errno { code } => fail Refused { why: "cannot list the disks: ${reason(code)}" } } }
@@ -185,7 +186,7 @@ fn df(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { 
     if disks.is_empty() { return }
     let rows: Vec<[str; 5]> = []
     let widths: [u64; 6] = [10, 0, 4, if people { 5 } else { 9 }, if people { 7 } else { 0 }, 5]
-    let head = if people { "   Size" } else if size == 1_024 { "1024-blocks" } else { "512-blocks" }
+    let head = if people { "   Size" } else if size == 1 << 30 { "1G-blocks" } else if size == 1 << 20 { "1M-blocks" } else if size == 1_024 { "1024-blocks" } else { "512-blocks" }
     for d in disks {
         let row: [str; 5] = if people { ["${human(d.all * d.unit, 1_024)}i", "${human(d.used * d.unit, 1_024)}i", "${human(d.free * d.unit, 1_024)}i", human(files_used(d), 1_000), human(d.files_free, 1_000)] } else {
             [
@@ -238,19 +239,24 @@ fn df(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { 
 
 priv fn files_used(d: Disk) -> u64 { if d.files > d.files_free { d.files - d.files_free } else { 0 } }
 
-/// How `du` counts and prints. `unit` is `h` for people, `k` for blocks of 1024 bytes, or 0 for those of 512. Folders
-/// below `depth` are counted, not printed.
+/// How `du` counts and prints. `unit` is `h` for people, `k`, `m` or `g` for blocks of so many bytes, or 0 for those of 512.
+/// Folders below `depth` are counted, not printed. `disk` is the only one to stay on, if there is one.
 @derive(Copy)
-struct Counting { unit: u8, depth: u64, end: u8 }
+struct Counting { unit: u8, depth: u64, end: u8, disk: Option<u64> }
 
 fn du(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
-    let g = given(words, "0Phks", "d", [("null", '0'), ("no-dereference", 'P'), ("human-readable", 'h'), ("summarize", 's'), ("max-depth", 'd')])?
+    let g = given(words, "0Pcghkmsx", "d", [("total", 'c'), ("one-file-system", 'x'), ("null", '0'), ("no-dereference", 'P'), ("human-readable", 'h'), ("summarize", 's'), ("max-depth", 'd')])?
     if has(g, 's') && has(g, 'd') { fail Refused { why: "-s is -d 0 already" } }
     let depth: u64 = if has(g, 's') { 0 } else if value(g, 'd') is .Some(text) { whole(text.view_of())? } else { std.u64.MAX }
     if g.rest.is_empty() { g.rest.push(own(".")) }
-    let how = Counting { unit: last_of(g, "hk"), depth, end: if has(g, '0') { 0 } else { '\n' } }
+    let how = Counting { unit: last_of(g, "ghkm"), depth, end: if has(g, '0') { 0 } else { '\n' }, disk: .None }
     let seen: Set<(u64, u64)> = Set.new()
-    for name in g.rest { let _ = space_of(mut c, HERE, name.view_of(), name.view_of(), how, 0, mut seen) }
+    let sum: u64 = 0
+    for name in g.rest {
+        if has(g, 'x') { how.disk = .Some(look(HERE, name.view_of(), NO_FOLLOW).dev) }
+        sum += space_of(mut c, HERE, name.view_of(), name.view_of(), how, 0, mut seen)
+    }
+    if has(g, 'c') { put_space(mut c, sum, "total", how) }
 }
 
 /// The blocks of 512 bytes that a name in the open folder `dir` takes, with all below it. Links count themselves. `seen`
@@ -262,6 +268,7 @@ priv fn space_of(mut c: Call, dir: i32, name: [u8], shown: [u8], how: Counting, 
         return 0
     }
     let s = seen_of(st, 0)
+    if how.disk is .Some(disk) { if s.dev != disk { return 0 } }
     let blocks = std.sys.stat_blocks(st).to_u64()
     if s.kind != .Folder {
         if s.links > 1 && !seen.insert((s.dev, s.ino)) { return 0 }
@@ -286,6 +293,8 @@ priv fn put_space(mut c: Call, blocks: u64, shown: [u8], how: Counting) {
     match how.unit {
         'h' => put_wide(mut c.out, human(blocks * 512, 1_024), 4, true)
         'k' => c.out.push_u64((blocks + 1) / 2)
+        'm' => c.out.push_u64((blocks + 2_047) / 2_048)
+        'g' => c.out.push_u64((blocks + 2_097_151) / 2_097_152)
         _ => c.out.push_u64(blocks)
     }
     c.out.push_byte('\t')

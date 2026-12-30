@@ -1,0 +1,31 @@
+namespace core
+
+priv fn sort_with(text: str, words: [str]) -> str needs { std.tasks.Tasks } fails { Refused, std.Malformed } {
+    let g = given([own(w) for w in words], "bfhnrsuVz", "kt", [])?
+    let .Some(how) = read_sorting(g)? else { return "plain" }
+    let out = std.bytes.Bytes.new()
+    for p in sorted_by_keys(text, how) { out.push_bytes(p.view_of()) }
+    out.to_str()?
+}
+
+test "sort leaves the plain orders to the faster code" { provide { std.tasks.PoolTasks } { assert(sort_with("b\na\n", ["-rnu"])? == "plain") } }
+
+test "sort goes by a field, and by the whole line where that is equal" {
+    provide { std.tasks.PoolTasks } {
+        assert(sort_with("x 2\ny 10\na 2\n", ["-k2", "-n"])? == "a 2\nx 2\ny 10\n")
+        assert(sort_with("x 2\ny 10\na 2\n", ["-s", "-k2n"])? == "x 2\na 2\ny 10\n")
+        assert(sort_with("x:2\ny:10\na:2\n", ["-t", ":", "-k2,2nr", "-k1,1"])? == "y:10\na:2\nx:2\n")
+        assert(sort_with("x 1\ny 1\nz 2\n", ["-u", "-k2,2"])? == "x 1\nz 2\n")
+    }
+}
+
+test "sort -h goes by the size first, then by the number" { provide { std.tasks.PoolTasks } { assert(sort_with("1M\n1.5K\n900K\n2\n-1G\n0G\n1K\n", ["-h"])? == "-1G\n0G\n2\n1K\n1.5K\n900K\n1M\n") } }
+
+test "sort -n tells numbers apart that a machine number can't" { provide { std.tasks.PoolTasks } { assert(sort_with("a 12345678901234567891\na 12345678901234567890\na 0.12345678901234568\na 0.12345678901234567\na -7\n", ["-k2n"])? == "a -7\na 0.12345678901234567\na 0.12345678901234568\na 12345678901234567890\na 12345678901234567891\n") } }
+
+test "versions" {
+    let up = ["", ".", "..", ".hid", "v1.2", "v1.9.3", "v1.10", "x-1.0~rc1.tar.gz", "x-1.0.tar.gz", "x-1.0a"]
+    for i in 0..up.len() { for j in 0..up.len() { assert(compare_versions(up[i], up[j]) == i.cmp(j)) } }
+}
+
+test "a key that makes no sense is refused" { for k in ["", "0", "a", "1.", "2x", "1,", "1,2,3", "1.0", "1nh"] { assert((try read_key(k)).is_err()) } }

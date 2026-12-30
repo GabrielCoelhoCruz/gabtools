@@ -248,7 +248,7 @@ pub fn spell_out(words: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
     let options = true
     for i in 0..words.len() {
         let w = words[i].view_of()
-        let is_value = i > 0 && std.bytes.eq(words[i - 1].view_of(), "-n")
+        let is_value = i > 0 && (std.bytes.eq(words[i - 1].view_of(), "-n") || std.bytes.eq(words[i - 1].view_of(), "-c"))
         if !is_value && (w.len() < 2 || w[0] != '-' || w[1] == '-') { options = false }
         if options && !is_value && w[1] >= '0' && w[1] <= '9' {
             let b = own("-n")
@@ -275,21 +275,28 @@ priv fn count_u64(text: [u8]) -> u64 fails { Refused } {
 
 /// Reads only as far as it has to, so it can end a long pipe early.
 fn head(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
-    let g = given(spell_out(words).view_of(), "", "n", [])?
-    let n = if value(g, 'n') is .Some(text) { count_u64(text.view_of())? } else { 10 }
+    let g = given(spell_out(words).view_of(), "q", "cn", [("bytes", 'c'), ("lines", 'n'), ("quiet", 'q'), ("silent", 'q')])?
+    if has(g, 'c') && has(g, 'n') { fail Refused { why: "-c and -n exclude each other" } }
+    let bytes = has(g, 'c')
+    let n = if value(g, 'c') is .Some(text) { read_size(text.view_of())? } else if value(g, 'n') is .Some(text) { count_u64(text.view_of())? } else { 10 }
     if g.rest.is_empty() { g.rest.push(own("-")) }
     let titled = false
     for name in g.rest {
         try {
             let fd = open_in(name.view_of())?
             defer close(fd)
-            if g.rest.len() > 1 {
-                c.out.push_str(if titled { "\n==> " } else { "==> " })
-                c.out.push_bytes(if std.bytes.eq(name.view_of(), "-") { "standard input" } else { name.view_of() })
-                c.out.push_str(" <==\n")
-                titled = true
-            }
+            if g.rest.len() > 1 && !has(g, 'q') { put_title(mut c, name.view_of(), mut titled) }
             let text = std.bytes.Bytes.new()
+            if bytes {
+                let left = n
+                while left > 0 {
+                    let got = take(fd, mut c.out, std.num.min(left, BLOCK))?
+                    if got == 0 { break }
+                    left -= got
+                    if !pour(mut c)? { return }
+                }
+                continue
+            }
             let lines: u64 = 0
             while lines < n {
                 let from = text.len()
@@ -297,7 +304,10 @@ fn head(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails 
                 lines += std.bytes.count_byte(text.view_range(from, text.len()), '\n')
             }
             c.out.push_bytes(text.view_range(0, head_end(text.view_of(), n)))
-        } catch { e => complain(mut c, name.view_of(), e.message()) }
+        } catch {
+            std.os.Errno { code } => complain(mut c, name.view_of(), reason(code))
+            Refused { why } => fail Refused { why }
+        }
         flush(mut c)?
     }
 }
