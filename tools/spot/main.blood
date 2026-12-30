@@ -1,0 +1,434 @@
+/// `spot`: a name in, and out come its definition with the body, the files called so and where it is used.
+///
+/// Nothing runs in the background and nothing is kept: every call reads the folder, so no answer is old. A name that isn't
+/// there is looked for again, without reading twice, as part of a longer one or as a typing slip. Tests and documents go last.
+namespace spot
+
+const WORDS: str = "NAME is a name as it stands in code, or a part of a file's name:
+  spot run_agent            its definition with the body, and where it is used
+  spot Box.wait             only the definition that belongs to Box
+  spot 'open|close' src     several at once, below src. Also: spot open close src
+  spot parse a.py b.py      only in these files
+  spot -t py,ts -g '!tests/' parse
+A slip such as run_agnet, a part such as agent and another case are found too, and said.
+For patterns and phrases there is look. The status is 1 if nothing was found."
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "d", help: "Only where it is defined")
+    defined: bool,
+    @cli.Command(short: "f", conflicts: "defined", help: "Only files with such a name")
+    files: bool,
+    @cli.Command(short: "a", help: "Also git-ignored files")
+    all: bool,
+    @cli.Command(short: "t", value_name: "ENDINGS", help: "Only files that end so, as py or ts,tsx")
+    types: Option<str>,
+    @cli.Command(short: "g", value_name: "GLOB", help: "Only files with such a name or path, as '*.ts' or 'src/**', or not such a one, as '!tests/'")
+    include: Vec<str>,
+    @cli.Command(short: "b", help: "Lines shown of the bodies (0 = none)", default: "30")
+    body: u64,
+    @cli.Command(short: "n", help: "Lines shown of each kind (0 = all)", default: "12")
+    lines: u64,
+    @cli.Command(positional: true, help: "NAME[|NAME]... [NAME, FOLDER or FILE]...")
+    words: Vec<str>,
+}
+
+/// `body`: the lines behind the first one of a definition, `last` the number of the last.
+pub struct Line { number: u64, text: str, strength: u64, last: u64, body: str }
+
+/// What a file holds of a name, which is given by its number. `words`: lines where it may be only a word, as in a
+/// sentence. `rest`: the numbers of the lines with uses that aren't in `used`. `others`: uses that name another owner.
+pub struct File { name: u64, path: str, late: bool, changed: i64, defined: Vec<Line>, used: Vec<Line>, uses: u64, words: u64, rest: Vec<u64>, others: u64 }
+
+pub struct Named { name: u64, path: str, points: u64, late: bool, changed: i64 }
+
+/// A word of the files that is close to the one asked for. `far`: 0 only in its case or `_`, 1 a slip, 2 it is in it, 3 two slips.
+pub struct Close { word: str, far: u64, count: u64 }
+
+/// A text that may have to be looked at again.
+priv struct Kept { path: str, changed: i64, text: std.bytes.Bytes }
+
+pub struct Found { files: Vec<File>, named: Vec<Named>, kept: Vec<Kept>, all_kept: bool }
+
+/// Lines kept of the uses in one file of many.
+priv const SAMPLE: u64 = 3
+priv const WIDTH: u64 = 140
+/// A longer line comes from a program that packs code.
+priv const PACKED: u64 = 2_000
+/// Bytes kept of a body, and of all texts.
+priv const BODY: u64 = 6_000
+priv const ROOM: u64 = 256_000_000
+
+/// Tests, documents and what others wrote are seldom what is meant.
+pub fn is_late(path: str) -> bool {
+    let p = std.text.lower(path)
+    for part in ["test", "spec", "vendor/", "third_party/", "generated", "fixtures", "docs/", ".md", ".lock", ".json", ".svg", ".txt", ".html", "changelog"] { if p.contains(part) { return true } }
+    false
+}
+
+/// A line without the blanks around it, and of a long one what stands around byte `at`.
+priv fn shown(line: [u8], at: u64) -> str {
+    let t = std.bytes.trim_ascii_end(line)
+    let from: u64 = 0
+    while from < t.len() && (t[from] == ' ' || t[from] == '\t') { from += 1 }
+    if t.len() - from <= WIDTH { return std.text.from_utf8_lossy(t[from..t.len()]) }
+    let lo = if at > from + WIDTH - 40 { at - WIDTH / 2 } else { from }
+    let hi = std.num.min<u64>(lo + WIDTH, t.len())
+    "${if lo > from { "..." } else { "" }}${std.text.from_utf8_lossy(t[lo..hi])}${if hi < t.len() { "..." } else { "" }}"
+}
+
+/// The lines of a text with the name, or None. `keep`: how many uses are given with their text.
+pub fn search(text: [u8], name: Name, keep: u64) -> Option<File> {
+    let word: [u8] = name.text
+    if text.len() < word.len() { return .None }
+    let starts = text.len() - word.len() + 1
+    let at = regex.fast_lit_find_from(text, 0, starts, word, name.pair)
+    if at >= starts { return .None }
+    let defined: Vec<Line> = []
+    let used: Vec<Line> = []
+    let uses: u64 = 0
+    let words: u64 = 0
+    let others: u64 = 0
+    let rest: Vec<u64> = []
+    let number: u64 = 1
+    let counted: u64 = 0
+    while at < starts {
+        let lo = regex.fast_lit_find_from(text, at, starts, word, name.pair)
+        if lo >= starts { break }
+        let hi = lo + word.len()
+        if name.whole && ((lo > 0 && is_word(text[lo - 1])) || (hi < text.len() && is_word(text[hi]))) {
+            at = lo + 1
+            continue
+        }
+        let start = if std.bytes.rfind_byte(text[counted..lo], '\n') is .Some(i) { counted + i + 1 } else { counted }
+        let end = std.bytes.find_byte(text, hi, text.len(), '\n')
+        number += std.bytes.count_byte(text[counted..start], '\n')
+        counted = start
+        let line = text[start..end]
+        let strength = if name.whole && line.len() < PACKED { defines(line, lo - start, hi - start) } else { 0 }
+        if strength > 0 && name.owner != "" && !belongs(text, start, lo, name.owner) { strength = 0 }
+        if strength > 0 {
+            let stop = if strength > 1 { body_end(text, start, end) } else { end }
+            let body = if stop > end { std.text.from_utf8_lossy(text[end + 1..std.num.min<u64>(stop, end + 1 + BODY)]) } else { "" }
+            defined.push(Line { number, text: shown(line, lo - start), strength, last: number + std.bytes.count_byte(text[start..stop], '\n'), body })
+        } else if name.common && !in_code(text, lo, hi) { words += 1 } else if name.owner != "" && of_another(text, lo, name.owner) { others += 1 } else {
+            uses += 1
+            if used.len() >= keep { rest.push(number) } else { used.push(Line { number, text: shown(line, lo - start), strength: 0, last: number, body: "" }) }
+        }
+        at = end + 1
+    }
+    if uses + words + others == 0 && defined.is_empty() { .None } else { .Some(File { name: 0, path: "", late: false, changed: 0, defined, used, uses, words, rest, others }) }
+}
+
+/// Whether `Other.name` or `Other::name` stands there. Types start with a capital, so `other.name` can be of any.
+priv fn of_another(text: [u8], lo: u64, owner: str) -> bool {
+    let end = if lo > 1 && text[lo - 1] == '.' { lo - 1 } else if lo > 2 && text[lo - 1] == ':' && text[lo - 2] == ':' { lo - 2 } else { return false }
+    let from = end
+    while from > 0 && is_word(text[from - 1]) { from -= 1 }
+    from < end && text[from] >= 'A' && text[from] <= 'Z' && !std.bytes.eq(text[from..end], owner)
+}
+
+/// Whether what stands around a word makes it a name.
+priv fn in_code(text: [u8], lo: u64, hi: u64) -> bool {
+    let before: u8 = if lo > 0 { text[lo - 1] } else { 0 }
+    let behind: u8 = if hi < text.len() { text[hi] } else { 0 }
+    behind == '(' || behind == '[' || behind == '=' || (before == '.' && lo > 1 && is_word(text[lo - 2])) || before == '@' || before == '$' || before == '&' || (before == ':' && lo > 1 && text[lo - 2] == ':') || (behind == '.' && hi + 1 < text.len() && is_word(text[hi + 1]))
+}
+
+/// Reads the folders and files once for all names.
+pub fn find(roots: Vec<str>, lone: Vec<str>, names: Vec<Name>, only: Only, args: Args) -> Found needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new(roots, tree.Options { all: args.all, hidden: true, skip: if args.all { [] } else { [".venv"] }, sizes: true, batch: 32 })
+    // One bit for each name that was found. Until all are, the texts are kept, since a slip may have to be looked for.
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let room: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let every = if names.len() >= 64 { std.u64.MAX } else { (1u64 << names.len()) - 1 }
+    let keep = if roots.is_empty() || args.lines == std.u64.MAX { args.lines } else { SAMPLE }
+    let parts = w.run() { _i =>
+        let me = w.worker()
+        let mine = Found { files: [], named: [], kept: [], all_kept: true }
+        let rows = Rows.new()
+        let text = std.bytes.Bytes.new()
+        while w.next(mut me) { while w.take(mut me) is .Some(f) {
+            let path = me.path_of(f)
+            let below = path[me.below..path.len()]
+            if !only.takes(me.name(f), below) { continue }
+            for n in 0..names.len() { if rows.path(names[n].small, below) is .Some(points) { mine.named.push(Named { name: n, path: path.clone(), points, late: is_late(path), changed: f.changed }) } }
+            if args.files || is_dead(me.name(f)) || !me.read(f, mut text) || tree.is_binary(text.view_of()) { continue }
+            let hit: u64 = 0
+            for n in 0..names.len() { if search(text.view_of(), names[n], keep) is .Some(x) {
+                if n < 64 { hit |= 1u64 << n }
+                mine.files.push(File { name: n, late: is_late(path), path: path.clone(), changed: f.changed, ..x })
+            } }
+            if hit != 0 { let _ = seen.fetch_or(hit, .Relaxed) }
+            if seen.load(.Relaxed) == every { mine.kept.clear() } else if text.len() < 2_000_000 {
+                if room.fetch_add(text.len(), .Relaxed) < ROOM {
+                    let copy = std.bytes.Bytes.with_capacity(text.len())
+                    copy.push_bytes(text.view_of())
+                    mine.kept.push(Kept { path, changed: f.changed, text: move copy })
+                } else { mine.all_kept = false }
+            }
+        } }
+        mine
+    }
+    w.close()
+    let out = Found { files: [], named: [], kept: [], all_kept: true }
+    for p in move parts {
+        let Found { files, named, kept, all_kept } = move p
+        out.files.append_move(move files)
+        out.named.append_move(move named)
+        out.kept.append_move(move kept)
+        out.all_kept = out.all_kept && all_kept
+    }
+    for path in lone {
+        let text = std.bytes.Bytes.new()
+        text.push_bytes(std.sys.Fs.read(path) ?? [])
+        for n in 0..names.len() { if search(text.view_of(), names[n], keep) is .Some(x) { out.files.push(File { name: n, path: path.clone(), ..x }) } }
+        out.kept.push(Kept { path: path.clone(), changed: 0, text: move text })
+    }
+    out
+}
+
+/// The names in the texts that are close to one, the closest first.
+priv fn close_to(kept: Vec<Kept>, name: Name) -> Vec<Close> needs { std.tasks.Tasks } {
+    let want: Vec<u8> = []
+    bare(name.text, mut want)
+    if want.len() < 3 { return [] }
+    let most = slips(want.len())
+    let mask = letters(want)
+    let parts = std.tasks.par_map_dynamic(kept, 8) { k =>
+        let count: Map<str, u64> = Map.new<str, u64>()
+        let rows = Rows.new()
+        let plain: Vec<u8> = []
+        let d = k.text.view_of()
+        let at: u64 = 0
+        while at < d.len() {
+            if !is_word(d[at]) { at += 1; continue }
+            let from = at
+            while at < d.len() && is_word(d[at]) { at += 1 }
+            if at - from + most < want.len() || at - from > 200 { continue }
+            // Letters of the word that aren't in this one are slips each.
+            if (mask & (letters(d[from..at]) ^ std.u32.MAX)).popcount().to_u64() > most { continue }
+            bare(d[from..at], mut plain)
+            if std.bytes.find(plain, 0, plain.len(), want) < plain.len() || rows.distance(want, plain, most, false) is .Some(_) {
+                let i = count.ensure_str(std.text.from_utf8_lossy(d[from..at]), 0)
+                count.with_value_mut(i) { mut n => n += 1 }
+            }
+        }
+        count
+    }
+    let total: Map<str, u64> = Map.new()
+    for p in parts { p.for_each { k, v =>
+        let i = total.ensure_str(k, 0)
+        total.with_value_mut(i) { mut n => n += v }
+    } }
+    let out: Vec<Close> = []
+    let rows = Rows.new()
+    let plain: Vec<u8> = []
+    for (word, count) in move total.into_entries() {
+        bare(word, mut plain)
+        let d = rows.distance(want, plain, most, false) ?? 9
+        let far: u64 = if d < 2 { d } else if std.bytes.find(plain, 0, plain.len(), want) < plain.len() { 2 } else { 3 }
+        out.push(Close { far, word: word.clone(), count })
+    }
+    // Hardly anyone gets the first letter wrong.
+    let first = want[0]
+    out.sort_by { a, b => if a.far != b.far { a.far.cmp(b.far) } else if starts(a.word, first) != starts(b.word, first) { if starts(a.word, first) { .Less } else { .Greater } } else if a.count != b.count { b.count.cmp(a.count) } else { a.word.cmp(b.word) } }
+    out
+}
+
+priv fn starts(word: str, letter: u8) -> bool { let d = lowered(word); !d.is_empty() && d[0] == letter }
+
+/// What stands in for a name that isn't there: a line that says so, and what the best of the close ones has.
+priv fn instead(kept: Vec<Kept>, name: Name, number: u64) -> (str, Vec<File>) needs { std.tasks.Tasks } {
+    let near = close_to(kept, name)
+    let label = if name.owner == "" { name.text.clone() } else { "${name.owner}.${name.text}" }
+    if near.is_empty() { return ("nothing is called ${label}\n", []) }
+    let some: Vec<str> = []
+    for c in near[0..std.num.min<u64>(near.len(), 6)] { some.push("${c.word} (${c.count})") }
+    let said = "nothing is called ${label}. Close: ${std.text.join(some, ", ")}${if near.len() > 6 { " and ${near.len() - 6} more" } else { "" }}\n"
+    // Of the closest ones the first that is defined somewhere.
+    for c in near[0..std.num.min<u64>(near.len(), 6)] {
+        if c.far > near[0].far && c.far > 1 { break }
+        let other = Name.new(c.word)
+        let files: Vec<File> = []
+        for f in std.tasks.par_map_dynamic(kept, 8, { k => if search(k.text.view_of(), other, SAMPLE) is .Some(x) { Option.Some(File { name: number, late: is_late(k.path), path: k.path.clone(), changed: k.changed, ..x }) } else { Option<File>.None } }) { if f is .Some(x) { files.push(x.clone()) } }
+        if files.any({ f => f.defined.any({ l => l.strength > 1 }) }) { return (said, move files) }
+    }
+    (said, [])
+}
+
+priv fn order(a_late: bool, b_late: bool, a_changed: i64, b_changed: i64, a: str, b: str) -> Ordering {
+    if a_late != b_late { return if a_late { .Greater } else { .Less } }
+    // Files of one checkout are written within the same moment, so seconds are enough.
+    let k = (b_changed / 1_000_000_000).cmp(a_changed / 1_000_000_000)
+    if k is .Equal { a.cmp(b) } else { k }
+}
+
+/// The lines of a body, `most` at most.
+priv fn push_body(mut out: str, l: Line, most: u64) -> u64 {
+    let n: u64 = 0
+    for line in l.body.lines() {
+        if n == most { break }
+        out.push(if line.len() > 2 * WIDTH { "  ${std.text.from_utf8_lossy(std.bytes.of_str(line)[0..2 * WIDTH])}...\n" } else { "  ${line}\n" })
+        n += 1
+    }
+    if l.number + n < l.last { out.push("  (to line ${l.last})\n") }
+    n
+}
+
+/// Numbers of lines, the first ones if there are many.
+priv fn numbers(all: Vec<u64>) -> str {
+    let few = std.num.min<u64>(all.len(), 24)
+    "${std.text.join([std.text.show(n) for n in all[0..few]], " ")}${if few < all.len() { " and ${all.len() - few} more" } else { "" }}"
+}
+
+/// What was found of one name, the best first.
+pub fn render(mut files: Vec<File>, mut named: Vec<Named>, args: Args, body: u64) -> str {
+    let out = ""
+    let lines = args.lines
+    let best: u64 = 0
+    for f in files { for l in f.defined { best = std.num.max<u64>(best, l.strength) } }
+    if best > 0 {
+        files.sort_by { a, b => order(a.late, b.late, a.changed, b.changed, a.path, b.path) }
+        // Beside real ones, fields and names inside of functions only count as uses.
+        let least: u64 = if best > 1 { 2 } else { 1 }
+        let count: u64 = 0
+        for f in files { count += f.defined.count { l => l.strength >= least } }
+        out.push("defined${if count > lines { " (${lines} of ${count})" } else { "" }}\n")
+        let left = lines
+        let room = if count <= 3 { body } else { 0 }
+        for strength in [3u64, 2, 1] { for f in files { for l in f.defined {
+            if l.strength != strength || strength < least || left == 0 { continue }
+            out.push("  ${f.path}:${l.number}: ${l.text}\n")
+            if room > 0 && l.last > l.number { room -= push_body(mut out, l, room) }
+            left -= 1
+        } } }
+        for i in 0..files.len() {
+            let more: Vec<Line> = files[i].defined.filter { l => l.strength < least }
+            if more.is_empty() { continue }
+            let keep = std.num.max<u64>(files[i].used.len(), SAMPLE)
+            let n = more.len()
+            for l in files[i].used { more.push(l.clone()) }
+            more.sort_by { a, b => a.number.cmp(b.number) }
+            for l in more[std.num.min<u64>(keep, more.len())..] { files[i].rest.push(l.number) }
+            files[i].rest.sort()
+            more.truncate(keep)
+            files[i].uses += n
+            files[i].used = move more
+        }
+    }
+    // Beside a definition, only a file that is called just so is news.
+    if best > 1 && !args.files { named.retain { n => n.points < 1 } }
+    if !args.defined && !named.is_empty() {
+        named.sort_by { a, b => if a.points != b.points { a.points.cmp(b.points) } else { order(a.late, b.late, a.changed, b.changed, a.path, b.path) } }
+        // Beside good ones, those with a slip in them only take room.
+        if named[0].points < 5 { named.retain { n => n.points < 5 } }
+        let most = if args.files { lines } else { std.num.min<u64>(lines, 5) }
+        out.push("files${if named.len() > most { " (${most} of ${named.len()})" } else { "" }}\n")
+        for n in named[0..std.num.min<u64>(most, named.len())] { out.push("  ${n.path}\n") }
+    }
+    if !args.defined && !args.files {
+        // Where a name stands often is where it matters.
+        files.sort_by { a, b => if a.late != b.late || a.uses == b.uses { order(a.late, b.late, 0, 0, a.path, b.path) } else { b.uses.cmp(a.uses) } }
+        let (count, places, words): (u64, u64, u64) = (0, 0, 0)
+        for f in files { words += f.words }
+        for f in files { if f.uses > 0 { count += f.uses; places += 1 } }
+        if count > 0 {
+            out.push("used: ${count} lines in ${places} files\n")
+            let left = lines
+            let unseen: Vec<str> = []
+            for f in files {
+                if f.uses == 0 { continue }
+                if left == 0 {
+                    let all: Vec<u64> = [l.number for l in f.used]
+                    for x in f.rest { all.push(x) }
+                    unseen.push("${f.path}: ${numbers(all)}")
+                    continue
+                }
+                let n = std.num.min<u64>(f.used.len(), left)
+                for l in f.used[0..n] { out.push("  ${f.path}:${l.number}: ${l.text}\n") }
+                left -= n
+                let more: Vec<u64> = [l.number for l in f.used[n..]]
+                for x in f.rest { more.push(x) }
+                if !more.is_empty() { out.push("    also in lines ${numbers(more)}\n") }
+            }
+            for x in unseen[0..std.num.min<u64>(unseen.len(), 12)] { out.push("  ${x}\n") }
+            if unseen.len() > 12 { out.push("  and ${unseen.len() - 12} more files (-n 0 shows all)\n") }
+        }
+        let others: u64 = 0
+        for f in files { others += f.others }
+        if others > 0 { out.push("of another owner, as Other.name: ${others} lines\n") }
+        if words > 0 {
+            out.push("${if count > 0 { "also as a word, perhaps in a text" } else { "only as a word, perhaps in a text" }}: ${words} lines")
+            // Without anything better, where they are.
+            if best == 0 && count == 0 {
+                let some: Vec<str> = []
+                for f in files { if some.len() < 8 { some.push("${f.path} ${f.words}") } }
+                out.push(" in ${std.text.join(some, ", ")}${if files.len() > 8 { " and ${files.len() - 8} more files" } else { "" }}")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("spot"), "spot 0.2.0"), WORDS)
+        let args = cli.Command.decode<Args>(cli.matches(move spec, std.os.args())?, cli.ROOT_CMD)?
+        if args.lines == 0 { args.lines = std.u64.MAX }
+        let names: Vec<Name> = []
+        let roots: Vec<str> = []
+        let lone: Vec<str> = []
+        for i in 0..args.words.len() {
+            let word = args.words[i]
+            let there = i > 0 && (std.sys.Fs.exists(word) ?? false)
+            if there || (i > 0 && word.contains("/")) {
+                if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(word))?.kind is .Dir { roots.push(word.clone()) } else { lone.push(word.clone()) }
+                continue
+            }
+            for part in word.replace("\\|", "|").split("|") {
+                let n = Name.new(part)
+                if n.text != "" { names.push(move n) }
+            }
+        }
+        if names.is_empty() {
+            std.sys.Stdio.eprintln("spot: name something to look for. See spot --help")
+            return 2
+        }
+        if roots.is_empty() && lone.is_empty() { roots.push(".") }
+        let ends: Vec<str> = []
+        for e in (args.types ?? "").split(",") { if e.trim() != "" { ends.push(e.trim().replace(".", "")) } }
+        let only = Only { globs: args.include.clone(), ends }
+        provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+            let Found { files, named, kept, all_kept } = find(roots, lone, names, only, args)
+            let out = ""
+            let missing: u64 = 0
+            for n in 0..names.len() {
+                let mine: Vec<File> = []
+                for f in files { if f.name == n { mine.push(f.clone()) } }
+                let called: Vec<Named> = []
+                for f in named { if f.name == n { called.push(f.clone()) } }
+                if names.len() > 1 { out.push("== ${if names[n].owner != "" { "${names[n].owner}." } else { "" }}${names[n].text}\n") }
+                if mine.is_empty() && !args.files && (called.is_empty() || args.defined || called.all({ x => x.points > 4 })) {
+                    let (said, files) = instead(kept, names[n], n)
+                    out.push(said)
+                    if !all_kept { out.push("(so much text that not all of it was looked at for close names)\n") }
+                    mine = move files
+                    if mine.is_empty() { missing += 1 }
+                }
+                let text = render(mut mine, mut called, args, args.body / names.len())
+                if text == "" && args.files { out.push("no file is called ${names[n].text}\n"); missing += 1 }
+                out.push(text)
+            }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+            if missing == names.len() { 1 } else { 0 }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("spot: cannot read ${path}")
+            2
+        }
+        u => cli.report(u),
+    }
+}

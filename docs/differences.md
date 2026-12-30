@@ -7,6 +7,22 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 - `look` counts matching lines, leaves out binary files, and follows `.gitignore`. `-a` searches everything but binary files.
 - `look --replace` has no short `-r`, since `grep -rn` out of habit would then replace with `n`.
 
+## spot
+
+- `spot` and `pylook` read hidden files and folders such as `.github`, unlike `rg`, but not `.git`, `.venv` and what git ignores.
+- `spot` looks for names, not for patterns. It tells a definition from the line alone, by words such as `def`, `fn` and `class` or by its looks, in any language, so it can take one for a use or the other way round. `look` and `gabgrep` are for patterns and phrases.
+- It shows a few lines of each kind and always says how many there are. A name of only small letters is also a word of sentences: lines where it may be just that are counted, not shown.
+- For a name that isn't there it offers close ones: another case, a slip or two, or longer names with it in them. It says so in the first line. The status is 1 if nothing stands in for it.
+- It reads the folder anew every time. On a Mac nearly all of its time is the system opening files, so a folder with 2,500 files takes about 35 ms.
+
+## pylook
+
+- `pylook` follows names, imports, `self`, annotations, `with`, `super()`, what functions give back and the types of Python's own library. It doesn't know what a loop takes out of a list or what packages give back. Then `check` says nothing, and `uses` names the class if no other has all that is asked of the value there, or puts the place under `perhaps`, by line number and what stands before the dot. `uses` also goes by what callers pass, `check` doesn't. `check` leaves a file's undefined names alone if the file makes names while it runs, as with `globals()[name] = ...`, and doesn't look into a module that is found only through `sys.path`. A type checker such as basedpyright finds more mistakes with members and arguments, in seconds.
+- It reports only what can't be otherwise, so no problems doesn't mean that all is right. Lines with `# noqa` or `# type: ignore` are left out.
+- A missing package is only reported if there is a `.venv` or `venv`, or if the package is part of the project.
+- What it knows of Python's library is that of 3.13 and typeshed, of all systems together.
+- It isn't a language server.
+
 ## gabgrep
 
 - `gabgrep` answers as GNU's and macOS's `grep` do, and `bench/grep_check.py` compares it with either. Where those two differ, as for `-I -c` or `-o` with an empty pattern among others, it does as GNU's. It refuses what it doesn't know, such as `-P`, `-b`, `-o` together with `-w`, and `\1` together with `-w`, `-x` or several patterns.

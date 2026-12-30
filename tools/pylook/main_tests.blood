@@ -1,0 +1,203 @@
+namespace pylook
+
+/// A project of files that are given as a path and a text each.
+priv fn project(files: Vec<(str, str)>) -> Project {
+    let all: Vec<File> = []
+    for (path, text) in files {
+        let b = std.bytes.Bytes.new()
+        b.push_str(text)
+        all.push(File.new(path.clone(), move b))
+    }
+    Project.new(".", move all, Map.new())
+}
+/// Rule and line of every problem in the first file by name.
+priv fn problems(files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let p = project(files)
+    p.prepare()
+    let out = ""
+    for x in p.check(0) { out.push("${x.line} ${x.rule}: ${x.text}\n") }
+    out
+}
+priv fn answer(files: Vec<(str, str)>, verb: str, word: str) -> str {
+    let p = project(files)
+    p.index_calls()
+    p.answer(verb, word, 0, false).0
+}
+
+test "syntax of every kind is read without a fault" {
+    let text = """
+import os, a.b as c
+from . import (x, y as z,)
+@c.wrap(1)
+async def f[T](a, /, b: "int" = 1, *args, k, **kw) -> dict[str, int]:
+    async with a as q, b as (r, s): pass
+    with (open(a) as u, open(b)): pass
+    async for i, *j in a: yield i
+    else: pass
+    return {**kw, 'a': [*args], "b": {n: m for n, m in kw if n if m}}
+class C(Base, metaclass=M):
+    n: int = 3; m = n
+    def g(self): self.a, self.b[0], (self.c, d) = 1, 2, (3, 4); return lambda v, *w, x=1: v if w else x
+try: pass
+except* (A, B) as e: raise X from e
+finally: del os
+match f, 1:
+    case [1, *rest] | (rest, 2) if rest: pass
+    case {"k": C(n=3) as got, **more}: pass
+    case -1 | None | c.D: pass
+    case _: pass
+match = 1; match.x = 2; print(match, x[1:2, ::3, ...], not x, a if b else c, sep="")
+if (n := 3) > 2 and 1 <= n < 4 or a is not b not in c: x = y = 5 @ 3 ** -2
+type L[T] = list[T]
+f"{x!r:>{n}} {{}} {a['b']} {x = } {', '.join(str(i) for i in x)}" rb'\\\\' '''
+ # no comment ''' "a" \\
+    "b"
+global q
+x: int
+assert x, "no"
+print(f'{x:%H:%M}', 0x_ff, 1e-5, 1_0.5j, ...)
+"""
+    for f in parse(text).faults { assert f.text == "" }
+}
+
+test "a fault is told once and what follows is still read" { provide { std.tasks.PoolTasks } {
+    assert problems([("a.py", "x = (1 +\n")]).starts_with("2 syntax") || problems([("a.py", "x = (1 +\n")]).starts_with("1 syntax")
+    assert problems([("a.py", "def f(:\n    pass\nprint(nope)\n")]) == "1 syntax: the name of a parameter is missing\n3 undefined-name: nope isn't defined\n"
+} }
+
+test "names are looked for in the scopes where Python does" { provide { std.tasks.PoolTasks } {
+    assert problems([("a.py", "class A:\n    n = 1\n    m = [n for _ in 'a']\n    def f(self): return n\n")]) == "4 undefined-name: n isn't defined\n"
+    assert problems([("a.py", "def f():\n    global g\n    g = 1\nprint(g)\nx = [y for y in 'a']\nprint(y)\n")]) == "6 undefined-name: y isn't defined\n"
+    assert problems([("a.py", "def f(a): return [b := a, lambda c: (c, b)]\n")]) == ""
+} }
+
+test "imports" { provide { std.tasks.PoolTasks } {
+    let lib = ("lib.py", "import os\ndef go(a, b=1): pass\n")
+    assert problems([("a.py", "from lib import go, gone\nimport os, json as js\ngo(1)\n"), lib.clone()]) == "1 missing-name: lib has no gone\n1 unused-import: gone isn't used\n2 unused-import: os isn't used\n2 unused-import: js isn't used\n"
+    assert problems([("a.py", "from lib import *\ngo(1); nope\n"), lib.clone()]) == "2 undefined-name: nope isn't defined\n"
+    assert problems([("a.py", "import lib\nlib.go(1); lib.gone()\n"), lib.clone()]) == "2 missing-name: lib.py has no gone\n"
+    assert problems([("a/m.py", "from .z import c\nfrom .no import d\nprint(c, d)\n"), ("a/z.py", "c = 1\n")]) == "2 missing-module: there is no module no\n"
+} }
+
+test "calls that can't work" { provide { std.tasks.PoolTasks } {
+    let text = "class A:\n    def __init__(self, a, *, k=1): pass\n    @staticmethod\n    def s(x): pass\n    def m(self, x): pass\n"
+    assert problems([("a.py", "${text}A(1, k=2); A.s(1); A(1).m(1); A.m(A(1), 1)\n")]) == ""
+    assert problems([("a.py", "${text}A()\nA(1, 2)\nA(1, z=1)\nA(1).m()\nA(*x()) if 0 else x\ndef x(): pass\n")]) == "6 call: __init__ needs a\n7 call: __init__ takes 1 values at most, not 2\n8 call: __init__ has no parameter z\n9 call: m needs x\n"
+} }
+
+test "members are only missed where all is known" { provide { std.tasks.PoolTasks } {
+    assert problems([("a.py", "class A:\n    def f(self): self.g(); self.h\n    def g(self): self.i = 1; self.i\n")]) == "2 missing-member: A has no h\n"
+    // A base from elsewhere, a mixin, a member set from outside, and a name that holds two things.
+    assert problems([("a.py", "from x import B\nclass A(B):\n    def f(self): self.h\n")]) == ""
+    assert problems([("a.py", "import unittest\nclass M:\n    def f(self): self.assertTrue(1)\nclass T(M, unittest.TestCase):\n    def g(self): self.assertTrue(1); self.asertTrue(1)\n")]) == "5 missing-member: T has no asertTrue\n"
+    assert problems([("a.py", "class A: pass\na = A(); a.x = 1\nprint(a.x)\nb = A()\nb = open('x')\nb.read()\n")]) == ""
+} }
+
+test "a definition is found through imports, self, annotations and what functions give back" {
+    let lib = ("lib.py", "class Box:\n    def __init__(self): self.size = 1\n    def me(self): return self\n    def grow(self): pass\ndef make(): return Box()\n")
+    let user = "from lib import make as mk, Box\ndef f(b: 'Box | None'):\n    b.grow()\nmk().me().grow()\nprint(mk().size)\n"
+    assert answer([("a.py", user.clone()), lib.clone()], "def", "a.py:3:grow") == "defined\n  lib.py:4:9: def grow(self): pass\n"
+    assert answer([("a.py", user.clone()), lib.clone()], "def", "a.py:4:grow") == "defined\n  lib.py:4:9: def grow(self): pass\n"
+    assert answer([("a.py", user.clone()), lib.clone()], "def", "a.py:5:size") == "defined\n  lib.py:2:30: def __init__(self): self.size = 1\n"
+    assert answer([("a.py", user.clone()), lib.clone()], "def", "a.py:4:mk").contains("lib.py:5:5: def make()")
+}
+
+test "uses leave out others of the same name and say what isn't known" {
+    let text = "class A:\n    def go(self): pass\nclass B:\n    def go(self): pass\nA().go()\nB().go()\ndef f(x): x.go()\n"
+    let got = answer([("a.py", text)], "uses", "A.go")
+    assert got == "defined\n  a.py:2:9: def go(self): pass\nused: 1\n  a.py:5:5: A().go()\nperhaps: 1 more with this name, of something unknown\n  a.py:7:13: def f(x): x.go()\n"
+}
+
+test "imports that go in circles end" {
+    assert answer([("a.py", "from b import x\nx\n"), ("b.py", "from a import x\n")], "def", "a.py:2:x").contains("imported here")
+}
+
+test "members of Python's own modules and classes" {
+    provide { std.tasks.PoolTasks } {
+        assert problems([("a.py", "import os, re, subprocess\nfrom pathlib import Path\nos.path.joinn('a')\nre.match('a', 'b').grup(1)\nsubprocess.run([]).stdot\nPath('a').read_text().splitt()\n','.join([]).foo\n")]) == "3 missing-name: os.path has no joinn\n4 missing-member: re.Match has no grup\n5 missing-member: subprocess.CompletedProcess has no stdot\n6 missing-member: str has no splitt\n7 missing-member: str has no foo\n"
+        // What a base of Python's own has, and what it hasn't.
+        assert problems([("a.py", "from http.server import BaseHTTPRequestHandler as B\nclass H(B):\n    def do_GET(self): self.send_response(200); self.wfile.write(b''); self.sendd()\n")]) == "3 missing-member: H has no sendd\n"
+    }
+}
+
+test "what may be something else is no mistake" {
+    provide { std.tasks.PoolTasks } {
+        for text in [
+            "x = ''\nx = open('a')\nx.read()\n",
+            "def f(a): return '' if a else a\nf(1).foo\n",
+            "import enum\nclass C(enum.Enum):\n    R = 1\nC.R.value.foo; C.R.name\n",
+            "class A:\n    n = ''\n    def f(self): self.n.append(1)\nclass B(A):\n    n = []\n",
+            "import os\nif hasattr(os, 'nope'): os.nope()\n",
+            "from typing import NamedTuple\nclass P(NamedTuple):\n    a: int\nP(1)._asdict()\n",
+            "import tempfile\nwith tempfile.TemporaryDirectory() as d: d.split('/')\n",
+            "class A:\n    p = property(lambda self: open('a'))\n    def f(self): self.p.read()\n",
+            "class A:\n    def f(self): super().__init__(); super().g()\nclass B: pass\nclass C(A, B): pass\n",
+            "def f(x: 'str | list'): x.append(1)\ndef g(x: str = None): x.split()\n",
+            "class A:\n    keys = [lambda v: v.strip()]\n",
+            "def go(a): pass\nclass A:\n    run = go\n    def f(self): self.run()\n",
+            "def change(c): return c\n@change\nclass A: pass\nA().x\n",
+            "globals().update(a=1)\na\n",
+            "globals()['a'] = 1\na\n",
+            "from typing import Literal\nimport typing\na: Literal['b', 'c'] | None = None\nd: typing.Literal['e']\n",
+            "from typing import Annotated\ndef f(x: Annotated[str, len('b')]): pass\n",
+            "exec('a = 1')\na\n",
+            "exec('a = 1', globals())\na\n",
+            "import types\ns = types.SimpleNamespace(a=1)\ns.a\n",
+        ] { assert problems([("a.py", text.clone())]) == "" }
+    }
+}
+
+test "handing the globals on makes no names" {
+    provide { std.tasks.PoolTasks } {
+        for text in ["def main(g): pass\nmain(globals())\na\n", "n = {}\nexec('a = 1', n)\na\n"] {
+            assert problems([("a.py", text.clone())]) == "3 undefined-name: a isn't defined\n"
+        }
+    }
+}
+
+test "with gives what enter gives" {
+    let text = "from contextlib import contextmanager\nclass S:\n    def __enter__(self): return self\n    def __exit__(self, *a): pass\n    def go(self): pass\n@contextmanager\ndef made():\n    s = S()\n    yield s\nwith S() as a: a.go(); a.gone()\nwith made() as b: b.go(); b.gone()\n"
+    provide { std.tasks.PoolTasks } { assert problems([("a.py", text.clone())]) == "10 missing-member: S has no gone\n11 missing-member: S has no gone\n" }
+    assert answer([("a.py", text)], "def", "a.py:11:go") == "defined\n  a.py:5:9: def go(self): pass\n"
+}
+
+test "super leads to the base" {
+    let text = "class A:\n    def go(self): pass\nclass B(A):\n    def go(self): super().go()\n"
+    assert answer([("a.py", text)], "def", "a.py:4:27") == "defined\n  a.py:2:9: def go(self): pass\n"
+}
+
+test "many places that aren't sure are only counted" {
+    let got = answer([("a.py", "class A:\n    def go(self): pass\ndef f(x):\n    x.go()\n    x.go()\n    x.go()\n    x.go()\n")], "uses", "A.go")
+    assert got.ends_with("perhaps: 4 more with this name, of something unknown, by what stands before it (-p shows the lines)\n  a.py: x 4 5 6 7\n")
+}
+
+test "every line of the library is found and its names are in order" {
+    let l = Library.read(LIBRARY_TYPES)
+    for i in 0..l.lines.len() {
+        let e = l.lines[i]
+        let line = l.text[e.from.to_u64()..e.to.to_u64()]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        let names = line[colon + 2..line.len()].clone()
+        for w in names.split(" ") {
+            let end: u64 = 0
+            while end < w.len() && (is_word(w.byte(end)) || w.byte(end) == '*') { end += 1 }
+            if end > 0 { assert l.has(i.to_u32(), w[0..end]) }
+        }
+    }
+}
+
+test "a parameter is what its callers give" {
+    let text = "class A:\n    def __init__(self, n): self.n = n\n    def go(self): pass\ndef f(x, y=None): x.go(); y.go()\nf(A(1), y=A(2))\nclass B:\n    def __init__(self, a): self.a = a\n    def h(self): self.a.go()\nB(A(3))\n"
+    assert answer([("a.py", text)], "uses", "A.go") == "defined\n  a.py:3:9: def go(self): pass\nused: 3\n  a.py:4:21: def f(x, y=None): x.go(); y.go()\n  a.py:4:29: def f(x, y=None): x.go(); y.go()\n  a.py:8:25: def h(self): self.a.go()\n"
+}
+
+test "what is asked of something tells what it likely is" {
+    let text = "class A:\n    def go(self): pass\n    def up(self): pass\n    def on(self): pass\nclass B:\n    def go(self): pass\n    def up(self): pass\ndef f(x): x.go(); x.up(); x.on()\ndef g(x): x.go(); x.up()\ndef h(x): x.go(); x.up(); x.on(); x.off()\n"
+    let got = answer([("a.py", text)], "uses", "A.go")
+    assert got.contains("which only this class has: 1\n") && got.contains("  a.py:8:13: ") && got.contains("perhaps: 2 more")
+}
+
+test "a method that gives back self keeps the class it was called on" {
+    let text = "class A:\n    def on(self): return self\nclass B(A):\n    def go(self): pass\nB().on().on().go()\n"
+    assert answer([("a.py", text)], "uses", "B.go").contains("used: 1\n  a.py:5:15: ")
+}

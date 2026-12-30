@@ -6,6 +6,8 @@ Each tool has `--help`. What they do differently from the usual ones is in [Know
 |---|---|---|
 | `look` | Finds text and shows a few lines of each file, or prints line ranges | `grep -rn ... \| head`, `sed -n` |
 | `gabgrep` | Prints every line that fits a pattern, also of what another command writes, with grep's everyday options | `grep` |
+| `spot` | A name in, and out come its definition with the body, where it is used and the files called so, also with a slip in the name | several `grep`s and a `sed -n` |
+| `pylook` | Python without running it: where a name is defined, who uses exactly that one, and names, imports, members and calls that can't work | `grep`, a first pass of a type checker |
 | `files` | Finds files or folders by name, largest or newest first, down to a depth | `find`, `fd` |
 | `tally` | Counts equal lines | `sort \| uniq -c \| sort -rn` |
 | `nums` | Sum, mean, median and percentiles of a column | an `awk` script |
@@ -48,6 +50,12 @@ look -c TODO; look -o 'v[0-9.]+' # how many lines match in each file; only what 
 make 2>&1 | look -m 20 error -      # - is what another command writes
 git log --oneline | gabgrep -vE '^\w+ (docs|chore)'  # every line, as grep does
 look 'use(\w+)' --replace 'get$1'  # shows it replaced, and changes no file
+spot run_agent                  # its definition with the body, and the uses, most first
+spot Box.wait                   # only the one that belongs to Box; spot 'open|close' src for several at once
+spot -t ts,tsx -g '!tests/' parseLine   # by ending, by name or by path; spot parse a.py b.py in these files
+pylook uses Box.wait            # calls of that method, those that only fit it, then line numbers of what can't be told
+pylook def app.py:120:save      # what stands there, through imports, self, with and what functions give back
+pylook check                    # all files in some hundredths of a second; pylook check -u a.py without unused imports
 files -d 2 '*.json'             # not deeper than find's -maxdepth 2; -f lists folders
 ghlook 42                       # or a link; -R owner/repo
 procs :3000                     # who listens there, and how it was started; procs 4711 for one process

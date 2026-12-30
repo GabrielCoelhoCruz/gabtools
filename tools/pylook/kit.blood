@@ -1,0 +1,68 @@
+/// Python's own modules and classes, as `library.blood` lists them.
+namespace pylook
+
+@derive(Copy)
+priv struct Entry { from: u32, to: u32 }
+
+/// The lines are read once. What a line says is only looked at when somebody asks.
+pub struct Library { text: str, lines: Vec<Entry>, by_name: Map<str, u32>, builtins: u32 }
+
+pub fn Library.read(text: str) -> Library {
+    let l = Library { text: text.clone(), lines: [], by_name: Map.with_capacity<str, u32>(1_500), builtins: 0 }
+    let d: [u8] = text
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let colon = std.bytes.find_byte(d, at, end, ':')
+        if colon < end && end > at + 2 {
+            // `M re` and `C re.Match`: a module and a class can have the same name.
+            l.by_name.insert(text[at..colon].clone(), l.lines.len().to_u32())
+            l.lines.push(Entry { from: at.to_u32(), to: end.to_u32() })
+        }
+        at = end + 1
+    }
+    l.builtins = l.by_name.get_cloned("M builtins") ?? 0
+    l
+}
+
+pub fn Library.find(l: Library, name: str) -> Option<u32> {
+    let class = l.by_name.get_cloned("C ${name}")
+    if class is .Some(_) { class } else { l.by_name.get_cloned("M ${name}") }
+}
+pub fn Library.find_module(l: Library, name: str) -> Option<u32> { l.by_name.get_cloned("M ${name}") }
+pub fn Library.instance(l: Library, name: str) -> Thing { if l.find(name) is .Some(k) { .KitInstance(k) } else { .Unknown } }
+
+/// The name of a module or class.
+pub fn Library.name(l: Library, k: u32) -> str {
+    let e = l.lines[k.to_u64()]
+    let from = e.from.to_u64() + 2
+    l.text[from..std.bytes.find_byte(l.text, from, e.to.to_u64(), ':')].clone()
+}
+
+/// Where a member is in a line, behind its name. 0: it isn't there. The names of a line are in the order of their bytes.
+priv fn Library.place(l: Library, k: u32, name: str) -> u64 {
+    let e = l.lines[k.to_u64()]
+    let d: [u8] = l.text
+    let hi = e.to.to_u64()
+    let lo = std.bytes.find_byte(d, e.from.to_u64(), hi, ':') + 2
+    while lo < hi {
+        let from = (lo + hi) / 2
+        while from > lo && d[from - 1] != ' ' { from -= 1 }
+        let end = from
+        while end < hi && (is_word(d[end]) || d[end] == '*') { end += 1 }
+        match std.bytes.cmp(d[from..end], name) {
+            .Equal => return end
+            .Less => lo = std.bytes.find_byte(d, end, hi, ' ') + 1
+            .Greater => hi = from
+        }
+    }
+    0
+}
+pub fn Library.has(l: Library, k: u32, name: str) -> bool { l.place(k, name) > 0 }
+
+/// What the library says a member is, or nothing.
+pub fn Library.member(l: Library, k: u32, name: str) -> str {
+    let from = l.place(k, name)
+    if from == 0 { return "" }
+    l.text[from..std.bytes.find_byte(l.text, from, l.lines[k.to_u64()].to.to_u64(), ' ')].clone()
+}

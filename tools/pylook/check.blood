@@ -1,0 +1,211 @@
+/// Mistakes that can be told without knowing the type of every value.
+namespace pylook
+
+pub struct Problem { file: u32, line: u64, column: u64, rule: str, text: str }
+
+/// Marks the classes that one is built on.
+priv fn Project.mark(p: Project, file: u32, class: u32, known: bool, mut out: Facts, deep: u64) {
+    if deep > 8 { return }
+    for b in p.files[file.to_u64()].about.scopes[class.to_u64()].bases { if p.value(file, b, 0) is .Class(f, c) {
+        let old = out.parents.get_cloned((f, c)) ?? true
+        out.parents.insert((f, c), old && known)
+        p.mark(f, c, known, mut out, deep + 1)
+    } }
+}
+
+/// Gets a project ready for `check`.
+pub fn Project.prepare(mut p: Project) needs { std.tasks.Tasks } {
+    let numbers: Vec<u32> = [i.to_u32() for i in 0..p.files.len()]
+    p.strict = true
+    p.places = std.tasks.par_map_dynamic(numbers, 4) { i => [if b.sort is .Import | .From { p.module(i, b.whole(), b.level) } else { Place.Missing } for b in p.files[i.to_u64()].about.bindings] }
+    // What is set from outside is collected with every guess there is.
+    p.strict = false
+    let facts = p.collected()
+    p.facts = move facts
+    p.strict = true
+}
+
+priv fn Project.collected(p: Project) -> Facts {
+    let out = Facts { set: Map.new(), parents: Map.new(), members: Map.new() }
+    for i in 0..p.files.len() {
+        let a = p.files[i].about
+        for u in 0..a.uses.len() { if a.uses[u].access is .Store && a.uses[u].base != NAME { out.set.insert(p.files[i].used(u), true) } }
+        for s in 0..a.scopes.len() {
+            if !(a.scopes[s].room is .Class) { continue }
+            for k in a.scopes[s].names.keys_view() { let i = out.members.ensure_str(k, 0); out.members.with_value_mut(i) { mut n => n += 1 } }
+            for k in a.scopes[s].members.keys_view() { if !a.scopes[s].names.contains(k) { let i = out.members.ensure_str(k, 0); out.members.with_value_mut(i) { mut n => n += 1 } } }
+            // One that is also built on a class from elsewhere brings its parents members that they don't show.
+            let known = !a.scopes[s].odd
+            for b in a.scopes[s].bases { if !(p.value(i.to_u32(), b, 0) is .Class(_, _)) { known = false } }
+            p.mark(i.to_u32(), s.to_u32(), known, mut out, 0)
+        }
+    }
+    out
+}
+
+priv struct Checker { file: u32, out: Vec<Problem> }
+
+priv fn Checker.add(mut c: Checker, p: Project, at: u32, rule: str, text: str) {
+    let f = p.files[c.file.to_u64()]
+    let (line, column) = f.place(at)
+    let whole = f.line(line)
+    if whole.contains("# noqa") || whole.contains("type: ignore") || whole.contains("pyright: ignore") { return }
+    c.out.push(Problem { file: c.file, line, column, rule: rule.clone(), text: text.clone() })
+}
+
+pub fn Project.check(p: Project, file: u32) -> Vec<Problem> {
+    let c = Checker { file, out: [] }
+    let f = p.files[file.to_u64()]
+    let a = f.about
+    for x in a.faults { c.add(p, x.at, "syntax", x.text) }
+    p.check_imports(mut c)
+    p.check_names(mut c)
+    p.check_calls(mut c)
+    c.out.sort_by { x, y => if x.line != y.line { x.line.cmp(y.line) } else { x.column.cmp(y.column) } }
+    c.out
+}
+
+priv fn Project.check_imports(p: Project, mut c: Checker) {
+    let f = p.files[c.file.to_u64()]
+    let a = f.about
+    // A script that brings its own packages, or a `try`, says that others may be missing.
+    let script = std.bytes.find(f.text.view_of(), 0, std.num.min<u64>(f.text.len(), 4_096), "# /// script") < std.num.min<u64>(f.text.len(), 4_096)
+    let used: Vec<bool> = [false for _b in a.bindings]
+    for i in 0..a.uses.len() { if a.uses[i].base == NAME { for s in p.lookup(c.file, a.uses[i].scope, f.used(i)) { if s.file == c.file { used[s.binding.to_u64()] = true } } } }
+    for i in 0..a.bindings.len() {
+        let b = a.bindings[i]
+        if !(b.sort is .Import | .From) { continue }
+        let place = p.module(c.file, b.module, b.level)
+        // Without a virtual environment nobody knows what is installed. But a package of the
+        // project holds all of its modules.
+        let ours = b.level > 0 || !p.installed.is_empty() || p.module(c.file, b.module.split(".")[0], 0) is .File(_)
+        if place is .Missing && ours && !script && !b.tried { c.add(p, b.from, "missing-module", "there is no module ${b.module}") }
+        if place is .File(m) && b.sort is .From && !b.tried && !b.member.starts_with("__") && p.of_module(m, b.member, 0).is_empty() && !p.loose(m) { c.add(p, b.at, "missing-name", "${b.module} has no ${b.member}") }
+        let name = f.name_of(i)
+        if used[i] || b.module == "__future__" || a.exported.contains(name) || name == "_" || last_part(f.path).starts_with("__init__.") || (b.sort is .From && b.from != b.at && name == b.member) { continue }
+        c.add(p, b.from, "unused-import", "${name} isn't used")
+    }
+}
+
+/// A module whose names can't all be told.
+priv fn Project.loose(p: Project, file: u32) -> bool {
+    let a = p.files[file.to_u64()].about
+    a.scopes[0].names.contains("__getattr__") || a.stars.any({ s => !(p.module(file, s.0, s.1) is .File(_)) }) || p.files[file.to_u64()].makes_names()
+}
+
+priv fn Project.check_names(p: Project, mut c: Checker) {
+    let f = p.files[c.file.to_u64()]
+    let a = f.about
+    let stars = f.makes_names() || a.stars.any({ s => if p.module(c.file, s.0, s.1) is .File(m) { p.loose(m) } else { true } })
+    for i in 0..a.uses.len() {
+        let u = a.uses[i]
+        let name = f.used(i)
+        if u.base == NAME {
+            if !stars && !p.builtins.contains_str(name) && p.lookup(c.file, u.scope, name).is_empty() { c.add(p, u.from, "undefined-name", "${name} isn't defined") }
+            continue
+        }
+        if u.base == UNKNOWN || !(u.access is .Load) || name.starts_with("__") { continue }
+        let base = p.value(c.file, Shape { use: u.base, called: u.called }, 0)
+        let .Some(found) = p.meant(c.file, i, 0) else { continue }
+        if !found.is_empty() || p.facts.set.contains(name) { continue }
+        match base {
+            .KitModule(k) => if !name.starts_with("_") && !p.library.has(k, name) && !p.library.has(k, "*") && !f.says(name) { c.add(p, u.from, "missing-name", "${p.library.name(k)} has no ${name}") }
+            .KitClass(k) | .KitInstance(k) => if !name.starts_with("_") && !p.library.has(k, name) && !p.library.has(k, "*") && !f.says(name) { c.add(p, u.from, "missing-member", "${p.library.name(k)} has no ${name}") }
+            .Module(m) => if !p.loose(m) && !f.says(name) { c.add(p, u.from, "missing-name", "${p.files[m.to_u64()].path} has no ${name}") }
+            .Class(m, s) | .Instance(m, s) => {
+                if p.facts.parents.get_cloned((m, s)) is .Some(known) { if !known || p.facts.members.contains(name) { continue } }
+                let home = p.files[m.to_u64()]
+                let owner = home.about.scopes[s.to_u64()].owner.to_u64()
+                if p.member(m, s, "__getattr__", 0).0.is_empty() && p.member(m, s, "__getattribute__", 0).0.is_empty() && p.member(m, s, "__slots__", 0).0.is_empty() && !f.says(name) { c.add(p, u.from, "missing-member", "${home.name_of(owner)} has no ${name}") }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn Project.check_calls(p: Project, mut c: Checker) {
+    let a = p.files[c.file.to_u64()].about
+    for call in a.calls {
+        if call.open { continue }
+        let u = a.uses[call.use.to_u64()]
+        let .Some(sites) = p.defined(c.file, call.use.to_u64()) else { continue }
+        if sites.len() != 1 || sites[0].binding < 0 { continue }
+        let s = sites[0]
+        let b = p.files[s.file.to_u64()].about.bindings[s.binding.to_u64()]
+        // `self` is given by the call itself.
+        let given: u64 = 0
+        let what = s
+        if b.sort is .Class {
+            if !(b.mark is .None) { continue }
+            let (new, _) = p.member(s.file, b.inner, "__new__", 0)
+            let (init, _) = p.member(s.file, b.inner, "__init__", 0)
+            if !new.is_empty() || init.len() != 1 { continue }
+            what = init[0]
+            given = 1
+        }
+        let home = p.files[what.file.to_u64()]
+        let g = home.about.bindings[what.binding.to_u64()]
+        if !(g.sort is .Function) || g.mark is .Other | .Property { continue }
+        if !(b.sort is .Class) && home.about.scopes[g.scope.to_u64()].room is .Class {
+            if u.base < 0 { continue }
+            if p.files[what.file.to_u64()].name_of(what.binding.to_u64()).starts_with("__") { continue }
+            let base = p.value(c.file, Shape { use: u.base, called: u.called }, 0)
+            if !(base is .Instance(_, _) || base is .Class(_, _)) { continue }
+            given = if g.mark is .Static { 0 } else if g.mark is .Class || base is .Instance(_, _) { 1 } else { 0 }
+        }
+        // Another class may have a function of its own there.
+        if u.base >= 0 && (p.facts.members.get_cloned(home.name_of(what.binding.to_u64())) ?? 0) > 1 {
+            match p.value(c.file, Shape { use: u.base, called: u.called }, 0) {
+                .Class(m, k) | .Instance(m, k) => if p.facts.parents.contains((m, k)) { continue }
+                _ => {}
+            }
+        }
+        // A plain function that became a method, as by an import in the class.
+        if !(b.sort is .Class) && !(home.about.scopes[g.scope.to_u64()].room is .Class) && u.base >= 0 {
+            let base = p.value(c.file, Shape { use: u.base, called: u.called }, 0)
+            if base is .Instance(_, _) || base is .Class(_, _) { continue }
+        }
+        let all = home.about.scopes[g.inner.to_u64()].parameters
+        let name = home.name_of(what.binding.to_u64())
+        let most = all.count { x => x.pass is .Place | .Both }
+        let count = call.count + given
+        if count > most && !(all.any({ x => x.pass is .Rest })) {
+            c.add(p, u.from, "call", "${name} takes ${std.num.max<u64>(most, given) - given} values at most, not ${call.count}")
+            continue
+        }
+        let any = all.any({ x => x.pass is .Names })
+        let wrong = false
+        for n in call.names { if !any && !(all.any({ x => x.name == n.name && x.pass is .Both | .Name })) {
+            c.add(p, u.from, "call", "${name} has no parameter ${n.name}")
+            wrong = true
+        } }
+        if wrong { continue }
+        let i: u64 = 0
+        for x in all {
+            let filled = (x.pass is .Place | .Both) && i < count
+            if x.pass is .Place | .Both { i += 1 }
+            if filled || x.optional || x.pass is .Rest | .Names || call.names.any({ n => n.name == x.name }) { continue }
+            c.add(p, u.from, "call", "${name} needs ${x.name}")
+        }
+    }
+}
+
+/// Whether a file gives itself names that aren't written out. Handing its names on, as in `main(globals())`, or reading them
+/// is none of that, and `exec` with names of its own neither.
+priv fn File.makes_names(f: File) -> bool {
+    if f.by_name.contains_str("global_enum") { return true }
+    let runs = f.by_name.get_cloned("exec") ?? []
+    if runs.any({ u => !f.about.calls.any({ call => call.use == u && call.count > 1 }) }) { return true }
+    let d = f.text.view_of()
+    (f.by_name.get_cloned("globals") ?? []).any({ u =>
+        let at = f.about.uses[u.to_u64()].to.to_u64()
+        let rest = d[at..std.num.min(at + 9, d.len())]
+        !runs.is_empty() || !["())", "(),", "().get(", "().items", "().copy", "().keys"].any({ x => std.bytes.starts_with(rest, x) })
+    })
+}
+
+/// Whether a name stands in the file as a text. `hasattr(x, "name")` and `getattr` say that it may not be there.
+priv fn File.says(f: File, name: str) -> bool {
+    let d = f.text.view_of()
+    std.bytes.find(d, 0, d.len(), "\"${name}\"") < d.len() || std.bytes.find(d, 0, d.len(), "'${name}'") < d.len()
+}

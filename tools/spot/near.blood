@@ -1,0 +1,81 @@
+/// How far a word is from another, as a typing slip makes it.
+namespace spot
+
+/// Slips that a word of this length may have. Short ones have too many neighbours.
+pub fn slips(length: u64) -> u64 { if length < 4 { 0 } else if length < 8 { 1 } else { 2 } }
+
+priv fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// The bytes in lower case.
+pub fn lowered(text: [u8]) -> Vec<u8> { [low(b) for b in text] }
+
+/// The bytes in lower case without what separates words, so that `run_agent`, `run-agent` and `runAgent` are the same.
+pub fn bare(text: [u8], mut out: Vec<u8>) {
+    out.clear()
+    for b in text { if b != '_' && b != '-' { out.push(low(b)) } }
+}
+
+/// The three rows that a comparison needs, kept for the next one.
+pub struct Rows { old: Vec<u64>, last: Vec<u64>, now: Vec<u64> }
+
+pub fn Rows.new() -> Rows { Rows { old: [], last: [], now: [] } }
+
+/// How many letters are missing, wrong, too many or swapped with the next, if not more than `most`.
+/// `inside`: `text` may go on before and behind the word.
+pub fn Rows.distance(mut r: Rows, word: [u8], text: [u8], most: u64, inside: bool) -> Option<u64> {
+    let n = text.len()
+    if word.len() > n + most || (!inside && n > word.len() + most) { return .None }
+    r.last.clear()
+    for j in 0..n + 1 { r.last.push(if inside { 0 } else { j }) }
+    for i in 0..word.len() {
+        r.now.clear()
+        r.now.push(i + 1)
+        let best = i + 1
+        for j in 0..n {
+            let same: u64 = if word[i] == text[j] { 0 } else { 1 }
+            let d = std.num.min<u64>(r.last[j] + same, std.num.min<u64>(r.last[j + 1], r.now[j]) + 1)
+            if i > 0 && j > 0 && word[i] == text[j - 1] && word[i - 1] == text[j] { d = std.num.min<u64>(d, r.old[j - 1] + 1) }
+            r.now.push(d)
+            best = std.num.min<u64>(best, d)
+        }
+        if best > most + 1 { return .None }
+        std.mem.swap(mut r.old, mut r.last)
+        std.mem.swap(mut r.last, mut r.now)
+    }
+    let d = r.last[n]
+    if inside { for x in r.last { d = std.num.min<u64>(d, x) } }
+    if d <= most { .Some(d) } else { .None }
+}
+
+/// How well a path fits a word: lower is better, and none if it doesn't. The word is in lower case.
+pub fn Rows.path(mut r: Rows, word: [u8], path: [u8]) -> Option<u64> {
+    if word.is_empty() { return .None }
+    let p = lowered(path)
+    let from = if std.bytes.rfind_byte(p, '/') is .Some(i) { i + 1 } else { 0 }
+    let name = p[from..p.len()]
+    let dot = if std.bytes.rfind_byte(name, '.') is .Some(i) { i } else { name.len() }
+    let stem = name[0..if dot == 0 { name.len() } else { dot }]
+    if std.bytes.eq(name, word) || std.bytes.eq(stem, word) { return .Some(0) }
+    if std.bytes.starts_with(name, word) { return .Some(1) }
+    let i = std.bytes.find(name, 0, name.len(), word)
+    if i < name.len() { return .Some(if i > 0 && is_word(name[i - 1]) && name[i - 1] != '_' { 3 } else { 2 }) }
+    if std.bytes.find(p, 0, p.len(), word) < p.len() { return .Some(4) }
+    let most = slips(word.len())
+    if most == 0 { return .None }
+    if r.distance(word, stem, most, false) is .Some(d) { return .Some(4 + d) }
+    if r.distance(word, stem, most, true) is .Some(d) { return .Some(6 + d) }
+    .None
+}
+
+/// Whether a byte can be in a name. Those of other letters than ASCII count.
+pub fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128 }
+
+/// The letters in lower case that are in a word, one bit each.
+pub fn letters(word: [u8]) -> u32 {
+    let out: u32 = 0
+    for b in word {
+        let c = low(b)
+        if c >= 'a' && c <= 'z' { out |= 1u32 << (c - 'a').to_u32() }
+    }
+    out
+}
