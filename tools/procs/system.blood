@@ -25,7 +25,7 @@ pub struct Memory {
 // Linux.
 
 /// A number with two decimals, in hundredths.
-priv fn hundredths(text: str) -> Option<u64> {
+fn hundredths(text: str) -> Option<u64> {
     let parts = text.split(".")
     if parts.len() != 2 || parts[1].len() != 2 { return .None }
     let whole: u64 = try { std.num.parse_u64(parts[0])? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }

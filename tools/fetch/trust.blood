@@ -34,11 +34,15 @@ pub fn roots(r: Request, linux: bool) -> Option<Roots> needs { std.sys.Env, std.
 }
 
 /// Whether the request can go on at a later server whose certificate wasn't recognised, as if it had started there. Not with a
-/// body or method, which redirects change, with headers printed so far, or with headers and a login that belong to the first server.
-priv fn repeatable(r: Request) -> bool { !r.follow || (r.method.is_none() && r.body.is_none() && !r.include && r.headers.is_empty() && !r.url.contains("@")) }
+/// body or method, which redirects change, with headers printed so far, or with headers, cookies and a login that belong to the first server.
+priv fn repeatable(r: Request) -> bool { !r.follow || (r.method.is_none() && r.body.is_none() && !r.include && r.dump.is_none() && r.cookies == "" && r.referer.is_none() && r.headers.is_empty() && !r.url.contains("@")) }
 
 /// Whether a folder has files named as `openssl rehash` does, such as `4042bcee.0`.
+///
+/// Going through the whole folder takes a tenth of the time of a small request, so first it asks for an authority that
+/// nearly every list has: ISRG Root X1, of Let's Encrypt.
 priv fn has_hashes(folder: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("${folder}/4042bcee.0") ?? false { return true }
     let names = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => { return false } }
     for e in names { if is_hash(e.name) { return true } }
     false

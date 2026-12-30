@@ -457,6 +457,13 @@ priv fn write(d: [u8], rows: [Row], order: Order, look: Look, mut text: std.byte
     at
 }
 
+/// Sorts rows by their heads alone. Those with equal ones stay in the order they had.
+pub fn sort_heads(mut rows: Vec<Row>) {
+    let n = rows.len()
+    let spare = Vec.filled(n, NOTHING)
+    by_head(mut rows.slice_mut(0, n), mut spare.slice_mut(0, n), false)
+}
+
 /// Sorts rows by their heads alone and keeps the order of equal ones: deals them out by the highest bits in which they
 /// differ, and so on in each pile until it is small. The answer is in `rows`, or with `over` in `spare`.
 @overflow(wrap)

@@ -1,0 +1,397 @@
+/// `sort` by fields, by sizes such as `1.5K`, by versions, and without looking at case.
+///
+/// The plain orders are in `lines`. Here each line gets a head: a number that orders as its first key does, as far as 64
+/// bits can tell. Lines with equal heads are compared by the keys themselves.
+namespace core
+
+@derive(Copy, Eq)
+pub enum Way { Bytes, Folded, Number, Size, Version }
+
+/// Which part of a line counts: from field `from` and its byte `from_byte` to field `to`, or its byte `to_byte` if that isn't 0.
+/// `to` is 0 for the end of the line. All of them count from 1.
+@derive(Copy)
+pub struct Key { from: u64, from_byte: u64, to: u64, to_byte: u64, way: Way, turned: bool, no_blanks: bool, to_no_blanks: bool }
+
+/// How lines are sorted. `mark` is the byte between fields, or `.None` for the change from a field to blanks.
+pub struct Sorting { keys: Vec<Key>, mark: Option<u8>, turned: bool, once: bool, stable: bool, end: u8 }
+
+priv const WHOLE: Key = Key { from: 1, from_byte: 1, to: 0, to_byte: 0, way: .Bytes, turned: false, no_blanks: false, to_no_blanks: false }
+
+@inline
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+@inline
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn way_of(letter: u8, now: Way) -> Way fails { Refused } {
+    let new: Way = match letter { 'n' => .Number, 'h' => .Size, 'V' => .Version, _ => .Folded }
+    if now != .Bytes && now != new { fail Refused { why: "only one of n, h, V and f can say how a key is compared" } }
+    new
+}
+
+/// `2`, `2,3`, `1.3,1.5` or `2nr`.
+pub fn read_key(text: [u8]) -> (Key, bool) fails { Refused } {
+    let k = WHOLE
+    let own_way = false
+    let at: u64 = 0
+    let bad = "-k takes FIELD[.BYTE][bfhnrV][,FIELD[.BYTE][bfhnrV]], not ${show(text)}"
+    for half in 0u64..2 {
+        let nums: [u64; 2] = [0, 0]
+        for i in 0u64..2 {
+            if i == 1 {
+                if at == text.len() || text[at] != '.' { break }
+                at += 1
+            }
+            let to = at
+            while to < text.len() && digit(text[to]) { to += 1 }
+            nums[i] = whole(text[at..to]) catch { Refused { .. } => fail Refused { why: bad } }
+            if nums[i] == 0 && !(half == 1 && i == 1) { fail Refused { why: bad } }
+            at = to
+        }
+        if half == 0 {
+            k.from = nums[0]
+            k.from_byte = std.num.max<u64>(nums[1], 1)
+        } else {
+            k.to = nums[0]
+            k.to_byte = nums[1]
+        }
+        while at < text.len() && text[at] != ',' {
+            match text[at] {
+                'b' => if half == 0 { k.no_blanks = true } else { k.to_no_blanks = true }
+                'r' => k.turned = true
+                'n' | 'h' | 'V' | 'f' => k.way = way_of(text[at], k.way)?
+                _ => fail Refused { why: bad }
+            }
+            own_way = true
+            at += 1
+        }
+        if at == text.len() { return (k, own_way) }
+        at += 1
+        if half == 1 { fail Refused { why: bad } }
+    }
+    (k, own_way)
+}
+
+/// Where the field after `skip` others starts.
+priv fn after_fields(d: [u8], at: u64, to: u64, skip: u64, mark: Option<u8>) -> u64 {
+    let i = at
+    for _k in 0..skip {
+        if i >= to { return to }
+        if mark is .Some(m) { i = std.num.min(std.bytes.find_byte(d, i, to, m) + 1, to) } else {
+            while i < to && blank(d[i]) { i += 1 }
+            while i < to && !blank(d[i]) { i += 1 }
+        }
+    }
+    i
+}
+
+/// The bytes of a line that a key means.
+pub fn key_part(d: [u8], from: u64, to: u64, k: Key, mark: Option<u8>) -> (u64, u64) {
+    let a = after_fields(d, from, to, k.from - 1, mark)
+    if k.no_blanks { while a < to && blank(d[a]) { a += 1 } }
+    a = std.num.min(a + (k.from_byte - 1), to)
+    if k.to == 0 { return (a, to) }
+    let z = after_fields(d, from, to, k.to - 1, mark)
+    if k.to_byte > 0 {
+        if k.to_no_blanks { while z < to && blank(d[z]) { z += 1 } }
+        z = std.num.min(z + k.to_byte, to)
+    } else if mark is .Some(m) { z = std.bytes.find_byte(d, z, to, m) } else { z = after_fields(d, z, to, 1, mark) }
+    (a, std.num.max(a, z))
+}
+
+/// A number at the start of a text: where its digits before and behind the dot are, without zeros in front.
+@derive(Copy)
+priv struct Digits { minus: bool, from: u64, dot: u64, frac: u64, to: u64, rank: u64, zero: bool }
+
+priv fn digits_of(d: [u8], from: u64, to: u64, sizes: bool) -> Digits {
+    let i = from
+    while i < to && blank(d[i]) { i += 1 }
+    let minus = i < to && d[i] == '-'
+    if minus { i += 1 }
+    let some = false
+    while i < to && d[i] == '0' { i += 1 }
+    let n = Digits { minus, from: i, dot: i, frac: i, to: i, rank: 0, zero: true }
+    while i < to && digit(d[i]) { i += 1 }
+    some = i > n.from
+    n.dot = i
+    n.frac = i
+    n.to = i
+    if i < to && d[i] == '.' {
+        i += 1
+        n.frac = i
+        while i < to && digit(d[i]) {
+            some = some || d[i] != '0'
+            i += 1
+        }
+        n.to = i
+    }
+    n.zero = !some
+    // As GNU's, a zero has no size, whatever stands behind it.
+    if sizes && some && i < to { n.rank = match d[i] { 'k' | 'K' => 1, 'M' => 2, 'G' => 3, 'T' => 4, 'P' => 5, 'E' => 6, 'Z' => 7, 'Y' => 8, 'R' => 9, 'Q' => 10, _ => 0 } }
+    n
+}
+
+/// Digits that fit into a head beside the size and the count of digits before the dot.
+priv const HEAD_DIGITS: u64 = 15
+
+priv const MIDDLE: u64 = 1 << 63
+
+/// Orders as the number does. Equal heads can still be different numbers.
+priv fn number_head(d: [u8], n: Digits) -> u64 {
+    if n.zero { return MIDDLE }
+    let count = n.dot - n.from
+    let head = n.rank << 5 | std.num.min<u64>(count, 31)
+    let lead: u64 = 0
+    if count >= 31 { lead = 999_999_999_999_999 } else {
+        for i in 0..HEAD_DIGITS {
+            let at = if i < count { n.from + i } else { n.frac + (i - count) }
+            lead = lead * 10 + (if at < (if i < count { n.dot } else { n.to }) { (d[at] - '0').to_u64() } else { 0 })
+        }
+    }
+    head = head << 50 | lead
+    if n.minus { MIDDLE - 1 - head } else { MIDDLE + head }
+}
+
+priv fn compare_numbers(d: [u8], a: (u64, u64), b: (u64, u64), sizes: bool) -> Ordering {
+    let (x, y) = (digits_of(d, a.0, a.1, sizes), digits_of(d, b.0, b.1, sizes))
+    if x.zero && y.zero { return .Equal }
+    if x.zero { return if y.minus { .Greater } else { .Less } }
+    if y.zero { return if x.minus { .Less } else { .Greater } }
+    if x.minus != y.minus { return if x.minus { .Less } else { .Greater } }
+    let first = x.rank.cmp(y.rank)
+    if first is .Equal { first = (x.dot - x.from).cmp(y.dot - y.from) }
+    if first is .Equal { first = std.bytes.cmp(d[x.from..x.dot], d[y.from..y.dot]) }
+    if first is .Equal {
+        // Zeros at the end of a fraction don't count.
+        let (p, q) = (x.to, y.to)
+        while p > x.frac && d[p - 1] == '0' { p -= 1 }
+        while q > y.frac && d[q - 1] == '0' { q -= 1 }
+        first = std.bytes.cmp(d[x.frac..p], d[y.frac..q])
+    }
+    if x.minus { first.reverse() } else { first }
+}
+
+@inline
+priv fn upper(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32 } else { b } }
+
+priv fn compare_folded(a: [u8], b: [u8]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let (x, y) = (upper(a[i]), upper(b[i]))
+        if x != y { return x.cmp(y) }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn letter(b: u8) -> bool { (b | 32) >= 'a' && (b | 32) <= 'z' }
+
+/// The place of a byte in the order of versions: `~` before the end of a text, then digits, letters and all others.
+priv fn version_place(s: [u8], at: u64) -> i32 {
+    if at >= s.len() { return -1 }
+    let b = s[at]
+    if digit(b) { 0 } else if letter(b) { b.to_i32() } else if b == '~' { -2 } else { b.to_i32() + 256 }
+}
+
+/// Texts and numbers in turns, the numbers by their value.
+priv fn compare_runs(a: [u8], b: [u8]) -> Ordering {
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() || j < b.len() {
+        while (i < a.len() && !digit(a[i])) || (j < b.len() && !digit(b[j])) {
+            let (x, y) = (version_place(a, i), version_place(b, j))
+            if x != y { return x.cmp(y) }
+            i += 1
+            j += 1
+        }
+        while i < a.len() && a[i] == '0' { i += 1 }
+        while j < b.len() && b[j] == '0' { j += 1 }
+        let (p, q) = (i, j)
+        while i < a.len() && digit(a[i]) { i += 1 }
+        while j < b.len() && digit(b[j]) { j += 1 }
+        if i - p != j - q { return (i - p).cmp(j - q) }
+        let by_value = std.bytes.cmp(a[p..i], b[q..j])
+        if !(by_value is .Equal) { return by_value }
+    }
+    .Equal
+}
+
+/// How much of a name stands before endings such as `.tar.gz`.
+priv fn before_endings(s: [u8]) -> u64 {
+    let (i, keep): (u64, u64) = (0, 0)
+    while i < s.len() {
+        i += 1
+        keep = i
+        while i + 1 < s.len() && s[i] == '.' && (letter(s[i + 1]) || s[i + 1] == '~') {
+            i += 2
+            while i < s.len() && (letter(s[i]) || digit(s[i]) || s[i] == '~') { i += 1 }
+        }
+    }
+    keep
+}
+
+/// `.` and `..` come first, then other hidden names.
+priv fn version_group(s: [u8]) -> u8 { if s[0] != '.' { 3 } else if s.len() == 1 { 0 } else if s.len() == 2 && s[1] == '.' { 1 } else { 2 } }
+
+/// The order of `sort -V`, as GNU's manual describes it: hidden names first, and endings only where the rest is equal.
+pub fn compare_versions(a: [u8], b: [u8]) -> Ordering {
+    if a.is_empty() || b.is_empty() { return a.len().cmp(b.len()) }
+    let (x, y) = (version_group(a), version_group(b))
+    if x != y { return x.cmp(y) }
+    if x < 2 { return .Equal }
+    let (p, q) = (before_endings(a), before_endings(b))
+    let first = compare_runs(a[0..p], b[0..q])
+    if first is .Equal && (p < a.len() || q < b.len()) { compare_runs(a, b) } else { first }
+}
+
+priv fn head_of(d: [u8], part: (u64, u64), k: Key) -> u64 {
+    let head: u64 = match k.way {
+        .Bytes => lines.eight(d, part.0, part.1)
+        .Folded => {
+            let h: u64 = 0
+            for i in 0u64..8 { h = h << 8 | (if part.0 + i < part.1 { upper(d[part.0 + i]).to_u64() } else { 0 }) }
+            h
+        }
+        .Number => number_head(d, digits_of(d, part.0, part.1, false))
+        .Size => number_head(d, digits_of(d, part.0, part.1, true))
+        .Version => 0
+    }
+    if k.turned { head ^ std.u64.MAX } else { head }
+}
+
+/// The order of two lines by their keys alone.
+priv fn by_keys(d: [u8], a: lines.Row, b: lines.Row, how: Sorting) -> Ordering {
+    if a.head != b.head { return a.head.cmp(b.head) }
+    for k in how.keys {
+        let (p, q) = (key_part(d, a.from(), a.to(d), k, how.mark), key_part(d, b.from(), b.to(d), k, how.mark))
+        let o: Ordering = match k.way {
+            .Bytes => std.bytes.cmp(d[p.0..p.1], d[q.0..q.1])
+            .Folded => compare_folded(d[p.0..p.1], d[q.0..q.1])
+            .Number => compare_numbers(d, p, q, false)
+            .Size => compare_numbers(d, p, q, true)
+            .Version => compare_versions(d[p.0..p.1], d[q.0..q.1])
+        }
+        if !(o is .Equal) { return if k.turned { o.reverse() } else { o } }
+    }
+    .Equal
+}
+
+priv fn full_order(d: [u8], a: lines.Row, b: lines.Row, how: Sorting) -> Ordering {
+    let o = by_keys(d, a, b, how)
+    if !(o is .Equal) { return o }
+    if !how.stable && !how.once {
+        let all = std.bytes.cmp(d[a.from()..a.to(d)], d[b.from()..b.to(d)])
+        if !(all is .Equal) { return if how.turned { all.reverse() } else { all } }
+    }
+    // Equal ones stay as they were.
+    a.from().cmp(b.from())
+}
+
+/// The order in which lines are dealt out. Lines of which only one stays have to land in the same share.
+priv fn share_order(d: [u8], a: lines.Row, b: lines.Row, how: Sorting) -> Ordering { if how.once { by_keys(d, a, b, how) } else { full_order(d, a, b, how) } }
+
+priv fn cut_lines(d: [u8], from: u64, to: u64, how: Sorting) -> Vec<lines.Row> {
+    let out: Vec<lines.Row> = []
+    let at = from
+    while at < to {
+        let end = std.bytes.find_byte(d, at, to, how.end)
+        out.push(lines.Row.new(head_of(d, key_part(d, at, end, how.keys[0], how.mark), how.keys[0]), at, end))
+        at = end + 1
+    }
+    out
+}
+
+/// The sorted text in pieces. A sample of the lines says where to cut, so that every processor can sort its share by itself.
+pub fn sorted_by_keys(d: [u8], how: Sorting) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    // Pieces end at line ends, which a text with zeros between its lines may not have.
+    let cuts: Vec<(u64, u64)> = if how.end == '\n' { lines.pieces(d, lines.share(d.len())) } else { [(0u64, d.len())] }
+    let cut = std.tasks.par_map_dynamic(cuts, 1) { p => cut_lines(d, p.0, p.1, how) }
+    let sample: Vec<lines.Row> = []
+    if cut.len() > 1 { for c in cut { for i in 0u64..32 { if c.len() > 0 { sample.push(c[i * c.len() / 32]) } } } }
+    sample.sort_by { a, b => share_order(d, a, b, how) }
+    let limits: Vec<lines.Row> = []
+    if !sample.is_empty() { for i in 1..cut.len() { limits.push(sample[i * sample.len() / cut.len()]) } }
+    let dealt = std.tasks.par_map_dynamic(cut, 1) { c =>
+        let hands: Vec<Vec<lines.Row>> = [[] for _i in 0..limits.len() + 1]
+        for l in c {
+            let (low, high): (u64, u64) = (0, limits.len())
+            while low < high {
+                let half = (low + high) / 2
+                if share_order(d, l, limits[half], how) is .Less { high = half } else { low = half + 1 }
+            }
+            hands[low].push(l)
+        }
+        hands
+    }
+    let shares: Vec<u64> = [i for i in 0..limits.len() + 1]
+    std.tasks.par_map_dynamic(shares, 1) { s =>
+        let mine: Vec<lines.Row> = []
+        for hands in dealt { mine.append_copy(hands[s]) }
+        lines.sort_heads(mut mine)
+        let i: u64 = 0
+        while i < mine.len() {
+            let j = i + 1
+            while j < mine.len() && mine[j].head == mine[i].head { j += 1 }
+            if j - i > 1 {
+                let alike = mine.slice(i, j)
+                alike.sort_by { a, b => full_order(d, a, b, how) }
+                for k in i..j { mine[k] = alike[k - i] }
+            }
+            i = j
+        }
+        let size: u64 = 0
+        for l in mine { size += l.to(d) - l.from() + 1 }
+        let out = std.bytes.Bytes.with_capacity(size)
+        for k in 0..mine.len() {
+            if how.once && k > 0 { if by_keys(d, mine[k - 1], mine[k], how) is .Equal { continue } }
+            out.push_bytes(d[mine[k].from()..mine[k].to(d)])
+            out.push_byte(how.end)
+        }
+        out
+    }
+}
+
+/// What the options of `sort` ask for, or nothing if the plain orders of `lines` do.
+pub fn read_sorting(g: Given) -> Option<Sorting> fails { Refused } {
+    let all = Key { from: 1, from_byte: 1, to: 0, to_byte: 0, way: .Bytes, turned: has(g, 'r'), no_blanks: has(g, 'b'), to_no_blanks: has(g, 'b') }
+    let how = Sorting { keys: [], mark: .None, turned: has(g, 'r'), once: has(g, 'u'), stable: has(g, 's'), end: if has(g, 'z') { 0 } else { '\n' } }
+    let plain = true
+    for (letter, _v) in g.given {
+        plain = plain && (letter == 'r' || letter == 'n' || letter == 'u')
+        if letter == 'n' || letter == 'h' || letter == 'V' || letter == 'f' { all.way = way_of(letter, all.way)? }
+    }
+    if plain { return .None }
+    for (letter, v) in g.given {
+        if letter == 't' {
+            if v.len() != 1 { fail Refused { why: "-t takes one byte" } }
+            how.mark = .Some(v.byte(0))
+        }
+        if letter == 'k' {
+            let (k, own_way) = read_key(v.view_of())?
+            // A key with letters of its own takes none from the options.
+            how.keys.push(if own_way { k } else { Key { from: k.from, from_byte: k.from_byte, to: k.to, to_byte: k.to_byte, way: all.way, turned: all.turned, no_blanks: all.no_blanks, to_no_blanks: all.no_blanks } })
+        }
+    }
+    if how.keys.is_empty() { how.keys.push(all) }
+    .Some(how)
+}
+
+/// Answers false if the plain orders are meant.
+fn sort_by_fields(mut c: Call, words: [std.bytes.Bytes]) -> bool needs { Sys, std.os.Libc, std.tasks.Tasks } fails { Refused } {
+    let g = given(words, "bfhnrsuVz", "kt", [("key", 'k'), ("field-separator", 't'), ("ignore-leading-blanks", 'b'), ("ignore-case", 'f'), ("human-numeric-sort", 'h'), ("numeric-sort", 'n'), ("reverse", 'r'), ("stable", 's'), ("unique", 'u'), ("version-sort", 'V'), ("zero-terminated", 'z')])?
+    let .Some(how) = read_sorting(g)? else { return false }
+    let text = std.bytes.Bytes.new()
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    for name in g.rest {
+        try { read_all(name.view_of(), mut text)? } catch { e => fail Refused { why: "${show(name.view_of())}: ${e.message()}" } }
+        if text.len() > 0 && text.byte(text.len() - 1) != how.end { text.push_byte(how.end) }
+    }
+    if how.end == 0 {
+        // A row holds lengths below 16 MB, and looks for a line end behind longer ones.
+        let at: u64 = 0
+        while at < text.len() {
+            let to = std.bytes.find_byte(text.view_of(), at, text.len(), 0)
+            if to - at >= 0xff_ffff { fail Refused { why: "-z takes texts of less than 16 MB" } }
+            at = to + 1
+        }
+    }
+    for part in sorted_by_keys(text.view_of(), how) { if part.len() > 0 && !say_now(mut c, part.view_of())? { return true } }
+    true
+}

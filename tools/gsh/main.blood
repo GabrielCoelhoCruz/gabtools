@@ -34,7 +34,7 @@ priv fn here() -> str needs { Os } {
 
 priv fn new_shell(move args: Vec<str>) -> Shell needs { std.sys.Env, World } {
     let none = std.sys.PipePair { read: -1, write: -1 }
-    let sh = Shell { names: Map.new(), vars: [], src: [], functions: [], args, status: 0, folder: here(), careful: false, strict: false, literal: false, pipefail: false, loops: 0, calls: 0, deep: 0, nest: 0, level: 0, journal: [], locals: [], started: 0, found: Map.new(), env: [], env_old: true, memory: std.bytes.Bytes.new(), spill: -1, alone: false, alive: none, peek: none, piped: false, own: -1, forks: 0, ahead: Ahead { fd: -1, text: std.bytes.Bytes.new(), at: 0 }, drain: -1, here: Ahead { fd: HERE, text: std.bytes.Bytes.new(), at: 0 }, atoms: [], ifs: " \t\n", usual: true, jobs: [], last: 0, traps: [], guarded: false, held: 0, mask: std.sys.SigSet { words: [0; 16] }, letter: 0, lacking: false, ignored: 0, frame: 0, ran: false, pipes: false, pipe_slot: 0, multi: false, codes: [], pid: std.sys.Process.pid().to_i32(), base: 0, leaving: -1, wide: 0, compiled: [], defined: [], meanings: [], supplied: 0, line: 1, files: ["environment"], running: [], rooted: false, tells: false, tell_slots: [0; 3], sourced: 0, replaced: false, subs: [], loose: 0, looked: false, quiet: false, kept: [], open: [], flags: flag('h') | flag('B'), shopts: first_shopts(), glob: Globs { nothing: false, dots: false, fails: false, stars: false, cased: true, skips: true, extended: false }, born: now_micros() / 1_000_000, no_match: .None, used: [], stack: [], coprocs: [], job_texts: [], aliases: [], outer_traps: [], outer_jobs: [], skipped: [], past_args: [], past_folders: [], spare: [] }
+    let sh = Shell { names: Map.new(), vars: [], src: [], functions: [], args, status: 0, folder: here(), careful: false, strict: false, literal: false, pipefail: false, loops: 0, calls: 0, deep: 0, nest: 0, level: 0, journal: [], locals: [], started: 0, env: [], env_old: true, memory: std.bytes.Bytes.new(), spill: -1, alone: false, alive: none, peek: none, piped: false, own: -1, forks: 0, ahead: Ahead { fd: -1, text: std.bytes.Bytes.new(), at: 0 }, drain: -1, here: Ahead { fd: HERE, text: std.bytes.Bytes.new(), at: 0 }, atoms: [], ifs: " \t\n", usual: true, jobs: [], last: 0, traps: [], guarded: false, held: 0, mask: std.sys.SigSet { words: [0; 16] }, letter: 0, lacking: false, ignored: 0, frame: 0, ran: false, pipes: false, pipe_slot: 0, multi: false, codes: [], pid: std.sys.Process.pid().to_i32(), base: 0, leaving: -1, wide: 0, compiled: [], defined: [], meanings: [], supplied: 0, line: 1, files: ["environment"], running: [], rooted: false, tells: false, tell_slots: [0; 3], sourced: 0, replaced: false, subs: [], loose: 0, looked: false, quiet: false, kept: [], open: [], flags: flag('h') | flag('B'), shopts: first_shopts(), glob: Globs { nothing: false, dots: false, fails: false, stars: false, cased: true, skips: true, extended: false }, born: now_micros() / 1_000_000, no_match: .None, used: [], stack: [], coprocs: [], job_texts: [], aliases: [], outer_traps: [], outer_jobs: [], skipped: [], past_args: [], past_folders: [], spare: [] }
     for n in FIRST { let _ = slot_of(mut sh.names, n) }
     fit(mut sh)
     for (k, v) in std.sys.Env.vars() {
@@ -125,6 +125,7 @@ priv fn own_name() -> str needs { std.sys.Env } { if std.os.argv0_bytes() is .So
 priv fn leave(mut sh: Shell) -> u8 needs { World } {
     if sh.traps.len() > 0 { run_exit_trap(mut sh, TERMINAL) }
     settle(mut sh)
+    if sh.choked && sh.doomed == 0 { sh.doomed = PIPE }
     if sh.doomed > 0 { die(mut sh) }
     std.sys.ProcSys._exit(sh.status.to_i32())
     sh.status
@@ -199,8 +200,8 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Proc
             let _ = put(2, "gsh: ${why}\n")
             return 2
         }
-        // The runtime ignores SIGPIPE. A shell and its programs end when nobody reads them.
-        let _ = std.sys.ProcSys.signal(13, 0)
+        // The runtime ignores SIGPIPE. Programs get it back as it was, and the shell sees that its write failed.
+        let _ = std.sys.ProcSys.signal(PIPE, std.ffi.CFn.raw(Os.on_pipe()))
         let from_input = !s.command && (s.input || rest.is_empty())
         if from_input && !s.check && std.sys.Stdio.is_tty(0) { return talk() }
         let script: Vec<u8> = []

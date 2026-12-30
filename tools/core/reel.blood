@@ -1,0 +1,534 @@
+/// The tools that read line by line or byte by byte: `tail`, `cat` with numbers and marks, `paste`, `comm`, `column`,
+/// `fold` and `strings`.
+namespace core
+
+/// Adds all of a file to `text`.
+fn read_all(name: [u8], mut text: std.bytes.Bytes) needs { Sys, std.os.Libc } fails { std.os.Errno } {
+    let fd = open_in(name)?
+    defer close(fd)
+    while take(fd, mut text, std.num.max<u64>(BLOCK, text.len()))? > 0 {}
+}
+
+/// A number of bytes, perhaps with k, m or g for 1024 of the one before.
+pub fn read_size(text: [u8]) -> u64 fails { Refused } {
+    let n = text.len()
+    let by: u64 = if n < 2 { 1 } else { match text[n - 1] | 32 { 'k' => 1 << 10, 'm' => 1 << 20, 'g' => 1 << 30, _ => 1 } }
+    let digits = count_u64(text[0..if by > 1 { n - 1 } else { n }])?
+    if digits > std.u64.MAX / by { fail Refused { why: "${show(text)} is too large" } }
+    digits * by
+}
+
+/// The line between the files where several are printed.
+fn put_title(mut c: Call, name: [u8], mut titled: bool) {
+    c.out.push_str(if titled { "\n==> " } else { "==> " })
+    c.out.push_bytes(if std.bytes.eq(name, "-") { "standard input" } else { name })
+    c.out.push_str(" <==\n")
+    titled = true
+}
+
+/// Prints the rest of an open file. False when nobody reads any more.
+priv fn pass_on(mut c: Call, fd: i32) -> bool needs { Sys, std.os.Libc } fails { Refused, std.os.Errno } {
+    // Only into a file: a pipe would show changes that are made to the input later.
+    if look_fd(1).kind == .File && copy_inside(fd, 1) { return true }
+    let text = std.bytes.Bytes.with_capacity(PIECE)
+    while take(fd, mut text, PIECE)? > 0 {
+        if !say_now(mut c, text.view_of())? { return false }
+        text.clear()
+    }
+    true
+}
+
+/// Prints everything from line or byte `n`, both counted from 1.
+priv fn tail_from(mut c: Call, fd: i32, n: u64, bytes: bool) -> bool needs { Sys, std.os.Libc } fails { Refused, std.os.Errno } {
+    let left = if n > 0 { n - 1 } else { 0 }
+    let about = look_fd(fd)
+    if bytes && about.kind == .File && about.size > 0 {
+        let at = Sys.sys_seek(fd, 0, 1)?.to_u64()
+        let _ = Sys.sys_seek(fd, std.num.max(at, std.num.min(at + left, about.size)).to_i64(), 0)?
+        left = 0
+    }
+    let text = std.bytes.Bytes.with_capacity(BLOCK)
+    while left > 0 {
+        text.clear()
+        if take(fd, mut text, BLOCK)? == 0 { return true }
+        let ends = if bytes { text.len() } else { std.bytes.count_byte(text.view_of(), '\n') }
+        if ends < left {
+            left -= ends
+            continue
+        }
+        let from = if bytes { left } else { head_end(text.view_of(), left) }
+        if !say_now(mut c, text.view_range(from, text.len()))? { return false }
+        left = 0
+    }
+    pass_on(mut c, fd)?
+}
+
+/// Prints the last `n` lines or bytes of what can only be read once.
+priv fn tail_of_pipe(mut c: Call, fd: i32, n: u64, bytes: bool) -> bool needs { Sys, std.os.Libc } fails { Refused, std.os.Errno } {
+    let text = std.bytes.Bytes.new()
+    let room: u64 = 1_048_576
+    loop {
+        let got = take(fd, mut text, BLOCK)?
+        if got > 0 && text.len() < room { continue }
+        // Now and then, what can't be among the last ones any more goes.
+        let from = if bytes { text.len() - std.num.min(n, text.len()) } else { tail_start(text.view_of(), n) }
+        if got == 0 { return say_now(mut c, text.view_range(from, text.len()))? }
+        text.consume(from)
+        room = std.num.max<u64>(1_048_576, text.len() * 2)
+    }
+}
+
+/// Prints the last `n` lines or bytes of a file, read from its end.
+priv fn tail_of_file(mut c: Call, fd: i32, size: u64, n: u64, bytes: bool) -> bool needs { Sys, std.os.Libc } fails { Refused, std.os.Errno } {
+    let piece = if bytes { std.num.min(n, size) } else { BLOCK }
+    let text = std.bytes.Bytes.new()
+    loop {
+        let from = size - std.num.min(piece, size)
+        text.clear()
+        while text.len() < size - from { if text.read_at(fd, from + text.len(), size - from - text.len())? == 0 { break } }
+        let start = if bytes { 0 } else { tail_start(text.view_of(), n) }
+        if bytes || start > 0 || from == 0 { return say_now(mut c, text.view_range(start, text.len()))? }
+        piece *= 8
+    }
+}
+
+fn tail(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(spell_out(words).view_of(), "q", "cn", [("bytes", 'c'), ("lines", 'n'), ("quiet", 'q'), ("silent", 'q')])?
+    if has(g, 'c') && has(g, 'n') { fail Refused { why: "-c and -n exclude each other" } }
+    let bytes = has(g, 'c')
+    let count = value(g, if bytes { 'c' } else { 'n' }) ?? own("10")
+    let onward = count.len() > 0 && count.byte(0) == '+'
+    // `-n -5` is `-n 5`.
+    if onward || (count.len() > 0 && count.byte(0) == '-') { count = own(count.view_range(1, count.len())) }
+    let n = if bytes { read_size(count.view_of())? } else { count_u64(count.view_of())? }
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    let titled = false
+    for name in g.rest {
+        try {
+            let fd = open_in(name.view_of())?
+            defer close(fd)
+            if g.rest.len() > 1 && !has(g, 'q') {
+                put_title(mut c, name.view_of(), mut titled)
+                flush(mut c)?
+            }
+            let about = look_fd(fd)
+            // Files in /proc don't say how large they are. Standard input may have been read in part.
+            let more = if onward { tail_from(mut c, fd, n, bytes)? } else if fd > 2 && about.kind == .File && about.size > 0 { tail_of_file(mut c, fd, about.size, n, bytes)? } else { tail_of_pipe(mut c, fd, n, bytes)? }
+            if !more { return }
+        } catch {
+            std.os.Errno { code } => complain(mut c, name.view_of(), reason(code))
+            Refused { why } => fail Refused { why }
+        }
+    }
+}
+
+/// How `cat` marks what it prints. `number` stands before the next line, `blanks` counts the empty ones that came last.
+struct Marks { all: bool, filled: bool, squeeze: bool, ends: bool, tabs: bool, hidden: bool, number: std.bytes.Bytes, blanks: u64, starts: bool }
+
+/// Where the first byte from `at` on is that isn't a letter, a digit, a sign or a blank of ASCII.
+@inline
+priv fn plain_end(d: [u8], at: u64) -> u64 {
+    let i = at
+    while i + 32 <= d.len() {
+        let odd = std.simd.u8x32.in_range(std.simd.u8x32.load(d, i), 32, 126).bitmask() ^ 0xffff_ffff
+        if odd != 0 { return i + odd.trailing_zeros().to_u64() }
+        i += 32
+    }
+    while i < d.len() && d[i] >= 32 && d[i] < 127 { i += 1 }
+    i
+}
+
+/// Writes a line as `cat -v` and `cat -T` do.
+priv fn put_marked(mut out: std.bytes.Bytes, line: [u8], m: Marks) {
+    if !m.hidden && !m.tabs { return out.push_bytes(line) }
+    let at: u64 = 0
+    while at < line.len() {
+        let end = plain_end(line, at)
+        if end > at { out.push_bytes(line[at..end]) }
+        if end == line.len() { return }
+        let b = line[end]
+        at = end + 1
+        if b == '\t' {
+            if m.tabs { out.push_str("^I") } else { out.push_byte(b) }
+            continue
+        }
+        if !m.hidden {
+            out.push_byte(b)
+            continue
+        }
+        if b >= 128 { out.push_str("M-") }
+        let low = b & 127
+        if low < 32 || low == 127 {
+            out.push_byte('^')
+            out.push_byte(low ^ 64)
+        } else { out.push_byte(low) }
+    }
+}
+
+/// The number of a line as it is printed, with blanks in front and a tab behind.
+pub fn first_number() -> std.bytes.Bytes { own("     1\t") }
+
+/// Adds one to it. That is faster than writing each number anew.
+pub fn count_up(mut n: std.bytes.Bytes) {
+    let i = n.len() - 1
+    while i > 0 {
+        i -= 1
+        let b = n.byte(i)
+        if b == ' ' { return n.set(i, '1') }
+        if b < '9' { return n.set(i, b + 1) }
+        n.set(i, '0')
+    }
+    let wider = own("1")
+    wider.push_bytes(n.view_of())
+    n = move wider
+}
+
+/// Prints a block, which may start and end inside of a line.
+fn mark_block(d: [u8], mut m: Marks, mut out: std.bytes.Bytes) {
+    let lines_in = lines.Cursor.new(0, d.len())
+    while lines_in.at < d.len() {
+        let at = lines_in.at
+        let end = lines_in.line_end(d)
+        let closed = end < d.len()
+        if m.starts {
+            let empty = closed && end == at
+            m.blanks = if empty { m.blanks + 1 } else { 0 }
+            if m.squeeze && m.blanks > 1 { continue }
+            if m.filled && empty { if m.ends { out.push_str("      \t") } } else if m.all || m.filled {
+                out.push_bytes(m.number.view_of())
+                count_up(mut m.number)
+            }
+        }
+        if m.hidden || m.tabs { put_marked(mut out, d[at..end], m) }
+        let from = if m.hidden || m.tabs { end } else { at }
+        if m.ends {
+            out.push_bytes(d[from..end])
+            if closed { out.push_str("$\n") }
+        } else { out.push_bytes(d[from..if closed { end + 1 } else { end }]) }
+        m.starts = closed
+    }
+}
+
+/// `cat` with options. Without any, the plain one is meant, and the answer is false.
+fn cat_marked(mut c: Call, words: [std.bytes.Bytes]) -> bool needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "AETbenstuv", "", [("show-all", 'A'), ("show-ends", 'E'), ("show-tabs", 'T'), ("show-nonprinting", 'v'), ("number", 'n'), ("number-nonblank", 'b'), ("squeeze-blank", 's')])?
+    if g.given.all({ o => o.0 == 'u' }) { return false }
+    let all = has(g, 'A')
+    let m = Marks { all: has(g, 'n'), filled: has(g, 'b'), squeeze: has(g, 's'), ends: all || has(g, 'e') || has(g, 'E'), tabs: all || has(g, 't') || has(g, 'T'), hidden: all || has(g, 'v') || has(g, 'e') || has(g, 't'), number: first_number(), blanks: 0, starts: true }
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    let text = std.bytes.Bytes.with_capacity(PIECE)
+    for name in g.rest {
+        // As on macOS, each file is counted by itself.
+        m.number = first_number()
+        m.blanks = 0
+        m.starts = true
+        try {
+            let fd = open_in(name.view_of())?
+            defer close(fd)
+            text.clear()
+            while take(fd, mut text, PIECE)? > 0 {
+                mark_block(text.view_of(), mut m, mut c.out)
+                if !say_now(mut c, c.out.view_of())? { return true }
+                c.out.clear()
+                text.clear()
+            }
+        } catch {
+            std.os.Errno { code } => complain(mut c, name.view_of(), reason(code))
+            Refused { why } => fail Refused { why }
+        }
+    }
+    true
+}
+
+/// A file that is read line by line. The line is `text[from..to]` until the next one is asked for.
+struct Reel { fd: i32, text: std.bytes.Bytes, from: u64, to: u64, next: u64, ended: bool }
+
+fn open_reel(name: [u8]) -> Reel needs { Sys, std.os.Libc } fails { Refused } {
+    let fd: i32 = try { open_in(name)? } catch { e => fail Refused { why: "${show(name)}: ${e.message()}" } }
+    Reel { fd, text: std.bytes.Bytes.new(), from: 0, to: 0, next: 0, ended: false }
+}
+
+/// False at the end of the file.
+fn next_line(mut f: Reel) -> bool needs { Sys, std.os.Libc } fails { Refused } {
+    let seen = f.next
+    loop {
+        let end = std.bytes.find_byte(f.text.view_of(), seen, f.text.len(), '\n')
+        if end < f.text.len() || (f.ended && f.next < f.text.len()) {
+            f.from = f.next
+            f.to = end
+            f.next = std.num.min(end + 1, f.text.len())
+            return true
+        }
+        if f.ended { return false }
+        f.text.consume(f.next)
+        f.next = 0
+        seen = f.text.len()
+        let got: u64 = try { take(f.fd, mut f.text, BLOCK)? } catch { e => fail Refused { why: "cannot read: ${e.message()}" } }
+        f.ended = got == 0
+    }
+}
+
+fn line_of(f: Reel) -> [u8] from { f } { f.text.view_range(f.from, f.to) }
+
+/// Prints what was gathered once it is enough. False when nobody reads any more.
+priv fn pour(mut c: Call) -> bool needs { Sys, std.os.Libc } fails { Refused } {
+    if c.out.len() < BLOCK { return true }
+    let more = say_now(mut c, c.out.view_of())?
+    c.out.clear()
+    more
+}
+
+/// The bytes between columns, one after the other. `\0` is none.
+pub fn read_marks(text: [u8]) -> Vec<Option<u8>> {
+    let out: Vec<Option<u8>> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text[at]
+        at += 1
+        if b == '\\' && at < text.len() {
+            b = text[at]
+            at += 1
+            if b == '0' {
+                out.push(.None)
+                continue
+            }
+            b = match b { 'n' => 10, 't' => 9, _ => b }
+        }
+        out.push(.Some(b))
+    }
+    if out.is_empty() { out.push(.None) }
+    out
+}
+
+fn paste(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "s", "d", [("serial", 's'), ("delimiters", 'd')])?
+    let marks = read_marks((value(g, 'd') ?? own("\t")).view_of())
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    // All of the `-` take turns with one standard input.
+    let reels: Vec<Reel> = []
+    let which: Vec<u64> = []
+    let input: Option<u64> = .None
+    for name in g.rest {
+        if std.bytes.eq(name.view_of(), "-") && input is .Some(k) {
+            which.push(k)
+            continue
+        }
+        if std.bytes.eq(name.view_of(), "-") { input = .Some(reels.len()) }
+        which.push(reels.len())
+        reels.push(open_reel(name.view_of())?)
+    }
+    if has(g, 's') {
+        for k in which {
+            let n: u64 = 0
+            while next_line(mut reels[k])? {
+                if n > 0 { if marks[(n - 1) % marks.len()] is .Some(b) { c.out.push_byte(b) } }
+                c.out.push_bytes(line_of(reels[k]))
+                n += 1
+                if !pour(mut c)? { return }
+            }
+            // As on macOS, a file without lines makes none.
+            if n > 0 { c.out.push_byte('\n') }
+        }
+        return
+    }
+    loop {
+        let row = std.bytes.Bytes.new()
+        let any = false
+        for i in 0..which.len() {
+            if i > 0 { if marks[(i - 1) % marks.len()] is .Some(b) { row.push_byte(b) } }
+            if next_line(mut reels[which[i]])? {
+                any = true
+                row.push_bytes(line_of(reels[which[i]]))
+            }
+        }
+        if !any { return }
+        c.out.push_bytes(row.view_of())
+        c.out.push_byte('\n')
+        if !pour(mut c)? { return }
+    }
+}
+
+/// Lines that only the first file has, only the second, and both. Both have to be sorted by their bytes.
+fn comm(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "123", "", [])?
+    if g.rest.len() != 2 { fail Refused { why: "comm [-123] FILE FILE" } }
+    let (one, two, three) = (!has(g, '1'), !has(g, '2'), !has(g, '3'))
+    let a = open_reel(g.rest[0].view_of())?
+    let b = open_reel(g.rest[1].view_of())?
+    let more_a = next_line(mut a)?
+    let more_b = next_line(mut b)?
+    while more_a || more_b {
+        let o: Ordering = if !more_b { .Less } else if !more_a { .Greater } else { std.bytes.cmp(line_of(a), line_of(b)) }
+        let (shown, tabs): (bool, u64) = match o { .Less => (one, 0), .Greater => (two, if one { 1 } else { 0 }), .Equal => (three, (if one { 1 } else { 0 }) + (if two { 1 } else { 0 })) }
+        if shown {
+            for _k in 0..tabs { c.out.push_byte('\t') }
+            c.out.push_bytes(if o is .Greater { line_of(b) } else { line_of(a) })
+            c.out.push_byte('\n')
+            if !pour(mut c)? { return }
+        }
+        if !(o is .Greater) { more_a = next_line(mut a)? }
+        if !(o is .Less) { more_b = next_line(mut b)? }
+    }
+}
+
+/// How many characters a text in UTF-8 has.
+pub fn letters_in(d: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + 32 <= d.len() {
+        // The bytes 0x80 to 0xbf go on with a character.
+        n += 32 - std.simd.u8x32.in_range(std.simd.u8x32.load(d, at), 0x80, 0xbf).bitmask().popcount().to_u64()
+        at += 32
+    }
+    while at < d.len() {
+        if d[at] & 0xc0 != 0x80 { n += 1 }
+        at += 1
+    }
+    n
+}
+
+/// A table with each column as wide as its widest entry and two blanks more.
+fn column(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "t", "s", [("table", 't'), ("separator", 's')])?
+    if !has(g, 't') { fail Refused { why: "column needs -t" } }
+    let marks = value(g, 's') ?? own(" \t")
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    let text = std.bytes.Bytes.new()
+    for name in g.rest {
+        try { read_all(name.view_of(), mut text)? } catch { e => complain(mut c, name.view_of(), e.message()) }
+        if text.len() > 0 && text.byte(text.len() - 1) != '\n' { text.push_byte('\n') }
+    }
+    let d = text.view_of()
+    let rows: Vec<Vec<(u64, u64)>> = []
+    let widths: Vec<u64> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let row: Vec<(u64, u64)> = []
+        while at < end {
+            // As on macOS, several separators in a row are one.
+            while at < end && std.bytes.find_byte(marks.view_of(), 0, marks.len(), d[at]) < marks.len() { at += 1 }
+            let from = at
+            while at < end && std.bytes.find_byte(marks.view_of(), 0, marks.len(), d[at]) == marks.len() { at += 1 }
+            if at == from { break }
+            if row.len() == widths.len() { widths.push(0) }
+            widths[row.len()] = std.num.max(widths[row.len()], letters_in(d[from..at]))
+            row.push((from, at))
+        }
+        if !row.is_empty() { rows.push(move row) }
+        at = end + 1
+    }
+    for row in rows {
+        for k in 0..row.len() {
+            let cell = d[row[k].0..row[k].1]
+            c.out.push_bytes(cell)
+            if k + 1 < row.len() { for _i in letters_in(cell)..widths[k] + 2 { c.out.push_byte(' ') } }
+        }
+        c.out.push_byte('\n')
+    }
+}
+
+/// Where a line is broken: `width` columns, or bytes. `blanks` breaks behind the last blank if there is one.
+struct Folding { width: u64, bytes: bool, blanks: bool }
+
+priv fn fold_line(line: [u8], how: Folding, mut out: std.bytes.Bytes) {
+    let (start, column, at): (u64, u64, u64) = (0, 0, 0)
+    if how.bytes || plain_end(line, 0) == line.len() {
+        // Every byte is one column.
+        while line.len() - start > how.width {
+            let cut = start + how.width
+            if how.blanks {
+                while cut > start && line[cut - 1] != ' ' && line[cut - 1] != '\t' { cut -= 1 }
+                if cut == start { cut = start + how.width }
+            }
+            out.push_bytes(line[start..cut])
+            out.push_byte('\n')
+            start = cut
+        }
+        return out.push_bytes(line[start..line.len()])
+    }
+    // Behind the last blank of this part.
+    let gap: u64 = 0
+    while at < line.len() {
+        let to = at + 1
+        while to < line.len() && line[to] & 0xc0 == 0x80 { to += 1 }
+        let b = line[at]
+        let next = match b { '\t' => (column / 8 + 1) * 8, 8 => if column > 0 { column - 1 } else { 0 }, '\r' => 0, _ => column + 1 }
+        if next > how.width && at > start {
+            let cut = if how.blanks && gap > start { gap } else { at }
+            out.push_bytes(line[start..cut])
+            out.push_byte('\n')
+            start = cut
+            at = cut
+            column = 0
+            continue
+        }
+        column = next
+        at = to
+        if b == ' ' || b == '\t' { gap = at }
+    }
+    out.push_bytes(line[start..line.len()])
+}
+
+fn fold(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(words, "bs", "w", [("bytes", 'b'), ("spaces", 's'), ("width", 'w')])?
+    let how = Folding { width: if value(g, 'w') is .Some(v) { whole(v.view_of())? } else { 80 }, bytes: has(g, 'b'), blanks: has(g, 's') }
+    if how.width == 0 { fail Refused { why: "-w starts at 1" } }
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    for name in g.rest {
+        let f = open_reel(name.view_of())?
+        defer close(f.fd)
+        while next_line(mut f)? {
+            fold_line(line_of(f), how, mut c.out)
+            if f.next > f.to { c.out.push_byte('\n') }
+            if !pour(mut c)? { return }
+        }
+    }
+}
+
+/// Texts of at least `least` letters of ASCII, blanks or tabs in any file, each on a line.
+fn strings(mut c: Call, words: [std.bytes.Bytes]) needs { Sys, std.os.Libc } fails { Refused } {
+    let g = given(spell_out(words).view_of(), "a", "n", [("all", 'a'), ("bytes", 'n')])?
+    let least = if value(g, 'n') is .Some(v) { whole(v.view_of())? } else { 4 }
+    if least == 0 { fail Refused { why: "-n starts at 1" } }
+    if g.rest.is_empty() { g.rest.push(own("-")) }
+    let text = std.bytes.Bytes.with_capacity(BLOCK)
+    for name in g.rest {
+        try {
+            let fd = open_in(name.view_of())?
+            defer close(fd)
+            // A run that isn't long enough yet waits here, also from one block to the next.
+            let run = std.bytes.Bytes.new()
+            let open = false
+            loop {
+                text.clear()
+                let ended = take(fd, mut text, BLOCK)? == 0
+                let d = text.view_of()
+                let at: u64 = 0
+                while at < d.len() {
+                    let from = at
+                    while at < d.len() && ((d[at] >= 32 && d[at] < 127) || d[at] == '\t') { at += 1 }
+                    if open { c.out.push_bytes(d[from..at]) } else if at > from {
+                        run.push_bytes(d[from..at])
+                        if run.len() >= least {
+                            c.out.push_bytes(run.view_of())
+                            open = true
+                        }
+                    }
+                    if at < d.len() {
+                        if open { c.out.push_byte('\n') }
+                        open = false
+                        run.clear()
+                        at += 1
+                    }
+                }
+                if ended && open { c.out.push_byte('\n') }
+                if !pour(mut c)? { return }
+                if ended { break }
+            }
+        } catch {
+            std.os.Errno { code } => complain(mut c, name.view_of(), reason(code))
+            Refused { why } => fail Refused { why }
+        }
+    }
+}

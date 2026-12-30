@@ -1858,6 +1858,71 @@ def late(r):
         return small(fn, loop)
     # Only commands outside of functions call the f that is there, so none calls itself for ever.
     return r.choice(['', '', '', 'set -e; ', 'set -o pipefail; '])+'x=1; y=; f() { echo "f$#"; }; set -- one two\n'+'\n'.join(some(0, False, False) for _ in range(3))+'\necho "$?|$x|$y|$#|${l[*]}"\n'
+# A closed pipe, the table of programs and texts that are read once. A blank line stands between two scripts, ~~ for one inside of them.
+CLOSED = r'''
+trap 'echo "left with $?" > end' EXIT; { sleep .1; for n in {1..9}; do echo "$n"; sleep .02; done; echo no > no; } | true; echo "first ${PIPESTATUS[*]}"
+exec 7> >(:); wait $!; sleep .05; echo gone >&7; echo no > never
+
+exec 7> >(:); wait $!; clean() { echo "cleaning after $?" >> log; echo more >> log; }; trap clean EXIT; say() { local a=1; echo "$a" >&7; echo no >> log; }; false; say; echo no >> log
+
+exec 7> >(:); wait $!; trap 'echo "bye" >&7; echo no > log' EXIT; echo x >&7
+
+exec 7> >(:); wait $!; (echo one >&7; echo no); echo "group $?"; seq 3 | while read n; do echo "$n" >&7; echo no; done; echo "loop ${PIPESTATUS[*]}"; seq 2 | { read n; printf '%s\n' "$n" >&7; echo no; }; echo "braces $?"; echo on
+
+exec 7> >(:); wait $!; v=$(echo kept; pwd >&7; echo no); echo "[$v] $?"; (eval 'echo a >&7; echo no'; echo no); echo $?; printf 'echo b >&7\necho no\n' > part; (. ./part; echo no); echo $?
+
+exec 7> >(:); wait $!; (trap 'echo "inner $?" > inner' EXIT; (exit 3); echo a >&7; echo no); echo "outer $?"; cat inner; (trap 'echo again >&7; echo no' EXIT; echo a >&7); echo $?; ( (echo a >&7); echo "deep $?")
+
+exec 7> >(:); wait $!; (trap '' PIPE; echo a 2> /dev/null >&7; echo "told $?"); (trap 'echo caught' PIPE; echo a 2> /dev/null >&7; echo "then $?"); (trap '' PIPE; trap - PIPE; echo a >&7; echo no); echo $?
+
+exec 7> >(:); wait $!; (cd /there/is/none 2>&7; echo no); echo "cd $?"; (no_such_program 2>&7; echo "program $?"); (echo a > /dev/full; echo "full $?") 2> /dev/null; (echo '' | cat >&7; echo "cat $?"); echo a >&7 & wait $!; echo "behind $?"
+
+exec 7> >(:); wait $!; set -E; trap 'echo "failed $? in $BASH_SUBSHELL"' ERR; (echo a >&7; echo no); true | (echo a >&7); if (echo a >&7); then echo no; else echo "no $?"; fi; (echo a >&7) || echo or; set -e; (echo a >&7); echo no
+
+exec 7> >(:); wait $!; set -o pipefail; for i in 1 2; do (echo "$i" >&7) && break; done; echo "$? $i"; f() { echo a >&7; echo no; }; f | cat; echo "${PIPESTATUS[*]}"; trap 'echo end' EXIT; ulimit -c 0; bash -c 'kill -PIPE $$'; echo "program $?"
+
+exec 7> >(:); wait $!; cat 2>&7 < none; echo "file $?"; no_such_program 2>&7; echo "name $?"; echo text > plain; ./plain 2>&7; echo "right $?"; v=$(no_such_program 2>&7); echo "text $?"; no_such_program 2>&7 & wait $!; echo "behind $?"; (cat 2>&7 < none); echo "group $?"; ({ :; } 2>&7 < none; echo no); echo "braces $?"; ([[ a ]] 2>&7 < none); echo "last $?"; (no_such_program 2>&7); echo "end $?"; echo 2>&7 < none; echo no
+
+set -eE; trap 'echo "err $? $BASH_SUBSHELL" >> log' ERR; echo x | { cat; } > no/file; echo no
+
+set -E; trap 'echo "err $? $BASH_SUBSHELL" >> log' ERR; { echo; } 2> /dev/null > no/file; { echo; } > no/file | cat; seq 2 | while read x; do echo "$x"; done > no/file; for x in 1; do echo; done > no/file & wait
+
+(echo a) > "f$BASH_SUBSHELL"; ( (echo b) > "g$BASH_SUBSHELL"); echo c | (cat) > "h$BASH_SUBSHELL"; { echo d; } > "i$BASH_SUBSHELL"; (echo "$BASH_SUBSHELL") > "$(echo "j$BASH_SUBSHELL")"
+
+mkdir one two; printf '#!/bin/sh\necho "one $*"\n' > one/tool; printf '#!/bin/sh\necho "two $*"\n' > two/tool; chmod +x one/tool two/tool; old=$PATH; PATH=$PWD/one:$old; tool a; tool b > out; hash; (tool c; tool d; hash; hash -r; hash); hash; PATH=$PWD/two:$old tool e; hash; tool f; hash -t tool; PATH=$PWD/two:$old; tool g; hash
+
+mkdir bin; printf '#!/bin/sh\necho "ran $*"\n' > bin/tool; chmod +x bin/tool; old=$PATH; PATH=bin:$old; tool a; hash; hash -t tool; type tool; command -v tool; mkdir -p x/bin; printf '#!/bin/sh\necho "other $*"\n' > x/bin/tool; chmod +x x/bin/tool; cd x; tool b; cd ..; hash | sort
+
+mkdir bin; printf '#!/bin/sh\necho "ran $*"\n' > bin/tool; chmod +x bin/tool; PATH=$PWD/bin:$PATH; tool a < none; echo $?; hash; tool b > "$(hash | wc -l | tr -d ' ')"; ls; hash -d tool; echo $?; hash -d tool; echo $?; hash -r
+
+hash -d nothing; echo $?; hash -p /bin/echo say; say hi; hash -d nothing; echo $?; hash -t say; hash -lt say; (hash -d say; hash -t say; echo $?); hash -l; PATH=$PATH:/none true; hash; PATH=$PATH; hash
+
+cat /dev/null; set +h; ls -d /; hash; echo $?; type ls; set -h; hash -r; ls -d /; hash
+
+mkdir bin; cp "$(command -v true)" bin/tool; PATH=$PWD/bin:$PATH; tool; echo $?; rm bin/tool; tool 2> /dev/null; echo $?; shopt -s checkhash; tool 2> /dev/null; echo $?; hash
+
+mkdir one two; echo text > one/tool; PATH=$PWD/one:$PWD/two:$PATH; tool 2> /dev/null; echo "alone $?"; tool 2> /dev/null > out; echo "file $?"; v=$(tool 2> /dev/null); echo "text $?"; tool 2> /dev/null | cat; echo "pipe ${PIPESTATUS[0]}"; PATH=$PWD/one tool 2> /dev/null; echo "given $?"; hash -r; command -v tool; echo $?; hash tool 2> /dev/null; echo "hash $?"; printf '#!/bin/sh\necho found\n' > two/tool; chmod +x two/tool; tool
+
+readonly PATH; cat /dev/null; PATH=/none cat /dev/null 2> /dev/null; echo $?; PATH=/none echo hi 2> /dev/null; hash; readonly fast=1; export fast; { fast=2 other=3 env | grep -E "^(fast|other)" | sort; } 2> /dev/null; { fast=2 env | grep ^fast; } 2> /dev/null
+
+f() { hash; echo "$PATH"; }; cat /dev/null; PATH=/bin f; hash; cat /dev/null; PATH=/bin echo a > "$(hash | wc -l | tr -d ' ')"; ls; x=1 cat /dev/null; hash
+
+eval 'a=1; b=$((a+1)); echo "$a $b"'; eval 'x=5
+~~
+echo $x
+
+'; eval ''; echo $?; false; eval '  '; echo $?; false; eval 'y=1'; echo $?; eval 'z=$(echo in)'; echo "$z"; eval 'exit 4; echo no'
+
+f() { eval 'shift; return 3; echo no'; echo no; }; f a b; echo $?; for i in 1 2 3; do eval 'n=$i; continue; echo no'; done; echo $n; while :; do eval 'break'; done; echo $?; eval 'a=(1 2 "3 4"); echo ${#a[@]}; a+=(5); b=${a[2]}'; echo "$b"
+
+printf 'sleep 5 & kill $! && echo stopped; wait $! 2> /dev/null; echo "job $?"; v=7' > part; (. ./part; echo "in $? $v"); echo "out $? $v"; x=$(. ./part; echo "$v"); echo "$x"; (eval "$(cat part)"; exit 3); echo $?; seq 1 | (. ./part); f() { . ./part; }; (f; echo f); echo $?
+
+eval 'echo a; echo b; fi'; echo "$?"; eval 'echo "open'; echo "$?"; eval 'echo() { builtin echo mine; }'; eval 'echo a; test b = c'; echo $?; set -e; eval 'false; echo no'; echo no
+
+set -u; (eval 'echo a; echo $none; echo no'); echo $?; readonly r=1; (eval 'r=2; echo no'); echo $?; eval 'set -f; echo *'; eval 'echo *'; set +f; x='a b'; eval 'set -- $x; echo $#'; eval "$(printf 'echo %s;' {1..40})" | tail -n 1; eval 'printf "%s|" $BASH_COMMAND'
+
+for i in 1 2 3; do printf 'n=%s; echo "$n"\n' $i > part; . ./part; done; seq -f 'x%g=%g' 3000 > many; . ./many; echo "$x1 $x1500 $x3000"; head -c 4096 /dev/zero | tr '\0' ' ' > edge; echo 'echo end' >> edge; . ./edge; . <(for i in 1 2 3; do echo "echo $i"; sleep .01; done)
+'''
 class Whole(str): """A script that runs from its own file, with two arguments. What the shells complain about counts, but not their words."""
 class Mixed(Whole): """A random one, which may have something in it that gsh refuses."""
 COMPLAINT = re.compile(rb'(\S*script: |gsh: |\S+: line \d+: )[^\n]*')
@@ -1875,7 +1940,7 @@ if sys.platform == 'linux': os.environ['LC_ALL'] = 'C.UTF-8'; os.environ.pop('LC
 version = subprocess.run([BASH, '--version'], capture_output=True, text=True).stdout.split('\n')[0]; five = 'version 3' not in version
 paragraphs = lambda block: [p.replace('\n~~\n', '\n\n')+'\n' for p in block.strip('\n').split('\n\n')]
 seed = int(sys.argv[1]) if len(sys.argv) > 1 else random.randrange(10**6); r = random.Random(seed); print('seed', seed)
-jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+paragraphs(ERRORS)+paragraphs(NEW)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)]
+jobs = split(SAME)+paragraphs(MORE)+(paragraphs(FIVE)+paragraphs(SHARED)+paragraphs(LATE)+paragraphs(ERRORS)+paragraphs(NEW)+paragraphs(CLOSED)+LARGE+[fuzz(r) for _ in range(400)]+[loop(r) for _ in range(400)]+[late(r) for _ in range(600)]
     +[(str if s.startswith('#-c\n') else Whole)(s.removeprefix('#-c\n').strip('\n')+'\n') for s in Path(__file__).with_name('gsh_everyday.txt').read_text().split('\n---\n')]+[s for s in (Mixed(gsh_everyday.script(r)+'\n') for _ in range(200)) if subprocess.run([BASH, '-n', '-c', s], capture_output=True).returncode == 0] if five else [])
 # K/N as a second argument runs the Kth of N parts, for several of them at the same time.
 if len(sys.argv) > 2: part, parts = map(int, sys.argv[2].split('/')); jobs = jobs[part-1::parts]

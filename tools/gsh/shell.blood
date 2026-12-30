@@ -48,6 +48,8 @@ pub extern service Os {
     fn localtime_r(@ptr time: [i64], @ptr mut into: [i64]) -> u64 = "localtime_r";
     fn strftime(@ptr mut into: [u8], size: u64, @ptr format: [u8], @ptr time: [i64]) -> u64 = "strftime";
     fn setpgid(pid: i32, group: i32) -> i32 = "setpgid";
+    /// Where `on_pipe` is.
+    @c_symbol("gsh_on_pipe") fn on_pipe() -> std.ffi.CFn<fn(i32)>;
 }
 
 pub bundle World = { Os, std.sys.ProcSys, std.os.Libc, std.sys.Fs, std.sys.Process }
@@ -167,8 +169,6 @@ pub struct Shell {
     locals: Vec<Aside>
     /// The program a pipe's stage left running, or 0.
     started: i32
-    /// Where programs were found, by PATH and name.
-    found: Map<str, str>
     /// The environment of programs, until an exported variable changes.
     env: Vec<str>
     env_old: bool
@@ -288,8 +288,18 @@ pub struct Shell {
     told_apart: i64 = 0
     /// Where the text behind -c ends in `src`.
     inline_end: u64 = 0
-    /// Whether `hash -p` said where a program is.
-    pinned: bool = false
+    /// The level at which `used` was last changed, and what it was for the levels around it.
+    used_level: u64 = 0
+    used_past: Vec<UsedPast> = []
+    /// Something stood in the table at some time.
+    hashed: bool = false
+    /// Where the program of a command with redirections was found, before they were opened.
+    resolved: Option<(str, str)> = .None
+    /// The text that was checked last starts a job and changes something that only a process has. In a subshell that has to be one
+    /// before the job is there.
+    parts: bool = false
+    /// A builtin wrote to a pipe that nobody reads any more.
+    choked: bool = false
     /// `shopt -s checkhash`: a program that was found before is looked for again if it's gone.
     rechecks: bool = false
     /// The status after an error that ended a line, or 0 for the usual one.
@@ -564,9 +574,22 @@ priv fn put_raw(fd: i32, d: [u8]) -> bool needs { Os } {
     true
 }
 
+/// Whether a pipe has no reader any more.
+@cold
+priv fn is_left(fd: i32) -> bool needs { Os } {
+    // With POLLOUT, since macOS says nothing if it is asked for nothing.
+    let ask: [i32; 2] = [fd, 4]
+    // POLLERR, and POLLHUP on macOS. The answers are the upper half of the second number.
+    Os.poll(mut ask, 1, 0) > 0 && (ask[1] >> 16) & (if std.os.linux() { 8 } else { 24 }) != 0
+}
+
 /// Writes a builtin's output.
 priv fn emit(mut sh: Shell, fd: i32, text: [u8]) -> bool needs { Os } {
-    if fd != MEMORY { return put(fd, text) }
+    if fd != MEMORY {
+        if put(fd, text) { return true }
+        if (sh.held | sh.ignored) & bit(PIPE) == 0 && is_left(fd) { sh.choked = true }
+        return false
+    }
     if sh.spill >= 0 { return put(sh.spill, text) }
     sh.memory.push_bytes(text)
     true
@@ -721,10 +744,7 @@ priv fn changed(mut sh: Shell, slot: u64) {
 priv fn heed(mut sh: Shell, slot: u64) {
     if slot == PATH {
         // `hash` starts anew.
-        if sh.pinned { sh.found = Map.new() }
-        sh.pinned = false
-        sh.used = []
-        return
+        return forget_used(mut sh)
     }
     if name_of(sh, slot) == "GLOBIGNORE" {
         let text = read_slot(sh, slot) ?? ""
@@ -1118,6 +1138,11 @@ priv fn leave_subshell(mut sh: Shell, mut r: Rest) needs { World } {
     while sh.journal.len() > r.journal { if sh.journal.try_pop() is .Some(a) { put_back(mut sh, a) } }
     while sh.redone.len() > r.redone { if sh.redone.try_pop() is .Some((i, var)) && i < sh.locals.len() { sh.locals[i].var = var } }
     if sh.aliases.len() > 0 || r.aliases.len() > 0 { sh.aliases = std.mem.take(mut r.aliases) }
+    if sh.used_level == sh.level { if sh.used_past.try_pop() is .Some(p) {
+        sh.used = p.used
+        sh.hashed = p.hashed
+        sh.used_level = p.level
+    } }
     sh.level -= 1
     sh.apart -= 1
     sh.trapped = r.trapped

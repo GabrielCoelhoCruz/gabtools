@@ -254,8 +254,19 @@ priv fn finish(mut sh: Shell, code: Code, done: Result<(), Stop>, fds: Fds) -> u
         _ => ()
     }
     sh.fell = false
+    if sh.choked {
+        sh.choked = false
+        if sh.doomed == 0 { sh.doomed = PIPE }
+    }
+    // A closed pipe ends a subshell without a process of its own as it ends one that has one.
+    let choked = sh.doomed == PIPE && sh.level != sh.base
+    if choked { sh.doomed = 0 }
     if sh.traps.len() > 0 { run_exit_trap(mut sh, fds) }
     if sh.aim is .Some(_) { let_go(mut sh) }
+    if choked || (sh.doomed == PIPE && sh.level != sh.base) {
+        sh.doomed = 0
+        sh.status = (128 + PIPE).to_u8()
+    }
     sh.status
 }
 
@@ -413,7 +424,8 @@ priv fn fails_apart(mut sh: Shell, e: Stop) -> bool {
 /// A ( ), or anything but a simple command with redirections behind it.
 @inline(never)
 priv fn run_redirected(mut sh: Shell, code: Code, c: Command, outer: Fds, tested: bool) needs { World } fails { Stop } {
-    let last = sh.final && (c.body is .Group { .. })
+    let ends = sh.final
+    let last = ends && (c.body is .Group { .. })
     sh.final = false
     if c.redirects.is_empty() {
         let fed = sh.fed
@@ -425,8 +437,8 @@ priv fn run_redirected(mut sh: Shell, code: Code, c: Command, outer: Fds, tested
     if c.body is .Group { apart: true, .. } && c.redirects.any({ r => alters(r.to) }) {
         // Those of a ( ) belong to the subshell, and so does what they change.
         let rest = enter_subshell(mut sh)
-        sh.apart -= 1
         let opened = try redirect(mut sh, code, c.redirects, outer, false)
+        sh.apart -= 1
         let status: u8 = 1
         let ended: Result<(), Stop> = .Ok(())
         if opened is .Ok(.Some(o)) {
@@ -440,12 +452,16 @@ priv fn run_redirected(mut sh: Shell, code: Code, c: Command, outer: Fds, tested
         leave_subshell(mut sh, mut rest)
         return ended?
     }
+    let inner: u64 = if c.body is .Group { apart: true, .. } { 1 } else { 0 }
+    sh.apart += inner
     let opened = try redirect(mut sh, code, c.redirects, outer, false)
-    if c.body is .Group { apart: true, .. } && opened is .Err(e) && fails_apart(mut sh, e) { opened = .Ok(.None) }
+    sh.apart -= inner
+    if inner == 1 && opened is .Err(e) && fails_apart(mut sh, e) { opened = .Ok(.None) }
     let .Some(o) = opened? else {
-        sh.status = 1
+        sh.status = if inner == 1 { not_started(mut sh, -1) } else { 1 }
+        if sh.choked { end_choked(mut sh)? }
         // Nobody else looks at it: a command that isn't simple has seen to its own failures.
-        if sh.stern && !tested && !ends_shell(c.body) { on_failure(mut sh, outer, true)? }
+        if sh.stern && !tested && !ends && !ends_shell(c.body) { on_failure(mut sh, outer, true)? }
         return ()
     }
     let own = sh.own
@@ -1095,11 +1111,22 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
         } else { sh.status = 1 }
         return ()
     }
+    // As in bash, PATH in front of the command empties the table of programs. Without that, the program is looked for before its
+    // files are opened.
+    let moved = sets.len() > 0 && sets.any({ s => s.slot == PATH }) && !sh.vars[PATH].fixed
+    if moved && (!program || builtin is .Some(_)) { forget_used(mut sh) }
+    let resolved: Option<(str, str)> = .None
+    if program && !moved {
+        let name = argv[if builtin is .Some(_) { 1 } else { 0 }].clone()
+        if !name.contains("/") && find_program(mut sh, name, true) is .Some(path) { resolved = .Some((name, path)) }
+    }
     let opened = try redirect(mut sh, code, redirects, outer, function == 0 && builtin is .Some(b) && (b == .Read || harmless(b)))
+    if moved { forget_used(mut sh) }
     // Then a variable that isn't set also ends only that process.
     if program && opened is .Err(e) && fails_apart(mut sh, e) { opened = .Ok(.None) }
     let .Some(o) = opened? else {
-        sh.status = 1
+        sh.status = if program && sh.choked { not_started(mut sh, -1) } else { 1 }
+        if sh.choked { end_choked(mut sh)? }
         if function == 0 && has_flag(sh, 'o') && builtin is .Some(b) && is_special(b) { fail Stop.Exit { code: 1 } }
         return ()
     }
@@ -1115,7 +1142,9 @@ priv fn run_simple(mut sh: Shell, code: Code, sets: [Set], words: [Word], head: 
         sh.aims.around = if sh.outside { .None } else if aims.whole && sh.calls == 0 { aims.first } else { .Some(outer) }
         sh.aims.inner = .Some(o.fds)
     }
+    sh.resolved = resolved
     let done = try run_words(mut sh, code, sets, move argv, builtin, function, o.fds, tested, staged)
+    sh.resolved = .None
     sh.aims = aims
     if last && builtin is .Some(_) { done = end_with(mut sh, done, o.fds) }
     if o.files.len() > 0 || o.undo.len() > 0 {
@@ -1256,11 +1285,15 @@ priv fn run_words(mut sh: Shell, code: Code, sets: [Set], move argv: Vec<str>, b
         for set in sets { if sh.vars[set.slot].fixed {
             report(mut sh, fds, "${name_of(sh, set.slot)} is read-only")?
             if has_flag(sh, 'o') { fail Stop.Exit { code: 1 } }
+            // The program gets the old value.
+            let head = "${name_of(sh, set.slot)}="
+            given.retain { g => !g.starts_with(head) }
         } }
         settle(mut sh)
         if alone && fds.write == MEMORY && sh.spill < 0 { return collect(mut sh, argv, given, fds) }
         let pid = start(mut sh, argv, given, fds)
-        if pid < 0 { sh.status = (0 - pid).to_u8() } else if staged { sh.started = pid } else {
+        if given.len() > 0 && given.any({ g => g.starts_with("PATH=") }) && !sh.vars[PATH].fixed { forget_used(mut sh) }
+        if pid < 0 { sh.status = not_started(mut sh, pid) } else if staged { sh.started = pid } else {
             sh.status = reap_front(mut sh, pid)
             // Only a program that takes the place of the shell passes on what ended it.
             if sh.struck != 0 && (sh.tail == 0 || sh.tail == 5) { sh.struck = 0 }
@@ -1352,7 +1385,7 @@ priv fn collect(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) need
         if n.to_u64() == most && most < 65_536 { most *= 4 }
     }
     let _ = Os.close(ends.read)
-    sh.status = if pid < 0 { (0 - pid).to_u8() } else { reap_front(mut sh, pid) }
+    sh.status = if pid < 0 { not_started(mut sh, pid) } else { reap_front(mut sh, pid) }
     if sh.struck != 0 && (sh.tail == 0 || sh.tail == 5) { sh.struck = 0 }
 }
 
@@ -1546,7 +1579,7 @@ priv fn run_pipe(mut sh: Shell, code: Code, stages: Vec<Command>, outer: Fds, te
                 if pid == 0 {
                     let _ = Os.close(ends.read)
                     unguard(mut sh)
-                    std.sys.ProcSys._exit(if put(ends.write, out) { code_now.to_i32() } else { 1 })
+                    std.sys.ProcSys._exit(if put(ends.write, out) { code_now.to_i32() } else { 128 + PIPE })
                 }
                 if pid < 0 {
                     complain(mut sh, fds, "cannot start another process")
@@ -1767,7 +1800,10 @@ priv fn start_behind(mut sh: Shell, code: Code, c: Command, outer: Fds) needs { 
     let two = std.sys.ProcSys.signal(2, 1)
     let three = std.sys.ProcSys.signal(3, 1)
     sh.guarded = true
+    // In bash the copy of the shell looks for it, so the table stays as it is.
+    let used = sh.used.len()
     let pid = start(mut sh, argv, [], fds)
+    if sh.used.len() > used { sh.used.truncate(used) }
     sh.guarded = false
     let _ = std.sys.ProcSys.signal(2, two)
     let _ = std.sys.ProcSys.signal(3, three)
@@ -1775,7 +1811,7 @@ priv fn start_behind(mut sh: Shell, code: Code, c: Command, outer: Fds) needs { 
     if fds.read != outer.read { let _ = Os.close(fds.read) }
     if pid < 0 {
         // `wait $!` asks for its status, so there has to be a process that has it.
-        let status = 0 - pid
+        let status = not_started(mut sh, pid).to_i32()
         pid = fork_shell(mut sh)
         if pid == 0 { std.sys.ProcSys._exit(status) }
     }

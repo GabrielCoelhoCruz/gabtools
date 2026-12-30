@@ -69,7 +69,7 @@ test "names are in the order of whole paths, where a folder's name goes on with 
             let paths: Vec<str> = ["${r}/a/a/z", "${r}/a/b", "${r}/a-b/c", "${r}/a.b", "${r}/a0", "${r}/abcdefgh/1", "${r}/abcdefgh.", "${r}/abcdefgh0"]
             for p in paths { std.sys.write_text(p, "")? }
             paths.sort()
-            let .Some((parts, count)) = names([r.clone()], "*", true) else { assert false; return }
+            let .Some((parts, count)) = names([r.clone()], "*", true, 0) else { assert false; return }
             assert count == 8 && std.text.from_utf8_lossy(parts[0].view_of()) == "${std.text.join(paths, "\n")}\n"
         }?
     }

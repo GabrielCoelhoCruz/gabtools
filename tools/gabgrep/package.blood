@@ -1,0 +1,13 @@
+Package {
+    name: "gabgrep"
+    version: "0.1.0"
+    entry: "gabgrep.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "posix", caps: [.Env] }
+        Dep { name: "lines", caps: [.Fs] }
+        Dep { name: "tree", caps: [.Env, .Fs] }
+        Dep { name: "walk", source: .Blood, caps: [.Fs, .Env], allow_ffi: true }
+    ]
+}

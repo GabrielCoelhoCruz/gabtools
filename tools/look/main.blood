@@ -4,6 +4,7 @@
 /// `look -l PATTERN [PATH]...` prints only the names of the files, all of them, one on each line.
 /// `look -c PATTERN [PATH]...` prints how many matching lines each file has, as `name:7`.
 /// `look -o PATTERN [PATH]...` prints only what matches, and `--replace TEXT` puts TEXT in its place. No file is changed.
+/// `look PATTERN -` searches what another program writes.
 /// `look FILE:10-40 FILE:7` prints those lines.
 /// A path that can't be read is named on standard error, and the others are still shown.
 namespace look
@@ -318,8 +319,8 @@ pub fn search_all(roots: Vec<str>, all: bool, include: Vec<str>, finder: Finder,
 }
 
 /// One large file, its pieces side by side. The lines before a piece are only counted if one of its hits is shown.
-pub fn search_large(path: str, f: Finder, show: Show) -> Found needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
-    let text = lines.open(path)?
+pub fn search_large(path: str, f: Finder, show: Show) -> Found needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let text = if path == "-" { lines.input()? } else { lines.open(path)? }
     defer lines.close(move text)
     let d = unmarked(text.view_of())
     let out = Found { path: path.clone(), total: 0, hits: [], unreadable: false }
@@ -458,7 +459,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             let out: Vec<Found> = []
             for p in roots {
                 try {
-                    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.kind is .Dir { folders.push(p.clone()) } else { out.push(search_large(p, finder, show)?) }
+                    if p != "-" && std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))?.kind is .Dir { folders.push(p.clone()) } else { out.push(search_large(p, finder, show)?) }
                 } catch { std.sys.IoError { .. } => {
                     // The others are still searched.
                     cannot_read(p)

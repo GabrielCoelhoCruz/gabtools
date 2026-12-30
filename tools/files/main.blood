@@ -11,6 +11,10 @@ pub struct Args {
     recent: bool,
     @cli.Command(short: "n", help: "Files shown (0 = all)", default: "100")
     lines: u64,
+    @cli.Command(short: "d", value_name: "N", help: "Go down so many folders at most: 1 is only the folder itself")
+    depth: Option<u64>,
+    @cli.Command(short: "f", conflicts: "big", help: "Folders instead of files")
+    folders: bool,
     @cli.Command(positional: true, help: "[GLOB or part of a name] [FOLDER]...")
     words: Vec<str>,
 }
@@ -71,7 +75,11 @@ priv fn Share.add(mut s: Share, me: tree.Worker, pattern: str, mut entries: Vec<
         entries.push(Entry { head: lines.eight(names, f.off.to_u64(), f.off.to_u64() + f.len.to_u64()), off: f.off, len: f.len, number: 0 })
         s.count += 1
     } }
-    for f in me.folders { entries.push(Entry { head: lines.eight(names, f.off.to_u64(), f.off.to_u64() + f.len.to_u64() + 1), off: f.off, len: f.len + 1, number: f.number }) }
+    // One without a number isn't read, so nothing belongs there.
+    for f in me.folders {
+        if f.number == 0 { continue }
+        entries.push(Entry { head: lines.eight(names, f.off.to_u64(), f.off.to_u64() + f.len.to_u64() + 1), off: f.off, len: f.len + 1, number: f.number })
+    }
     entries.sort_by { a, b => if a.head != b.head { a.head.cmp(b.head) } else { std.bytes.cmp(names[a.off.to_u64()..a.off.to_u64() + a.len.to_u64()], names[b.off.to_u64()..b.off.to_u64() + b.len.to_u64()]) } }
     let first = s.runs.len()
     let from = s.text.len()
@@ -114,8 +122,8 @@ priv fn joined(shares: Vec<Share>) -> std.bytes.Bytes {
 
 /// The paths of the wanted files, one a line and sorted, in parts, and how many. None if a name has a line break in it: that
 /// takes `list`. Each worker sorts the few names of its folders, and then the folders only have to be joined.
-pub fn names(roots: Vec<str>, pattern: str, all: bool) -> Option<(Vec<std.bytes.Bytes>, u64)> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
-    let w = tree.Walk.new(roots, tree.Options { all })
+pub fn names(roots: Vec<str>, pattern: str, all: bool, depth: u64) -> Option<(Vec<std.bytes.Bytes>, u64)> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new(roots, tree.Options { all, depth })
     let shares = w.run() { _i =>
         let me = w.worker()
         // As much as a worker finds in a middling tree. What isn't used costs nothing, growing does.
@@ -142,9 +150,28 @@ pub fn names(roots: Vec<str>, pattern: str, all: bool) -> Option<(Vec<std.bytes.
     .Some((lines.sorted(text.view_of(), lines.split(text.view_of()), .Bytes, lines.Look {}), count))
 }
 
+/// Every wanted folder below `roots`, with a slash behind it.
+pub fn list_folders(roots: Vec<str>, pattern: str, all: bool, depth: u64) -> Vec<File> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new(roots, tree.Options { all, depth })
+    let parts = w.run() { _i =>
+        let me = w.worker()
+        let mine: Vec<File> = []
+        while w.next(mut me) { for f in me.folders {
+            let as_file = tree.Item { off: f.off, len: f.len, size: 0, changed: 0 }
+            if wants(me, as_file, pattern) { mine.push(File { path: "${me.path_of(as_file)}/", size: 0, changed: 0 }) }
+        } }
+        mine
+    }
+    w.close()
+    let found: Vec<File> = []
+    for p in move parts { found.append_move(move p) }
+    found.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    found
+}
+
 /// Every wanted file below `roots`.
-pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
-    let w = tree.Walk.new(roots, tree.Options { all, sizes: !(order is .Name) })
+pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order, depth: u64) -> Vec<File> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new(roots, tree.Options { all, sizes: !(order is .Name), depth })
     let parts = w.run() { _i =>
         let me = w.worker()
         let mine: Vec<File> = []
@@ -162,7 +189,7 @@ pub fn list(roots: Vec<str>, pattern: str, all: bool, order: Order) -> Vec<File>
     found
 }
 
-priv fn rest(shown: u64, count: u64) -> str { "(${shown} of ${count} files; -n 0 shows all)\n" }
+priv fn rest(shown: u64, count: u64) -> str { "(${shown} of ${count} found; -n 0 shows all)\n" }
 
 pub fn render(found: Vec<File>, order: Order, lines: u64) -> str {
     let shown = if lines == 0 { found.len() } else { std.num.min(lines, found.len()) }
@@ -181,15 +208,25 @@ pub fn render(found: Vec<File>, order: Order, lines: u64) -> str {
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     try {
-        let args = cli.parse_versioned<Args>("files", "files 0.2.0", std.os.args())?
+        let args = cli.parse_versioned<Args>("files", "files 0.3.0", std.os.args())?
         // One word that names a folder is where to look, not what for.
         let only_folder = args.words.len() == 1 && (std.sys.Fs.exists(args.words[0]) ?? false) && std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(args.words[0]))?.kind is .Dir
         let pattern: str = if args.words.is_empty() || only_folder { "" } else { args.words[0].clone() }
         let roots: Vec<str> = if only_folder { args.words.clone() } else if args.words.len() > 1 { args.words[1..].to_vec() } else { ["."] }
         for r in roots { let _ = std.sys.Fs.stat(r)? }
+        let depth = args.depth ?? 0
+        if args.depth is .Some(0) || (args.folders && args.recent) {
+            std.sys.Stdio.eprintln(if args.folders && args.recent { "files: -f and -t exclude each other" } else { "files: -d starts at 1" })
+            return 2
+        }
+        if args.folders {
+            let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { list_folders(roots, pattern, args.all, depth) }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(render(found, .Name, args.lines))?
+            return if found.is_empty() { 1 } else { 0 }
+        }
         let order: Order = if args.big { .Size } else if args.recent { .Time } else { .Name }
         if order is .Name {
-            let sorted = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { names(roots, pattern, args.all) }
+            let sorted = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { names(roots, pattern, args.all, depth) }
             if sorted is .Some((parts, count)) {
                 let shown = if args.lines == 0 { count } else { std.num.min(args.lines, count) }
                 let left = shown
@@ -209,7 +246,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 return if count == 0 { 1 } else { 0 }
             }
         }
-        let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { list(roots, pattern, args.all, order) }
+        let found = provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { list(roots, pattern, args.all, order, depth) }
         let _ = std.sys.Stdio.write_out_or_broken_pipe(render(found, order, args.lines))?
         if found.is_empty() { 1 } else { 0 }
     } catch {

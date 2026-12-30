@@ -32,6 +32,7 @@ dif LICENSE README.md
 files txt linux
 gabawk {print$1} LICENSE
 gabjq .
+gabgrep MIT LICENSE
 gabsed s/a/b/ LICENSE
 gitlook
 gsh -c echo\ hi

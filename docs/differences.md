@@ -7,6 +7,14 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 - `look` counts matching lines, leaves out binary files, and follows `.gitignore`. `-a` searches everything but binary files.
 - `look --replace` has no short `-r`, since `grep -rn` out of habit would then replace with `n`.
 
+## gabgrep
+
+- `gabgrep` answers as GNU's and macOS's `grep` do, and `bench/grep_check.py` compares it with either. Where those two differ, as for `-I -c` or `-o` with an empty pattern among others, it does as GNU's. It refuses what it doesn't know, such as `-P`, `-b`, `-o` together with `-w`, and `\1` together with `-w`, `-x` or several patterns.
+- `\d` and `\D` are digits, as on macOS. GNU's takes `\d` for a `d`.
+- `-r` shows the files in the order of their names, and never follows links in a folder, also as `-R`.
+- Letters beyond ASCII count as letters at `\<`, `\>` and `\b` in every locale.
+- With `-m` and `-A`, the lines behind the last one are shown even if one of them fits, as on macOS.
+
 ## tally
 
 - `tally` compares whole lines. `uniq` stops at a zero byte.
@@ -47,6 +55,7 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 
 ## procs
 
+- `procs -t` prints numbers as `lsof -t` and `pgrep` do.
 - On macOS, `procs` can't see the processes of other users.
 
 ## waitfor
@@ -63,11 +72,15 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 
 ## fetch
 
-- `fetch` leaves encryption and certificates to libcurl: the system's on macOS (LibreSSL), and on Linux one built in with AWS-LC. It takes TLS 1.2 or newer, checks certificates against the system's list, or on Linux against `SSL_CERT_FILE` and `SSL_CERT_DIR` alone if they are set, and refuses a certificate it can't check unless `-k` is given. The Linux build speaks HTTP/1.1, unpacks gzip and deflate, and doesn't convert names such as `é.com`. Unlike curl it ends with 1 for a status from 400 on, after printing the body, or with 22 and no body for `-f`. With `-o` such a reply, or half of one, leaves the file as it was; on success it replaces the file with a new inode, so a hard link keeps the old text. It follows up to 10 redirects without `-L` too, but not with `-H`, `-d` or `-X`; an `https://` address is never redirected to `http://` (and with `-L`, libcurl drops `Authorization` and `Cookie` on another host, while other custom headers still go along). `-w` ends with status 1 for a status from 400 on, too, and takes the 22 values that `tools/fetch/report.blood` lists. Data for `-G` that has a blank in it needs `--data-urlencode`. It reads no `.curlrc` and refuses options it doesn't know.
+- `fetch` leaves encryption and certificates to libcurl: the system's on macOS (LibreSSL), and on Linux one built in with AWS-LC. It takes TLS 1.2 or newer, checks certificates against the system's list, or on Linux against `SSL_CERT_FILE` and `SSL_CERT_DIR` alone if they are set, and refuses a certificate it can't check unless `-k` is given. The Linux build speaks HTTP/1.1, unpacks gzip and deflate, and doesn't convert names such as `é.com`. Unlike curl it ends with 1 for a status from 400 on, after printing the body, or with 22 and no body for `-f`. With `-o` such a reply, or half of one, leaves the file as it was; on success it replaces the file with a new inode, so a hard link keeps the old text. `-O` and `-D` replace a file in the same way, and the headers of an error reply are written too. It follows up to 10 redirects without `-L` too, but not with `-H`, `-d`, `-X`, `-b`, `-c` or `-e`; an `https://` address is never redirected to `http://` (and with `-L`, libcurl drops `Authorization` and `Cookie` on another host, while other custom headers still go along). `-w` ends with status 1 for a status from 400 on, too, and takes the 22 values that `tools/fetch/report.blood` lists. Cookies given as text with `-b` aren't sent to another server, except on macOS together with a cookie file, `-c` or a `Cookie:` header. `-v` marks only the first line of each block. Data for `-G` that has a blank in it needs `--data-urlencode`. It reads no `.curlrc` and refuses options it doesn't know.
 
 ## core
 
 - `core` refuses options it doesn't know. `bench/core_check.py` makes random calls beside the macOS tools. `cut` and `uniq` end a last line that the file leaves open, as GNU's do.
+- `core sort` orders fields, sizes and versions as GNU's does, by bytes whatever the locale. It has no `-g`, `-M`, `-d`, `-i`, `-m`, `-c` and `-o`. `sort -V` differs from macOS's in rare names.
+- `core cat -n` counts each file by itself, as on macOS. `cat -v` shows letters beyond ASCII as `M-` and a sign, as with `LC_ALL=C`.
+- `core column` has only `-t`, and takes several separators in a row for one. `core strings` reads all of a file and takes tabs for text, as GNU's does. `core comm` wants files sorted by their bytes and doesn't check it. `core tail` has no `-f`: `waitfor` waits for a line.
+- `core ls -L` shows a link that leads nowhere as itself.
 - `core rm` never removes `/`, `.`, `..`, the home folder or one above it.
 - `core sha256sum -c` and its like read lists as GNU's do, but a line without a file name is never one of a list, and `b2sum` knows sums of 512 bits only.
 - `core shasum` has no 224, 512224, 512256, `-U` and `-0`, and a list with one of those fails.
@@ -91,7 +104,7 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 - `$LINENO` behind a `$( )` of several lines.
 - `=~` uses the C library's patterns, and those of `gabsed` for what C libraries see differently, such as `\b`, `\1` and `{,2}`. What POSIX leaves open, such as `\d` or `[[=ab=]]`, can be an error or not.
 - And what no script should depend on, one by one: a `$( )` in the `[ ]` of a part of a sum that is passed over, as in `$((0 && a[$(cmd)]))`, which doesn't run, `cat &` in a `{ }` with its own input, numbers beyond 32 bits, `break` out of a `$( )`, `pushd` with too many folders, dates of more than 128 letters and the like.
-- A builtin in the last part of a pipeline, or in a `( )`, that writes to a pipe nobody reads any more ends all of the shell with SIGPIPE, where bash only ends that part.
+- `hash` lists programs in the order they were first used. An `echo` that fails because of `trap '' PIPE` gives status 1 without a message.
 - A signal that ends the shell while it waits to open a named pipe only counts once the pipe is open.
 - Files that `exec` opens with a number from 3 on lie at 100 and up as long as only the shell has them, which `ls /proc/$$/fd` shows. Programs find them under their own number. With `ulimit -n 256`, as on macOS, about 120 of them fit, and in bash 245.
 - It reads the script's own input from a pipe byte by byte, as bash does, because reading ahead could give two readers of one pipe the same lines. Only a `while read` loop that ends with the input and does nothing but change variables takes large pieces. Other loops go byte by byte there, which takes longer.

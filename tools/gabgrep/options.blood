@@ -1,0 +1,206 @@
+/// The command line of `gabgrep`.
+namespace gabgrep
+
+@derive(Copy)
+pub enum Names { Auto, Always, Never }
+
+/// What is printed of a file.
+@derive(Copy, Eq)
+pub enum Report { Lines, Parts, Count, With, Without, Nothing }
+
+pub struct Ask {
+    how: posix.Dialect = .Basic
+    fixed: bool = false
+    fold: bool = false
+    invert: bool = false
+    whole_line: bool = false
+    word: bool = false
+    numbers: bool = false
+    report: Report = .Lines
+    names: Names = .Auto
+    /// Stop after so many lines of a file.
+    most: Option<u64> = .None
+    before: u64 = 0
+    after: u64 = 0
+    /// Files with zero bytes: `a` as text, `I` not at all, and 0 only says that they match.
+    binary: u8 = 0
+    silent: bool = false
+    deep: bool = false
+    only: Vec<str> = []
+    never: Vec<str> = []
+    never_in: Vec<str> = []
+    /// `-f` gave a file without any.
+    no_patterns: bool = false
+    /// One pattern in each line.
+    patterns: Option<std.bytes.Bytes> = .None
+    files: Vec<str> = []
+}
+
+priv fn Ask.add(mut a: Ask, pattern: [u8]) {
+    let all = std.mem.take(mut a.patterns)
+    let b = if all is .Some(old) { old.clone() } else { std.bytes.Bytes.new() }
+    if all is .Some(_) { b.push_byte('\n') }
+    b.push_bytes(pattern)
+    a.patterns = .Some(b)
+}
+
+priv fn Ask.add_file(mut a: Ask, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    if path == "-" { while std.sys.Stdio.read_in(mut text)? > 0 {} } else { std.sys.Fs.read_into(path, mut text)? }
+    // An empty file has no pattern at all, and an empty line in one fits everywhere.
+    if text.is_empty() { return }
+    if text.byte(text.len() - 1) == '\n' { text.truncate(text.len() - 1) }
+    a.add(text.view_of())
+}
+
+priv fn number(text: str) -> u64 fails { posix.Bad } { std.num.parse_u64(text) catch { _ => { fail posix.wrong("${text} is no number of lines") } } }
+
+/// The letter that a long option stands for.
+priv fn letter_of(name: str) -> u8 fails { posix.Bad } {
+    match name {
+        "extended-regexp" => 'E'
+        "fixed-strings" => 'F'
+        "basic-regexp" => 'G'
+        "regexp" => 'e'
+        "file" => 'f'
+        "ignore-case" => 'i'
+        "invert-match" => 'v'
+        "word-regexp" => 'w'
+        "line-regexp" => 'x'
+        "count" => 'c'
+        "files-with-matches" => 'l'
+        "files-without-match" => 'L'
+        "max-count" => 'm'
+        "only-matching" => 'o'
+        "quiet" | "silent" => 'q'
+        "no-messages" => 's'
+        "with-filename" => 'H'
+        "no-filename" => 'h'
+        "line-number" => 'n'
+        "after-context" => 'A'
+        "before-context" => 'B'
+        "context" => 'C'
+        "text" => 'a'
+        "recursive" => 'r'
+        "dereference-recursive" => 'R'
+        "line-buffered" => 'U'
+        _ => fail posix.wrong("there is no option --${name}")
+    }
+}
+
+/// Reads the words of the command line. Options may stand behind files, and anything unknown is refused.
+pub fn read_words(args: Vec<str>) -> Ask needs { std.sys.Fs, std.sys.Stdio } fails { posix.Bad, std.sys.IoError } {
+    let a = Ask {}
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if plain || w == "-" || !w.starts_with("-") {
+            a.files.push(w)
+            continue
+        }
+        if w == "--" {
+            plain = true
+            continue
+        }
+        if w.starts_with("--") {
+            let eq = std.bytes.find_byte(w, 2, w.len(), '=')
+            let name = w[2..eq].clone()
+            let given: Option<str> = if eq < w.len() { .Some(w[eq + 1..].clone()) } else { .None }
+            if name == "color" || name == "colour" {
+                if (given ?? "auto") == "always" { fail posix.wrong("it prints no colours") }
+                continue
+            }
+            let listed = name == "include" || name == "exclude" || name == "exclude-dir" || name == "binary-files"
+            let c: u8 = if listed { 0 } else { letter_of(name)? }
+            let takes = listed || std.bytes.find_byte("efmABC", 0, 6, c) < 6
+            if takes && given is .None {
+                if i == args.len() { fail posix.wrong("--${name} needs a value") }
+                given = .Some(args[i].clone())
+                i += 1
+            }
+            if !takes && given is .Some(_) { fail posix.wrong("--${name} takes no value") }
+            let value = given ?? ""
+            match name {
+                "include" => a.only.push(value)
+                "exclude" => a.never.push(value)
+                "exclude-dir" => a.never_in.push(if value.len() > 1 && value.ends_with("/") { value[0..value.len() - 1].clone() } else { value })
+                "binary-files" => a.binary = match value { "text" => 'a', "without-match" => 'I', "binary" => 0, _ => fail posix.wrong("--binary-files takes text, without-match or binary") }
+                _ => a.take(c, value)?
+            }
+            continue
+        }
+        let k: u64 = 1
+        while k < w.len() {
+            let c = w.byte(k)
+            if c >= '0' && c <= '9' {
+                // `-3` is `-C 3`.
+                let to = k
+                while to < w.len() && w.byte(to) >= '0' && w.byte(to) <= '9' { to += 1 }
+                a.take('C', w[k..to])?
+                k = to
+                continue
+            }
+            k += 1
+            if std.bytes.find_byte("efmABC", 0, 6, c) == 6 {
+                a.take(c, "")?
+                continue
+            }
+            let value = w[std.num.min(k, w.len())..].clone()
+            if value == "" {
+                if i == args.len() { fail posix.wrong("-${std.text.from_utf8_lossy([c])} needs a value") }
+                value = args[i].clone()
+                i += 1
+            }
+            a.take(c, value)?
+            break
+        }
+    }
+    if a.patterns is .None && !a.no_patterns {
+        if a.files.is_empty() { fail posix.wrong("a pattern is missing. See gabgrep --help") }
+        let first = a.files.remove(0) ?? ""
+        a.add(first)
+    }
+    if a.word && a.report == .Parts { fail posix.wrong("-o and -w exclude each other here") }
+    a
+}
+
+priv fn Ask.take(mut a: Ask, c: u8, value: str) needs { std.sys.Fs, std.sys.Stdio } fails { posix.Bad, std.sys.IoError } {
+    match c {
+        'E' => { a.how = .Extended; a.fixed = false }
+        'G' => { a.how = .Basic; a.fixed = false }
+        'F' => a.fixed = true
+        'e' => a.add(value)
+        'f' => {
+            a.add_file(value)?
+            a.no_patterns = a.patterns is .None
+        }
+        'i' | 'y' => a.fold = true
+        'v' => a.invert = true
+        'w' => a.word = true
+        'x' => a.whole_line = true
+        'n' => a.numbers = true
+        // Of these, the one that says least counts, wherever it stands.
+        'q' => a.report = .Nothing
+        'l' => if a.report != .Nothing { a.report = .With }
+        'L' => if a.report != .Nothing { a.report = .Without }
+        'c' => if a.report == .Lines || a.report == .Parts { a.report = .Count }
+        'o' => if a.report == .Lines { a.report = .Parts }
+        'h' => a.names = .Never
+        'H' => a.names = .Always
+        's' => a.silent = true
+        'a' => a.binary = 'a'
+        'I' => a.binary = 'I'
+        'r' | 'R' => a.deep = true
+        'U' => {}
+        'm' => a.most = .Some(number(value)?)
+        'A' => a.after = number(value)?
+        'B' => a.before = number(value)?
+        'C' => {
+            a.before = number(value)?
+            a.after = a.before
+        }
+        _ => fail posix.wrong("there is no option -${std.text.from_utf8_lossy([c])}")
+    }
+}

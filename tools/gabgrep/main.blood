@@ -1,0 +1,279 @@
+/// `gabgrep`: prints the lines that fit a pattern, as `grep` does, also of what another program writes.
+///
+/// Its output is that of GNU's and of macOS's `grep`. Large files are searched on all processors.
+namespace gabgrep
+
+const HELP: str = """
+Usage: gabgrep [OPTION]... PATTERN [FILE]...
+       gabgrep [OPTION]... -e PATTERN... | -f FILE... [FILE]...
+
+Prints the lines that fit a pattern. Without a FILE, or for -, it reads standard input. `look` shows less of more files.
+
+  -E, -F, -G     the pattern is an extended expression, plain text, or a basic one (default)
+  -e PATTERN     look for this, also several times
+  -f FILE        look for each line of FILE
+  -i             ignore case
+  -v             the lines that don't fit
+  -w, -x         only whole words, only whole lines
+  -c             how many lines fit
+  -l, -L         the names of the files with such a line, of those without
+  -o             only the parts that fit
+  -q             print nothing: the status says it
+  -m N           stop after N lines of each file
+  -n             with line numbers
+  -h, -H         without the names of the files, always with them
+  -A N, -B N, -C N, -N   also N lines behind, in front, on both sides
+  -r             all files in folders. Links in them are left alone
+  --include=GLOB, --exclude=GLOB, --exclude-dir=GLOB   which files and folders
+  -a, -I         take files with zero bytes for text, leave them out
+  -s             say nothing of files that can't be read
+
+The status is 0 if a line was found, 1 if not, and 2 if something went wrong.
+Regular expressions are those of POSIX, with \\+ \\? \\| \\w \\W \\s \\S \\d \\b \\B \\< \\> and \\1.
+"""
+
+/// How much is searched in one go.
+priv const PIECE: u64 = 1_048_576
+
+/// What comes out of all files. `parted` says that lines with others around them were printed, so that a `--` has to come
+/// before the next.
+@derive(Copy)
+struct Tally { found: bool, failed: bool, closed: bool, parted: bool }
+
+priv fn print(d: [u8], mut t: Tally) needs { std.sys.Stdio } fails { std.sys.IoError } { if !d.is_empty() && !t.closed { t.closed = !std.sys.Stdio.write_out_or_broken_pipe(d)? } }
+
+/// Prints what was found in one file, set apart from the last one if lines around are shown, too.
+priv fn print_found(d: [u8], a: Ask, mut t: Tally) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if a.report == .Lines && (a.before > 0 || a.after > 0) && !d.is_empty() {
+        if t.parted { print("--\n", mut t)? }
+        t.parted = true
+    }
+    print(d, mut t)?
+}
+
+/// Whether a file isn't text: a zero byte near its start.
+priv fn has_zero(d: [u8]) -> bool { std.bytes.find_byte(d, 0, std.num.min<u64>(d.len(), 32_768), 0) < std.num.min<u64>(d.len(), 32_768) }
+
+/// What is printed of a file at its end.
+priv fn sum_up(a: Ask, name: str, titled: bool, count: u64) -> str {
+    match a.report {
+        .Count => if titled { "${name}:${count}\n" } else { "${count}\n" }
+        .With => if count > 0 { "${name}\n" } else { "" }
+        .Without => if count == 0 { "${name}\n" } else { "" }
+        _ => ""
+    }
+}
+
+/// A file that isn't text is only said to match, unless it is asked for more.
+priv fn hides(a: Ask) -> bool { a.binary != 'a' && (a.report == .Lines || a.report == .Parts) }
+
+/// Searches a text that is all there. Large ones are cut into pieces for all processors.
+priv fn search_text(d: [u8], h: Hunt, a: Ask, name: str, titled: bool, mut t: Tally) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let front = if titled { name.clone() } else { "" }
+    let binary = a.binary != 'a' && has_zero(d)
+    if binary && a.binary == 'I' { return print(sum_up(a, name, titled, 0), mut t)? }
+    let most = a.most ?? std.u64.MAX
+    let count: u64 = 0
+    let near = a.report == .Lines && (a.before > 0 || a.after > 0)
+    let quick = binary && hides(a)
+    if d.len() < lines.LARGE || near || a.most is .Some(_) || quick || a.report == .With || a.report == .Without || a.report == .Nothing {
+        let w = posix.Work.new()
+        let y = hunt(d, h, a, front, 0, if quick { 1 } else { most }, mut w)
+        count = y.count
+        let odd = quick || (hides(a) && has_zero_in(y.out.view_of()))
+        if odd && count > 0 { print("Binary file ${name} matches\n", mut t)? } else { print_found(y.out.view_of(), a, mut t)? }
+    } else {
+        let pieces = lines.pieces(d, d.len() / PIECE + 1)
+        let above: Vec<u64> = [0]
+        if a.numbers {
+            let counts = std.tasks.par_map_dynamic(pieces, 1) { p => std.bytes.count_byte(d[p.0..p.1], '\n') }
+            for n in counts { above.push(above[above.len() - 1] + n) }
+        }
+        // Some at a time, so that what is found is printed soon and needn't all be kept.
+        let step = std.tasks.Tasks.width() * 4
+        let from: u64 = 0
+        while from < pieces.len() && !t.closed {
+            let some: Vec<u64> = [i for i in from..std.num.min(from + step, pieces.len())]
+            let found = std.tasks.par_map_dynamic(some, 1) { i =>
+                let w = posix.Work.new()
+                hunt(d[pieces[i].0..pieces[i].1], h, a, front, if a.numbers { above[i] } else { 0 }, std.u64.MAX, mut w)
+            }
+            for y in found {
+                count += y.count
+                if hides(a) && has_zero_in(y.out.view_of()) {
+                    print("Binary file ${name} matches\n", mut t)?
+                    t.found = true
+                    return
+                }
+                print(y.out.view_of(), mut t)?
+            }
+            from += step
+        }
+    }
+    t.found = t.found || (count > 0)
+    print(sum_up(a, name, titled, count), mut t)?
+}
+
+priv fn has_zero_in(d: [u8]) -> bool { std.bytes.find_byte(d, 0, d.len(), 0) < d.len() }
+
+/// Searches what comes, as it comes: what another program writes, or a file that is made up while it is read.
+priv fn search_stream(fd: std.os.Fd, h: Hunt, a: Ask, name: str, titled: bool, mut t: Tally) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    if a.report == .Lines && (a.before > 0 || a.after > 0) {
+        while std.sys.Fs.read_some(fd, mut text)? > 0 {}
+        return search_text(text.view_of(), h, a, name, titled, mut t)?
+    }
+    let front = if titled { name.clone() } else { "" }
+    let w = posix.Work.new()
+    let (count, above): (u64, u64) = (0, 0)
+    let most = a.most ?? std.u64.MAX
+    let binary = false
+    let ended = false
+    let seen: u64 = 0
+    while !ended && !t.closed && count < most {
+        ended = std.sys.Fs.read_some_max(fd, mut text, PIECE)? == 0
+        let d = text.view_of()
+        // Only whole lines, until nothing more comes.
+        let to = if ended { d.len() } else if std.bytes.rfind_byte(d[seen..], '\n') is .Some(i) { seen + i + 1 } else { 0 }
+        if to == 0 {
+            seen = d.len()
+            continue
+        }
+        binary = binary || (a.binary != 'a' && has_zero(d[0..to]))
+        if binary && a.binary == 'I' { break }
+        let y = hunt(d[0..to], h, a, front, above, most - count, mut w)
+        count += y.count
+        if hides(a) && y.count > 0 && (binary || has_zero_in(y.out.view_of())) {
+            print("Binary file ${name} matches\n", mut t)?
+            break
+        }
+        print(y.out.view_of(), mut t)?
+        if count > 0 && (a.report == .With || a.report == .Without || a.report == .Nothing) { break }
+        if a.numbers { above += std.bytes.count_byte(d[0..to], '\n') }
+        text.consume(to)
+        seen = 0
+    }
+    if w.lost { fail std.sys.IoError { kind: .Invalid, path: "a pattern has too many ways to fit a line" } }
+    t.found = t.found || count > 0
+    print(sum_up(a, name, titled, count), mut t)?
+}
+
+/// Whether a name fits one of the patterns.
+priv fn fits(name: [u8], globs: Vec<str>) -> bool { globs.any({ g => walk.glob_at_bytes(g, name, .Sensitive) }) }
+
+priv struct Found { path: str, count: u64, out: std.bytes.Bytes, binary: bool, bad: bool }
+
+/// Searches all files below a folder, and prints what it finds in the order of their names.
+priv fn search_folder(root: str, h: Hunt, a: Ask, titled: bool, mut t: Tally) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let w = tree.Walk.new([root.clone()], tree.Options { all: true, batch: 32, made_up: true, skip: a.never_in.clone() })
+    let parts = w.run() { _i =>
+        let me = w.worker()
+        let mine: Vec<Found> = []
+        let text = std.bytes.Bytes.new()
+        let work = posix.Work.new()
+        while w.next(mut me) {
+            if me.unreadable { mine.push(Found { path: me.path.clone(), count: 0, out: std.bytes.Bytes.new(), binary: false, bad: true }) }
+            while w.take(mut me) is .Some(f) {
+                let name = me.name(f)
+                if (!a.only.is_empty() && !fits(name, a.only)) || fits(name, a.never) { continue }
+                let path = me.path_of(f)
+                if !me.read(f, mut text) {
+                    mine.push(Found { path, count: 0, out: std.bytes.Bytes.new(), binary: false, bad: true })
+                    continue
+                }
+                let binary = a.binary != 'a' && has_zero(text.view_of())
+                // Without a look inside, it has no line that fits.
+                if binary && a.binary == 'I' { text.clear() }
+                let y = hunt(text.view_of(), h, a, if titled { path } else { "" }, 0, if binary && hides(a) { 1 } else { a.most ?? std.u64.MAX }, mut work)
+                if y.count == 0 && a.report != .Count && a.report != .Without { continue }
+                binary = hides(a) && (binary || has_zero_in(y.out.view_of()))
+                mine.push(Found { path, count: y.count, out: move y.out, binary, bad: false })
+            }
+        }
+        mine
+    }
+    w.close()
+    let all: Vec<Found> = []
+    for p in move parts { all.append_move(move p) }
+    all.sort_by { x, y => std.bytes.cmp(x.path, y.path) }
+    for f in all {
+        if f.bad {
+            t.failed = true
+            if !a.silent { std.sys.Stdio.eprintln("gabgrep: cannot read ${f.path}") }
+            continue
+        }
+        t.found = t.found || f.count > 0
+        if f.binary { print("Binary file ${f.path} matches\n", mut t)? } else { print_found(f.out.view_of(), a, mut t)? }
+        print(sum_up(a, f.path, titled, f.count), mut t)?
+    }
+}
+
+priv fn search_all(a: Ask, h: Hunt) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t = Tally { found: false, failed: false, closed: false, parted: false }
+    let files = a.files.clone()
+    if files.is_empty() { files.push(if a.deep { "." } else { "-" }) }
+    let titled = match a.names { .Always => true, .Never => false, .Auto => files.len() > 1 || a.deep }
+    for name in files {
+        if t.closed || (t.found && a.report == .Nothing) { break }
+        try {
+            if name == "-" {
+                let fd = std.os.from_raw(0)
+                defer { let _ = std.os.into_raw(move fd) }
+                // A large file is read by all processors, unless what comes behind the last line may matter to somebody.
+                let about = std.sys.Fs.stat_fd(fd)?
+                if about.kind is .File && about.len >= lines.LARGE && a.most is .None && a.report != .Nothing {
+                    let text = lines.input()?
+                    defer lines.close(move text)
+                    search_text(text.view_of(), h, a, "(standard input)", titled, mut t)?
+                    continue
+                }
+                search_stream(fd, h, a, "(standard input)", titled, mut t)?
+                continue
+            }
+            let about = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name))?
+            if about.kind is .Dir {
+                if a.deep { search_folder(name, h, a, titled, mut t)? } else {
+                    t.failed = true
+                    if !a.silent { std.sys.Stdio.eprintln("gabgrep: ${name} is a folder. See -r") }
+                }
+                continue
+            }
+            if about.kind is .File && about.len > 0 {
+                let text = lines.open(name)?
+                defer lines.close(move text)
+                search_text(text.view_of(), h, a, name, titled, mut t)?
+            } else {
+                let fd = std.sys.Fs.open(name, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                search_stream(fd, h, a, name, titled, mut t)?
+            }
+        } catch { std.sys.IoError { kind, path } => {
+            if kind is .Invalid { fail std.sys.IoError { kind, path } }
+            t.failed = true
+            if !a.silent { std.sys.Stdio.eprintln("gabgrep: cannot read ${name}") }
+        } }
+    }
+    if t.found && (a.report == .Nothing || !t.failed) { 0 } else if t.failed { 2 } else if a.report == .Without { if t.found { 0 } else { 1 } } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        if args.len() == 1 && (args[0] == "--help" || args[0] == "--version") {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(if args[0] == "--help" { HELP } else { "gabgrep 0.1.0\n" })?
+            return 0
+        }
+        let a = read_words(args)?
+        let h = Hunt.new(a, posix.is_wide())?
+        provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } { search_all(a, h)? }
+    } catch {
+        posix.Bad { why } => {
+            std.sys.Stdio.eprintln("gabgrep: ${why}")
+            2
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln(if kind is .Invalid { "gabgrep: ${path}" } else { "gabgrep: cannot read or write ${path}" })
+            2
+        }
+    }
+}

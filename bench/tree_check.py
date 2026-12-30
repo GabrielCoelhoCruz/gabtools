@@ -73,6 +73,10 @@ for k in range(60):
             elif not l.startswith(b'  ('): shown[here].append(int(l.split(b':')[0]))
         say(all(v == [i for i, l in enumerate(found[q].split(b'\n'), 1) if b'needle' in l][:5] for q, v in shown.items()), 'look, line numbers', k, o)
     size = sum(os.path.getsize(q) for q in every); m = re.match(r'([\d.]+) (\w+) in (\d+) files', out(B+'weigh', a).decode()); unit = 1000 ** ['B', 'KB', 'MB', 'GB', 'TB'].index(m[2]); say(int(m[3]) == len(every) and abs(float(m[1])*unit-size) <= unit, 'weigh, made up', k, m[0], len(every), size)
+# Only some folders deep, and folders instead of files, as find has them.
+for n in (1, 2, 4):
+    q = str(W/'1'); say(sorted(out(B+'files', '-a', '-d', str(n), '-n', '0', '*', q).splitlines()) == sorted(out('find', q, '-maxdepth', str(n), '-type', 'f').splitlines()), 'files -d', n)
+    say(sorted(out(B+'files', '-af', '-d', str(n), '-n', '0', '*', q).splitlines()) == sorted(x + b'/' for x in out('find', q, '-mindepth', '1', '-maxdepth', str(n), '-type', 'd').splitlines()), 'files -f -d', n)
 # Several roots, also in each other and files, and a folder named in other ways.
 a, b = str(W/'1'), str(W/'2'); one = lambda *q: out(B+'files', '-a', '-n', '0', '*', *q).splitlines(); fs = one(a); say(one(a, b) == sorted(fs+one(b)), 'files, two roots'); say(one(a, a) == sorted(fs*2), 'files, a root twice')
 if fs: say(one(a, fs[0].decode()) == sorted(fs+fs[:1]), 'files, a folder and a file'); say(one(fs[0].decode()) == fs[:1], 'files, a file')

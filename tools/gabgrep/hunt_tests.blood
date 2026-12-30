@@ -1,0 +1,52 @@
+namespace gabgrep
+
+priv fn found(words: Vec<str>, text: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = read_words(words)?
+        let w = posix.Work.new()
+        let y = hunt(text, Hunt.new(a, true)?, a, "", 0, a.most ?? std.u64.MAX, mut w)
+        if a.report == .Count { "${y.count}" } else { y.out.to_str()? }
+    } catch {
+        posix.Bad { why } => "bad: ${why}"
+        std.sys.IoError { .. } => "cannot read"
+        std.Malformed { .. } => "not UTF-8"
+    }
+}
+
+test "lines that fit, and with -v the others" {
+    provide { std.sys.Host } {
+        assert(found(["b"], "ab\ncd\nbc") == "ab\nbc\n")
+        assert(found(["-v", "b"], "ab\ncd\n\nbc\nx") == "cd\n\nx\n")
+        assert(found(["-vc", "b"], "ab\ncd\n\nbc\nx") == "3")
+        assert(found(["-n", "-v", "b"], "ab\ncd\n\nbc\nx") == "2:cd\n3:\n5:x\n")
+        assert(found(["-c", ""], "a\n\n") == "2")
+    }
+}
+
+test "lines around those that fit are shown once" {
+    provide { std.sys.Host } {
+        assert(found(["-nC1", "b"], "1\nb\n3\nb\n5\n6\n7\nb\n") == "1-1\n2:b\n3-3\n4:b\n5-5\n--\n7-7\n8:b\n")
+        assert(found(["-A", "2", "-m1", "b"], "b\n2\nb\n") == "b\n2\nb\n")
+    }
+}
+
+test "parts, words and whole lines" {
+    provide { std.sys.Host } {
+        assert(found(["-oE", "[0-9]+"], "a12b3\nc\n4") == "12\n3\n4\n")
+        assert(found(["-o", "\\d"], "a1\n") == "1\n")
+        assert(found(["-w", "ab"], "ab\nabc\nx ab,\n_ab\n") == "ab\nx ab,\n")
+        assert(found(["-x", "-e", "a", "-e", "bc"], "a\nab\nbc\n") == "a\nbc\n")
+        assert(found(["-F", "a.*[b"], "a.*[b\naxxb\n") == "a.*[b\n")
+        assert(found(["-o", "-e", "", "-e", "b"], "ab\nc\n") == "b\n")
+        assert(found(["-c", "-e", "", "-e", "b"], "ab\nc\n") == "2")
+    }
+}
+
+test "what it can't do right is refused" {
+    provide { std.sys.Host } {
+        assert(found(["-P", "a"], "") == "bad: there is no option -P")
+        assert(found(["-e", "(a", "-e", "b)", "-E"], "") == "bad: a ( isn't closed")
+        assert(found(["-x", "\\(a\\)\\1"], "") == "bad: \\1 and its like go neither with several patterns nor with -w or -x")
+        assert(found([], "") == "bad: a pattern is missing. See gabgrep --help")
+    }
+}
