@@ -1,0 +1,50 @@
+/// Whether a line defines a name, told from the line alone and for many languages.
+namespace spot
+
+/// Words that stand before a name where it is defined.
+const DEFINERS: Vec<str> = ["def", "class", "fn", "func", "fun", "function", "function*", "struct", "enum", "trait", "interface", "protocol", "extension", "type", "typealias", "union", "service", "layer", "module", "namespace", "macro_rules!", "#define", "object", "record", "actor", "defmodule", "defp", "TABLE", "VIEW"]
+/// These also stand before names that only a function knows, so they count where a line isn't set in.
+const HOLDERS: Vec<str> = ["const", "let", "var", "val", "static", "lateinit"]
+/// What can't stand before `name(...) {` if that is to define a method.
+const BUSY: Vec<str> = ["return", "if", "while", "for", "switch", "await", "new", "else", "throw", "case", "yield", "do", "in", "of", "not", "and", "or"]
+
+/// 0: no. 1: a value or a method by its looks. 2: by a word such as `def`.
+///
+/// `lo` and `hi` are where the name is in the line.
+pub fn defines(line: [u8], lo: u64, hi: u64) -> u64 {
+    let start: u64 = 0
+    while start < line.len() && (line[start] == ' ' || line[start] == '\t') { start += 1 }
+    if start < lo && (line[start] == '/' || line[start] == '*' || (line[start] == '#' && line[start + 1] != 'd')) { return 0 }
+    // `fn Screen.draw(`: what the name belongs to stands between.
+    let to = lo
+    while to > start && (line[to - 1] == '.' || line[to - 1] == ':' || (to < lo && is_word(line[to - 1]))) { to -= 1 }
+    if to < lo && to > start && line[to - 1] != ' ' { return 0 }
+    let before = std.bytes.trim_ascii_end(line[start..to])
+    while !before.is_empty() && (before[before.len() - 1] == '*' || before[before.len() - 1] == '&') && before.len() > 1 && before[before.len() - 2] == ' ' { before = std.bytes.trim_ascii_end(before[0..before.len() - 1]) }
+    let space = if std.bytes.rfind_byte(before, ' ') is .Some(i) { i + 1 } else { 0 }
+    let word = before[space..before.len()]
+    let next: u8 = if hi < line.len() { line[hi] } else { 0 }
+    // `fn Screen.draw(` defines what comes behind it.
+    if next == '.' { return 0 }
+    for d in DEFINERS { if std.bytes.eq(word, d) {
+        // `type` and `object` are also plain words: `the type name`, `import type Name`.
+        return if space > 0 && std.bytes.starts_with(before, "import") { 0 } else { 2 }
+    } }
+    // Go: `func (r *Reader) Name(`.
+    if std.bytes.starts_with(before, "func (") && std.bytes.ends_with(before, ")") { return 2 }
+    if to < lo { return 0 }
+    for h in HOLDERS { if std.bytes.eq(word, h) { return if start == 0 { 2 } else { 0 } } }
+    let rest = std.bytes.trim_ascii_start(line[hi..line.len()])
+    if start == 0 && before.is_empty() {
+        if rest.len() > 1 && rest[0] == '=' && rest[1] != '=' { return 1 }
+        // Shell: `name() {`.
+        if std.bytes.starts_with(rest, "()") { return 2 }
+    }
+    // JavaScript and the like: `  async name(args) {`.
+    if start > 0 && next == '(' && std.bytes.ends_with(std.bytes.trim_ascii_end(line), "{") {
+        for b in before { if !is_word(b) && b != ' ' { return 0 } }
+        for b in BUSY { if std.bytes.eq(word, b) || std.bytes.eq(line[lo..hi], b) { return 0 } }
+        return 1
+    }
+    0
+}

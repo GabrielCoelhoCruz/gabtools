@@ -1,0 +1,421 @@
+/// All Python files of a folder, and which name means what across them.
+namespace pylook
+
+pub struct File { path: str, text: std.bytes.Bytes, about: Parsed, lines: Vec<u32>, by_name: Map<str, Vec<u32>> }
+
+pub struct Project {
+    root: str
+    files: Vec<File>
+    /// By the path below the root.
+    by_path: Map<str, u32>
+    /// Folders with Python files somewhere in them.
+    folders: Map<str, bool>
+    /// Files by their own name, for those that a script finds through `sys.path`.
+    by_stem: Map<str, Vec<u32>>
+    /// Packages in a virtual environment.
+    installed: Map<str, bool>
+}
+
+/// A binding of a file. `binding` is -1 for the file itself.
+@derive(Copy, Eq)
+pub struct Site { file: u32, binding: i64 }
+
+/// What a value is. `Outside`: something this project doesn't define. `Unknown`: it can't be told from here.
+@derive(Copy)
+pub enum Thing { Unknown, Outside, Module(u32), Folder(u32), Class(u32, u32), Instance(u32, u32), Function(u32, u32) }
+
+/// Where a module is.
+@derive(Copy)
+pub enum Place { File(u32), Folder(u32), Outside, Missing }
+
+/// Imports and values that lead to others are followed so far.
+priv const DEEP: u64 = 14
+
+pub fn load(root: str, all: bool) -> Project needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new([root.clone()], tree.Options { batch: 4, all })
+    let parts = w.run() { _i =>
+        let me = w.worker()
+        let mine: Vec<File> = []
+        while w.next(mut me) { while w.take(mut me) is .Some(f) {
+            let name = me.name(f)
+            if !std.bytes.ends_with(name, ".py") && !std.bytes.ends_with(name, ".pyi") { continue }
+            let text = std.bytes.Bytes.new()
+            if !me.read(f, mut text) || tree.is_binary(text.view_of()) { continue }
+            let path = me.path_of(f)
+            mine.push(File.new(path[me.below..path.len()].clone(), move text))
+        } }
+        mine
+    }
+    w.close()
+    let files: Vec<File> = []
+    for p in move parts { files.append_move(move p) }
+    let installed: Map<str, bool> = Map.new()
+    for venv in [".venv", "venv"] {
+        for v in std.sys.Fs.list(std.path.join(root, "${venv}/lib")) ?? [] {
+            for e in std.sys.Fs.list(std.path.join(root, "${venv}/lib/${v.name}/site-packages")) ?? [] { installed.insert(e.name.replace(".py", ""), true) }
+        }
+    }
+    Project.new(root, move files, move installed)
+}
+
+pub fn File.new(move path: str, move text: std.bytes.Bytes) -> File {
+    let about = parse(text.view_of())
+    let lines: Vec<u32> = [0]
+    let d = text.view_of()
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+        if at >= d.len() { break }
+        lines.push(at.to_u32())
+    }
+    let by_name: Map<str, Vec<u32>> = Map.new()
+    for i in 0..about.uses.len() { by_name.push_entry(text_at(d, about.uses[i].from, about.uses[i].to), i.to_u32()) }
+    File { path, text, about, lines, by_name }
+}
+
+pub fn Project.new(root: str, move files: Vec<File>, move installed: Map<str, bool>) -> Project {
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    let p = Project { root: root.clone(), files, by_path: Map.new(), folders: Map.new(), by_stem: Map.new(), installed }
+    for i in 0..p.files.len() {
+        let path = p.files[i].path.clone()
+        p.by_path.insert(path.clone(), i.to_u32())
+        let name = last_part(path)
+        p.by_stem.push_entry(name.replace(".pyi", "").replace(".py", ""), i.to_u32())
+        let end = path.len()
+        while std.bytes.rfind_byte(path[0..end], '/') is .Some(k) {
+            p.folders.insert(path[0..k].clone(), true)
+            end = k
+        }
+    }
+    p
+}
+
+/// Line and column of a place, both from 1.
+pub fn File.place(f: File, at: u32) -> (u64, u64) {
+    let (from, to): (u64, u64) = (0, f.lines.len())
+    while from + 1 < to {
+        let m = (from + to) / 2
+        if f.lines[m] <= at { from = m } else { to = m }
+    }
+    (from + 1, (at - f.lines[from]).to_u64() + 1)
+}
+pub fn File.line(f: File, number: u64) -> str {
+    let from = f.lines[number - 1].to_u64()
+    std.text.from_utf8_lossy(f.text.view_range(from, std.bytes.find_byte(f.text.view_of(), from, f.text.len(), '\n')))
+}
+pub fn File.name_of(f: File, b: u64) -> str { text_at(f.text.view_of(), f.about.bindings[b].from, f.about.bindings[b].to) }
+pub fn File.used(f: File, u: u64) -> str { text_at(f.text.view_of(), f.about.uses[u].from, f.about.uses[u].to) }
+
+priv fn above(path: str) -> Option<str> { if std.bytes.rfind_byte(path, '/') is .Some(i) { .Some(path[0..i].clone()) } else if path == "" { .None } else { .Some("") } }
+
+priv fn Project.at(p: Project, dir: str, inner: str) -> Place {
+    let base: str = if dir == "" { inner.clone() } else if inner == "" { dir.clone() } else { "${dir}/${inner}" }
+    if inner != "" { for end in [".pyi", ".py"] { if p.by_path.get_cloned("${base}${end}") is .Some(f) { return .File(f) } } }
+    for end in ["/__init__.pyi", "/__init__.py"] { if p.by_path.get_cloned(if base == "" { "__init__.py" } else { "${base}${end}" }) is .Some(f) { return .File(f) } }
+    if p.folders.index_of_str_opt(base) is .Some(i) { return .Folder(i.to_u32()) }
+    .Missing
+}
+
+/// Finds a module as Python would: beside the file, then in the folders above it.
+pub fn Project.module(p: Project, file: u32, name: str, level: u64) -> Place {
+    let inner = name.replace(".", "/")
+    let dir: str = above(p.files[file.to_u64()].path) ?? ""
+    if level > 0 {
+        for _i in 1..level { dir = above(dir) ?? "" }
+        return p.at(dir, inner)
+    }
+    let folder: Place = .Missing
+    loop {
+        for d in [dir.clone(), if dir == "" { "src" } else { "${dir}/src" }] {
+            let found = p.at(d, inner)
+            if found is .File(_) { return found }
+            if found is .Folder(_) && folder is .Missing { folder = found }
+        }
+        let .Some(up) = above(dir) else { break }
+        dir = move up
+    }
+    let first = name.split(".")[0].clone()
+    if LIBRARY.contains(" ${first} ") || p.installed.contains(first) { return .Outside }
+    if folder is .Folder(_) { return folder }
+    // Scripts add folders to `sys.path`. One file with this name is it.
+    if p.by_stem.get_view_str(name) is .Some(all) { if all.len() == 1 { return .File(all[0]) } }
+    .Missing
+}
+
+/// The bindings of a name in one scope of a file, also those that `import *` brings.
+pub fn Project.in_module(p: Project, file: u32, name: str, deep: u64) -> Vec<Site> {
+    if deep > DEEP { return [] }
+    let a = p.files[file.to_u64()].about
+    if a.scopes[0].names.get_view_str(name) is .Some(all) { return [Site { file, binding: b.to_i64() } for b in all] }
+    for (module, level) in a.stars {
+        if p.module(file, module, level) is .File(f) {
+            let found = p.in_module(f, name, deep + 1)
+            if !found.is_empty() { return found }
+        }
+    }
+    []
+}
+
+/// What `name` of a module is: something in it, or a module in its folder.
+pub fn Project.of_module(p: Project, file: u32, name: str, deep: u64) -> Vec<Site> {
+    let found = p.in_module(file, name, deep)
+    if !found.is_empty() { return found }
+    let path = p.files[file.to_u64()].path
+    if last_part(path).starts_with("__init__.") { if p.at(above(path) ?? "", name) is .File(f) { return [Site { file: f, binding: -1 }] } }
+    []
+}
+
+/// Follows an import to what it brings.
+pub fn Project.follow(p: Project, s: Site, deep: u64) -> Vec<Site> {
+    if s.binding < 0 || deep > DEEP { return [s] }
+    let b = p.files[s.file.to_u64()].about.bindings[s.binding.to_u64()]
+    if b.sort is .Import {
+        let whole = if b.member == "as" { b.module.clone() } else { b.module.split(".")[0].clone() }
+        return match p.module(s.file, whole, 0) { .File(f) => [Site { file: f, binding: -1 }], _ => [s] }
+    }
+    if b.sort is .From {
+        match p.module(s.file, b.module, b.level) {
+            .File(f) => {
+                let out: Vec<Site> = []
+                for t in p.of_module(f, b.member, deep + 1) { if t != s { out.append_move(p.follow(t, deep + 1)) } }
+                return if out.is_empty() { [s] } else { out }
+            }
+            .Folder(k) => if p.at(p.folders.keys_view()[k.to_u64()], b.member) is .File(f) { return [Site { file: f, binding: -1 }] }
+            _ => {}
+        }
+    }
+    [s]
+}
+
+/// The bindings of a plain name, seen from a scope.
+pub fn Project.lookup(p: Project, file: u32, scope: u32, name: str) -> Vec<Site> {
+    let a = p.files[file.to_u64()].about
+    let s = scope
+    // The body of a class sees its own names, but its methods don't.
+    let near = true
+    loop {
+        let here = a.scopes[s.to_u64()]
+        if here.away.get_cloned(name) is .Some(true) { return p.in_module(file, name, 0) }
+        if s == 0 { return p.in_module(file, name, 0) }
+        if !(here.room is .Class) || near { if here.names.get_view_str(name) is .Some(all) { return [Site { file, binding: b.to_i64() } for b in all] } }
+        if !(here.room is .Inside) { near = false }
+        s = here.parent
+    }
+}
+
+/// The bindings of a member of a class, looked for in its bases too. The flag says whether all bases are known.
+pub fn Project.member(p: Project, file: u32, class: u32, name: str, deep: u64) -> (Vec<Site>, bool) {
+    if deep > DEEP { return ([], false) }
+    let s = p.files[file.to_u64()].about.scopes[class.to_u64()]
+    let out: Vec<Site> = []
+    if s.names.get_view_str(name) is .Some(all) { for b in all { out.push(Site { file, binding: b.to_i64() }) } }
+    if s.members.get_view_str(name) is .Some(all) { for b in all { out.push(Site { file, binding: b.to_i64() }) } }
+    if !out.is_empty() { return (out, true) }
+    let known = !s.odd
+    for b in s.bases {
+        match p.value(file, b, deep + 1) {
+            .Class(f, c) => {
+                let (found, all) = p.member(f, c, name, deep + 1)
+                if !found.is_empty() { return (found, true) }
+                known = known && all
+            }
+            _ => {
+                let base = "${p.files[file.to_u64()].used(b.use.to_u64())}: "
+                known = known && CLASSES.any({ c => c.starts_with(base) && !c.contains(" ${name} ") })
+            }
+        }
+    }
+    ([], known)
+}
+
+/// The bindings that a use means, before imports are followed. None: it isn't known what stands before the dot.
+pub fn Project.meant(p: Project, file: u32, use: u64, deep: u64) -> Option<Vec<Site>> {
+    if deep > DEEP { return .None }
+    let f = p.files[file.to_u64()]
+    let u = f.about.uses[use]
+    if u.base == UNKNOWN { return .None }
+    let name = f.used(use)
+    if u.base == NAME { return .Some(p.lookup(file, u.scope, name)) }
+    match p.value(file, Shape { use: u.base, called: u.called }, deep + 1) {
+        .Module(m) => .Some(p.of_module(m, name, deep + 1))
+        .Folder(k) => .Some(match p.at(p.folders.keys_view()[k.to_u64()], name) { .File(m) => [Site { file: m, binding: -1 }], _ => [] })
+        .Class(m, c) | .Instance(m, c) => {
+            let (found, known) = p.member(m, c, name, deep + 1)
+            if found.is_empty() && !known { .None } else { .Some(found) }
+        }
+        .Outside => .Some([])
+        _ => .None
+    }
+}
+
+/// What a value is.
+pub fn Project.value(p: Project, file: u32, s: Shape, deep: u64) -> Thing {
+    if s.use < 0 || deep > DEEP { return .Unknown }
+    let f = p.files[file.to_u64()]
+    let u = f.about.uses[s.use.to_u64()]
+    let out: Thing = .Unknown
+    // A folder isn't a site, so it is asked for by itself.
+    if u.base >= 0 { if p.value(file, Shape { use: u.base, called: u.called }, deep + 1) is .Folder(k) {
+        match p.at(p.folders.keys_view()[k.to_u64()], f.used(s.use.to_u64())) { .Folder(j) => return .Folder(j), .File(m) => return .Module(m), _ => {} }
+    } }
+    let .Some(sites) = p.meant(file, s.use.to_u64(), deep + 1) else { return .Unknown }
+    if sites.is_empty() { return if u.base == NAME && !BUILTIN.contains(" ${f.used(s.use.to_u64())} ") { .Unknown } else { .Outside } }
+    // Set in several places: the first that is known, as in `self.x = None` and later `self.x = Name()`.
+    for t in sites {
+        let one = p.thing(t, deep + 1)
+        if one is .Unknown { continue }
+        out = one
+        if !(one is .Outside) { break }
+    }
+    if !s.called { return out }
+    match out {
+        .Class(a, b) => .Instance(a, b)
+        .Function(a, b) => {
+            let f = p.files[a.to_u64()].about.bindings[b.to_u64()]
+            if f.note.use >= 0 { p.noted(a, f.note, deep + 1) } else { p.value(a, f.value, deep + 1) }
+        }
+        .Outside => .Outside
+        _ => .Unknown
+    }
+}
+
+/// What has an annotation is an instance of the class it names.
+priv fn Project.noted(p: Project, file: u32, note: Shape, deep: u64) -> Thing {
+    match p.value(file, note, deep) { .Class(a, b) => .Instance(a, b), .Outside => .Outside, _ => .Unknown }
+}
+
+/// What the name of a binding stands for.
+priv fn Project.thing(p: Project, s: Site, deep: u64) -> Thing {
+    if s.binding < 0 { return .Module(s.file) }
+    if deep > DEEP { return .Unknown }
+    let a = p.files[s.file.to_u64()].about
+    let b = a.bindings[s.binding.to_u64()]
+    match b.sort {
+        .Import | .From => {
+            let to = p.follow(s, deep + 1)
+            if to[0] != s { return p.thing(to[0], deep + 1) }
+            let whole = if b.sort is .Import && b.member != "as" { b.module.split(".")[0].clone() } else { b.module.clone() }
+            match p.module(s.file, whole, b.level) {
+                .Folder(k) => if b.sort is .Import { .Folder(k) } else { match p.at(p.folders.keys_view()[k.to_u64()], b.member) { .Folder(j) => .Folder(j), _ => .Unknown } }
+                .File(_) => .Unknown
+                _ => .Outside
+            }
+        }
+        .Class => .Class(s.file, b.inner)
+        .Function => if b.mark is .Property { p.noted(s.file, b.note, deep + 1) } else if b.mark is .Other { .Unknown } else { .Function(s.file, s.binding.to_u32()) }
+        .Parameter => {
+            let f = a.scopes[b.scope.to_u64()]
+            if b.note.use >= 0 { return p.noted(s.file, b.note, deep + 1) }
+            if a.scopes[f.parent.to_u64()].room is .Class && !f.parameters.is_empty() && f.parameters[0].name == p.files[s.file.to_u64()].name_of(s.binding.to_u64()) {
+                let mark = a.bindings[f.owner.to_u64()].mark
+                return if mark is .Static { .Unknown } else if mark is .Class { .Class(s.file, f.parent) } else { .Instance(s.file, f.parent) }
+            }
+            .Unknown
+        }
+        .Value => if b.note.use >= 0 { p.noted(s.file, b.note, deep + 1) } else { p.value(s.file, b.value, deep + 1) }
+        .Other => .Unknown
+    }
+}
+
+/// Where what is used here is defined, with imports followed.
+pub fn Project.defined(p: Project, file: u32, use: u64) -> Option<Vec<Site>> {
+    let .Some(all) = p.meant(file, use, 0) else { return .None }
+    let out: Vec<Site> = []
+    for s in all { for t in p.follow(s, 0) { if !out.contains(t) { out.push(t) } } }
+    .Some(out)
+}
+
+/// What stands at a place: a use, or the name of a binding.
+pub fn Project.under(p: Project, file: u32, at: u32) -> Option<Vec<Site>> {
+    let a = p.files[file.to_u64()].about
+    for i in 0..a.uses.len() { if a.uses[i].from <= at && at < a.uses[i].to { return p.defined(file, i) } }
+    for i in 0..a.bindings.len() {
+        let b = a.bindings[i]
+        let named = b.at > 0 || b.sort is .From
+        if b.sort is .From && b.module_at <= at && at < b.module_at + b.module.len().to_u32() {
+            return .Some(match p.module(file, b.module, b.level) { .File(f) => [Site { file: f, binding: -1 }], _ => [Site { file, binding: i.to_i64() }] })
+        }
+        if (b.from <= at && at < b.to) || (named && b.at <= at && at < b.at + b.member.len().to_u32()) { return .Some(p.follow(Site { file, binding: i.to_i64() }, 0)) }
+    }
+    for call in a.calls { for k in call.names { if k.at <= at && at < k.at + k.name.len().to_u32() {
+        let .Some(found) = p.defined(file, call.use.to_u64()) else { return .None }
+        return if p.parameter(found, k.name) is .Some(s) { .Some([s]) } else { .None }
+    } } }
+    .None
+}
+
+/// The parameter of a function, or of what makes an instance of a class.
+priv fn Project.parameter(p: Project, of: Vec<Site>, name: str) -> Option<Site> {
+    if of.len() != 1 || of[0].binding < 0 { return .None }
+    let s = of[0]
+    let b = p.files[s.file.to_u64()].about.bindings[s.binding.to_u64()]
+    if b.sort is .Class {
+        let (init, _) = p.member(s.file, b.inner, "__init__", 0)
+        if !init.is_empty() { return p.parameter(init, name) }
+        // A dataclass has its fields as parameters.
+        let (field, _) = p.member(s.file, b.inner, name, 0)
+        return if field.is_empty() { .None } else { .Some(field[0]) }
+    }
+    if !(b.sort is .Function) { return .None }
+    let a = p.files[s.file.to_u64()].about.scopes[b.inner.to_u64()]
+    if a.names.get_view_str(name) is .Some(all) { if a.parameters.any({ x => x.name == name }) { return .Some(Site { file: s.file, binding: all[0].to_i64() }) } }
+    .None
+}
+
+/// Whether a value is this class wherever the name before the dot is set. A name that holds one thing and later another
+/// can't be judged.
+pub fn Project.certain(p: Project, file: u32, use: u64) -> bool {
+    let f = p.files[file.to_u64()]
+    let .Some(sites) = p.meant(file, use, 0) else { return false }
+    let first: Option<(u32, u32)> = .None
+    for s in sites {
+        let here: (u32, u32) = match p.thing(s, 0) { .Class(a, b) | .Instance(a, b) | .Function(a, b) => (a, b), .Module(a) => (a, 0), _ => return false }
+        if first is .Some(x) { if x != here { return false } }
+        first = .Some(here)
+    }
+    f.about.uses[use].base < 0 || !sites.is_empty()
+}
+
+pub struct Uses { sure: Vec<(u32, u32)>, perhaps: Vec<(u32, u32)> }
+
+/// Every place where the bindings are used. `perhaps`: a member with this name of something that isn't known.
+pub fn Project.uses(p: Project, of: Vec<Site>) -> Uses {
+    let out = Uses { sure: [], perhaps: [] }
+    if of.is_empty() || of[0].binding < 0 { return out }
+    let home = p.files[of[0].file.to_u64()]
+    let first = home.about.bindings[of[0].binding.to_u64()]
+    let name = home.name_of(of[0].binding.to_u64())
+    let member = home.about.scopes[first.scope.to_u64()].room is .Class
+    for i in 0..p.files.len() {
+        let file = i.to_u32()
+        let f = p.files[i]
+        // As the name of an argument.
+        if first.sort is .Parameter || member {
+            for call in f.about.calls { for k in call.names { if k.name == name {
+                if p.defined(file, call.use.to_u64()) is .Some(found) { if p.parameter(found, name) is .Some(s) { if of.contains(s) { out.sure.push((file, k.at)) } } }
+            } } }
+        }
+        let names: Vec<str> = [name.clone()]
+        for j in 0..f.about.bindings.len() {
+            let b = f.about.bindings[j]
+            if !(b.sort is .From) || b.member != name { continue }
+            if p.follow(Site { file, binding: j.to_i64() }, 0).any({ t => of.contains(t) }) {
+                out.sure.push((file, b.at))
+                if b.from != b.at { names.push(f.name_of(j)) }
+            }
+        }
+        for n in names { if f.by_name.get_view_str(n) is .Some(all) { for u in all {
+            let at = f.about.uses[u.to_u64()].from
+            match p.defined(file, u.to_u64()) {
+                .Some(sites) => if sites.any({ t => of.contains(t) }) { out.sure.push((file, at)) }
+                .None => if member { out.perhaps.push((file, at)) }
+            }
+        } } }
+    }
+    out.sure.sort()
+    out.perhaps.sort()
+    out
+}
+
+/// The name of a file without its folders.
+pub fn last_part(path: str) -> str { path[(if std.bytes.rfind_byte(path, '/') is .Some(i) { i + 1 } else { 0 })..path.len()].clone() }

@@ -1,0 +1,189 @@
+/// Cuts Python into tokens. What stands in the braces of an f-string becomes tokens too.
+namespace pylook
+
+@derive(Copy, Eq)
+pub enum Kind { Name, Number, Text, Open, Close, Op, Line, In, Out, End, Bad }
+
+/// `key` holds the bytes of an operator, or of a name with eight letters at most. All keywords are that short.
+/// `comp`: a bracket with a `for` in it.
+@derive(Copy)
+pub struct Token { kind: Kind, from: u32, to: u32, key: u64, comp: bool }
+
+pub fn key_of(d: [u8], from: u64, to: u64) -> u64 {
+    if to - from > 8 { return 0 }
+    let k: u64 = 0
+    for i in from..to { k = k << 8 | d[i].to_u64() }
+    k
+}
+
+pub fn key(word: str) -> u64 { key_of(word, 0, word.len()) }
+
+pub struct Lexer { at: u64, to: u64, tokens: Vec<Token>, open: Vec<u64>, indents: Vec<u64> }
+
+pub fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128 }
+
+priv fn Lexer.add(mut l: Lexer, d: [u8], kind: Kind, from: u64) {
+    l.tokens.push(Token { kind, from: from.to_u32(), to: l.at.to_u32(), key: if kind is .Name | .Op { key_of(d, from, l.at) } else { 0 }, comp: false })
+}
+
+priv fn Lexer.byte(l: Lexer, d: [u8], more: u64) -> u8 { if l.at + more < l.to { d[l.at + more] } else { 0 } }
+
+/// All tokens of a file.
+pub fn lex(d: [u8]) -> Vec<Token> {
+    let l = Lexer { at: 0, to: d.len(), tokens: Vec.with_capacity<Token>(d.len() / 4 + 8), open: [], indents: [0] }
+    if std.bytes.starts_with(d, [0xef, 0xbb, 0xbf]) { l.at = 3 }
+    let fresh = true
+    while l.at < l.to {
+        if fresh {
+            let width: u64 = 0
+            while l.at < l.to && (d[l.at] == ' ' || d[l.at] == '\t' || d[l.at] == 12) {
+                width = if d[l.at] == '\t' { width / 8 * 8 + 8 } else if d[l.at] == 12 { 0 } else { width + 1 }
+                l.at += 1
+            }
+            let b = l.byte(d, 0)
+            if b == '#' { l.at = std.bytes.find_byte(d, l.at, l.to, '\n'); }
+            if l.at >= l.to { break }
+            if d[l.at] == '\n' || d[l.at] == '\r' { l.at += 1; continue }
+            fresh = false
+            if width > l.indents[l.indents.len() - 1] {
+                l.indents.push(width)
+                l.add(d, .In, l.at)
+            }
+            while width < l.indents[l.indents.len() - 1] {
+                let _ = try l.indents.pop()
+                // A line that goes back to where no block began.
+                l.add(d, if width > l.indents[l.indents.len() - 1] { .Bad } else { .Out }, l.at)
+                if width > l.indents[l.indents.len() - 1] { break }
+            }
+        }
+        if d[l.at] == '\n' && l.open.is_empty() {
+            l.add(d, .Line, l.at)
+            l.at += 1
+            fresh = true
+            continue
+        }
+        // A bracket that is never closed shall not swallow the rest: these can't stand in one.
+        if d[l.at] == '\n' && l.starts_anew(d) { l.open.clear(); continue }
+        l.step(d)
+    }
+    if !fresh { l.add(d, .Line, l.at) }
+    for _i in 1..l.indents.len() { l.add(d, .Out, l.at) }
+    l.add(d, .End, l.at)
+    std.mem.take(mut l.tokens)
+}
+
+/// The tokens of an annotation that is written as a text.
+pub fn lex_part(d: [u8], from: u64, to: u64) -> Vec<Token> {
+    let l = Lexer { at: from, to, tokens: [], open: [], indents: [0] }
+    while l.at < l.to { l.step(d) }
+    l.add(d, .Line, l.at)
+    l.add(d, .End, l.at)
+    std.mem.take(mut l.tokens)
+}
+
+priv const STARTS: Vec<str> = ["def", "class", "return", "import", "with", "while", "try", "pass", "raise", "assert"]
+/// Whether the next line starts with a word that only starts statements.
+priv fn Lexer.starts_anew(l: Lexer, d: [u8]) -> bool {
+    let from = l.at + 1
+    while from < l.to && (d[from] == ' ' || d[from] == '\t') { from += 1 }
+    let to = from
+    while to < l.to && is_word(d[to]) { to += 1 }
+    to < l.to && (d[to] == ' ' || d[to] == ':' || d[to] == '\n') && STARTS.any({ w => std.bytes.eq(w, d[from..to]) })
+}
+
+/// Goes on by a token, a comment or some blanks.
+priv fn Lexer.step(mut l: Lexer, d: [u8]) {
+    let from = l.at
+    let b = d[l.at]
+    if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 12 { l.at += 1; return }
+    if b == '#' { l.at = std.bytes.find_byte(d, l.at, l.to, '\n'); return }
+    if b == '\\' { l.at += if l.byte(d, 1) == '\r' { 3 } else { 2 }; return }
+    if b == '"' || b == '\'' { l.text(d, from, false, false); return }
+    if (b >= '0' && b <= '9') || (b == '.' && l.byte(d, 1) >= '0' && l.byte(d, 1) <= '9') {
+        let hex = b == '0' && (l.byte(d, 1) | 32) == 'x'
+        while l.at < l.to && (is_word(d[l.at]) || d[l.at] == '.' || (!hex && (d[l.at] == '+' || d[l.at] == '-') && (d[l.at - 1] | 32) == 'e')) { l.at += 1 }
+        l.add(d, .Number, from)
+        return
+    }
+    if is_word(b) {
+        while l.at < l.to && is_word(d[l.at]) { l.at += 1 }
+        let q = l.byte(d, 0)
+        if (q == '"' || q == '\'') && l.at - from <= 2 {
+            let (raw, form, other) = (false, false, false)
+            for c in d[from..l.at] {
+                let s = c | 32
+                if s == 'r' { raw = true } else if s == 'f' || s == 't' { form = true } else if s != 'b' && s != 'u' { other = true }
+            }
+            if !other { l.text(d, from, raw, form); return }
+        }
+        l.add(d, .Name, from)
+        if !l.open.is_empty() && l.at - from == 3 && std.bytes.eq(d[from..l.at], "for") { l.tokens[l.open[l.open.len() - 1]].comp = true }
+        return
+    }
+    let c = l.byte(d, 1)
+    l.at += if (b == '*' && c == '*') || (b == '/' && c == '/') || (b == '<' && c == '<') || (b == '>' && c == '>') { if l.byte(d, 2) == '=' { 3 } else { 2 } } else if b == '.' && c == '.' && l.byte(d, 2) == '.' { 3 } else if b == '-' && c == '>' { 2 } else if c == '=' && std.bytes.find_byte("+-*/%&|^@=!<>:", 0, 14, b) < 14 { 2 } else { 1 }
+    if b == '(' || b == '[' || b == '{' { l.open.push(l.tokens.len()) }
+    if b == ')' || b == ']' || b == '}' { let _ = try l.open.pop() }
+    l.add(d, if b == '$' || b == '?' || b == '!' && c != '=' || b == '`' { .Bad } else { .Op }, from)
+}
+
+/// A text from its prefix on. `l.at` is at the quote.
+priv fn Lexer.text(mut l: Lexer, d: [u8], from: u64, raw: bool, form: bool) {
+    let q = d[l.at]
+    let long = l.byte(d, 1) == q && l.byte(d, 2) == q
+    let size: u64 = if long { 3 } else { 1 }
+    l.at += size
+    let place = l.tokens.len()
+    l.add(d, .Text, from)
+    while l.at < l.to {
+        let b = d[l.at]
+        if b == q && (!long || (l.byte(d, 1) == q && l.byte(d, 2) == q)) {
+            l.at += size
+            l.tokens[place].to = l.at.to_u32()
+            return
+        }
+        if b == '\\' {
+            if form && !raw && l.byte(d, 1) == 'N' && l.byte(d, 2) == '{' { l.at = std.bytes.find_byte(d, l.at, l.to, '}') } else { l.at += if form && (l.byte(d, 1) == '{' || l.byte(d, 1) == '}') { 1 } else { 2 } }
+            continue
+        }
+        if b == '\n' && !long { break }
+        if form && b == '{' {
+            if l.byte(d, 1) == '{' { l.at += 2 } else { l.braces(d) }
+            continue
+        }
+        l.at += 1
+    }
+    l.at = std.num.min<u64>(l.at, l.to)
+    l.tokens[place].to = l.at.to_u32()
+    l.add(d, .Bad, from)
+}
+
+/// `{value!r:>{width}}` in an f-string.
+priv fn Lexer.braces(mut l: Lexer, d: [u8]) {
+    l.at += 1
+    l.open.push(l.tokens.len())
+    l.add(d, .Open, l.at - 1)
+    let inside = l.open.len()
+    while l.at < l.to {
+        let b = d[l.at]
+        if l.open.len() == inside {
+            if b == '}' { break }
+            if b == '!' && l.byte(d, 1) != '=' {
+                while l.at < l.to && d[l.at] != ':' && d[l.at] != '}' { l.at += 1 }
+                continue
+            }
+            if b == '=' && l.byte(d, 1) != '=' { l.at += 1; continue }
+            if b == ':' {
+                l.at += 1
+                while l.at < l.to && d[l.at] != '}' && d[l.at] != '\n' { if d[l.at] == '{' { l.braces(d) } else { l.at += 1 } }
+                break
+            }
+        }
+        let before = l.open.len()
+        l.step(d)
+        if before == inside && l.open.len() < inside { l.open.push(0) }
+    }
+    let _ = try l.open.pop()
+    if l.at < l.to && d[l.at] == '}' { l.at += 1 }
+    l.add(d, .Close, l.at - 1)
+}

@@ -1,0 +1,159 @@
+/// `pylook`: where a Python name is defined, who uses it, and mistakes that show without running the program.
+///
+/// Each call reads all Python files below the folder. Types are followed as far as names, imports, `self`, annotations and
+/// `x = Name()` lead. What can't be told is said to be so.
+namespace pylook
+
+const WORDS: str = "  pylook def NAME            where it is defined: name, Class.method or module.name
+  pylook def FILE:LINE:COL   what stands there. Instead of COL also the name
+  pylook uses ...            the same, and every place that uses it
+  pylook check [FILE]...     names, imports, members and calls that can't work
+The status of check is 1 if there is a problem."
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "C", help: "The folder of the project", default: ".")
+    root: str,
+    @cli.Command(short: "n", help: "Lines shown (0 = all)", default: "80")
+    lines: u64,
+    @cli.Command(short: "a", help: "Also hidden and git-ignored files")
+    all: bool,
+    @cli.Command(short: "u", help: "check: leave out unused imports")
+    no_unused: bool,
+    @cli.Command(positional: true, help: "def, uses or check, and what to look at")
+    words: Vec<str>,
+}
+
+/// The place in FILE:LINE:COL or FILE:LINE:NAME.
+pub fn Project.position(p: Project, word: str) -> Option<(u32, u32)> {
+    let parts = word.split(":")
+    if parts.len() != 3 { return .None }
+    let path = std.path.normalize(parts[0])
+    let .Some(file) = p.by_path.get_cloned(path) else { return .None }
+    let f = p.files[file.to_u64()]
+    let line = std.num.parse_u64(parts[1]) ?? 0
+    if line == 0 || line > f.lines.len() { return .None }
+    let start = f.lines[line - 1]
+    let column: Option<u64> = try std.num.parse_u64(parts[2])
+    if column is .Some(col) { return .Some((file, start + std.num.max<u64>(col, 1).to_u32() - 1)) }
+    let whole = f.line(line)
+    let from: u64 = 0
+    while from < whole.len() {
+        let at = std.bytes.find(whole, from, whole.len(), parts[2])
+        if at == whole.len() { return .None }
+        let end = at + parts[2].len()
+        if (at == 0 || !is_word(whole.byte(at - 1))) && (end == whole.len() || !is_word(whole.byte(end))) { return .Some((file, start + at.to_u32())) }
+        from = at + 1
+    }
+    .None
+}
+
+/// Bindings by name: `name`, or with what it is in before a dot.
+pub fn Project.named(p: Project, word: str) -> Vec<Site> {
+    let (owner, name): (str, str) = if std.bytes.rfind_byte(word, '.') is .Some(i) { (word[0..i].clone(), word[i + 1..word.len()].clone()) } else { ("", word.clone()) }
+    let out: Vec<Site> = []
+    for i in 0..p.files.len() {
+        let f = p.files[i]
+        for s in f.about.scopes {
+            if s.room is .Function | .Inside { continue }
+            let label = if s.room is .Class { f.name_of(s.owner.to_u64()) } else { last_part(f.path).replace(".py", "") }
+            if owner != "" && owner != label { continue }
+            for table in [s.names.get_cloned_str(name), s.members.get_cloned_str(name)] { if table is .Some(all) { for b in all { if !(f.about.bindings[b.to_u64()].sort is .Import | .From) { out.push(Site { file: i.to_u32(), binding: b.to_i64() }) } } } }
+        }
+    }
+    out
+}
+
+priv fn Project.show(p: Project, file: u32, at: u32) -> str {
+    let f = p.files[file.to_u64()]
+    let (line, column) = f.place(at)
+    let text = f.line(line).trim().clone()
+    if text.len() > 160 { text = "${text[0..text.floor_char_boundary(160)]}..." }
+    "${f.path}:${line}:${column}: ${text}\n"
+}
+priv fn Project.show_site(p: Project, s: Site) -> str { if s.binding < 0 { "${p.files[s.file.to_u64()].path}:1:1: (the module)\n" } else { p.show(s.file, p.files[s.file.to_u64()].about.bindings[s.binding.to_u64()].from) } }
+
+priv fn some(all: Vec<(u32, u32)>, p: Project, lines: u64) -> str {
+    let n = if lines == 0 { all.len() } else { std.num.min<u64>(lines, all.len()) }
+    let out = ""
+    for (file, at) in all[0..n] { out.push("  ${p.show(file, at)}") }
+    if n < all.len() { out.push("  (${all.len() - n} more; -n 0 shows all)\n") }
+    out
+}
+
+/// The answer to `def` and `uses`, and whether there is one.
+pub fn Project.answer(p: Project, verb: str, word: str, lines: u64) -> (str, bool) {
+    let sites: Vec<Site> = []
+    if word.contains(":") {
+        let .Some((file, at)) = p.position(word) else { return ("${word}: there is no such place\n", false) }
+        let .Some(found) = p.under(file, at) else { return ("${word}: it can't be told what this is\n", false) }
+        sites = move found
+        if sites.is_empty() { return ("${word}: not defined in this project\n", false) }
+    } else { sites = p.named(word) }
+    if sites.is_empty() { return ("nothing here is called ${word}\n", false) }
+    // What an import brings from elsewhere ends at the import.
+    let first = sites[0]
+    if first.binding >= 0 {
+        let b = p.files[first.file.to_u64()].about.bindings[first.binding.to_u64()]
+        if verb == "def" && b.sort is .Import | .From { return ("from outside, imported here\n  ${p.show_site(first)}", true) }
+    }
+    let out = "defined\n"
+    for s in sites[0..std.num.min<u64>(sites.len(), 20)] { out.push("  ${p.show_site(s)}") }
+    if verb == "def" { return (out, true) }
+    let found = p.uses(sites)
+    out.push("used: ${found.sure.len()}\n${some(found.sure, p, lines)}")
+    if !found.perhaps.is_empty() { out.push("perhaps: ${found.perhaps.len()} with this name, of something unknown\n${some(found.perhaps, p, lines)}") }
+    (out, true)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let spec = cli.with_after_help(cli.with_version(cli.describe<Args>("pylook"), "pylook 0.1.0"), WORDS)
+        let args = cli.Command.decode<Args>(cli.matches(move spec, std.os.args())?, cli.ROOT_CMD)?
+        let verb: str = if args.words.is_empty() { "" } else { args.words[0].clone() }
+        if !(["def", "uses", "check"].any({ w => w == verb })) || (verb != "check" && args.words.len() < 2) {
+            std.sys.Stdio.eprintln("pylook: say def, uses or check. See pylook --help")
+            return 2
+        }
+        let _ = std.sys.Fs.stat(args.root)?
+        provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+            let p = load(args.root, args.all)
+            let out = ""
+            let good = true
+            if verb == "check" {
+                let numbers: Vec<u32> = []
+                for i in 0..p.files.len() {
+                    let path = p.files[i].path
+                    if args.words.len() == 1 || (args.words[1..].to_vec().any { w => path == std.path.normalize(w) || path.starts_with("${std.path.normalize(w)}/") }) { numbers.push(i.to_u32()) }
+                }
+                let facts = p.facts()
+                let found = std.tasks.par_map_dynamic(numbers, 1) { i => p.check(i, facts) }
+                let (count, shown): (u64, u64) = (0, 0)
+                for list in found { for x in list {
+                    if args.no_unused && x.rule == "unused-import" { continue }
+                    count += 1
+                    if args.lines > 0 && shown == args.lines { continue }
+                    shown += 1
+                    out.push("${p.files[x.file.to_u64()].path}:${x.line}:${x.column}: ${x.rule}: ${x.text}\n")
+                } }
+                out.push("${count} problems in ${numbers.len()} files${if shown < count { ", ${shown} shown" } else { "" }}\n")
+                good = count == 0
+            } else {
+                for w in args.words[1..] {
+                    let (text, found) = p.answer(verb, w, args.lines)
+                    if args.words.len() > 2 { out.push("== ${w}\n") }
+                    out.push(text)
+                    good = good && found
+                }
+            }
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+            if good { 0 } else { 1 }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("pylook: cannot read ${path}")
+            2
+        }
+        u => cli.report(u),
+    }
+}

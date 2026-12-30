@@ -1,0 +1,31 @@
+namespace spot
+
+priv fn sure(line: str, name: str) -> u64 {
+    let at = std.bytes.find(line, 0, line.len(), name)
+    defines(line, at, at + name.len())
+}
+
+test "definitions of many languages" {
+    for (line, name) in [("def go(a):", "go"), ("  async def go(a):", "go"), ("pub fn Screen.go(s: S) {", "go"), ("func (r *Reader) Go(", "Go"), ("export default function go() {", "go"), ("    private static func go() {", "go"), ("export const go = 1", "go"), ("class Go<T> {", "Go"), ("go() {", "go"), ("impl X { fn go() {} }", "go"), ("const Go = struct {", "Go")] { assert sure(line, name) == 2 }
+    for (line, name) in [("GO = 3", "GO"), ("  go(a, b) {", "go"), ("  async go() {", "go")] { assert sure(line, name) == 1 }
+    for (line, name) in [("go(a)", "go"), ("  return go(a) {", "go"), ("// fn go()", "go"), ("# def go", "go"), ("  const go = 1", "go"), ("fn Go.run()", "Go"), ("if go == 1", "go"), ("import type go", "go"), ("x.go() {", "go"), ("go == 3", "go")] { assert sure(line, name) == 0 }
+}
+
+test "slips: missing, wrong, too many and swapped" {
+    let r = Rows.new()
+    for w in ["run_agnt", "run_agant", "run_aagent", "run_agnet"] { assert r.distance("run_agent", w, 2, false) is .Some(1) }
+    assert r.distance("run_agent", "run_agent", 2, false) is .Some(0)
+    assert r.distance("run_agent", "ran_agnt", 1, false) is .None
+    assert r.distance("abc", "", 1, false) is .None
+    assert r.distance("scren", "test_screen_all", 1, true) is .Some(1)
+}
+
+test "the name of a file goes before its folders and slips come last" {
+    let r = Rows.new()
+    assert r.path("screen", "src/Screen.ts") is .Some(0)
+    assert r.path("screen", "src/screen_test.ts") is .Some(1)
+    assert r.path("screen", "src/my_screen.ts") is .Some(2)
+    assert r.path("screen", "screen/a.ts") is .Some(4)
+    assert r.path("scren", "src/screen.ts") is .Some(5)
+    assert r.path("abc", "src/xyz.ts") is .None
+}

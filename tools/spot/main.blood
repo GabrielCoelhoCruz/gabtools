@@ -1,0 +1,255 @@
+/// `spot`: one word in, and out come where it is defined, the files with such a name and where it is used.
+///
+/// Nothing runs in the background and nothing is kept: every call reads the folder. A name that isn't there is looked
+/// for again as a typing slip of one that is. What was changed last goes first, tests and documents go last.
+namespace spot
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "d", help: "Only where it is defined")
+    defined: bool,
+    @cli.Command(short: "f", conflicts: "defined", help: "Only files with such a name")
+    files: bool,
+    @cli.Command(short: "a", help: "Also hidden and git-ignored files")
+    all: bool,
+    @cli.Command(short: "n", help: "Lines shown of each kind", default: "20")
+    lines: u64,
+    @cli.Command(positional: true, help: "WORD [FOLDER]...")
+    words: Vec<str>,
+}
+
+pub struct Line { number: u64, text: str, strength: u64 }
+
+/// What a file holds of the word.
+pub struct File { path: str, late: bool, changed: i64, defined: Vec<Line>, used: Vec<Line>, uses: u64 }
+
+pub struct Named { path: str, points: u64, late: bool, changed: i64 }
+
+/// A word of the files that is close to the one asked for.
+pub struct Close { word: str, slips: u64, count: u64 }
+
+/// Lines kept of the uses in one file.
+priv const SAMPLE: u64 = 3
+priv const WIDTH: u64 = 160
+/// A longer line comes from a program that packs code.
+priv const PACKED: u64 = 2_000
+
+/// Tests, documents and what others wrote are seldom what is meant.
+pub fn is_late(path: str) -> bool {
+    let p = std.text.lower(path)
+    for part in ["test", "spec", "vendor/", "third_party/", "generated", "fixtures", "docs/", ".md", ".lock", ".json", ".svg", ".txt", ".html", "changelog"] { if p.contains(part) { return true } }
+    false
+}
+
+priv fn shown(line: [u8]) -> str {
+    let t = std.bytes.trim_ascii(line)
+    if t.len() <= WIDTH { std.text.from_utf8_lossy(t) } else { "${std.text.from_utf8_lossy(t[0..WIDTH])}..." }
+}
+
+/// The lines of a text with the word as a whole name, or anywhere if it isn't a name.
+pub fn search(text: [u8], word: str, pair: regex.FastLitPair, whole: bool) -> (Vec<Line>, Vec<Line>, u64) {
+    let defined: Vec<Line> = []
+    let used: Vec<Line> = []
+    let uses: u64 = 0
+    if text.len() < word.len() { return (defined, used, uses) }
+    let starts = text.len() - word.len() + 1
+    let at: u64 = 0
+    let number: u64 = 1
+    let counted: u64 = 0
+    while at < starts {
+        let lo = regex.fast_lit_find_from(text, at, starts, word, pair)
+        if lo >= starts { break }
+        let hi = lo + word.len()
+        if whole && ((lo > 0 && is_word(text[lo - 1])) || (hi < text.len() && is_word(text[hi]))) {
+            at = lo + 1
+            continue
+        }
+        let start = if std.bytes.rfind_byte(text[counted..lo], '\n') is .Some(i) { counted + i + 1 } else { counted }
+        let end = std.bytes.find_byte(text, hi, text.len(), '\n')
+        number += std.bytes.count_byte(text[counted..start], '\n')
+        counted = start
+        let line = text[start..end]
+        let strength = if whole && line.len() < PACKED { defines(line, lo - start, hi - start) } else { 0 }
+        if strength > 0 { defined.push(Line { number, text: shown(line), strength }) } else {
+            uses += 1
+            if used.len() < SAMPLE { used.push(Line { number, text: shown(line), strength: 0 }) }
+        }
+        at = end + 1
+    }
+    (move defined, move used, uses)
+}
+
+pub fn find(roots: Vec<str>, word: str, all: bool, contents: bool) -> (Vec<File>, Vec<Named>) needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let w = tree.Walk.new(roots, tree.Options { all, sizes: true, batch: 32 })
+    let pair = regex.fast_lit_pair_new(word)
+    let whole = word.len() > 0
+    let bytes: [u8] = word
+    for b in bytes { if !is_word(b) { whole = false } }
+    let small = lowered(word)
+    let parts = w.run() { _i =>
+        let me = w.worker()
+        let files: Vec<File> = []
+        let named: Vec<Named> = []
+        let rows = Rows.new()
+        let text = std.bytes.Bytes.new()
+        while w.next(mut me) { while w.take(mut me) is .Some(f) {
+            let path = me.path_of(f)
+            if rows.path(small, path[me.below..path.len()]) is .Some(points) { named.push(Named { path: path.clone(), points, late: is_late(path), changed: f.changed }) }
+            if !contents || !me.read(f, mut text) || tree.is_binary(text.view_of()) { continue }
+            let (defined, used, uses) = search(text.view_of(), word, pair, whole)
+            if uses > 0 || !defined.is_empty() { files.push(File { late: is_late(path), path, changed: f.changed, defined, used, uses }) }
+        } }
+        (move files, move named)
+    }
+    w.close()
+    let files: Vec<File> = []
+    let named: Vec<Named> = []
+    for p in move parts {
+        let (a, b) = move p
+        files.append_move(move a)
+        named.append_move(move b)
+    }
+    (move files, move named)
+}
+
+priv struct Tally { count: Map<str, u64> }
+
+/// The names in the files that are a slip away from the word, the closest first.
+pub fn close_to(roots: Vec<str>, word: str, all: bool) -> Vec<Close> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let want: Vec<u8> = []
+    bare(word, mut want)
+    let most = slips(want.len())
+    let mask = letters(want)
+    let w = tree.Walk.new(roots, tree.Options { all, batch: 32 })
+    let parts = w.run() { _i =>
+        let me = w.worker()
+        let mine = Tally { count: Map.new<str, u64>() }
+        let text = std.bytes.Bytes.new()
+        let rows = Rows.new()
+        let plain: Vec<u8> = []
+        while w.next(mut me) { while w.take(mut me) is .Some(f) {
+            if !me.read(f, mut text) || tree.is_binary(text.view_of()) { continue }
+            let d = text.view_of()
+            let at: u64 = 0
+            while at < d.len() {
+                if !is_word(d[at]) { at += 1; continue }
+                let from = at
+                while at < d.len() && is_word(d[at]) { at += 1 }
+                if at - from + most < want.len() || at - from > want.len() * 2 + most { continue }
+                if (mask & (letters(d[from..at]) ^ std.u32.MAX)).popcount().to_u64() > most { continue }
+                bare(d[from..at], mut plain)
+                if rows.distance(want, plain, most, false) is .Some(_) {
+                    let name = std.text.from_utf8_lossy(d[from..at])
+                    let n = mine.count.get_cloned(name) ?? 0
+                    mine.count.insert(name, n + 1)
+                }
+            }
+        } }
+        mine
+    }
+    w.close()
+    let total: Map<str, u64> = Map.new()
+    for p in parts { p.count.for_each { k, v =>
+        let n = total.get_cloned(k) ?? 0
+        total.insert(k.clone(), n + v)
+    } }
+    let out: Vec<Close> = []
+    let rows = Rows.new()
+    let plain: Vec<u8> = []
+    for (name, count) in move total.into_entries() {
+        bare(name, mut plain)
+        out.push(Close { slips: rows.distance(want, plain, most, false) ?? most, word: name.clone(), count })
+    }
+    out.sort_by { a, b => if a.slips != b.slips { a.slips.cmp(b.slips) } else if a.count != b.count { b.count.cmp(a.count) } else { a.word.cmp(b.word) } }
+    out
+}
+
+priv fn order(a_late: bool, b_late: bool, a_changed: i64, b_changed: i64, a: str, b: str) -> Ordering {
+    if a_late != b_late { return if a_late { .Greater } else { .Less } }
+    // Files of one checkout are written within the same moment, so seconds are enough.
+    let k = (b_changed / 1_000_000_000).cmp(a_changed / 1_000_000_000)
+    if k is .Equal { a.cmp(b) } else { k }
+}
+
+/// What was found, the best first.
+pub fn render(mut files: Vec<File>, mut named: Vec<Named>, lines: u64, args: Args) -> str {
+    let out = ""
+    files.sort_by { a, b => order(a.late, b.late, a.changed, b.changed, a.path, b.path) }
+    if !args.files {
+        let count: u64 = 0
+        for f in files { count += f.defined.len() }
+        if count > 0 {
+            out.push("defined${if count > lines { " (${lines} of ${count})" } else { "" }}\n")
+            let left = lines
+            for strength in [2u64, 1] { for f in files { for l in f.defined {
+                if l.strength != strength || left == 0 { continue }
+                out.push("  ${f.path}:${l.number}: ${l.text}\n")
+                left -= 1
+            } } }
+        }
+    }
+    if !args.defined && !named.is_empty() {
+        named.sort_by { a, b => if a.points != b.points { a.points.cmp(b.points) } else { order(a.late, b.late, a.changed, b.changed, a.path, b.path) } }
+        // Beside good ones, those with a slip in them only take room.
+        if named[0].points < 5 { named.retain { n => n.points < 5 } }
+        let most = if args.files { lines } else { std.num.min<u64>(lines, 5) }
+        out.push("files${if named.len() > most { " (${most} of ${named.len()})" } else { "" }}\n")
+        for n in named[0..std.num.min<u64>(most, named.len())] { out.push("  ${n.path}\n") }
+    }
+    if !args.defined && !args.files {
+        let (count, places): (u64, u64) = (0, 0)
+        for f in files { if f.uses > 0 { count += f.uses; places += 1 } }
+        if count > 0 {
+            out.push("used: ${count} lines in ${places} files\n")
+            let left = lines
+            for f in files {
+                if f.uses == 0 || left == 0 { continue }
+                for l in f.used { if left > 0 { out.push("  ${f.path}:${l.number}: ${l.text}\n"); left -= 1 } }
+                if f.uses > f.used.len() { out.push("    (${f.uses - f.used.len()} more here)\n") }
+            }
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("spot", "spot 0.1.0", std.os.args())?
+        if args.words.is_empty() || args.words[0] == "" {
+            std.sys.Stdio.eprintln("spot: name a word. See spot --help")
+            return 2
+        }
+        let word = args.words[0].clone()
+        let roots: Vec<str> = if args.words.len() > 1 { args.words[1..].to_vec() } else { ["."] }
+        for r in roots { let _ = std.sys.Fs.stat(r)? }
+        provide { std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks } {
+            let (files, named) = find(roots, word, args.all, !args.files)
+            let out = ""
+            if files.is_empty() && !args.files && (named.is_empty() || args.defined || named.all { n => n.points > 4 }) {
+                let near = close_to(roots, word, args.all)
+                if !near.is_empty() {
+                    let some: Vec<str> = []
+                    for c in near[0..std.num.min<u64>(near.len(), 5)] { some.push("${c.word} (${c.count})") }
+                    out.push("nothing is called ${word}. Close: ${std.text.join(some, ", ")}\n")
+                    // Of those equally close the first that is defined somewhere, else the most frequent one.
+                    for c in near[0..std.num.min<u64>(near.len(), 4)] {
+                        if c.slips > near[0].slips { break }
+                        let (more, _) = find(roots, c.word, args.all, true)
+                        let good = more.any { f => !f.defined.is_empty() }
+                        if files.is_empty() || good { files = move more }
+                        if good { break }
+                    }
+                }
+            }
+            out.push(render(mut files, mut named, args.lines, args))
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(if out == "" { "nothing found\n" } else { out })?
+            if out == "" { 1 } else { 0 }
+        }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("spot: cannot read ${path}")
+            2
+        }
+        u => cli.report(u),
+    }
+}
