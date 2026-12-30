@@ -65,7 +65,7 @@ shopt -u globskipdots; echo .*
 echo first; builtin -h history
 ---
 #-c
-echo "${a[@]@A}"
+echo "<${never[@]@A}>"; echo "status $?"
 ---
 #-c
 declare -n ref=arr; echo "${ref[@]@A}"
@@ -693,13 +693,13 @@ IFS=é; x=aèbéc; for i in $x; do echo "<$i>"; done; read a b <<< xéyéz; echo
 ---
 p='[^]]'; s='a]b'; echo "${s//$p/z}"
 ---
-x=$(echo hi >/dev/stdout); echo "[$x]"
+got=$(echo one > /dev/stdout; printf 'two\n' >> /dev/stdout); echo "got: ${got//$'\n'/ and }"
 ---
 echo data | if [ -s /dev/stdin ]; then echo full; else echo empty; fi; echo x > f; if [ -s /dev/stdin ]; then echo full; else echo empty; fi < f
 ---
 set -- a b c; IFS=:; for i in $*; do echo "<$i>"; done; for i in "$*"; do echo "<$i>"; done
 ---
-echo FOO >foo; cat <(<foo); tr A-Z a-z < <(<foo)
+seq 3 > list; paste -s -d + <(<list); while read -r row; do echo "row $row"; done < <(<list)
 ---
 x=1; echo "${x:+$'a\tb'}" "${y:-$'c\nd'}"
 ---
@@ -711,7 +711,7 @@ echo hi > a; exec < a; cat & wait
 ---
 echo hi > a; f() { cat & wait; }; f < a
 ---
-printf "%'d\n" 1234567
+printf "%'d|%'10d|%'.2f\n" 1234567 -98765 4321.5
 ---
 trap 'rm -f "$tmp"; echo cleaned' EXIT; tmp=$(mktemp); echo x > "$tmp"; set -e; false; echo no
 ---
