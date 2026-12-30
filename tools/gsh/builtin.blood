@@ -129,7 +129,7 @@ priv fn vet(mut p: Parser, b: Builtin, words: Vec<Word>, redirects: Vec<Redirect
         // A signal goes to a process, so a subshell that waits for some has to be one.
         for x in argv[1..] { if signal_named(x) is .Some(n) && n > 0 && n < ON_ERR { p.asks.copies = true } }
     }
-    if (b == .Umask || b == .Ulimit || b == .Kill || b == .Folders || b == .Hash) && inside { p.asks.copies = true }
+    if (b == .Umask || b == .Ulimit || b == .Kill || b == .Folders) && inside { p.asks.copies = true }
     if b == .Jobs || b == .JobControl { p.asks.spells = true }
     if b == .Set { for x in argv { if x == "xtrace" || (x.starts_with("-") && x.contains("x")) { p.asks.spells = true } } }
     if b == .Trap && argv.len() > 2 && argv[1] != "-" && words[1] is .Text { plain: true, .. } {
@@ -799,10 +799,7 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
         }
         .Builtin => status = only_builtin(mut sh, code, argv, fds, tested)?
         .Type => status = type_of(mut sh, argv, fds)
-        .Hash => {
-            if argv.len() > 1 { part(mut sh, fds)? }
-            status = hash(mut sh, argv, fds)
-        }
+        .Hash => status = hash(mut sh, argv, fds)
         .Shopt => status = shopt(mut sh, argv, fds)
         .Umask => {
             if argv.len() > 1 { part(mut sh, fds)? }
@@ -832,6 +829,7 @@ priv fn run_builtin(mut sh: Shell, code: Code, b: Builtin, argv: Vec<str>, fds: 
             return declare(mut sh, code, b, "", items, fds)?
         }
     }
+    if sh.choked { end_choked(mut sh)? }
     sh.status = status
 }
 

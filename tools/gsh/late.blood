@@ -160,13 +160,59 @@ priv fn run_rest(mut sh: Shell, from: u64, line: u64, functions: u64, fds: Fds, 
 /// How many of the lists in `DEEPEST` the stack of an `eval` or `source` is worth.
 const LATE_NEST: u64 = 2
 
+/// Whether a text may be nothing but plain commands, which are read only once.
+priv fn looks_plain(d: [u8]) -> bool {
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == '|' || c == '&' || c == '<' || c == '>' || c == '`' || (c == '(' && i > 0 && d[i - 1] == '$' && !(i + 1 < d.len() && d[i + 1] == '(')) { return false }
+    }
+    true
+}
+
+/// Reads a text that is nothing but a few plain commands into `lane`, all of it before any of it runs. False if there is
+/// something in it that only the check knows about; then it has to be read in the usual way.
+priv fn read_plain_text(mut sh: Shell, mut p: Parser, mut lane: Lane, from: u64, line: u64) -> bool {
+    p.at = from
+    p.end = sh.src.len()
+    p.line = line
+    p.within = std.num.min(sh.calls, 1)
+    p.glob = sh.glob.extended
+    p.later = p.glob
+    p.braces = has_flag(sh, 'B')
+    share(mut sh, mut p)
+    let read = try read_lane(mut p, mut lane)
+    // Line ends behind the last command.
+    while p.at < p.end && (p.src[p.at] == '\n' || p.src[p.at] == ' ') { p.at += 1 }
+    share(mut sh, mut p)
+    fit(mut sh)
+    if read is .Err(_) || !at_end(p) || p.nested || p.asks.execs || p.asks.copies || p.asks.spells { return false }
+    for c in lane.commands { match c.head {
+        .Known { builtin: .Some(b), .. } => if !(harmless(b) || b == .Shift || b == .Return || b == .Exit || b == .Break || b == .Continue) { return false }
+        .Eval { .. } => return false
+        .Passed { .. } => return false
+        _ => ()
+    } }
+    true
+}
+
+priv fn run_plain(mut sh: Shell, p: Parser, lane: Lane, fds: Fds, tested: bool) -> bool needs { World } fails { Stop } {
+    let nest = sh.nest
+    let at: u64 = 0
+    run_lane(mut sh, p.code, lane, mut at, fds, tested)?
+    sh.nest = nest
+    lane.commands.len() > 0
+}
+
 /// Checks a text and runs it. `name` stands in front of what is wrong with it.
 @inline(never)
 priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds: Fds, tested: bool) needs { World } fails { Stop } {
     let from = sh.src.len()
     let functions = sh.functions.len()
     sh.src.push_bytes(text)
-    let fine = try check_script(mut sh, from, line, file)
+    let lane = Lane { sets: [], words: [], commands: [] }
+    let p = new_parser()
+    let plain = !sh.spells && looks_plain(text) && read_plain_text(mut sh, mut p, mut lane, from, line)
+    let fine: Result<(), Syntax> = if plain { .Ok(()) } else { try check_script(mut sh, from, line, file) }
     if fine is .Err(e) {
         sh.src.truncate(from)
         fit(mut sh)
@@ -179,6 +225,11 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
     }
     if sh.missing != "" { tell_missing(mut sh, fds) }
     supply(mut sh, from)
+    if !plain && sh.parts && sh.level != sh.base && !sh.jobs.any({ j => j.code < 0 }) {
+        let parted = try part(mut sh, fds)
+        if parted is .Err(_) && sh.functions.len() == functions { sh.src.truncate(from) }
+        parted?
+    }
     sh.nest += LATE_NEST
     if sh.nest > DEEPEST { too_deep(mut sh, fds)? }
     let aims = sh.aims
@@ -203,7 +254,7 @@ priv fn run_late(mut sh: Shell, text: [u8], name: str, line: u64, file: u64, fds
         sh.outside = false
         sh.apart += 1
     }
-    let done = try run_rest(mut sh, from, line, functions, fds, tested, false)
+    let done: Result<bool, Stop> = if plain { try run_plain(mut sh, p, lane, fds, tested) } else { try run_rest(mut sh, from, line, functions, fds, tested, false) }
     sh.aims = aims
     sh.tail = tail
     sh.own_from = own_from
@@ -401,7 +452,8 @@ priv fn read_text(mut sh: Shell, path: str, fds: Fds) -> Result<Vec<u8>, str> ne
         fd = try { std.os.Libc.open(path, std.os.O_CLOEXEC, 0)? } catch { std.os.Errno { code } => return .Err(not_opened(code)) }
     }
     let text = std.bytes.Bytes.new()
-    let most: u64 = 16_384
+    // Room is cleared before it's read into, so there is little of it at first, and once the end is near.
+    let most: u64 = 4_096
     let got: i64 = 0
     loop {
         let at = text.len()
@@ -409,7 +461,7 @@ priv fn read_text(mut sh: Shell, path: str, fds: Fds) -> Result<Vec<u8>, str> ne
         got = Os.read(fd, mut text.slice_mut(at, at + most))
         text.truncate(at + std.num.max(got, 0).to_u64())
         if got <= 0 { break }
-        if most < 1_048_576 { most *= 2 }
+        most = if got.to_u64() < most { 512 } else { std.num.min(most * 4, 1_048_576) }
     }
     if open < 0 { let _ = Os.close(fd) }
     if got < 0 { return .Err("cannot read it, or it's a folder") }

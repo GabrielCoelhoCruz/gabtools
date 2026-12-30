@@ -214,6 +214,10 @@ struct Parser {
     missing: str = ""
     /// A subshell starts a job. Text that comes later can't get it a process of its own any more.
     starts: bool = false
+    /// It starts a job somewhere.
+    launches: bool = false
+    /// A list of commands stood in what was read, as in $( ).
+    nested: bool = false
     /// A &&, || or | stands in front of this in the same list.
     chained: bool = false
 }
@@ -379,6 +383,7 @@ priv fn check_script(mut sh: Shell, from: u64, line: u64, file: u64) fails { Syn
     }
     let _ = got?
     sh.missing = move p.missing
+    sh.parts = p.late && p.launches && p.asks.copies
     if p.asks.execs || sh.names.contains("eval") || sh.names.contains("source") || sh.names.contains(".") { sh.execs = true }
     if p.asks.copies || (p.starts && (sh.names.contains("eval") || sh.names.contains("source") || sh.names.contains("."))) { sh.copies = true }
     if p.asks.spells {
@@ -646,6 +651,7 @@ priv fn join(mut p: Parser, by: u8) fails { Syntax } {
 
 /// Commands up to the end, a `)`, a `;;` or a word such as `done`.
 priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
+    p.nested = true
     let out: Vec<Item> = []
     let link: Link = .Always
     let first: u64 = 0
@@ -704,6 +710,7 @@ priv fn read_list(mut p: Parser) -> Vec<Item> fails { Syntax } {
             p.at += 2
         } else if c == ';' { if next != ';' && next != '&' { p.at += 1 } } else if c == '&' {
             p.at += 1
+            p.launches = true
             if p.apart > 0 { p.starts = true }
             if p.check { continue }
             if out.len() == first + 1 && !out[first].not { out[first].behind = true } else {

@@ -469,7 +469,7 @@ priv fn changes_in(sh: Shell, c: Command) -> bool {
             if words.is_empty() { return false }
             let .Known { slot, builtin } = head else { return true }
             if sh.vars[slot].function > 0 { return true }
-            if builtin is .Some(b) { b == .Exec || b == .Umask || b == .Ulimit || b == .Kill || b == .Folders || b == .Hash || (b == .Trap && signals_in(words)) || b == .Command || b == .Builtin || b == .Source || b == .Eval || b == .Wait } else { false }
+            if builtin is .Some(b) { b == .Exec || b == .Umask || b == .Ulimit || b == .Kill || b == .Folders || (b == .Trap && signals_in(words)) || b == .Command || b == .Builtin || b == .Source || b == .Eval || b == .Wait } else { false }
         }
         .If { arms, other } => {
             for arm in arms { if changes(sh, arm.0) || changes(sh, arm.1) { return true } }

@@ -9,7 +9,7 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         let _ = put(2, "gsh: ${argv[0]}: too many files are open\n")
         return -1
     }
-    let program: Option<str> = if argv[0].contains("/") { .Some(argv[0].clone()) } else if given.len() > 0 && given.any({ g => g.starts_with("PATH=") }) { given_program(sh, argv[0], given) } else { find_program(mut sh, argv[0], true) }
+    let program: Option<str> = if sh.resolved is .Some((name, path)) && name == argv[0] { .Some(path.clone()) } else if argv[0].contains("/") { .Some(argv[0].clone()) } else if given.len() > 0 && given.any({ g => g.starts_with("PATH=") }) { given_program(sh, argv[0], given) } else { find_program(mut sh, argv[0], true) }
     let .Some(path) = program else {
         if argv[0].starts_with("%") {
             complain(mut sh, fds, "${argv[0]}: there is no job control")
@@ -23,7 +23,6 @@ priv fn start(mut sh: Shell, argv: Vec<str>, given: Vec<str>, outer: Fds) -> i32
         return -126
     } }
     fresh_env(mut sh)
-    if sh.level == 0 && path != argv[0] { note_used(mut sh, argv[0], path) }
     sh.env[sh.env_name] = "_=${path}"
     if sh.loose > 0 { sweep(mut sh) }
     if fds.read == sh.own { sh.own = -1 }
@@ -178,23 +177,35 @@ priv fn fresh_env(mut sh: Shell) needs { World } {
     sh.env_old = false
 }
 
-/// `keep`: the script starts it, so that it's found faster the next time. Only asking doesn't count.
+/// `keep`: the script starts it, so that it's in the table from then on. Only asking doesn't put it there.
 priv fn find_program(mut sh: Shell, name: str, keep: bool) -> Option<str> needs { World } {
+    if used_path(mut sh, name) is .Some(path) { return .Some(path) }
+    let path = search_program(sh, name)
+    if path is .None { path = plain_file(sh, name) }
+    if keep && path is .Some(full) && has_flag(sh, 'h') { note_used(mut sh, name, full, 1) }
+    path
+}
+
+/// The first file of that name in PATH, whoever may run it. Starting it says what is wrong with it.
+@inline(never)
+priv fn plain_file(sh: Shell, name: str) -> Option<str> needs { World } {
+    if name == "" { return .None }
+    for dir in (read_slot(sh, PATH) ?? "").split(":") {
+        let full = "${if dir == "" { "." } else { dir }}/${name}"
+        if about(sh, "-f", full) { return .Some(full) }
+    }
+    .None
+}
+
+/// Looks for a program in the folders of PATH.
+priv fn search_program(sh: Shell, name: str) -> Option<str> needs { World } {
     if name == "" { return .None }
     // Without a PATH only the folder the shell is in counts.
     let path = read_slot(sh, PATH) ?? ""
-    let key = "${path}\n${name}"
-    if has_flag(sh, 'h') && sh.found.get_cloned_str(key) is .Some(full) && (!sh.rechecks || (std.sys.Fs.exists(full) ?? false)) { return .Some(full) }
     for dir in path.split(":") {
         let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
-        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && s.kind is .File && (s.mode & 0o111 == 0o111 || (s.mode & 0o111 != 0 && about(sh, "-x", full))) {
-            // A relative folder means another place after cd.
-            if keep && full.starts_with("/") { sh.found.insert(key, full.clone()) }
-            return .Some(full)
-        }
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(s) && s.kind is .File && (s.mode & 0o111 == 0o111 || (s.mode & 0o111 != 0 && about(sh, "-x", full))) { return .Some(full) }
     }
-    // What `hash` lists is where it was once.
-    if keep && sh.used.len() > 0 { sh.used.retain { u => u.name != name } }
     .None
 }
 
@@ -203,11 +214,23 @@ priv fn find_program(mut sh: Shell, name: str, keep: bool) -> Option<str> needs 
 priv fn given_program(sh: Shell, name: str, given: Vec<str>) -> Option<str> needs { World } {
     let path = ""
     for g in given { if g.starts_with("PATH=") { path = g[5..].clone() } }
+    let plain: Option<str> = .None
     for dir in path.split(":") {
         let full = if dir == "" { "./${name}" } else { "${dir}/${name}" }
-        if about(sh, "-f", full) && about(sh, "-x", full) { return .Some(full) }
+        if about(sh, "-f", full) {
+            if about(sh, "-x", full) { return .Some(full) }
+            if plain is .None { plain = .Some(full) }
+        }
     }
-    .None
+    plain
+}
+
+/// The status of a program that `start` couldn't start. If nobody could read why, only the process that would have been the
+/// program ended of it.
+priv fn not_started(mut sh: Shell, pid: i32) -> u8 {
+    if !sh.choked { return (0 - pid).to_u8() }
+    sh.choked = false
+    (128 + PIPE).to_u8()
 }
 
 /// Becomes a program, or gives the status if that doesn't work. `own` is its name for the shell, the first of `argv` the one it
@@ -218,7 +241,7 @@ priv fn become_program(mut sh: Shell, own: str, argv: Vec<str>, clear: bool, out
     if sh.level != sh.base && own == argv[0] && !clear && (!own.contains("/") || own.starts_with("/") || sh.jobs.any({ j => j.code < 0 })) {
         if sh.tail == 1 { sh.tail = 0 }
         let pid = start(mut sh, argv, [], outer)
-        if pid < 0 { return (0 - pid).to_u8() }
+        if pid < 0 { return not_started(mut sh, pid) }
         fail Stop.Exit { code: reap(mut sh, pid) }
     }
     // A script sees its whole path in $0, as in bash.
@@ -457,6 +480,25 @@ priv fn wait_job(mut sh: Shell, i: u64) -> u8 needs { World } {
     }
 }
 
+const PIPE: i32 = 13
+
+/// A signal that is handled goes back to its default in every program the shell starts, unlike one that is ignored.
+@c_fn("gsh_on_pipe", signal_safe: true)
+fn on_pipe(_signal: i32) {}
+
+/// A builtin wrote to a pipe that nobody reads. As if a signal had come, the shell ends, or only the subshell that shares its
+/// process with it. An EXIT trap runs before that and sees the status from before.
+@cold
+priv fn end_choked(mut sh: Shell) needs { World } fails { Stop } {
+    sh.choked = false
+    sh.doomed = PIPE
+    if sh.level == sh.base && !sh.traps.any({ t => t.signal == 0 && t.action != "" }) {
+        settle(mut sh)
+        die(mut sh)
+    }
+    fail Stop.Exit { code: sh.status }
+}
+
 // Signals. One with a trap is held back by the system, and the shell asks for it between commands.
 
 const SIGNALS: [str; 32] = ["EXIT", "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "7", "FPE", "KILL", "10", "SEGV", "12", "PIPE", "ALRM", "TERM", "", "", "", "", "", "TTIN", "TTOU", "", "", "", "", "", "WINCH", "", "", ""]
@@ -520,7 +562,7 @@ priv fn guard(mut sh: Shell) needs { World } {
     if sh.level != sh.base { held |= sh.held }
     held &= ~(ignored | (if sh.mortal { sh.deaf & ~bit(2) } else { sh.deaf }))
     for s: i32 in 1..32 {
-        if (ignored ^ sh.ignored) & bit(s) != 0 { let _ = std.sys.ProcSys.signal(s, if ignored & bit(s) != 0 { 1 } else { 0 }) }
+        if (ignored ^ sh.ignored) & bit(s) != 0 { let _ = std.sys.ProcSys.signal(s, if ignored & bit(s) != 0 { 1 } else if s == PIPE { std.ffi.CFn.raw(Os.on_pipe()) } else { 0 }) }
     }
     sh.ignored = ignored
     if held == sh.held { return }
