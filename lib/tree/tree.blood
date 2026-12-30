@@ -30,6 +30,9 @@ pub struct Options {
     made_up: bool = false
     /// Leave out folders with such names, as in `node_modules` or `.*`.
     skip: Vec<str> = []
+    /// Go down so many folders at most, the root being the first. Those below are named, with
+    /// the number 0, and not read. 0 is no limit.
+    depth: u64 = 0
 }
 
 /// Something to do: a folder to read, or files of one that is too large for one worker.
@@ -423,6 +426,8 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
         }
         if folder { me.folders.push(Folder { off: x.item.off, len: x.item.len, number: 0 }) } else { me.files.push(x.item) }
     }
+    // Folders that are only named are no work for anybody.
+    if w.options.depth > 0 && depth + 1 >= w.options.depth { return give_rest(w, mut me) }
     let before = me.mine.len()
     let number = if me.folders.is_empty() { 0 } else { w.numbers.fetch_add(me.folders.len(), .Relaxed) }
     for f in mut me.folders {
@@ -430,6 +435,13 @@ priv fn read(w: Walk, mut me: Worker, depth: u64, rules: u64) needs { std.sys.Fs
         number += 1
         me.mine.push(Job { path: std.path.join(me.path, std.text.from_utf8_lossy(me.names.view_range(f.off.to_u64(), f.off.to_u64() + f.len.to_u64()))), below: me.below, depth: depth + 1, number: f.number, up: me.number, rules: own, files: .None })
     }
+    let _ = w.open.fetch_add(me.mine.len() - before, .AcqRel)
+    give_rest(w, mut me)
+}
+
+/// Makes jobs of the files that are too many for one worker.
+priv fn give_rest(w: Walk, mut me: Worker) {
+    let before = me.mine.len()
     let batch = w.options.batch
     while batch > 0 && me.files.len() > batch * 2 { give_files(mut me, batch) }
     let _ = w.open.fetch_add(me.mine.len() - before, .AcqRel)

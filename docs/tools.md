@@ -6,7 +6,7 @@ Each tool has `--help`. What they do differently from the usual ones is in [Know
 |---|---|---|
 | `look` | Finds text and shows a few lines of each file, or prints line ranges | `grep -rn ... \| head`, `sed -n` |
 | `gabgrep` | Prints every line that fits a pattern, also of what another command writes, with grep's everyday options | `grep` |
-| `files` | Finds files by name, largest or newest first | `find`, `fd` |
+| `files` | Finds files or folders by name, largest or newest first, down to a depth | `find`, `fd` |
 | `tally` | Counts equal lines | `sort \| uniq -c \| sort -rn` |
 | `nums` | Sum, mean, median and percentiles of a column | an `awk` script |
 | `jslook` | The shape of a JSON or JSONL file: paths, types, counts, an example | `jq` |
@@ -48,6 +48,7 @@ look -c TODO; look -o 'v[0-9.]+' # how many lines match in each file; only what 
 make 2>&1 | look -m 20 error -      # - is what another command writes
 git log --oneline | gabgrep -vE '^\w+ (docs|chore)'  # every line, as grep does
 look 'use(\w+)' --replace 'get$1'  # shows it replaced, and changes no file
+files -d 2 '*.json'             # not deeper than find's -maxdepth 2; -f lists folders
 ghlook 42                       # or a link; -R owner/repo
 procs :3000                     # who listens there, and how it was started; procs 4711 for one process
 procs -t :3000                  # only the process number, for a script
