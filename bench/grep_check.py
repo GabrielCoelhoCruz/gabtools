@@ -44,6 +44,7 @@ def call():
     # Letters beyond ASCII count as letters at \\<, \\> and \\b here also where the locale has none, and GNU's prints nothing for -vc ''.
     if env is C and any(b in p for p in pats for b in ('\\<', '\\>', '\\b')): env = U
     if 'v' in ''.join(o) and '' in pats: return call()
+    if MAC and 'w' in ''.join(o): env = C
     if last and last[0].startswith('-'): last = ['-e', last[0]]
     data = b''; where = r.random()
     if where < .3: data = text().encode(); files = pick([], [], ['-'], ['f1', '-'])
@@ -60,7 +61,7 @@ def plain(a, o):
     return o
 def job(j):
     a, data, env = j
-    if not MAC and 'zero' in a: a = [w for w in a if w != 'zero'] + ['blank']  # GNU's counts the lines of such a file in its own way
+    if 'zero' in a: a = [w for w in a if w != 'zero'] + ['blank']  # GNU's counts the lines of such a file in its own way, and macOS's ends them at the zero
     x, y = go(MINE, a, data, env), go(GREP, a, data, env)
     # A pattern that both refuse is as good.
     fine = x.returncode == y.returncode and (x.returncode == 2 or plain(a, x.stdout) == plain(a, y.stdout))
@@ -69,7 +70,7 @@ def job(j):
 with ThreadPoolExecutor(8) as ex: out = list(ex.map(job, [call() for _ in range(N)]))
 bad = [o for o in out if not o[0]]; refused = [o for o in bad if o[2].returncode == 2 and b'gabgrep: ' in o[2].stderr and b'cannot read' not in o[2].stderr]
 wrong = [o for o in bad if o not in refused]
-for a, data, want, status in [(['-E', '\\d+', '-o'], b'a12b\n', b'12\n', 0), (['[\\d]', '-o'], b'a\\d\n', b'\\\nd\n', 0), (['-f', 'empty'], b'a\n', b'', 1), (['-vf', 'empty'], b'a\n', b'a\n', 0), (['-f', 'blank', '-c'], b'a\nb\n', b'2\n', 0), (['--color=auto', '--line-number', 'a'], b'a\n', b'1:a\n', 0), (['a', '--', '-'], b'a\n', b'a\n', 0), (['-P', 'a'], b'a\n', b'', 2), (['-E', '(a'], b'a\n', b'', 2), ([], b'', b'', 2), (['a', 'd'], b'', b'', 2)]:
+for a, data, want, status in [(['foo', 'zero'], b'', b'Binary file zero matches\n', 0), (['-c', 'foo', 'zero'], b'', b'2\n', 0), (['-a', '^ab', 'zero'], b'', b'ab\n', 0), (['-I', 'foo', 'zero'], b'', b'', 1), (['-E', '\\d+', '-o'], b'a12b\n', b'12\n', 0), (['[\\d]', '-o'], b'a\\d\n', b'\\\nd\n', 0), (['-f', 'empty'], b'a\n', b'', 1), (['-vf', 'empty'], b'a\n', b'a\n', 0), (['-f', 'blank', '-c'], b'a\nb\n', b'2\n', 0), (['--color=auto', '--line-number', 'a'], b'a\n', b'1:a\n', 0), (['a', '--', '-'], b'a\n', b'a\n', 0), (['-P', 'a'], b'a\n', b'', 2), (['-E', '(a'], b'a\n', b'', 2), ([], b'', b'', 2), (['a', 'd'], b'', b'', 2)]:
     x = go(MINE, a, data, U); out.append(x)
     if (x.stdout, x.returncode) != (want, status): wrong.append((False, a, x, type('W', (), {'stdout': want, 'stderr': b'', 'returncode': status}), data))
 # What comes slowly is shown at once, and a reader that leaves ends the search.
