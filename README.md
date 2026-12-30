@@ -42,10 +42,10 @@ They are not exact copies of the usual commands. `gsh` runs bash scripts, but do
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs. gabtools is fastest at searching a 36 MB file, 5.2 ms beside 17.8 ms for ripgrep, at searching 40 small files, replacing with a pattern, counting by a field, joining two SQLite tables, turning Markdown into HTML, sorting words and counting to 300,000 in a shell. Maria's tools are a little faster at finding files by name and at taking one field of each JSON record.">
+  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs, with gabtools beside the usual tools and those of Blood's own repository. gabtools has the shortest bar in all ten, such as 5.2 ms for searching a 36 MB file, beside 17.8 ms for ripgrep, and 5.4 ms for finding files by name, beside 12.5 ms for fd.">
 </picture>
 
-On Linux, gabtools is fastest in 77 of 100 jobs, level in 9 and behind in 14. All 14 are behind [Maria's tools](https://github.com/maria-rcks). [All numbers](docs/numbers.md) has every job and how it was measured. On a Mac the tools start more slowly.
+Compared on Linux with the usual tools, such as ripgrep, jq and GNU's, and with those of [Blood's own repository](https://github.com/anomalyco/blood), gabtools is fastest in 97 of 100 jobs, level in 1 and behind in 2. [All numbers](docs/numbers.md) has every job and how it was measured. On a Mac the tools start more slowly.
 
 ## Licence
 

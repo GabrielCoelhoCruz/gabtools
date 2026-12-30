@@ -57,6 +57,6 @@ onbox myserver -b dist -- make release
 
 ## Speed
 
-Fastest in 77 of 100 jobs, level in 9, behind in 14. All 14 are behind Maria's tools: clearly in finding a program by its words, the uptime, a small file over https, and three shell jobs (`eval`, `source` and `$(/bin/true)` in loops), and by less than 10 in 100 or a tenth of a millisecond in the rest. [All numbers](numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
+Compared with the usual tools and those of Blood's own repository: fastest in 97 of 100 jobs, level in 1, behind in 2. `gsh` is level with dash in `eval` in a loop, and about 5 in 100 behind it in starting 300 programs and in `source` in a loop. [All numbers](numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
 
-Linux on a virtual server with 12 processors of an AMD EPYC, 28 and 29 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. "Maria" is [Maria's tools](https://github.com/maria-rcks), which don't run on macOS. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.
+Linux on a virtual server with 12 processors of an AMD EPYC, 28 and 29 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.
