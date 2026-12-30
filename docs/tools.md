@@ -53,7 +53,7 @@ look 'use(\w+)' --replace 'get$1'  # shows it replaced, and changes no file
 spot run_agent                  # its definition with the body, and the uses, most first
 spot Box.wait                   # only the one that belongs to Box; spot 'open|close' src for several at once
 spot -t ts,tsx -g '!tests/' parseLine   # by ending, by name or by path; spot parse a.py b.py in these files
-pylook uses Box.wait            # only calls of that method, and a count of those that can't be told
+pylook uses Box.wait            # calls of that method, then the likely ones, then line numbers of those that can't be told
 pylook def app.py:120:save      # what stands there, through imports, self, with and what functions give back
 pylook check                    # all files in some hundredths of a second; pylook check -u a.py without unused imports
 files -d 2 '*.json'             # not deeper than find's -maxdepth 2; -f lists folders

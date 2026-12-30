@@ -16,7 +16,10 @@ priv fn Project.mark(p: Project, file: u32, class: u32, known: bool, mut out: Fa
 /// Gets a project ready for `check`.
 pub fn Project.prepare(mut p: Project) needs { std.tasks.Tasks } {
     let numbers: Vec<u32> = [i.to_u32() for i in 0..p.files.len()]
+    p.strict = true
     p.places = std.tasks.par_map_dynamic(numbers, 4) { i => [if b.sort is .Import | .From { p.module(i, b.whole(), b.level) } else { Place.Missing } for b in p.files[i.to_u64()].about.bindings] }
+    // What is set from outside is collected with every guess there is.
+    p.strict = false
     let facts = p.collected()
     p.facts = move facts
     p.strict = true
@@ -187,8 +190,19 @@ priv fn Project.check_calls(p: Project, mut c: Checker) {
     }
 }
 
-/// Whether a file gives itself names that aren't written out.
-priv fn File.makes_names(f: File) -> bool { ["globals", "exec", "global_enum"].any({ n => f.by_name.contains_str(n) }) }
+/// Whether a file gives itself names that aren't written out. Handing its names on, as in `main(globals())`, or reading them
+/// is none of that, and `exec` with names of its own neither.
+priv fn File.makes_names(f: File) -> bool {
+    if f.by_name.contains_str("global_enum") { return true }
+    let runs = f.by_name.get_cloned("exec") ?? []
+    if runs.any({ u => !f.about.calls.any({ call => call.use == u && call.count > 1 }) }) { return true }
+    let d = f.text.view_of()
+    (f.by_name.get_cloned("globals") ?? []).any({ u =>
+        let at = f.about.uses[u.to_u64()].to.to_u64()
+        let rest = d[at..std.num.min(at + 9, d.len())]
+        !runs.is_empty() || !["())", "(),", "().get(", "().items", "().copy", "().keys"].any({ x => std.bytes.starts_with(rest, x) })
+    })
+}
 
 /// Whether a name stands in the file as a text. `hasattr(x, "name")` and `getattr` say that it may not be there.
 priv fn File.says(f: File, name: str) -> bool {

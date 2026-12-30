@@ -16,7 +16,7 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 
 ## pylook
 
-- `pylook` follows names, imports, `self`, annotations, `with`, `super()`, what functions give back and the types of Python's own library. It doesn't know what a loop takes out of a list, what packages give back or what a caller passes. Then it says nothing, or `perhaps` in `uses`. A type checker such as basedpyright finds more mistakes with members and arguments, in seconds.
+- `pylook` follows names, imports, `self`, annotations, `with`, `super()`, what functions give back and the types of Python's own library. It doesn't know what a loop takes out of a list or what packages give back. Then `check` says nothing, and `uses` puts the place under `likely`, if only one class has all that is asked of the value there, or under `perhaps`, as line numbers. `uses` also goes by what callers pass, `check` doesn't. `check` leaves a file's undefined names alone if the file makes names while it runs, as with `globals()[name] = ...`, and doesn't look into a module that is found only through `sys.path`. A type checker such as basedpyright finds more mistakes with members and arguments, in seconds.
 - It reports only what can't be otherwise, so no problems doesn't mean that all is right. Lines with `# noqa` or `# type: ignore` are left out.
 - A missing package is only reported if there is a `.venv` or `venv`, or if the package is part of the project.
 - What it knows of Python's library is that of 3.13 and typeshed, of all systems together.

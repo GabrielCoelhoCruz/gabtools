@@ -8,7 +8,7 @@ priv fn sure(line: str, name: str) -> u64 {
 test "definitions of many languages" {
     for (line, name) in [("def go(a):", "go"), ("  async def go(a):", "go"), ("pub fn Screen.go(s: S) {", "go"), ("func (r *Reader) Go(", "Go"), ("export default function go() {", "go"), ("    private static func go() {", "go"), ("export const go = 1", "go"), ("class Go<T> {", "Go"), ("go() {", "go"), ("impl X { fn go() {} }", "go"), ("const Go = struct {", "Go")] { assert sure(line, name) == 3 }
     for (line, name) in [("GO = 3", "GO"), ("  go(a, b) {", "go"), ("  async go() {", "go")] { assert sure(line, name) == 2 }
-    for (line, name) in [("go(a)", "go"), ("  return go(a) {", "go"), ("// fn go()", "go"), ("# def go", "go"), ("fn Go.run()", "Go"), ("if go == 1", "go"), ("import type go", "go"), ("x.go() {", "go"), ("go == 3", "go")] { assert sure(line, name) == 0 }
+    for (line, name) in [("go(a)", "go"), ("  return go(a) {", "go"), ("// fn go()", "go"), ("# def go", "go"), ("fn Go.run()", "Go"), ("if go == 1", "go"), ("import type go", "go"), ("  type go,", "go"), ("x.go() {", "go"), ("go == 3", "go")] { assert sure(line, name) == 0 }
 }
 
 test "fields and names inside of functions" {
@@ -18,10 +18,10 @@ test "fields and names inside of functions" {
 
 /// What is said of a name in one text: strength, first and last line of each definition, then how many uses and words.
 priv fn found(text: str, name: str) -> str {
-    let .Some((defined, _, uses, words)) = search(text, Name.new(name), 3) else { return "nothing" }
+    let .Some(f) = search(text, Name.new(name), 3) else { return "nothing" }
     let out = ""
-    for l in defined { out.push("${l.strength}:${l.number}-${l.last} ") }
-    "${out}uses ${uses} words ${words}"
+    for l in f.defined { out.push("${l.strength}:${l.number}-${l.last} ") }
+    "${out}uses ${f.uses} words ${f.words}"
 }
 
 test "a body goes to what closes it" {
@@ -39,7 +39,9 @@ test "a common word in a sentence is no use" {
 test "an owner before the dot" {
     let text = "class A:\n    def go(self): pass\nclass B:\n    x = 1\n    def go(self): pass\n"
     assert found(text, "B.go") == "3:5-5 uses 1 words 0"
-    assert found("fn Box.go(b: Box) {}\nfn Bax.go(b: Bax) {}\n", "Box::go") == "3:1-1 uses 1 words 0"
+    // `C.go` is another one, `c.go` may be this.
+    assert found("C.go()\nc.go()\nB.go()\n", "B.go") == "uses 2 words 0"
+    assert found("fn Box.go(b: Box) {}\nfn Bax.go(b: Bax) {}\n", "Box::go") == "3:1-1 uses 0 words 0"
     assert Name.new("main.py").whole == false || Name.new("main.py").owner == "main"
     assert Name.new("def go(").text == "go"
 }

@@ -137,8 +137,21 @@ test "what may be something else is no mistake" {
             "def go(a): pass\nclass A:\n    run = go\n    def f(self): self.run()\n",
             "def change(c): return c\n@change\nclass A: pass\nA().x\n",
             "globals().update(a=1)\na\n",
+            "globals()['a'] = 1\na\n",
+            "from typing import Literal\nimport typing\na: Literal['b', 'c'] | None = None\nd: typing.Literal['e']\n",
+            "from typing import Annotated\ndef f(x: Annotated[str, len('b')]): pass\n",
+            "exec('a = 1')\na\n",
+            "exec('a = 1', globals())\na\n",
             "import types\ns = types.SimpleNamespace(a=1)\ns.a\n",
         ] { assert problems([("a.py", text.clone())]) == "" }
+    }
+}
+
+test "handing the globals on makes no names" {
+    provide { std.tasks.PoolTasks } {
+        for text in ["def main(g): pass\nmain(globals())\na\n", "n = {}\nexec('a = 1', n)\na\n"] {
+            assert problems([("a.py", text.clone())]) == "3 undefined-name: a isn't defined\n"
+        }
     }
 }
 
@@ -182,4 +195,9 @@ test "what is asked of something tells what it likely is" {
     let text = "class A:\n    def go(self): pass\n    def up(self): pass\n    def on(self): pass\nclass B:\n    def go(self): pass\n    def up(self): pass\ndef f(x): x.go(); x.up(); x.on()\ndef g(x): x.go(); x.up()\ndef h(x): x.go(); x.up(); x.on(); x.off()\n"
     let got = answer([("a.py", text)], "uses", "A.go")
     assert got.contains("likely: 1 more") && got.contains("  a.py:8:13: ") && got.contains("perhaps: 2 more")
+}
+
+test "a method that gives back self keeps the class it was called on" {
+    let text = "class A:\n    def on(self): return self\nclass B(A):\n    def go(self): pass\nB().on().on().go()\n"
+    assert answer([("a.py", text)], "uses", "B.go").contains("used: 1\n  a.py:5:15: ")
 }

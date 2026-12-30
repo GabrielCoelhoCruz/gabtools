@@ -162,7 +162,8 @@ pub fn Project.module(p: Project, file: u32, name: str, level: u64) -> Place {
     let first = name.split(".")[0].clone()
     if LIBRARY.contains(" ${first} ") || p.installed.contains(first) { return .Outside }
     if folder is .Folder(_) { return folder }
-    // Scripts add folders to `sys.path`. One file with this name is it.
+    // Scripts add folders to `sys.path`. One file with this name is likely it, but it may be another project's.
+    if p.strict { return if p.by_stem.contains_str(name) { .Outside } else { .Missing } }
     if p.by_stem.get_view_str(name) is .Some(all) { if all.len() == 1 { return .File(all[0]) } }
     .Missing
 }
@@ -279,7 +280,11 @@ pub fn Project.meant(p: Project, file: u32, use: u64, deep: u64) -> Option<Vec<S
     if u.base == UNKNOWN { return .None }
     let name = f.used(use)
     if u.base == NAME { return .Some(p.lookup(file, u.scope, name)) }
-    let base = p.value(file, Shape { use: u.base, called: u.called }, deep + 1)
+    p.in_thing(p.value(file, Shape { use: u.base, called: u.called }, deep + 1), name, deep)
+}
+
+/// The bindings of a name behind the dot of something.
+priv fn Project.in_thing(p: Project, base: Thing, name: str, deep: u64) -> Option<Vec<Site>> {
     match base {
         .Module(m) => .Some(p.of_module(m, name, deep + 1))
         .Folder(k) => .Some(match p.at(p.folders.keys_view()[k.to_u64()], name) { .File(m) => [Site { file: m, binding: -1 }], _ => [] })
@@ -307,9 +312,10 @@ pub fn Project.value(p: Project, file: u32, s: Shape, deep: u64) -> Thing {
     let u = f.about.uses[s.use.to_u64()]
     let name = f.used(s.use.to_u64())
     let out: Thing = .Unknown
+    let base: Thing = .Unknown
     if u.base != NAME {
         if u.base == UNKNOWN { return .Unknown }
-        let base = p.value(file, Shape { use: u.base, called: u.called }, deep + 1)
+        base = p.value(file, Shape { use: u.base, called: u.called }, deep + 1)
         match base {
             // A folder isn't a site, so it is asked for by itself.
             .Folder(k) => match p.at(p.folders.keys_view()[k.to_u64()], name) { .Folder(j) => return .Folder(j), .File(m) => return .Module(m), _ => {} }
@@ -325,7 +331,8 @@ pub fn Project.value(p: Project, file: u32, s: Shape, deep: u64) -> Thing {
             }
         }
     }
-    let .Some(sites) = p.meant(file, s.use.to_u64(), deep + 1) else { return .Unknown }
+    // What stands before the dot is known by now. Asking for it again would double the work with each dot.
+    let .Some(sites) = (if u.base == NAME { Option.Some(p.lookup(file, u.scope, name)) } else { p.in_thing(base, name, deep + 1) }) else { return .Unknown }
     if sites.is_empty() {
         if u.base != NAME { return .Outside }
         if name == "super" && s.called { return p.above_of(file, u.scope, deep) }
@@ -340,6 +347,8 @@ pub fn Project.value(p: Project, file: u32, s: Shape, deep: u64) -> Thing {
         .Function(a, b) => {
             let f = p.files[a.to_u64()].about.bindings[b.to_u64()]
             if f.mark is .Manager { return .Managed(a, b) }
+            // `return self` gives what the method was called on, which can be of a class built on this one.
+            if base is .Instance(_, _) && !f.returns.is_empty() && f.returns.all({ x => p.is_self(a, f.inner, x) }) { return base }
             if f.note.use != NOTHING.use { p.noted(a, f.note, deep + 1) } else if f.makes { .Unknown } else { p.one_of(a, f.returns, deep) }
         }
         .KitClass(k) => .KitInstance(k)
@@ -347,6 +356,14 @@ pub fn Project.value(p: Project, file: u32, s: Shape, deep: u64) -> Thing {
         .Outside => .Outside
         _ => .Unknown
     }
+}
+
+/// Whether a value is the first parameter of a function.
+priv fn Project.is_self(p: Project, file: u32, scope: u32, s: Shape) -> bool {
+    if s.use < 0 || s.called || s.guess { return false }
+    let f = p.files[file.to_u64()]
+    let first = f.about.scopes[scope.to_u64()].parameters
+    f.about.uses[s.use.to_u64()].base == NAME && !first.is_empty() && first[0].name == f.used(s.use.to_u64())
 }
 
 /// What `super()` gives in a method: the class that its own is built on. With several it depends on the instance.

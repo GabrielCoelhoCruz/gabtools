@@ -308,10 +308,17 @@ priv fn Parser.behind(mut p: Parser, d: [u8], move s: Shape) -> Shape {
             s = Shape { use: p.use(base, s.called), called: false }
         } else if p.is("(") {
             let known = s.use >= 0 && !s.called
+            // What a call is given says no type, as in `Annotated[str, Field(title="...")]`.
+            let note = std.mem.replace(mut p.note, false)
             p.arguments(d, if known { s.use } else { -1 })
+            p.note = note
             s = if known { Shape { use: s.use, called: true } } else { NOTHING }
         } else if p.is("[") {
+            // The texts of `Literal["a", "b"]` are values.
+            let note = p.note
+            if note && s.use >= 0 && text_at(d, p.out.uses[s.use.to_u64()].from, p.out.uses[s.use.to_u64()].to) == "Literal" { p.note = false }
             let part = p.bracket(d)
+            p.note = note
             // `Optional["Name"]` in an annotation is that name.
             let inner = p.note && s.use >= 0 && (["Optional", "Annotated", "Final", "ClassVar"].any({ w => text_at(d, p.out.uses[s.use.to_u64()].from, p.out.uses[s.use.to_u64()].to) == w }))
             let kept = p.note && s.use >= 0 && (["list", "dict", "set", "tuple", "frozenset"].any({ w => text_at(d, p.out.uses[s.use.to_u64()].from, p.out.uses[s.use.to_u64()].to) == w }))

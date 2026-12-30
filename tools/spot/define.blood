@@ -28,7 +28,8 @@ pub fn defines(line: [u8], lo: u64, hi: u64) -> u64 {
     if next == '.' { return 0 }
     for d in DEFINERS { if std.bytes.eq(word, d) {
         // `type` and `object` are also plain words: `the type name`, `import type Name`.
-        return if space > 0 && std.bytes.starts_with(before, "import") { 0 } else { 3 }
+        // `type Name,` is one of several in an import.
+        return if (space > 0 && std.bytes.starts_with(before, "import")) || next == ',' { 0 } else { 3 }
     } }
     // Go: `func (r *Reader) Name(`.
     if std.bytes.starts_with(before, "func (") && std.bytes.ends_with(before, ")") { return 3 }
