@@ -2,51 +2,279 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>gabtools numbers</title>
+<title>gabtools: fast command line tools, written in Blood</title>
+<meta name="description" content="Small, fast command line tools for you and your coding agents, written in Blood. Watch them race the tools you use now, in slow motion.">
+<link rel="canonical" href="https://gabrielcoelhocruz.github.io/gabtools/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="gabtools: fast command line tools, written in Blood">
+<meta property="og:description" content="Small, fast command line tools for you and your coding agents. Watch them race the tools you use now, in slow motion.">
+<meta property="og:url" content="https://gabrielcoelhocruz.github.io/gabtools/">
+<meta property="og:image" content="https://gabrielcoelhocruz.github.io/gabtools/preview.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A dark sea of glowing text, crossed by a wall of red light.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#070405">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23100507'/%3E%3Cpath d='M5 21c4 0 4-9 6-9s1 5 5 5 3-9 5-9 2 13 6 13v5H5z' fill='%23e3142c'/%3E%3Ccircle cx='11' cy='7' r='2' fill='%23e3142c'/%3E%3C/svg%3E">
 <style>
-:root { color-scheme: light dark; --bg: #fff; --ink: #191919; --soft: #666; --line: #e4e4e0; --mine: #257de0; --other: #c2c2be }
-@media (prefers-color-scheme: dark) { :root { --bg: #141414; --ink: #f0f0f0; --soft: #a3a3a3; --line: #2e2e2e; --mine: #338ced; --other: #5a5a5a } }
+@font-face { font-family: Martian; src: url({{font Martian.woff2}}) format("woff2"); font-weight: 100 800; font-stretch: 75% 112.5%; font-display: block }
+:root { color-scheme: dark; --bg: #050203; --ink: #f1dcd8; --soft: #a98a87; --rule: #ff304024; --panel: #0b0405; --red: #ff2436 }
 * { box-sizing: border-box; margin: 0 }
-body { background: var(--bg); color: var(--ink); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; max-width: 1000px; margin: auto; padding: 48px 16px 64px }
-h1 { font-size: 16px; font-weight: 600 }
-.hero { font-size: clamp(64px, 14vw, 128px); font-weight: 700; line-height: 1; letter-spacing: -.04em; margin: 32px 0 8px }
-.lead { font-size: 20px; max-width: 34em }
-.score { color: var(--soft); margin-top: 8px }
-nav:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px 20px; border-bottom: 1px solid var(--line); margin: 48px 0 28px }
-button { font: inherit; color: var(--soft); background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 0; margin-bottom: -1px; cursor: pointer }
-button:hover { color: var(--ink) }
-button[aria-selected=true] { color: var(--ink); font-weight: 600; border-color: var(--mine) }
-button:focus-visible { outline: 2px solid var(--mine); outline-offset: 2px }
-section { margin-bottom: 40px }
-.js h2 { display: none }
-h2 { font-size: 20px; margin-bottom: 12px }
-.n { color: var(--soft); margin-bottom: 20px }
-.g { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr)); gap: 32px 48px }
-h3 { font-size: 15px; font-weight: 600 }
-.v { color: var(--soft); font-size: 13px; margin-bottom: 8px }
-.r { display: grid; grid-template-columns: 76px 1fr 64px; gap: 8px; align-items: center; font-size: 13px; line-height: 22px; color: var(--soft) }
-.r b { display: block; height: 14px; border-radius: 0 3px 3px 0; background: var(--other) }
-.r em { font-style: normal; text-align: right; font-variant-numeric: tabular-nums }
-.me { color: var(--ink); font-weight: 600 }
-.me b { background: var(--mine) }
-footer { border-top: 1px solid var(--line); padding-top: 20px; margin-top: 48px; color: var(--soft); font-size: 13px }
+html { scroll-behavior: smooth; background: var(--bg); scrollbar-color: #5a1119 var(--bg) }
+body { background: var(--bg); color: var(--ink); -webkit-text-size-adjust: 100%; overflow-x: clip }
+::selection { background: var(--red); color: #fff }
+a { color: inherit; text-decoration-color: var(--red); text-underline-offset: .28em; text-decoration-thickness: 1px } a:hover { color: #fff; text-decoration-thickness: 2px }
+:focus-visible { outline: 2px solid #ff8d8d; outline-offset: 4px }
+button, select { font: inherit; color: inherit; cursor: pointer }
+code, pre { font-variant-ligatures: none }
+.pad { padding-inline: clamp(16px, 4vw, 64px) }
+.skip { position: absolute; left: -999px } .skip:focus { left: 16px; top: 10px; z-index: 9; background: #000; padding: 8px 12px }
+.first { position: relative; height: 100svh; min-height: 640px; overflow: hidden; isolation: isolate }
+#stage { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; touch-action: pan-y }
+.js .now { opacity: 0; transition: opacity .25s } .now.told, .flat .now { opacity: 1 }
+header { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding-block: 22px }
+header nav { display: flex; gap: clamp(16px, 2vw, 28px) }
+.tag { position: absolute; left: 0; top: 0; white-space: nowrap; pointer-events: none; will-change: transform }
+.controls { position: absolute; bottom: 24px; display: flex; gap: 8px }
+.controls select, .controls button, .copy button { height: 44px; background: #0b0506cc; border: 1px solid #ffffff2b; padding: 0 16px; transition: border-color .2s, background .2s }
+.controls select { appearance: none; width: 250px; text-overflow: ellipsis; padding-right: 34px; background: #0b0506cc url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none' stroke='%23ff5a60' stroke-width='1.6'%3E%3Cpath d='M1 1.5l5 5 5-5'/%3E%3C/svg%3E") right 15px center no-repeat }
+.controls select:hover, .controls button:hover, .copy button:hover { border-color: var(--red); background-color: #2a070c }
+option, optgroup { background: #12080a; color: #f3e6e4 }
+main > section { padding-block: clamp(72px, 9vw, 140px); position: relative }
+.sub { margin-top: 18px; max-width: 64ch; color: var(--soft) }
+.shown { margin-top: 44px; display: grid; grid-template-columns: minmax(250px, 340px) minmax(0, 1fr); gap: 0 48px; align-items: start }
+.pick { display: grid } .pick button { text-align: left; background: none; border: 0; border-top: 1px solid var(--rule); padding: 13px 0; color: var(--soft); position: relative }
+.pick code { display: block; color: var(--ink); overflow-wrap: anywhere } .pick span { font-size: 14px }
+.pick button::before { content: ""; position: absolute; left: 0; top: -1px; height: 1px; width: 0; background: var(--red); box-shadow: 0 0 12px 1px var(--red); transition: width .5s cubic-bezier(.16, 1, .3, 1) }
+.pick button:hover code { color: #fff } .pick button[aria-selected=true]::before { width: 100% } .pick button[aria-selected=true] code { color: #ff7a7a }
+.shown figure { min-width: 0 } .shown figcaption { color: var(--soft); margin-bottom: 14px } .shown figcaption code { color: #ff7a7a; display: block; overflow-wrap: anywhere }
+.js .shown figcaption { display: none }
+.shown pre { overflow-x: auto; font-size: 13px; line-height: 1.65; min-height: 330px; padding: 22px 24px; background: var(--panel); border: 1px solid var(--rule) }
+.shown pre i { font-style: normal; display: block; min-height: 1.65em; animation: line .35s backwards; animation-delay: calc(var(--n) * 26ms) }
+@keyframes line { from { color: #ff3b46; text-shadow: 0 0 14px #ff2030; opacity: 0 } 40% { opacity: 1 } }
+[role=tablist].kinds:not([hidden]) { display: flex; flex-wrap: wrap; gap: 4px 24px; margin: 36px 0 40px }
+.kinds button { background: none; border: 0; padding: 9px 0; color: var(--soft); border-bottom: 2px solid transparent } .kinds button:hover { color: #fff }
+.kinds button[aria-selected=true] { color: #fff; border-color: var(--red); box-shadow: 0 10px 14px -10px var(--red) }
+.js main h3 { display: none } main h3 { margin: 32px 0 14px } .n { color: var(--soft); margin-bottom: 22px }
+.g { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 370px), 1fr)); gap: 40px 64px }
+.v { color: var(--soft); font-size: 14px; margin-bottom: 10px }
+.r { display: grid; grid-template-columns: 86px 1fr 66px; gap: 10px; align-items: center; font-size: 13px; line-height: 25px; color: var(--soft) }
+.r span { white-space: nowrap } .r b { display: block } .r em { font-style: normal; text-align: right; font-variant-numeric: tabular-nums } .me.r { color: #fff }
+.js .r b { transform-origin: 0 50%; animation: grow .8s cubic-bezier(.16, 1, .3, 1) backwards } @keyframes grow { from { transform: scaleX(0) } }
+#install { display: grid; grid-template-columns: 1fr 1.1fr; gap: 32px 72px; align-items: center }
+.copy { background: var(--panel); border: 1px solid var(--rule); padding: 24px 26px } .copy pre { overflow-x: auto; font-size: 14px; line-height: 2 } .copy button { margin-top: 16px; min-width: 108px }
+footer { border-top: 1px solid var(--rule); padding-block: 36px 56px; color: var(--soft); font-size: 14px } footer p { max-width: 84ch } footer p + p { margin-top: 10px }
+@media (max-width: 760px) {
+  header { padding-block: 16px } header, header nav { font-size: 13px } header > span { white-space: nowrap } header nav a:first-child { display: none }
+  .controls { left: 16px; right: 16px; bottom: 16px } .controls select { flex: 1; min-width: 0; width: 0 }
+  .shown, #install { grid-template-columns: minmax(0, 1fr); gap: 28px } .copy pre { font-size: 12px } .shown pre { padding: 16px; font-size: 12px; min-height: 0 }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto } *, ::before, ::after { animation: none !important; transition: none !important } }
+body, code, pre { font-family: Martian, ui-monospace, monospace; font-stretch: 75% } body { font-size: 15px; line-height: 1.65; font-weight: 350 } code, pre { font-size: 13px }
+.intro { position: relative; margin-top: clamp(10px, 4vh, 44px); text-align: center }
+h1 { font-size: clamp(60px, 12.5vw, 216px); font-weight: 700; font-stretch: 75%; letter-spacing: -.075em; line-height: 1; color: #8a1721 }
+h1 i { font-style: normal; transition: color .5s, text-shadow .7s } h1 i.on { color: #ff4147; text-shadow: 0 0 .015em #ffd9d0, 0 0 .06em #ff2a38, 0 0 .22em #ff1024b0, 0 0 .7em #d8001880; transition-duration: .06s, .06s }
+.lead { font-size: clamp(14px, 1.25vw, 19px); margin-top: 30px; color: #ffd9d3 }
+.now { position: absolute; left: clamp(16px, 4vw, 64px); bottom: 24px; max-width: min(58ch, 52vw); font-size: 14px; line-height: 1.55; color: #d7b5b0; text-shadow: 0 0 10px #000, 0 0 4px #000 } .now b { color: #ff767c; font-weight: 600 }
+.controls { right: clamp(16px, 4vw, 64px) }
+.tag { font-size: 13px; line-height: 1.4; color: #e2c9c4; text-shadow: 0 0 8px #000, 0 0 3px #000 } .tag b, .tag span { display: block; padding: 0 9px; width: max-content; background: #050203b8 } .tag { display: grid } .tag span { opacity: .85 } .tag b { font-weight: 700 } .tag.me b { color: #fff; text-shadow: 0 0 14px #ff2436 } .tag.end { justify-items: end }
+h2 { font-size: clamp(27px, 3.9vw, 60px); font-weight: 600; line-height: 1.06; letter-spacing: -.055em; max-width: 17em; color: #ff4a53; text-shadow: 0 0 .5em #ff102480; text-wrap: balance } main h3 { font-size: 22px } h4 { font-size: 15px; font-weight: 600 } .v { font-size: 12px } .r { font-size: 12px }
+.r b { height: 3px; background: #a98a87; box-shadow: 0 0 10px #a98a8760 } .r.me b { background: #ff5a60; box-shadow: 0 0 5px #ff2436, 0 0 18px 1px #ff2436 }
+.pick span { font-size: 12px }
+.first::after { content: ""; position: absolute; inset: auto 0 0; height: 24%; background: linear-gradient(#0000, #050203 82%); z-index: -1 }
+.flat .first { background: linear-gradient(#050203 40%, #3b0209) } .flat .controls, .flat #stage, .flat .tags, html:not(.js) .controls { display: none }
+@media (max-width: 760px) { .intro { margin-top: 8px } h1 { font-size: 21.5vw } .lead { font-size: 14px; line-height: 1.5; margin-top: 14px } .now { left: 16px; right: 16px; bottom: 74px; max-width: none; font-size: 12.5px } .tag { font-size: 11.5px } }
 </style>
 <body>
-<h1>gabtools</h1>
-<p class="hero">{{best}}×</p>
-<p class="lead">faster than ripgrep at searching a 36 MB log.</p>
-<p class="score">{{score}}</p>
-<nav role="tablist" aria-label="Kinds of jobs" hidden>{{tabs}}</nav>
-<main>{{panels}}</main>
-<footer>28 and 29 December 2026, a virtual server with 12 processors of an AMD EPYC, Linux, medians of 11 rounds in which the programs took turns. “Blood repo” is the tools in Blood's own repository. Shorter is better. Hold the pointer over a bar for its fastest and slowest run.</footer>
-</body>
+<a class="skip" href="#numbers">Skip to all numbers</a>
+<div class="first pad"><canvas id="stage" aria-hidden="true"></canvas>
+  <header><span>written in <a href="https://blood-lang.org">Blood</a></span><nav aria-label="Page"><a href="#commands">Commands</a><a href="#numbers">Numbers</a><a href="#install">Install</a><a href="https://github.com/GabrielCoelhoCruz/gabtools">GitHub</a></nav></header>
+  <div class="intro"><h1 aria-label="gabtools"><i class="on" aria-hidden="true">g</i><i class="on" aria-hidden="true">a</i><i class="on" aria-hidden="true">b</i><i class="on" aria-hidden="true">t</i><i class="on" aria-hidden="true">o</i><i class="on" aria-hidden="true">o</i><i class="on" aria-hidden="true">l</i><i class="on" aria-hidden="true">s</i></h1><p class="lead">Small, fast command line tools for you and your coding agents.</p></div>
+  <div class="tags" aria-hidden="true"></div>
+  <p class="now"></p>
+  <div class="controls"><select aria-label="Job to race"></select><button type="button">Pause</button></div>
+</div>
+<main>
+<section class="pad" id="commands"><h2>Short answers, not a wall of text</h2><p class="sub">What they really print, recorded in a clone of <a href="https://github.com/BurntSushi/ripgrep/tree/{{commit}}">ripgrep's repository</a> on {{date}} by <a href="https://github.com/GabrielCoelhoCruz/gabtools/blob/main/bench/record.py">a script you can run</a>.</p><div class="shown">{{shown}}</div></section>
+<section class="pad" id="numbers"><h2>{{score}}</h2><p class="sub">Compared with the usual tools, such as ripgrep, jq and GNU's, and with those of <a href="https://github.com/anomalyco/blood">Blood's own repository</a>. Shorter is better. Within 3 in 100 counts as level.</p><nav class="kinds" role="tablist" aria-label="Kinds of jobs" hidden>{{tabs}}</nav>{{panels}}</section>
+<section class="pad" id="install"><div><h2>Install</h2><p class="sub">For macOS and Linux. You need <a href="https://blood-lang.org">Blood</a> 0.0.26. This builds the tools and links them into <code>~/.local/bin</code>, so keep the folder.</p><p class="sub">They are not exact copies of the usual commands. Read the <a href="https://github.com/GabrielCoelhoCruz/gabtools/blob/main/docs/differences.md">known differences</a> before you put one in a script.</p></div><div class="copy"><pre tabindex="0">git clone https://github.com/GabrielCoelhoCruz/gabtools
+cd gabtools
+./install.sh</pre><button type="button">Copy</button></div></section>
+</main>
+<footer class="pad"><p>Timed on {{when}} on Linux, on {{machine}}: medians of {{rounds}} rounds in which the programs took turns. The race on the first screen shows those times in slow motion. Many gabtools jobs run on all cores and so use more processor time than a tool on one core. On a Mac the tools start more slowly. <a href="https://github.com/GabrielCoelhoCruz/gabtools/blob/main/docs/numbers.md">How it was measured, and its limits</a>.</p><p>MIT licence. An independent project, not part of Blood.</p></footer>
+<script type="application/json" id="data">{{data}}</script>
 <script>
-const tabs = [...document.querySelectorAll('[role=tab]')], panels = [...document.querySelectorAll('[role=tabpanel]')]
-const show = (n) => tabs.forEach((t, i) => { t.setAttribute('aria-selected', i === n); t.tabIndex = i === n ? 0 : -1; panels[i].hidden = i !== n })
-tabs.forEach((t, i) => {
-  t.onclick = () => show(i)
-  t.onkeydown = (e) => { const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (d) { const n = (i + d + tabs.length) % tabs.length; show(n); tabs[n].focus() } }
-})
-document.documentElement.classList.add('js'); document.querySelector('nav').hidden = false; show(0)
+const $ = (s) => document.querySelector(s), all = (s) => [...document.querySelectorAll(s)]
+const make = (tag, text, name) => { const e = document.createElement(tag); if (text) e.textContent = text; if (name) e.className = name; return e }
+const jobs = JSON.parse($('#data').textContent), calm = matchMedia('(prefers-reduced-motion: reduce)').matches
+const mix = (a, b, x) => a + (b - a) * x, clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x))
+
+const tablist = (tabs, show) => {
+  const go = (n) => { tabs.forEach((t, i) => { t.setAttribute('aria-selected', i === n); t.tabIndex = i === n ? 0 : -1 }); show(n) }
+  tabs.forEach((t, i) => { t.onclick = () => go(i); t.onkeydown = (e) => { const d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key]; if (d) { e.preventDefault(); const n = (i + d + tabs.length) % tabs.length; go(n); tabs[n].focus() } } })
+  go(0)
+}
+document.documentElement.classList.add('js')
+const panels = all('[role=tabpanel]'); $('.kinds').hidden = false; tablist(all('.kinds button'), (n) => panels.forEach((p, i) => { p.hidden = i !== n }))
+const figures = all('.shown figure'), menu = make('div', '', 'pick'); menu.setAttribute('role', 'tablist'); menu.setAttribute('aria-label', 'Commands'); $('.shown').prepend(menu)
+figures.forEach((f) => { const b = make('button'), c = f.querySelector('figcaption'); b.type = 'button'; b.setAttribute('role', 'tab'); b.append(...[...c.children].map((x) => x.cloneNode(true))); menu.append(b); const p = f.querySelector('pre'); p.replaceChildren(...p.textContent.split('\n').map((l, i) => { const e = make('i', l); e.style.setProperty('--n', i); return e })) })
+tablist([...menu.children], (n) => figures.forEach((f, i) => { f.hidden = i !== n }))
+$('.copy button').onclick = async (e) => { const b = e.currentTarget, p = $('.copy pre'); try { await navigator.clipboard.writeText(p.textContent); b.textContent = 'Copied' } catch { getSelection().selectAllChildren(p); b.textContent = 'Selected' } setTimeout(() => { b.textContent = 'Copy' }, 1600) }
+
+// The race. The clock runs in slow motion, stops when our tool is done, and then lets the others finish.
+const race = { n: 0, at: 0, lanes: [], auto: true, still: calm }
+const choose = $('.controls select'), hold = $('.controls button'), now = $('.now'), tags = $('.tags')
+for (const g of new Set(jobs.map((j) => j.group))) { const o = make('optgroup'); o.label = g; jobs.forEach((j, i) => { if (j.group === g) o.append(new Option(j.job, i)) }); choose.append(o) }
+const tour = [...new Set(jobs.map((j) => j.group))].map((g) => jobs.findIndex((j) => j.group === g))
+const percent = (x) => x < .01 ? 'under 1%' : Math.min(99, Math.round(x * 100)) + '%'
+const start = (n) => {
+  const j = jobs[n], mine = j.rows.find((r) => r[2]), rest = j.rows.filter((r) => !r[2]).sort((a, b) => a[1] - b[1])
+  Object.assign(race, { n, at: 0, mine: mine[1], last: Math.max(...j.rows.map((r) => r[1])) }); choose.value = n
+  tags.replaceChildren(); race.lanes = [mine, ...rest].map(([name, v, me, shown]) => { const e = make('div', '', me ? 'tag me' : 'tag'), said = make('span'); e.append(make('b', name), said); tags.append(e); return { name, v, me, shown, e, said, part: 0, since: -1 } })
+  const other = race.lanes.slice(1).map((l) => l.v < mine[1] ? `${l.name} was first, in ${l.shown}` : `${l.name} is at ${percent(mine[1] / l.v)}`)
+  now.replaceChildren(make('span', j.job + '. '), make('b', `${j.tool} is done in ${mine[3]}. `), document.createTextNode(other.join(', ') + '.'))
+}
+const tick = (dt) => {
+  const { RUN, FREEZE, REST, END } = race; race.at += dt; const t = race.at
+  const clock = t < RUN ? race.mine * t / RUN : t < RUN + FREEZE ? race.mine : mix(race.mine, race.last, clamp((t - RUN - FREEZE) / REST) ** 1.6)
+  now.classList.toggle('told', t >= RUN)
+  for (const l of race.lanes) { l.part = clamp(clock / l.v); if (l.part >= 1 && l.since < 0) l.since = t; l.said.textContent = l.part >= 1 ? 'done in ' + l.shown : `${percent(l.part)} of ${l.shown}` }
+  if (t > RUN + FREEZE + REST + END) start(race.auto ? tour[(tour.indexOf(race.n) + 1) % tour.length] : race.n)
+}
+choose.onchange = () => { race.auto = false; start(+choose.value); if (race.still) settle(); }
+const sayHold = () => { hold.textContent = race.still ? 'Play' : 'Pause' }
+hold.onclick = () => { race.still = !race.still; sayHold(); if (!race.still) run() }
+
+// WebGL: a scene at its own resolution, then its glow from the smaller copies of the picture.
+const canvas = $('#stage'), gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance', failIfMajorPerformanceCaveat: true })
+const pointer = { x: 0, y: 0, on: 0 }
+const program = (vs, fs) => {
+  const p = gl.createProgram(); for (const [k, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) { const h = gl.createShader(k); gl.shaderSource(h, '#version 300 es\nprecision highp float;precision highp int;\n' + s); gl.compileShader(h); if (!gl.getShaderParameter(h, gl.COMPILE_STATUS) && !gl.isContextLost()) throw Error(gl.getShaderInfoLog(h)); gl.attachShader(p, h) }
+  gl.linkProgram(p); const at = {}; return { p, u: (n) => at[n] ??= gl.getUniformLocation(p, n) }
+}
+const FULL = 'void main(){vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1)*4.-1.;gl_Position=vec4(p,0,1);}'
+const GLOW = `uniform sampler2D s;uniform vec2 size;uniform float time,glow;out vec4 o;
+vec3 g(vec2 u,float l){vec2 e=exp2(l)/vec2(textureSize(s,0));vec3 c=vec3(0);for(int i=-1;i<2;i++)for(int j=-1;j<2;j++){vec3 q=textureLod(s,u+vec2(i,j)*e*.8,l).rgb;c+=q*q*(i==0?2.:1.)*(j==0?2.:1.);}return c/16.*8.;}
+void main(){vec2 u=gl_FragCoord.xy/size;vec3 c=texture(s,u).rgb;c=c*c*8.;c+=glow*(g(u,2.)*.22+g(u,3.5)*.2+g(u,5.)*.18+g(u,6.5)*.12);
+vec2 v=u-.5;c*=1.-dot(v,v)*.7;c=c*(2.51*c+.03)/(c*(2.43*c+.59)+.14);c=pow(clamp(c,0.,1.),vec3(1./2.2));
+float n=fract(sin(dot(gl_FragCoord.xy+fract(time)*91.,vec2(12.9898,78.233)))*43758.5453);o=vec4(c+(n-.5)*.028,1);}`
+let drawn = false, post, target, frameBuffer, W = 0, H = 0, scale = 1, slow = .016, live = false, seen = true, before = 0, clockTime = 0
+const fitStage = () => {
+  const d = Math.min(devicePixelRatio || 1, 1.5), w = canvas.clientWidth, h = canvas.clientHeight; canvas.width = w * d; canvas.height = h * d
+  W = Math.max(2, Math.round(w * d * scale)); H = Math.max(2, Math.round(h * d * scale))
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, target); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, frameBuffer); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0)
+}
+const paint = () => {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, frameBuffer); gl.viewport(0, 0, W, H); scene.draw(clockTime)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, target); gl.generateMipmap(gl.TEXTURE_2D)
+  gl.useProgram(post.p); gl.uniform1i(post.u('s'), 0); gl.uniform2f(post.u('size'), canvas.width, canvas.height); gl.uniform1f(post.u('time'), clockTime); gl.uniform1f(post.u('glow'), scene.glow); gl.drawArrays(gl.TRIANGLES, 0, 3)
+}
+const loop = (t) => {
+  live = drawn && !race.still && seen && !document.hidden; if (!live) { before = 0; return }
+  const gap = before ? (t - before) / 1000 : .016, dt = Math.min(.05, gap); before = t; clockTime += dt; tick(dt); scene.move(dt); paint()
+  slow = mix(slow, Math.min(gap, .06), .03); if (clockTime > 1 && slow > .028 && scale > .55) { scale *= .8; slow = .016; fitStage() }
+  requestAnimationFrame(loop)
+}
+const run = () => { if (!live && drawn && seen && !document.hidden) { live = true; before = 0; requestAnimationFrame(loop) } }
+// One still picture: the moment our tool is done.
+const settle = () => { start(race.n); const end = race.RUN + race.STILL; for (let t = 0; t < end; t += .02) { clockTime += .02; tick(.02); scene.move(.02) } paint() }
+// Without WebGL, or when it fails, the text tells the same race.
+const flat = () => { drawn = false; document.documentElement.classList.add('flat'); start(tour[0]); race.at = race.RUN; tick(0); letters.forEach((e) => e.classList.add('on')) }
+const setup = () => {
+  try {
+    if (!gl || gl.isContextLost()) return flat()
+    post = program(FULL, GLOW); target = gl.createTexture(); frameBuffer = gl.createFramebuffer(); scale = scene.scale; scene.make(); fitStage(); scene.fit(); drawn = true; document.documentElement.classList.remove('flat')
+    calm ? settle() : run()
+  } catch (e) { console.warn(e); flat() }
+}
+const begin = () => {
+  sayHold(); start(tour[0]); setup(); if (!gl) return
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); flat() }); canvas.addEventListener('webglcontextrestored', setup)
+  new ResizeObserver(() => { if (!drawn) return; fitStage(); scene.fit(); if (!live) { scene.move(0); paint() } }).observe(canvas)
+  new IntersectionObserver(([e]) => { seen = e.isIntersecting; if (!race.still) run() }).observe(canvas)
+  document.addEventListener('visibilitychange', () => { if (!race.still) run() })
+  $('.first').addEventListener('pointermove', (e) => { const b = canvas.getBoundingClientRect(); pointer.x = (e.clientX - b.left) / b.width * 2 - 1; pointer.y = 1 - (e.clientY - b.top) / b.height * 2; pointer.on = 1 })
+}
+Object.assign(race, { RUN: 2.3, FREEZE: 4.6, REST: 1.5, END: 1.1, STILL: .5 })
+const letters = all('h1 i')
+const COLS = 256, ROWS = 128, CELL = .092, LINE = .2
+const LAND = `float hills(vec2 p){float w=.13*sin(p.x*.8+time*.35+p.y*.5)+.09*sin(p.y*1.25-time*.45)+.05*sin(p.x*2.1-p.y*1.4+time*.7);
+  for(int i=0;i<3;i++)if(beam[i].y>0.){float d=p.x-beam[i].x;w+=beam[i].y*(i==0?.34:.12)*exp(-d*d*(d<0.?2.2:9.));}
+  vec2 q=p-hand.xy;return w+hand.z*.42*exp(-dot(q,q)*1.5);}`
+const SCENE = `uniform vec2 size;uniform float time,zoom,rise;uniform vec3 eye,hand;uniform vec2 beam[3];uniform sampler2D words,font;out vec4 o;
+${LAND}
+float hash(float n){return fract(sin(n*91.7)*47453.5);}
+float noise(float x){float i=floor(x),f=fract(x);return mix(hash(i),hash(i+1.),f*f*(3.-2.*f));}
+void main(){
+  vec2 u=(gl_FragCoord.xy*2.-size)/size.y;u.y-=rise;vec3 d=normalize(vec3(u.x,u.y-.0,-zoom)),p;vec3 c=vec3(0);
+  float t=0.,end=60.;bool on=false;
+  if(d.y<.12){t=d.y<-.001?min(30.,max(0.,(eye.y-1.)/-d.y)):4.;for(int i=0;i<64;i++){p=eye+d*t;float h=p.y-hills(p.xz);if(h<.002*t){on=true;break;}t+=h*.62;if(t>44.||p.y>1.3&&d.y>0.)break;}}
+  if(on){end=t;vec2 g=vec2(p.x/${CELL},p.z/${LINE}),e=fract(g);ivec2 k=ivec2(floor(g));vec2 gx=dFdx(g),gy=dFdy(g);
+    vec4 w=texelFetch(words,ivec2(((k.x%${COLS})+${COLS})%${COLS},((k.y%${ROWS})+${ROWS})%${ROWS}),0);float code=floor(w.r*255.+.5),hitw=w.g;
+    vec2 a=vec2(mod(code,16.),floor(code/16.)),s=vec2(16.,6.);float fade=min(1.,max(length(gx),length(gy))*1.1);
+    float ink=code<.5?0.:textureGrad(font,(a+vec2(e.x,e.y))/s,gx/s,gy/s).r;ink=mix(ink,code<.5?0.:.24,smoothstep(.5,1.2,fade));
+    vec2 n=vec2(hills(p.xz+vec2(.02,0))-hills(p.xz-vec2(.02,0)),hills(p.xz+vec2(0,.02))-hills(p.xz-vec2(0,.02)))/.04;
+    float b0=p.x-beam[0].x,read=beam[0].y*smoothstep(.02,-.02,b0),near=beam[0].y*exp(-abs(b0)*(b0<0.?1.5:3.4));
+    float glint=.75+.9*max(0.,dot(normalize(vec3(-n.x,1.,-n.y)),normalize(vec3(.25,.5,-.85))));
+    vec3 lit=vec3(.17,.006,.012)*glint+vec3(.52,.02,.03)*read*glint*(.45+.55*exp(b0*.35));lit+=vec3(5.,.42,.36)*near*near+vec3(7.,3.6,2.8)*beam[0].y*exp(-abs(b0)*15.);
+    lit+=hitw*read*vec3(6.,1.25,.75)*(.55+.45*sin(time*2.+p.z*3.)*.4+.9*exp(b0*1.6));
+    vec3 floor_=vec3(.012,.0006,.0012)*glint+vec3(.42,.008,.014)*near*near*near+vec3(1.4,.12,.1)*beam[0].y*exp(-abs(b0)*26.);
+    for(int i=1;i<3;i++){float b=p.x-beam[i].x;lit+=vec3(1.7,1.15,1.05)*beam[i].y*exp(-abs(b)*(b<0.?4.:9.));floor_+=vec3(.5,.34,.3)*beam[i].y*exp(-abs(b)*34.);}
+    vec2 q=p.xz-hand.xy;float l=hand.z*exp(-dot(q,q)*1.15);lit+=vec3(3.2,.5,.4)*l;floor_+=vec3(.10,.002,.005)*l;
+    c=(floor_+ink*lit)*exp(-max(t-5.,0.)*.075);}
+  float up=max(d.y,0.);c+=vec3(.085,.001,.004)*exp(-abs(d.y+.015)*9.)*(on?.3:1.);
+  for(int i=0;i<3;i++)if(beam[i].y>0.){float X=beam[i].x-eye.x,s=X/(abs(d.x)<1e-4?1e-4:d.x);
+    if(s>0.&&s<end){vec3 q=eye+d*s;float y=q.y-hills(q.xz);if(y>0.){float v=exp(-y*(i==0?1.05:2.6))*(.55+.75*noise(q.z*7.+float(i)*40.)*noise(q.z*2.3-time*.8+7.))*exp(-max(s-4.,0.)*.1)*smoothstep(0.,1.5,s);
+      c+=beam[i].y*(i==0?vec3(.72,.018,.03)*v+vec3(1.6,.7,.55)*exp(-y*7.)*v:vec3(.24,.14,.125)*v);}}
+    }
+  o=vec4(sqrt(clamp(c/8.,0.,1.))+(fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453)-.5)/255.,1);}`
+const EMBER = `layout(location=0) in vec4 a;uniform float time,zoom,rise,ratio,px;uniform vec3 eye,hand;uniform vec2 beam[3];out float v;
+${LAND}
+void main(){float past=beam[0].x-a.x,k=past*(1.1+a.w*.9)*.55;v=beam[0].y*step(0.,past)*smoothstep(2.6+a.w,0.,k)*step(.0,1.);
+  vec3 p=vec3(a.x-k*.28+.12*sin(time*1.7+a.w*40.),hills(a.xy)+.03+k*(.55+.8*a.w),a.y+.1*sin(time+a.w*20.)),d=p-eye;float z=-d.z;gl_Position=vec4(d.x*zoom/ratio,d.y*zoom+rise*z,0,z);gl_PointSize=v>0.?max(1.5,px*(.02+.028*a.z)/z):0.;if(z<.3)gl_Position=vec4(9,9,9,1);}`
+const EMBERS = 'in float v;out vec4 o;void main(){vec2 q=gl_PointCoord*2.-1.;float d=exp(-dot(q,q)*3.5)*v;o=vec4(d*.95,d*.36,d*.27,1);}'
+const scene = {
+  glow: 1.25, scale: 1, hand: [0, 0, 0], beams: new Float32Array(6), eye: [0, 1.75, 5.2],
+  make() {
+    // The sea is made of what the tools printed. The matches are the words that look was asked for.
+    const lines = all('.shown pre').flatMap((p) => p.textContent === '' ? [] : [...p.children].map((l) => l.textContent.trim())).filter((l) => l), sea = new Uint8Array(COLS * ROWS * 4), spots = []
+    for (let r = 0; r < ROWS; r++) {
+      let row = ''; for (let i = r * 7; row.length < COLS; i++) row += lines[i % lines.length] + '   '
+      const marks = [...row.matchAll(/is_match|passed|ripgrep/g)].flatMap((m) => Array.from({ length: m[0].length }, (_, i) => m.index + i))
+      for (let c = 0; c < COLS; c++) { const k = row.charCodeAt(c) - 32; sea.set([k > 0 && k < 95 ? k : 0, 0, 0, 255], (r * COLS + c) * 4) }
+      for (const c of marks) if (c < COLS) { sea[(r * COLS + c) * 4 + 1] = 255; spots.push([c, r]) }
+    }
+    const text = (unit, w, h, data, smooth) => { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); data instanceof Uint8Array ? gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data) : gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, data); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, smooth ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, smooth ? gl.LINEAR : gl.NEAREST); if (smooth) { gl.generateMipmap(gl.TEXTURE_2D); const x = gl.getExtension('EXT_texture_filter_anisotropic'); if (x) gl.texParameterf(gl.TEXTURE_2D, x.TEXTURE_MAX_ANISOTROPY_EXT, 8) } }
+    const page = document.createElement('canvas'), pen = page.getContext('2d'); page.width = 1024; page.height = 768; pen.fillStyle = '#000'; pen.fillRect(0, 0, 1024, 768); pen.fillStyle = '#fff'; pen.font = '600 74px Martian, monospace'; pen.textAlign = 'center'; pen.textBaseline = 'alphabetic'
+    for (let i = 1; i < 95; i++) { pen.save(); pen.translate(i % 16 * 64 + 32, (i >> 4) * 128 + 92); pen.scale(.92, 1.12); pen.fillText(String.fromCharCode(32 + i), 0, 0, 62); pen.restore() }
+    text(1, COLS, ROWS, sea, false); text(2, 0, 0, page, true)
+    this.prog = program(FULL, SCENE); this.ember = program(EMBER, EMBERS)
+    const near = spots.map(([c, r]) => [(c > COLS / 2 ? c - COLS : c) * CELL, (r - ROWS) * LINE]).flatMap(([x, z]) => [[x, z], [x, z + ROWS * LINE]]).filter(([x, z]) => Math.abs(x) < 8 && z > -14 && z < 4), dust = near.flatMap(([x, z], i) => { const f = (n) => { const s = Math.sin(i * 12.9 + n * 78.2) * 43758.5; return s - Math.floor(s) }; return [x + f(1) * .09, z + f(2) * .1, f(3), f(4)] })
+    this.count = dust.length / 4; this.vao = gl.createVertexArray(); this.none = gl.createVertexArray(); gl.bindVertexArray(this.vao); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(dust), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0); gl.bindVertexArray(this.none)
+  },
+  // The near edge of the sea is the ruler: 0 at the left of the screen, all of the job at the right.
+  fit() { this.ratio = canvas.clientWidth / canvas.clientHeight; this.thin = this.ratio < .95; this.zoom = this.thin ? 1.35 : 1.7; this.rise = this.thin ? .1 : .16; this.front = this.thin ? .3 : .75; this.half = (this.eye[2] - this.front) / this.zoom * this.ratio * .93 },
+  move(dt) {
+    const ease = 1 - .004 ** dt, a = pointer.x * this.ratio, b = pointer.y - this.rise, sway = Math.sin(clockTime * .23) * .12
+    this.eye[0] = mix(this.eye[0], sway + pointer.x * .22, 1 - .1 ** dt)
+    if (b < -.05) { const k = -(this.eye[1] - .1) / b; this.hand[0] = mix(this.hand[0], this.eye[0] + a * k, ease); this.hand[1] = mix(this.hand[1], this.eye[2] - this.zoom * k, ease); this.hand[2] = mix(this.hand[2], pointer.on, ease) } else this.hand[2] = mix(this.hand[2], 0, ease)
+    const out = clamp((race.RUN + race.FREEZE + race.REST + race.END - race.at) / .8) * clamp(race.at / .25)
+    letters.forEach((e, i) => e.classList.toggle('on', race.lanes[0].part > (i + .5) / letters.length))
+    for (let i = 0; i < 3; i++) {
+      const l = race.lanes[i], x = l ? mix(-this.half, this.half, l.part) : 0; this.beams.set([x, l ? out : 0], i * 2); if (!l) continue
+      const k = this.zoom / (this.eye[2] - this.front), px = ((x - this.eye[0]) * k / this.ratio + 1) / 2 * canvas.clientWidth, py = (1 - ((.12 - this.eye[1]) * k + this.rise)) / 2 * canvas.clientHeight + i * (this.thin ? 42 : 46)
+      l.e.style.transform = `translate(${px.toFixed(1)}px,${py.toFixed(1)}px)${l.part > .72 ? ' translateX(-100%)' : ''}`; l.e.classList.toggle('end', l.part > .72); l.e.style.opacity = out
+    }
+  },
+  draw(t) {
+    const set = ({ p, u }) => { gl.useProgram(p); gl.uniform1f(u('time'), t); gl.uniform1f(u('zoom'), this.zoom); gl.uniform1f(u('rise'), this.rise); gl.uniform3f(u('eye'), ...this.eye); gl.uniform3f(u('hand'), ...this.hand); gl.uniform2fv(u('beam'), this.beams); return u }
+    let u = set(this.prog); gl.uniform2f(u('size'), W, H); gl.uniform1i(u('words'), 1); gl.uniform1i(u('font'), 2); gl.drawArrays(gl.TRIANGLES, 0, 3)
+    u = set(this.ember); gl.uniform1f(u('ratio'), this.ratio); gl.uniform1f(u('px'), H * this.zoom); gl.bindVertexArray(this.vao); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); gl.drawArrays(gl.POINTS, 0, this.count); gl.disable(gl.BLEND); gl.bindVertexArray(this.none)
+  },
+}
+document.fonts.load('600 74px Martian').then(begin, begin)
 </script>
+</body>
 </html>

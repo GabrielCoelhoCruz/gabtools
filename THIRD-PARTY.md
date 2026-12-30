@@ -522,3 +522,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Font of the page
+
+`docs/index.html` contains a part of [Martian Mono](https://github.com/google/fonts/tree/main/ofl/martianmono), under the SIL Open Font License 1.1. The licence is in [bench/fonts](bench/fonts/martianmono-OFL.txt).

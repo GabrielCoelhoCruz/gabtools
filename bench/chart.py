@@ -2,13 +2,16 @@
 """Draws the numbers in bench/results: docs/numbers-{light,dark}.svg, docs/numbers.md and docs/index.html.
 
 chart.py [RACE.json]    The race comes from three.py --json, the sizes from sizes.py.
+Beside RACE.json, RACE.about.json says when and where it ran, with which Blood and in how many rounds.
 """
-import json, sys
+import base64, json, re, sys
 from html import escape as esc
 from pathlib import Path
 R = Path(__file__).resolve().parent.parent; D = R/'docs'; B = R/'bench/results'
-RACE = json.loads(Path(sys.argv[1] if len(sys.argv) > 1 else B/'2026-12-29-vps-0.0.25.json').read_text())
+FILE = Path(sys.argv[1] if len(sys.argv) > 1 else B/'2026-12-29-vps-0.0.25.json'); RACE = json.loads(FILE.read_text())
+ABOUT = json.loads(FILE.with_suffix('.about.json').read_text())  # when and where it ran
 SIZES = json.loads((B/'2026-12-29-sizes-mac.json').read_text())
+SHOWN = json.loads((B/'commands.json').read_text())  # from record.py
 TIE = 1.03  # closer than this is level
 
 # job: (my tool, the usual one). Every job of the race has to be in one group.
@@ -57,7 +60,7 @@ def svg(ink, soft, mine, other):
 
 def markdown():
     o = ['# All numbers', '', '<!-- bench/chart.py writes this file. -->', '',
-     '28 and 29 December 2026, a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container. gabtools by `linux.sh` and the tools of Blood\'s repository are built with Blood 0.0.25. Wall time in ms, the median of 11 rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form. The web server is a small one on the same machine. The jobs of `core`, `procs` and `fetch` are from a second race an hour later, after the last corrections to them. Those of the shells are from 29 December, after `gsh` learned what real bash scripts use, and the server had other work beside them. Jobs of less than a millisecond change places from race to race.', '',
+     f'{ABOUT["when"]}, {ABOUT["machine"]}. gabtools by `linux.sh` and the tools of Blood\'s repository are built with Blood {ABOUT["blood"]}. Wall time in ms, the median of {ABOUT["rounds"]} rounds in which the programs took turns, with the output going to a file in memory. The answers were compared, with three limits: of the folder searches only that each found something, of the Markdown pages the number of headings, list items, tables and the like, and git summary, folder sizes, lines of code and Markdown for a terminal not at all, because each tool writes them in its own form. The web server is a small one on the same machine. The jobs of `core`, `procs` and `fetch` are from a second race an hour later, after the last corrections to them. Those of the shells are from 29 December, after `gsh` learned what real bash scripts use, and the server had other work beside them. Jobs of less than a millisecond change places from race to race.', '',
      '- **Blood repo**: the tools in [Blood\'s own repository](https://github.com/anomalyco/blood), such as `bgrep` and `bsort`.', '- **Usual**: ripgrep, fd, jq, mawk, fzf, git, pigz, vips, bat, sqlite3, cmark-gfm, Python\'s tomllib and GNU\'s tools, curl, ss and procps.', '',
      'The last column compares with the fastest of the others. Within 3 in 100 counts as level.', '', f'**{SCORE}**', '',
      'Many of the gabtools jobs run on all cores and so use more processor time than a tool on one core. The result files in `bench/results` have both times and the range.', '', 'To repeat it: `bench/three.py --runs 11 --json FILE`, then `bench/chart.py FILE`. With `CONTAINER=1`, and only in a container that is thrown away, it also adds a certificate authority to the system for the https job.', '']
@@ -71,15 +74,18 @@ def markdown():
 
 def card(name, b, show, note):
     top = max(v[1] for v in b)
-    return f'<article><h3>{esc(name)}</h3><p class="v">{esc(note)}</p>'+''.join(f'<div class="r{" me" if me else ""}"'+(f' title="{esc(r)}"' if r else '')+f'><span>{esc(n)}</span><i><b style="width:{max(.8, v/top*100):.1f}%"></b></i><em>{show(v)}</em></div>' for n, v, me, r in b)+'</article>'
+    return f'<article><h4>{esc(name)}</h4><p class="v">{esc(note)}</p>'+''.join(f'<div class="r{" me" if me else ""}"'+(f' title="{esc(r)}"' if r else '')+f'><span>{esc(n)}</span><i><b style="width:{max(.8, v/top*100):.1f}%"></b></i><em>{show(v)}</em></div>' for n, v, me, r in b)+'</article>'
 def page():
     tabs = {g: ('', [card(title(j), ALL[j], ms, verdict(ALL[j])) for j in jobs]) for g, jobs in GROUPS.items()}
     def sized(m, x): b = sorted([(m, x['mine'], True, ''), (x['name'], x['usual'], False, '')], key=lambda b: b[1]); w, f, n = against(b); return card(f"{m} and {x['name']}", b, mb, f'same size as {n}' if w == 'level' else f"{f:.2f}x {'smaller' if w == 'faster' else 'larger'} than {n}")
     tabs['Size'] = ("The program file on an Apple M5 Pro. Shared libraries don't count, and most of the usual programs do more.", [sized(m, x) for m, x in SIZES.items()])
-    r = RACE['search a 36 MB file']; best = f"{r['usual']['median']/r['mine']['median']:.2f}"
     nav = ''.join(f'<button role="tab" id="t{i}" aria-controls="p{i}">{g}</button>' for i, g in enumerate(tabs))
-    body = ''.join(f'<section role="tabpanel" id="p{i}" aria-labelledby="t{i}"><h2>{g}</h2>'+(f'<p class="n">{n}</p>' if n else '')+f'<div class="g">{"".join(c)}</div></section>' for i, (g, (n, c)) in enumerate(tabs.items()))
-    return (R/'bench/page.html').read_text().replace('{{best}}', best).replace('{{score}}', SCORE).replace('{{tabs}}', nav).replace('{{panels}}', body)
+    body = ''.join(f'<section role="tabpanel" id="p{i}" aria-labelledby="t{i}"><h3>{g}</h3>'+(f'<p class="n">{n}</p>' if n else '')+f'<div class="g">{"".join(c)}</div></section>' for i, (g, (n, c)) in enumerate(tabs.items()))
+    jobs = [{'group': g, 'job': title(j), 'tool': t[0], 'verdict': verdict(ALL[j]), 'rows': [[n, v, me, ms(v)] for n, v, me, _ in ALL[j]]} for g, js in GROUPS.items() for j, t in js.items()]
+    shown = ''.join(f'<figure><figcaption><code>{esc(c["command"])}</code><span>{esc(c["what"])}</span></figcaption><pre tabindex="0">{esc(c["output"])}</pre></figure>' for c in SHOWN['commands'])
+    parts = {'score': SCORE, **{k: esc(str(v)) for k, v in ABOUT.items()}, 'tabs': nav, 'panels': body, 'shown': shown, 'commit': SHOWN['commit'], 'date': SHOWN['date'], 'data': json.dumps(jobs, ensure_ascii=False, separators=(',', ':')).replace('</', '<\\/')}
+    font = lambda m: 'data:font/woff2;base64,'+base64.b64encode((R/'bench/fonts'/m[1]).read_bytes()).decode()
+    return re.sub(r'\{\{(\w+)\}\}', lambda m: parts[m[1]], re.sub(r'\{\{font (\S+)\}\}', font, (R/'bench/page.html').read_text()))
 
 D.mkdir(exist_ok=True)
 (D/'numbers-light.svg').write_text(svg('#191919', '#666666', '#257de0', '#c2c2be')); (D/'numbers-dark.svg').write_text(svg('#f0f0f0', '#a3a3a3', '#338ced', '#5a5a5a'))
