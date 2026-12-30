@@ -34,7 +34,7 @@ test "a plain address is a GET that follows redirects and checks certificates" {
 
 test "a call that makes no sense ends with 2" {
     let calls: Vec<Vec<str>> = [
-        [], ["https://a", "https://b"], ["--nope", "https://a"], ["-Z", "https://a"], ["ftp://a"], ["file:///etc/passwd"], ["a.b"], ["https://"], ["http:/"], ["é://aaaaaa"],
+        [], ["https://a", "https://b"], ["--nope", "https://a"], ["-Z", "https://a"], ["ftp://a"], ["file:///etc/passwd"], ["ftp.a.b"], ["file:/etc/passwd"], ["http:/a"], [""], ["-O", "https://a"], ["-O", "https://a/b/?c/d"], ["-O", "-o", "f", "https://a/b"], ["-o", "f", "-D", "f", "https://a/b"], ["-b", "a=b\nc", "https://a"], ["-e", "a\nb", "https://a"], ["-4", "-6", "https://a"], ["--retry", "x", "https://a"], ["--retry-delay", "x", "https://a"], ["https://"], ["http:/"], ["é://aaaaaa"],
         ["-X", "BREW", "https://a"], ["-X", "get", "https://a"], ["-m", "soon", "https://a"], ["-m", "-1", "https://a"], ["-m", "nan", "https://a"], ["-m", "inf", "https://a"],
         ["-H", "no colon", "https://a"], ["-H", "a: b\r\nc: d", "https://a"], ["-I", "-d", "x", "https://a"], ["-X", "HEAD", "-d", "x", "https://a"], ["-w", "%{nope}", "https://a"], ["-w", "@f", "https://a"], ["-A", "a\nb", "https://a"], ["-G", "-d", "a b", "https://a"],
     ]
@@ -46,6 +46,23 @@ test "http is taken in any case" {
     assert is_https("HttpS://a")
     assert !is_https("http://a")
     assert !is_https("https://")
+}
+
+test "an address without a scheme is one for http" {
+    for a in ["127.0.0.1:8931", "localhost:8799/", "a.b/c?d=e", "[::1]:80/x"] { assert planned([a.clone()])?.url == "http://${a}" }
+    assert planned(["https://a"])?.url == "https://a"
+}
+
+test "-O names the file as the address does" {
+    for (url, name) in [("https://a/b/c.tar.gz", "c.tar.gz"), ("a.b/c?x=/y", "c"), ("https://a/b%20c#/d", "b%20c")] { assert planned(["-O", url.clone()])?.output == name }
+}
+
+test "cookies, the page before and new tries" {
+    let r = planned(["-b", "a=1", "-b", "jar", "-bc=2; d=3", "-b", "@x=y", "-c", "out", "-e", "http://b;auto", "--retry", "3", "--retry-delay", "0.5", "https://a"])?
+    assert r.cookies == "a=1;c=2; d=3" && r.cookie_files == ["jar", "x=y"] && r.jar == .Some("out")
+    assert r.referer == .Some("http://b") && r.auto_referer && r.retry.times == 3 && r.retry.wait == 500 && !r.retry.refused
+    let calls: Vec<Vec<str>> = [["-b", "a=1", "https://a"], ["-c", "f", "https://a"], ["-e", "b", "https://a"]]
+    for line in calls { assert !planned(line)?.follow }
 }
 
 test "short options can stand together, and long ones have curl's names" {
@@ -106,18 +123,18 @@ test "what a header looks like" {
 }
 
 test "seconds" {
-    assert milliseconds("10")? == 10_000
-    assert milliseconds("0.25")? == 250
-    assert milliseconds("0")? == 0
-    assert milliseconds("0.0001")? == 1
+    assert milliseconds("-m", "10")? == 10_000
+    assert milliseconds("-m", "0.25")? == 250
+    assert milliseconds("-m", "0")? == 0
+    assert milliseconds("-m", "0.0001")? == 1
 }
 
 test "a status from 400 on is no answer" {
-    assert (try checked(200, "")).is_ok()
-    assert (try checked(304, "")).is_ok()
-    let .Err(e) = try checked(404, ". f wasn't written") else { fail std.NotFound {} }
+    assert (try checked(200, .Some(false), "")).is_ok()
+    assert (try checked(304, .Some(false), "")).is_ok()
+    let .Err(e) = try checked(404, .Some(false), ". f wasn't written") else { fail std.NotFound {} }
     assert e.why == "the server answered 404. f wasn't written" && e.status == 1
-    assert (try checked(500, "")).is_err()
+    assert (try checked(500, .Some(true), "")).is_err()
 }
 
 /// The list of authorities for an address on Linux with these variables, among the files that are there.
@@ -168,7 +185,7 @@ test "a request that can't start over takes the file at once" {
         std.sys.write_text("/etc/ssl/certs/4042bcee.0", "x")?
         assert listed("https://a", ["-L", "-d", "x"], std.sys.EnvMap.empty())?.folder == "/etc/ssl/certs"
         std.sys.write_text("/etc/ssl/certs/ca-certificates.crt", "x")?
-        let calls: Vec<Vec<str>> = [["-L", "-d", "x"], ["-L", "-X", "DELETE"], ["-i"], ["-L", "-H", "a: b"]]
+        let calls: Vec<Vec<str>> = [["-L", "-d", "x"], ["-L", "-X", "DELETE"], ["-i"], ["-L", "-H", "a: b"], ["-L", "-b", "a=b"], ["-L", "-D", "f"], ["-L", "-e", "x"]]
         for more in calls {
             let c = listed("https://a", more, std.sys.EnvMap.empty())?
             assert c.folder == "" && c.spare == "" && c.file == "/etc/ssl/certs/ca-certificates.crt"
@@ -201,6 +218,16 @@ test "a list that is named counts alone" {
     }
 }
 
+test "a folder without the authority that nearly all have is looked through" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/ssl/certs")?
+        std.sys.write_text("/etc/ssl/certs/ca-certificates.crt", "x")?
+        assert listed("https://a", [], std.sys.EnvMap.empty())?.folder == ""
+        std.sys.write_text("/etc/ssl/certs/0a1b2c3d.0", "x")?
+        assert listed("https://a", [], std.sys.EnvMap.empty())?.folder == "/etc/ssl/certs"
+    }
+}
+
 test "names that openssl rehash gives" {
     assert is_hash("4042bcee.0")
     for no in ["4042bcee.1", "4042bcee", "ISRG_X1.pem", "4042BCEE.0", "4042bceeé", "", "ca-cert.0"] { assert !is_hash(no) }
@@ -209,7 +236,7 @@ test "names that openssl rehash gives" {
 test "data keeps the order in which it was typed, however it is given" {
     provide { std.sys.MemFs, std.sys.Stdio.Null } {
         std.sys.write_text("f", "a b\n")?
-        let calls: Vec<Vec<str>> = [["--data-raw", "@x", "-d", "y", "--data=z", "u"], ["-sSd", "1", "--data-urlencode", "q=a b&c", "-dlast", "u"], ["--data-binary", "@f", "--data-urlencode", "n@f", "u"], ["-H", "-d", "-o", "--data", "u", "--", "-d", "no"]]
+        let calls: Vec<Vec<str>> = [["--data-raw", "@x", "-d", "y", "--data=z", "u"], ["-sSd", "1", "--data-urlencode", "q=a b&c", "-dlast", "u"], ["--data-binary", "@f", "--data-urlencode", "n@f", "u"], ["-H", "-d", "-o", "--data", "-b", "-d", "-D", "-d", "-c", "-d", "-e", "-d", "--retry-delay", "-d", "u", "--", "-d", "no"]]
         let want = ["@x&y&z", "1&q=a+b%26c&last", "a b\n&n=a+b%0A", ""]
         for i in 0..calls.len() { assert joined(pieces(calls[i]))?.to_str()? == want[i] }
     }

@@ -62,6 +62,7 @@ pub fn read_stat(d: [u8]) -> Option<Process> {
     if open >= shut { return .None }
     // The numbers after the name. The first is field 3, a letter.
     let field: u64 = 3
+    let started: u64 = 0
     let pid: u64 = 0
     for b in d[0..open] { if b >= '0' && b <= '9' { pid = pid * 10 + (b - '0').to_u64() } }
     let ticks: u64 = 0
@@ -72,6 +73,7 @@ pub fn read_stat(d: [u8]) -> Option<Process> {
         if d[i] >= '0' && d[i] <= '9' { if n < 1_000_000_000_000_000_000 { n = n * 10 + (d[i] - '0').to_u64() } } else if d[i] == ' ' {
             if field == 4 { parent = n }
             if field == 14 || field == 15 { ticks += n }
+            if field == 22 { started = n }
             if field == 24 {
                 pages = n
                 break
@@ -83,7 +85,7 @@ pub fn read_stat(d: [u8]) -> Option<Process> {
     if field < 24 { return .None }
     let name = std.text.from_utf8_lossy(d[open + 1..shut])
     // Linux tells times in hundredths of a second.
-    .Some(Process { pid, parent, comm: name.clone(), path: name.clone(), name: move name, memory: pages * 4_096, cpu_ns: ticks * 10_000_000 })
+    .Some(Process { pid, parent, comm: name.clone(), path: name.clone(), name: move name, memory: pages * 4_096, cpu_ns: ticks * 10_000_000, started })
 }
 
 /// The program behind a process. Others' links can't be read, but the words they were started with can.
@@ -135,6 +137,13 @@ priv fn words_of(pid: u64, mut buf: std.bytes.Bytes) -> Vec<str> needs { Files }
         at = end + 1
     }
     words
+}
+
+/// The time since the system started, in hundredths of a second.
+fn linux_now() -> u64 needs { Files } {
+    let buf: [u8; 128] = [0; 128]
+    let n = start_of("/proc/uptime", mut buf)
+    hundredths(std.text.from_utf8_lossy(buf[0..n]).split(" ")[0]) ?? 0
 }
 
 /// Everything that led to a process being started, the nearest first.

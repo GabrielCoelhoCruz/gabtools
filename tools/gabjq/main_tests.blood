@@ -126,3 +126,29 @@ test "one key that holds the same text with escapes many times isn't written out
     // Once is fine.
     assert read_keys(mut r, doc, [(r.h.list([same]), NOTHING), (r.h.list([]), NOTHING)]) is .Some(k) && k.parts.len() == 1
 }
+
+test "the first value of a large text is checked without the rest" {
+    provide { Maths } {
+        let h = Heap.new()
+        let (program, root) = parse(".", [], mut h)?
+        let job = Job { program, root, h, style: COMPACT, raw: 0, now: 0.0 }
+        for (head, tail) in [("[\"a\"]", 255u8), ("[\"é\"]", 32u8)] {
+            let text = std.bytes.Bytes.new()
+            text.push_str(head)
+            for _i in 0..SPLIT { text.push_byte(' ') }
+            text.push_byte(tail)
+            let at: u64 = 0
+            let d = run_all(job, text, 1, mut at)
+            assert d.bad.is_none() && std.text.from_utf8_lossy(d.out) == "${head}\n" && at == head.len()
+        }
+        let broken = std.bytes.Bytes.new()
+        broken.push_str("  [\"")
+        broken.push_byte(255)
+        broken.push_str("\"]")
+        for _i in 0..SPLIT { broken.push_byte(' ') }
+        let at: u64 = 0
+        let d = run_all(job, broken, 1, mut at)
+        let .Some(b) = d.bad else { fail NotFound {} }
+        assert b.at == 4 && d.out.is_empty()
+    }
+}

@@ -2,11 +2,11 @@
 /// that needs its development package, such as `libcurl4-openssl-dev`, and running it needs `libcurl.so.4`.
 Package {
     name: "fetch"
-    version: "0.3.0"
+    version: "0.5.0"
     entry: "fetch.main"
     caps: [.Env, .Fs, .Stdio]
     ffi: Ffi {
-        symbols: ["calloc", "curl_easy_cleanup", "curl_easy_getinfo", "curl_easy_init", "curl_easy_perform", "curl_easy_setopt", "curl_slist_append", "curl_slist_free_all", "curl_version", "fdopen", "fflush", "free", "memmove", "poll", "setvbuf", "signal", "strlen"]
+        symbols: ["calloc", "curl_easy_cleanup", "curl_easy_getinfo", "curl_easy_init", "curl_easy_perform", "curl_easy_setopt", "curl_slist_append", "curl_slist_free_all", "curl_version", "fdopen", "fflush", "free", "fseek", "ftruncate", "memmove", "poll", "setvbuf", "signal", "strlen"]
         common: Link { libs: ["curl"] }
     }
 }

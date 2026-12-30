@@ -17,7 +17,7 @@ ENV = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')} 
 BUILT_IN = b'AWS-LC' in subprocess.run([FETCH, '--version'], capture_output=True).stdout
 BIG = random.Random(1).randbytes(1 << 20) * 64
 TEXT = b'one\ntwo\0\xff\n' * 50
-bad, n, lock, ONCE = [], 0, threading.Lock(), []
+bad, n, lock, ONCE, TRIES = [], 0, threading.Lock(), [], {}
 
 
 def check(ok, *what):
@@ -50,6 +50,12 @@ class Server(http.server.BaseHTTPRequestHandler):
             elif path == '/gzip': self.reply(200, gzip.compress(TEXT, mtime=0), [('Content-Encoding', 'gzip')]) if 'gzip' in self.headers.get('Accept-Encoding', '') else self.reply(200, TEXT)
             elif path == '/to': self.reply(int(query.split(',', 1)[0]), b'moved\n', [('Location', query.split(',', 1)[1])])
             elif path == '/once': key, to = query.split(',', 1); ONCE.append(key); self.reply(302, b'moved\n', [('Location', to)])
+            elif path == '/cookies': self.reply(int(query or 200), b'have some\n', [('Set-Cookie', 'one=1; Path=/'), ('Set-Cookie', 'two=2; Path=/; Max-Age=9999'), ('Set-Cookie', 'far=3; Domain=example.com')] + ([('Location', '/echo')] if query[:1] == '3' else []))
+            elif path == '/later':  # KEY,TIMES,STATUS[,SECONDS]: so many errors first.
+                key, times, status, *after = query.split(','); TRIES.setdefault(key, []).append(time.time())
+                if len(TRIES[key]) <= int(times): self.reply(int(status), b'not yet\n', [('Retry-After', after[0])] if after else [])
+                else: self.reply(200, TEXT)
+            elif path == '/drip': self.reply(200, b'one\n', length=8); self.wfile.flush(); time.sleep(1); self.wfile.write(b'two\n')
             elif path == '/status': self.reply(int(query), b'the body of an error\n')
             elif path == '/slow': time.sleep(3); self.reply(200, TEXT)
             elif path == '/stall': self.reply(200, TEXT, length=len(TEXT) + 9); self.wfile.flush(); time.sleep(3); self.close_connection = True
@@ -99,7 +105,8 @@ def both(*args, text=b'', status=None, curl=(), env={}):
     """The same call to both. `status` is what fetch ends with where it isn't curl's own, `curl` what only curl needs to be told."""
     a, b = run(CURL, ['-sS', *curl, *args], text=text, env=env), run(FETCH, args, text=text, env=env)
     # Older ones of curl write %c3 where newer ones write %C3 behind -G.
-    same = lambda o: re.sub(rb'%[0-9a-fA-F]{2}', lambda m: m[0].upper(), o)
+    # When a cookie in a jar expires depends on the second in which it came.
+    same = lambda o: re.sub(rb'\t\d{10}\t', b'\tlater\t', re.sub(rb'%[0-9a-fA-F]{2}', lambda m: m[0].upper(), o))
     check(same(a.stdout) == same(b.stdout), 'output', args, a.stdout[:200], b.stdout[:200], b.stderr)
     check(b.returncode == (a.returncode if status is None else status), 'status', args, a.returncode, b.returncode, b.stderr)
     check((b.returncode == 0) == (b.stderr == b''), 'says why, and only then', args, b.returncode, b.stderr)
@@ -114,7 +121,7 @@ def main():
         port = serve(); H = f'http://127.0.0.1:{port}'; S = f'https://localhost:{serve(context)}'
         with socket.socket() as s: s.bind(('127.0.0.1', 0)); closed = f'http://127.0.0.1:{s.getsockname()[1]}'
         with ThreadPoolExecutor(8) as pool:
-            jobs = {f.__name__: pool.submit(f, H, S, closed, root) for f in (plain, sending, report, redirects, errors, files, stopping, trust, usage, certificates, versions, proxies, names) + (() if os.environ.get('OFFLINE') else (public,))}
+            jobs = {f.__name__: pool.submit(f, H, S, closed, root) for f in (plain, sending, everyday, cookies, heads, again, report, redirects, errors, files, stopping, trust, usage, certificates, versions, proxies, names) + (() if os.environ.get('OFFLINE') else (public,))}
         if os.environ.get('CONTAINER'): jobs['container'] = ThreadPoolExecutor(1).submit(container, H, S, closed, root)
         for name, job in jobs.items(): check(not job.exception(), 'broke off', name, repr(job.exception()))
         if os.environ.get('BENCH'): bench(H)
@@ -150,9 +157,79 @@ def sending(H, S, closed, root):
     both('-X', 'HEAD', H + '/text', curl=['-I'])
 
 
+def everyday(H, S, closed, root):
+    here = H.removeprefix('http://')
+    for u in here + '/text', here + '/echo?a=http', here.replace('127.0.0.1', 'localhost') + '/text', here: both(u, status=1 if u == here else None)
+    both('-w', '%{url_effective}', here + '/empty'); both('-G', '-d', 'a=b', here + '/echo'); both(closed.removeprefix('http://'))
+    b = both('-4', H.replace('127.0.0.1', 'localhost') + '/text'); check(b.stdout == TEXT, '-4', b)
+    for e in 'http://a.b/c', 'x;auto', ';auto': both('-e', e, H + '/echo'); both('-L', '-e', e, H + '/to?302,/echo')
+    both('-e', 'x', H + '/to?302,/echo'); both('-N', H + '/big'); both('-N', H + '/chunks')
+    p = subprocess.Popen([FETCH, '-N', H + '/drip'], stdout=subprocess.PIPE, env=ENV); t = time.time(); first = os.read(p.stdout.fileno(), 99); took = time.time() - t; rest = p.stdout.read(); check((first, rest, p.wait()) == (b'one\n', b'two\n', 0) and took < .8, '-N passes on each piece', first, rest, took)
+    a, b = (run(t, ['-sv', '-H', 'X-A: b', H + '/text'], env={}) for t in (CURL, FETCH)); told = lambda o: [m[1] for m in re.finditer(rb'^(?:[<>] )?((?:GET |HTTP/|[A-Z][A-Za-z-]+: )[^\r\n]*)', o.stderr, re.M) if b'User-Agent' not in m[1]]
+    check(b.stdout == TEXT and b.returncode == 0 and told(a) == told(b) and len(told(b)) > 8, '-v', told(a), told(b))
+    # The file that -O names.
+    d = root/'names'; d.mkdir()
+    for u, name in (H + '/text', 'text'), (H + '/text?a=/b', 'text'), (here + '/text#x', 'text'):
+        for t in CURL, FETCH: b = run(t, ['-sSO', u], d); check(b.returncode == 0 and b.stdout == b'' and os.listdir(d) == [name] and (d/name).read_bytes() == TEXT, '-O', t, u, b, os.listdir(d)); (d/name).unlink()
+    (d/'status').write_bytes(b'old'); b = run(FETCH, ['-O', H + '/status?404'], d); check(b.returncode == 1 and (d/'status').read_bytes() == b'old' and os.listdir(d) == ['status'], '-O leaves the old file', b)
+    b = run(FETCH, ['-fsSO', H + '/cut'], d); check(b.returncode == 18 and os.listdir(d) == ['status'], '-O leaves no half', b, os.listdir(d))
+
+
+def cookies(H, S, closed, root):
+    d = root/'jars'; d.mkdir(); echo = H + '/echo'; (d/'in').write_text(f'# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tkept\tyes\nexample.com\tFALSE\t/\tFALSE\t0\tother\tno\n')
+    (d/'heads').write_text('Set-Cookie: h=1\n'); at = str(d/'in')
+    for a in (['-b', 'a=1'], ['-b', 'a=1; b=2', '--cookie', 'c=3'], ['-b', at], ['-b', at, '-b', 'x=y'], ['-b', ''], ['-b', str(d/'heads')], ['-b', 'a=1', '-d', 'x=y'], ['-b', 'a=1', '-H', 'X: y']): both(*a, echo)
+    # Only newer ones of curl take the @.
+    b = run(FETCH, ['-b', '@' + at, echo]); check(b'kept=yes' in b.stdout, '-b @FILE', b)
+    b = both('-b', at, echo); check(b'kept=yes' in b.stdout and b'other' not in b.stdout, 'only for its server', b)
+    # Given for this address, so it goes no further without -L, and never to another server.
+    both('-b', 'a=1', H + '/to?302,/echo'); both('-L', '-b', 'a=1', H + '/to?302,/echo')
+    b = run(FETCH, ['-L', '-b', 'a=secret', f'{H}/to?302,{H.replace("127.0.0.1", "localhost")}/echo']); check(b.returncode == 0 and b'/echo' in b.stdout and b'secret' not in b.stdout, 'a cookie goes to no other server', b)
+    both('-b', 'a=1', '-H', 'Cookie: b=2', echo)
+    both('-L', '-b', '', H + '/cookies?302'); both('-L', H + '/cookies?302')
+    both('-b', at, '-c', '-', H + '/cookies'); both('-c', '-', '-w', '%{http_code}\\n', H + '/cookies'); both('-c', '-', H + '/empty')
+    said = lambda f: [l for l in f.read_text().splitlines() if l and not l.startswith('# ')]
+    for name, args in ('new', ['/cookies']), ('error', ['/cookies?404']), ('to', ['-L', '/cookies?302']):
+        for t in CURL, FETCH: run(t, ['-s', '-b', at, '-c', f'{name}-{t == FETCH}', *args[:-1], H + args[-1]], d)
+        x, y = (said(d/f'{name}-{t}') for t in (False, True)); check(len(y) == 4 and [l.split('\t')[:4] + l.split('\t')[5:] for l in x] == [l.split('\t')[:4] + l.split('\t')[5:] for l in y], 'the same jar', name, x, y)
+    (d/'jar').write_text(''); run(FETCH, ['-c', 'jar', '-b', 'jar', H + '/cookies'], d); b = run(FETCH, ['-c', 'jar', '-b', 'jar', echo], d); check(b'one=1; two=2' in b.stdout or b'two=2; one=1' in b.stdout, 'from one call to the next', b, (d/'jar').read_text())
+
+
+def heads(H, S, closed, root):
+    for a in (['/text'], ['-i', '/text'], ['-I', '/text'], ['-o', '/dev/null', '/text'], ['-L', '/to?302,/text'], ['-w', '%{http_code}', '/empty'], ['/big'], ['-o', '/dev/null', '-w', '%{size_header}', '/text']): both('-D', '-', *a[:-1], H + a[-1])
+    both('-D', '-', H + '/status?404', status=1); both('-f', '-D', '-', H + '/status?404')
+    d = root/'heads'; d.mkdir(); f = d/'h'
+    for i, (args, status) in enumerate(((['/text'], 0), (['-L', '/to?302,/text'], 0), (['/status?404'], 1), (['-f', '/status?404'], 22), (['-I', '/text'], 0))):
+        a, b = run(CURL, ['-s', '-D', 'c', *args[:-1], H + args[-1]], d), run(FETCH, ['-s', '-D', 'h', *args[:-1], H + args[-1]], d); check(b.returncode == status and a.stdout == b.stdout and f.read_bytes() == (d/'c').read_bytes() != b'', 'headers in a file', args, b, f.read_bytes())
+    f.write_bytes(b'old'); f.chmod(0o640)
+    for args, status in ([closed], 7), ([H + '/cut'], 18), (['-m', '.3', H + '/slow'], 28): b = run(FETCH, ['-D', 'h', *args], d); check(b.returncode == status and f.read_bytes() == b'old' and sorted(os.listdir(d)) == ['c', 'h'], 'the old headers stay', args, b, os.listdir(d))
+    b = run(FETCH, ['-D', 'h', '-o', 'b', H + '/text'], d); check(b.returncode == 0 and b.stdout == b'' and (d/'b').read_bytes() == TEXT and f.read_bytes().startswith(b'HTTP/1.1 200') and f.stat().st_mode & 0o777 == 0o640, 'both in files', b)
+    b = run(FETCH, ['-D', 'h', '-o', 'b', H + '/status?500'], d); check(b.returncode == 1 and (d/'b').read_bytes() == TEXT and f.read_bytes().startswith(b'HTTP/1.1 500') and len(os.listdir(d)) == 3, 'headers of an error, and the old body', b)
+    b = run(FETCH, ['-D', 'no/h', '-o', 'b', H + '/once?d,/text'], d); check(b.returncode == 1 and b.stderr and 'd' not in ONCE, 'nowhere for the headers', b)
+
+
+def again(H, S, closed, root):
+    d = root/'again'; d.mkdir(); tries = lambda k: len(TRIES.get(k, []))
+    for i, (args, times, status, want) in enumerate(((['--retry', '3'], 2, 503, 3), (['--retry', '1'], 2, 503, 2), ([], 2, 503, 1), (['--retry', '3'], 1, 404, 1), (['--retry', '3', '-f'], 1, 429, 2), (['--retry', '2', '-d', 'x'], 1, 500, 2), (['--retry', '2'], 1, 501, 1), (['--retry', '2'], 1, 408, 2), (['--retry', '2'], 1, 504, 2))):
+        out = []
+        for t in CURL, FETCH:
+            k = f'{i}{t == FETCH}'; b = run(t, ['-s', '--retry-delay', '1', *args, f'{H}/later?{k},{times},{status}']); out.append((tries(k), b.stdout)); check(b.stderr == b'', 'quiet', b)
+        check(out[0] == out[1] and out[1][0] == want, 'tries', args, status, out)
+        check((b.returncode == 0) == (want > times), 'the last one counts', args, b)
+    b = run(FETCH, ['--retry', '2', '--retry-delay', '0.2', '-o', 'f', '-D', 'h', '-w', '%{http_code}', f'{H}/later?file,2,503'], d); check(b.returncode == 0 and b.stdout == b'200' and (d/'f').read_bytes() == TEXT and (d/'h').read_bytes().count(b'HTTP/') == 1 and b.stderr.count(b'Trying again') == 2, 'a file has only the last try', b)
+    b = run(FETCH, ['-s', '--retry', '2', f'{H}/later?wait,2,503']); x = TRIES['wait']; check(.9 < x[1] - x[0] < 1.8 < x[2] - x[1] < 2.9, 'waits 1 s, then 2 s', x)
+    b = run(FETCH, ['-s', '--retry', '1', '--retry-delay', '0.1', f'{H}/later?asked,1,503,2']); x = TRIES['asked']; check(1.9 < x[1] - x[0] < 2.9, 'waits as long as the server asks', x)
+    t = time.time(); b = run(FETCH, ['-s', '-m', '0.3', '--retry', '2', '--retry-delay', '0.1', H + '/slow']); took = time.time() - t; check(b.returncode == 28 and 1.0 < took < 2.5, 'time is up three times', b, took)
+    t = time.time(); b = run(FETCH, ['-s', '--retry', '3', closed]); check(b.returncode == 7 and time.time() - t < .8, 'nobody listens', b)
+    # A server that starts while we try, which is what this is mostly for.
+    with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
+    def late(): time.sleep(.8); s = Quiet(('127.0.0.1', port), Server); s.serve_forever()
+    threading.Thread(target=late, daemon=True).start(); b = run(FETCH, ['-s', '--retry', '20', '--retry-delay', '0.2', '--retry-connrefused', f'127.0.0.1:{port}/text']); check(b.returncode == 0 and b.stdout == TEXT, 'waits for a server', b)
+
+
 def report(H, S, closed, root):
     known = ' '.join('%{' + k + '}' for k in ('http_code', 'response_code', 'num_redirects', 'num_connects', 'size_header', 'ssl_verify_result', 'size_download', 'size_upload', 'url_effective', 'content_type', 'redirect_url', 'remote_ip', 'remote_port'))
-    for a in ['/text'], ['-d', 'a=b', '/echo'], ['/empty'], ['-I', '/text'], ['-X', 'GET', f'/to?302,/text'], ['-L', f'/to?302,/text']: both('-w', known + '\\n%%\\t%x\\q', *a[:-1], H + a[-1], curl=['-A', 'fetch/0.4.0'])
+    for a in ['/text'], ['-d', 'a=b', '/echo'], ['/empty'], ['-I', '/text'], ['-X', 'GET', f'/to?302,/text'], ['-L', f'/to?302,/text']: both('-w', known + '\\n%%\\t%x\\q', *a[:-1], H + a[-1], curl=['-A', 'fetch/0.5.0'])
     both('-w', '%{http_code}', H + '/status?404', status=1); both('-w', '%{http_code}', '-f', H + '/status?404'); both('-w', '[%{http_code}]', closed); both('-s', '-o', '/dev/null', '-w', '%{http_code} %{size_download}\\n', H + '/big')
     out = run(FETCH, ['-w', '%{time_total} %{time_connect} %{speed_download}', H + '/empty']).stdout.split(); check(len(out) == 3 and 0 < float(out[1]) < float(out[0]) < 5 and len(out[0].split(b'.')[1]) == 6, 'times', out)
     b = run(FETCH, ['-w', '%{nope}', H + '/once?w,/text']); check(b.returncode == 2 and b.stdout == b'' and 'w' not in ONCE, 'an unknown value sends nothing', b)
@@ -299,7 +376,7 @@ def names(H, S, closed, root):
     check(run(FETCH, [H.replace('127.0.0.1', 'localhost') + '/text']).stdout == TEXT, 'localhost')
     try: port = serve(kind=Quiet6, at='::1')
     except OSError: return
-    b = both(f'http://[::1]:{port}/text'); check(b.stdout == TEXT, 'IPv6', b)
+    b = both(f'http://[::1]:{port}/text'); check(b.stdout == TEXT, 'IPv6', b); both('-6', f'http://localhost:{port}/text'); both('-4', f'http://localhost:{port}/text')
 
 
 class Dns(threading.Thread):
@@ -362,7 +439,7 @@ def container(H, S, closed, root):
 
 
 def usage(H, S, closed, root):
-    for a in ([], ['--nope', H], ['-Z', H], ['--proxy', 'x', H], [H, H], ['file:///etc/passwd'], ['ftp://127.0.0.1'], ['localhost'], ['-X', 'BREW', H], ['-X'], ['-m', 'soon', H], ['-m', '-1', H], ['-H', 'bad', H], ['-H', 'a: b\nc: d', H], ['-I', '-d', 'x', H], ['-s', '-m', 'x', H]):
+    for a in ([], ['--nope', H], ['-Z', H], ['--proxy', 'x', H], [H, H], ['file:///etc/passwd'], ['ftp://127.0.0.1'], ['ftp.localhost'], ['file:/etc/passwd'], ['-O', H], ['-O', '-o', 'x', H + '/text'], ['-o', 'x', '-D', 'x', H], ['-4', '-6', H], ['--retry', 'x', H], ['-b', 'a=b\nc: d', H], ['-K', '-', H], ['-X', 'BREW', H], ['-X'], ['-m', 'soon', H], ['-m', '-1', H], ['-H', 'bad', H], ['-H', 'a: b\nc: d', H], ['-I', '-d', 'x', H], ['-s', '-m', 'x', H]):
         b = run(FETCH, a); check(b.returncode == 2 and b.stdout == b'' and b.stderr, 'refuses', a, b)
     b = run(FETCH, ['--help']); check(b.returncode == 0 and b'--max-time' in b.stdout, 'help')
 

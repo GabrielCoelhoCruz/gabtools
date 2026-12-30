@@ -53,7 +53,7 @@ burn = subprocess.Popen([sys.executable, '-c', 'import time\nwhile time.process_
 hog.stdout.readline(); burn.stdout.readline()
 try:
     # Each process on its own.
-    word = Path(processes()[hog.pid][2]).name; p = ask('-n', '0', word); rows = {int(m[1]): (int(m[2]), seconds(m[3]), m[4]) for m in re.finditer(r'^ *(\d+) +(\d+) MB +(\S+)  (.*)$', p.stdout, re.M)}
+    word = Path(processes()[hog.pid][2]).name; p = ask('-n', '0', word); rows = {int(m[1]): (int(m[2]), seconds(m[3]), m[4]) for m in re.finditer(r'^ *(\d+) +(\d+) MB +(\S+) +\S+  (.*)$', p.stdout, re.M)}
     held = processes()[hog.pid][0]
     # A Mac short of memory packs some of it away meanwhile.
     check(p.returncode == 0 and (MAC or held > 295) and abs(rows.get(hog.pid, (0,))[0] - held) <= held * (.3 if MAC else .02) + 1, 'the one with 300 MB', rows.get(hog.pid), held); check(rows.get(burn.pid, (0, 0))[1] in (1, 2, 3), 'the one that worked 2 s', rows.get(burn.pid))
@@ -98,6 +98,22 @@ try:
     for q in mine[::25]:
         x = parent(q); p = ask('--ppid', str(q)); y = parent(q)
         if x == y and x >= 0: check(re.search(rf'^ *{q} +{x} ', p.stdout, re.M), 'parent of', q, x, p.stdout)
+    # How long each has been running, beside ps.
+    def ran(pid):
+        t = subprocess.run(['ps', '-o', 'etime=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+        if not t: return None
+        d, _, r = t.rpartition('-'); return int(d or 0) * 86400 + sum(int(x) * 60 ** i for i, x in enumerate(reversed(r.split(':'))))
+    def shown(t): d, _, r = t.rpartition('d'); return int(d or 0) * 86400 + seconds(r)
+    for q in mine[::20] + [hog.pid, burn.pid, kid.pid]:
+        x = ran(q); p = ask(str(q)); y = ran(q); m = re.search(rf'^ *{q} +\d+ MB +\S+ +(\S+)  ', p.stdout, re.M)
+        if x is None or y is None: continue
+        # The text leaves out the seconds behind hours and the minutes behind days.
+        check(m and x - (3601 if x >= 86400 else 61 if x >= 3600 else 1) <= shown(m[1]) <= y + 1, 'running for', q, x, y, p.stdout)
+    # Only the numbers, for scripts.
+    def only(*a): p = ask('-t', *a); return p.returncode, [int(x) for x in p.stdout.splitlines()]
+    check(only(str(kid.pid)) == (0, [kid.pid]) == only('-f', r'^sleep 31\.25$') == only('-x', '-f', r'sleep 31\.25'), 'only the number'); check(only('-f', 'no-such-words-at-all-[x]') == (1, []) == only('no-such-program-at-all'), 'no numbers')
+    got = only('sleep')[1]; check(kid.pid in got and got == sorted(set(got)), 'the numbers of a name', got)
+    for a in ([], [':'], ['-n', '3', 'sleep'], ['-c', 'sleep'], ['-p', 'sleep'], ['-q', '-f', 'x'], ['--uptime'], ['--mem']): p = ask('-t', *a); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'a mistake with -t', a, p)
     # Patterns, beside pgrep.
     def found(*a): p = ask('-n', '0', *a); return p.returncode, {int(x) for x in re.findall(r'^ *(\d+) +\d+ MB', p.stdout, re.M)}
     def pgrep(*a): return {int(x) for x in subprocess.run(['pgrep', *a], capture_output=True, text=True).stdout.split()}
@@ -159,7 +175,7 @@ try:
             p = ask('-k', '--dry-run', str(root)); check(p.returncode == 1 and p.stdout == '' and f'{root}: not allowed' in p.stderr, 'a process of root', root, p.stdout, p.stderr)
         # A mistake anywhere stops all of it before a signal goes out.
         k = start(40); one = str(k.pid)
-        for w in (['0'], ['1'], ['--', '-1'], ['--', f'-{one}'], [f'-{one}'], ['x'], ['4294967297'], ['-s', 'NOPE'], ['-s', '0'], ['-s', '65'], ['-s', 'SIG'], ['-n', '1'], ['-p'], ['-c'], ['-q'], ['-x'], ['-A'], ['-f', only], ['--uptime'], ['--mem']): p = ask('-k', one, *w); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'a mistake with -k', w, p.returncode, p.stdout)
+        for w in (['0'], ['1'], ['--', '-1'], ['--', f'-{one}'], [f'-{one}'], ['x'], ['4294967297'], ['-s', 'NOPE'], ['-s', '0'], ['-s', '65'], ['-s', 'SIG'], ['-n', '1'], ['-p'], ['-c'], ['-t'], ['-q'], ['-x'], ['-A'], ['-f', only], ['--uptime'], ['--mem']): p = ask('-k', one, *w); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'a mistake with -k', w, p.returncode, p.stdout)
         for w in (['-k'], ['-k', '-f', ''], ['-k', '-f', 'x*'], ['-k', '-f', 'zz|'], ['-k', '-f', '('], ['-s', 'TERM', one], ['--dry-run', one]): p = ask(*w, *([] if '--dry-run' in w or '-k' not in w else ['--dry-run'])); check(p.returncode == 2 and p.stdout == '' and p.stderr, 'a mistake about -k', w, p.returncode, p.stdout)
         time.sleep(.2); check(k.poll() is None, 'a mistake sent a signal')
     finally: [k.kill() for k in kids if k.returncode is None]; [k.wait() for k in kids]
@@ -204,7 +220,7 @@ try:
         check(p.returncode == 0 and re.search(rf'^ *{q} +{os.getpid()}  {want} ', p.stdout, re.M) and len(p.stdout.splitlines()) == 2 and str(Path(__file__).name) in p.stdout, 'port', q, want, p.stdout); check(re.search(rf'^ *{q} +{os.getpid()} ', every, re.M), 'missing in :', q)
     check(ask(f':{quiet.getsockname()[1]}').returncode == 1, 'a port nobody listens on'); check(ask(f':{talk[0].getsockname()[1]}').returncode == 1, 'the near end of a connection')
     # A child that shares the socket is listed too, and one port on both kinds is one line.
-    kid = subprocess.Popen(['sleep', '30'], pass_fds=[socks[0][0].fileno()]); time.sleep(.2); p = ask(f':{port}'); check(f' {kid.pid} ' in p.stdout and len(p.stdout.splitlines()) == 3, 'a shared socket', p.stdout); kid.kill(); kid.wait()
+    kid = subprocess.Popen(['sleep', '30'], pass_fds=[socks[0][0].fileno()]); time.sleep(.2); p = ask(f':{port}'); check(f' {kid.pid} ' in p.stdout and len(p.stdout.splitlines()) == 3, 'a shared socket', p.stdout); x = ask('-t', f':{port}'); check((x.returncode, x.stdout.split()) == (0, [str(q) for q in sorted((kid.pid, os.getpid()))]), 'only the numbers of a port', x); kid.kill(); kid.wait(); check(ask('-t', f':{quiet.getsockname()[1]}').returncode == 1, 'no numbers of a port')
     two = socket.socket(); two.bind(('127.0.0.1', 0)); two.listen(); six = socket.socket(socket.AF_INET6)
     try: six.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1); six.bind(('::1', two.getsockname()[1])); six.listen(); check(len(ask(f':{two.getsockname()[1]}').stdout.splitlines()) == 2, 'both kinds are one line')
     except OSError: pass
