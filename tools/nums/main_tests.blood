@@ -33,3 +33,8 @@ test "short numbers read as the library reads them" {
 test "a column is found again on every line" {
     assert read("1 2 3\n4 5\n6\n 7 8 9", 2, .None).values == [2.0f64, 5.0f64, 8.0f64]
 }
+
+test "blanks around a separated field don't hide its number" {
+    let r = read("a, 5\nb,6 \r\nc,\t-7\t\nd,  \n", 2, .Some(','))
+    assert r.values == [5.0f64, 6.0f64, -7.0f64] && r.skipped == 0
+}
