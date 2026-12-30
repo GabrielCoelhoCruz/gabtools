@@ -1,0 +1,42 @@
+{
+ "date": "2026-12-29",
+ "repo": "https://github.com/BurntSushi/ripgrep",
+ "commit": "496a9db8afade4e21334133af92fabff15f7cf4e",
+ "commands": [
+  {
+   "command": "look 'fn is_match' crates",
+   "what": "Finds text. A few lines from each file, then the full count.",
+   "output": "crates/globset/src/glob.rs\n  146:     pub fn is_match<P: AsRef<Path>>(&self, path: P) -> bool {\n  151:     pub fn is_match_candidate(&self, path: &Candidate<'_>) -> bool {\n  174:     fn is_match<P: AsRef<Path>>(&self, path: P) -> bool {\n  179:     fn is_match_candidate(&self, candidate: &Candidate<'_>) -> bool {\ncrates/globset/src/lib.rs\n  360:     pub fn is_match<P: AsRef<Path>>(&self, path: P) -> bool {\n  368:     pub fn is_match_candidate(&self, path: &Candidate<'_>) -> bool {\n  706:     fn is_match(&self, candidate: &Candidate<'_>) -> bool {\n  782:     fn is_match(&self, path: &[u8]) -> bool {\n  818:     fn is_match(&self, candidate: &Candidate<'_>) -> bool {\n  (4 more)\ncrates/matcher/src/lib.rs\n  974:     fn is_match(&self, haystack: &[u8]) -> Result<bool, Self::Error> {\n  987:     fn is_match_at(\n  1332:     fn is_match(&self, haystack: &[u8]) -> Result<bool, Self::Error> {\n  1337:     fn is_match_at(\ncrates/searcher/src/searcher/core.rs\n  114:     fn is_match(&self, line: &[u8]) -> Result<bool, S::Error> {\n18 matching lines in 4 files, 14 shown"
+  },
+  {
+   "command": "look crates/core/main.rs:40-46",
+   "what": "Or prints exactly these lines.",
+   "output": "crates/core/main.rs\n  40: static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;\n  41: \n  42: /// Then, as it was, then again it will be.\n  43: fn main() -> ExitCode {\n  44:     match run(flags::parse()) {\n  45:         Ok(code) => code,\n  46:         Err(err) => {"
+  },
+  {
+   "command": "gitlook -n 3",
+   "what": "Branch, changes and last commits in one answer.",
+   "output": "/private/tmp/gabtools-demo/ripgrep  faster-walk\neven with origin/master; no origin/faster-walk\n1 changed, +3 -1\n   M README.md  +3 -1\n496a9db8 2026-12-23 Nia Deckers: fix: switch to global for better inlining size (#3680)\n3e85c6c1 2026-11-24 Adam Quinn Snow: fix: clear trailing backgrounds after colored matches (#3630)\n4a51093f 2026-11-22 Andrew Gallant: chore: update homebrew tap"
+  },
+  {
+   "command": "ghlook 50 -R GabrielCoelhoCruz/gabtools",
+   "what": "A pull request: checks, reviews and open threads.",
+   "output": "#50 docs: a short README, with the detail in docs\nMERGED by GabrielCoelhoCruz, docs/gabtools-readme -> main, +213 -104 in 4 files\nmerge: UNKNOWN, review: none asked for\nchecks: none\nopen threads: 0\nhttps://github.com/GabrielCoelhoCruz/gabtools/pull/50"
+  },
+  {
+   "command": "waitfor 'passed|FAIL' test.log",
+   "what": "Waits for a line in a log and ends right then.",
+   "output": "after 1.1 s: test.log:2: test result: ok. 24 passed; 0 failed\nlast lines:\nrunning 24 tests\ntest result: ok. 24 passed; 0 failed"
+  },
+  {
+   "command": "procs :3000",
+   "what": "Who listens on this port.",
+   "output": " PORT     PID  REACHED FROM   COMMAND\n 3000   98043  this Mac        nc -l 127.0.0.1 3000"
+  },
+  {
+   "command": "loc .",
+   "what": "Lines of code by language.",
+   "output": "language         files      lines       code   comments     blanks\nRust               105      58530      42426      10540       5564\nMarkdown            23       5394       4316          0       1078\nYAML                 6        813        676         69         68\nShell                4        880        516        254        110\nTOML                13        540        437         53         50\nXML                  1         28         21          7          0\nRuby                 1         23         19          0          4\ntotal              153      66208      48411      10923       6874\nfiles not counted: 72 of an unknown kind"
+  }
+ ]
+}

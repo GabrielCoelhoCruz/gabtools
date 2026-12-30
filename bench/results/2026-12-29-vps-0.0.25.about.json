@@ -1,0 +1,6 @@
+{
+ "when": "28 and 29 December 2026",
+ "machine": "a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container",
+ "blood": "0.0.25",
+ "rounds": 11
+}
