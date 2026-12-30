@@ -45,13 +45,14 @@ def call():
     if env is C and any(b in p for p in pats for b in ('\\<', '\\>', '\\b')): env = U
     if 'v' in ''.join(o) and '' in pats: return call()
     if MAC and 'w' in ''.join(o): env = C
-    if MAC and '-I' in a and 'c' in ''.join(o): return call()  # GNU's names a left out file with a 0, macOS's doesn't
     if last and last[0].startswith('-'): last = ['-e', last[0]]
     data = b''; where = r.random()
     if where < .3: data = text().encode(); files = pick([], [], ['-'], ['f1', '-'])
     elif where < .85: files = r.sample([*FILES, 'empty', 'zero', 'blank', 'gone'], pick(1, 1, 2, 3))
     else:
         files = ['d']; a += ['-r', *pick(['--exclude=zero'], ['--include=*.py'], ['--include', '*.txt'], ['--exclude=*.py', '--exclude=zero'], ['--exclude-dir=skip', '--exclude=z*'], ['--exclude-dir=sub', '--include=*.py'], ['-I'])]
+    if MAC and '-I' in a and 'c' in ''.join(o): return call()  # GNU's names a left out file with a 0, macOS's doesn't
+    if MAC and 'o' in ''.join(o) and '' in pats and len(pats) > 1: return call()  # GNU's prints the parts that aren't empty, macOS's the whole line or nothing
     return [*a, *o, *last, *files], data, env
 
 def go(p, a, data, env): return subprocess.run([p, *a], input=data, capture_output=True, cwd=T, env=env, timeout=20)

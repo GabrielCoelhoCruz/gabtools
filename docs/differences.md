@@ -9,7 +9,7 @@ Where the tools differ from the usual ones, and what they refuse. [Back to the R
 
 ## gabgrep
 
-- `gabgrep` answers as GNU's and macOS's `grep` do, and `bench/grep_check.py` compares it with either. It refuses what it doesn't know, such as `-P`, `-b`, `-o` together with `-w`, and `\1` together with `-w`, `-x` or several patterns.
+- `gabgrep` answers as GNU's and macOS's `grep` do, and `bench/grep_check.py` compares it with either. Where those two differ, as for `-I -c` or `-o` with an empty pattern among others, it does as GNU's. It refuses what it doesn't know, such as `-P`, `-b`, `-o` together with `-w`, and `\1` together with `-w`, `-x` or several patterns.
 - `\d` and `\D` are digits, as on macOS. GNU's takes `\d` for a `d`.
 - `-r` shows the files in the order of their names, and never follows links in a folder, also as `-R`.
 - Letters beyond ASCII count as letters at `\<`, `\>` and `\b` in every locale.
