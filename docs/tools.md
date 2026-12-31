@@ -72,6 +72,6 @@ onbox myserver -b dist -- make release
 
 ## Speed
 
-Compared with the usual tools and those of Blood's own repository: fastest in 97 of 100 jobs, level in 1, behind in 2. `gsh` is level with dash in `eval` in a loop, and about 5 in 100 behind it in starting 300 programs and in `source` in a loop. [All numbers](numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
+Compared with the usual tools and those of Blood's own repository: fastest in 96 of 100 jobs, level in 2, behind in 2. Behind are `gabtoml` when it changes one value in a large file and `img` when it makes a small JPEG of a large PNG. Level are `gsh` with dash in starting 300 programs, and `du` in `core` with GNU's. [All numbers](numbers.md), or see them as [bars](https://gabrielcoelhocruz.github.io/gabtools/).
 
-Linux on a virtual server with 12 processors of an AMD EPYC, 28 and 29 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.
+Linux on a virtual server with 12 processors of an AMD EPYC, 31 December 2026. "Blood repo" is the tools in Blood's own repository, such as `bgrep` and `bsort`. Many of the gabtools jobs run on all cores, so they use more processor time than a tool on one core. On a Mac the tools start more slowly, because macOS doesn't allow static programs.

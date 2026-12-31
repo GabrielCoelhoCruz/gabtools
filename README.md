@@ -42,10 +42,10 @@ They are not exact copies of the usual commands. `gsh` runs bash scripts, but do
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
-  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs, with gabtools beside the usual tools and those of Blood's own repository. gabtools has the shortest bar in all ten, such as 5.2 ms for searching a 36 MB file, beside 17.8 ms for ripgrep, and 5.4 ms for finding files by name, beside 12.5 ms for fd.">
+  <img src="docs/numbers-light.svg" width="760" alt="Bars for ten jobs, with gabtools beside the usual tools and those of Blood's own repository. gabtools has the shortest bar in all ten, such as 5.1 ms for searching a 36 MB file, beside 16.5 ms for ripgrep, and 4.7 ms for finding files by name, beside 10.5 ms for fd.">
 </picture>
 
-Compared on Linux with the usual tools, such as ripgrep, jq and GNU's, and with those of [Blood's own repository](https://github.com/anomalyco/blood), gabtools is fastest in 97 of 100 jobs, level in 1 and behind in 2. [All numbers](docs/numbers.md) has every job and how it was measured. On a Mac the tools start more slowly.
+Compared on Linux with the usual tools, such as ripgrep, jq and GNU's, and with those of [Blood's own repository](https://github.com/anomalyco/blood), gabtools is fastest in 96 of 100 jobs, level in 2 and behind in 2. [All numbers](docs/numbers.md) has every job and how it was measured. On a Mac the tools start more slowly.
 
 ## Licence
 
