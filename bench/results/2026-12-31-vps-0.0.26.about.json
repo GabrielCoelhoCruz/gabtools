@@ -1,0 +1,7 @@
+{
+ "when": "31 December 2026",
+ "machine": "a virtual server with 12 processors of an AMD EPYC (Genoa) and Debian 13 in a container",
+ "blood": "0.0.26",
+ "rounds": 11,
+ "limits": "The race stopped whenever other programs on the server took more than 2 of its processors, and went on later with the job it had stopped at. The server had been up for two days and had hardly any large pieces of free memory left, which most likely slows programs that ask for a lot at once. The two jobs behind are of that kind, and builds of these tools from two days earlier took as long as the new ones that day."
+}
